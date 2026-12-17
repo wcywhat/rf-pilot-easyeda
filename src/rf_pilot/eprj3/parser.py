@@ -1,0 +1,837 @@
+"""EasyEDA Pro V3 (.epcb2) eventual-consistency log parser and safe append-only patcher.
+
+Verified against official easyeda/easyeda-eprj3-format example PCB1.epcb2:
+- Files can contain multiple DOCHEAD blocks (SYMBOL, FOOTPRINT, DEVICE, PCB).
+- Each line is `outer_json||inner_json|` where inner_json may be empty (`|||`) for deletions.
+- Eventual consistency keeps the highest `ticket` for each `(type, id)` within a document.
+- PCB coordinates and widths are in 1 mil (0.0254 mm).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+MIL_TO_MM = 0.0254
+MM_TO_MIL = 1.0 / MIL_TO_MM
+
+
+@dataclass
+class RawRecord:
+    doc_type: str
+    doc_uuid: str
+    client: str
+    rec_type: str
+    rec_id: str
+    ticket: int
+    data: dict[str, Any] | None  # None means deleted
+    line_index: int
+
+
+@dataclass
+class LayerInfo:
+    layer_id: int
+    layer_type: str
+    layer_name: str
+    used: bool = True
+    order_index: int = 0
+
+
+@dataclass
+class LayerPhysInfo:
+    layer_id: int
+    material: str | None = None
+    thickness_mil: float = 0.0
+    permittivity: float | None = None
+    loss_tangent: float | None = None
+    z_index: int = 0
+
+
+@dataclass
+class LinePrimitive:
+    id: str
+    ticket: int
+    net_name: str
+    layer_id: int
+    start_x: float
+    start_y: float
+    end_x: float
+    end_y: float
+    width: float
+    locked: bool = False
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ArcPrimitive:
+    id: str
+    ticket: int
+    net_name: str
+    layer_id: int
+    start_x: float
+    start_y: float
+    end_x: float
+    end_y: float
+    angle: float  # Sweep angle in degrees (+CCW / -CW)
+    width: float
+    locked: bool = False
+    arc_type: str = "DOT"
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def length_mil(self) -> float:
+        chord = math.hypot(self.end_x - self.start_x, self.end_y - self.start_y)
+        if abs(self.angle) < 1e-6 or chord < 1e-9:
+            return chord
+        theta = math.radians(abs(self.angle))
+        half_sin = math.sin(theta / 2.0)
+        if half_sin < 1e-9:
+            return chord
+        radius = chord / (2.0 * half_sin)
+        return radius * theta
+
+
+@dataclass
+class ViaPrimitive:
+    id: str
+    ticket: int
+    net_name: str
+    center_x: float
+    center_y: float
+    hole_diameter: float
+    via_diameter: float
+    via_type: str = "NORMAL"  # v4.1+: "NORMAL", "BLIND", "SUTURE" (stitching via)
+    locked: bool = False
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_stitching(self) -> bool:
+        return str(self.via_type).upper() in ("SUTURE", "1")
+
+
+@dataclass
+class PadPrimitive:
+    id: str
+    ticket: int
+    net_name: str
+    layer_id: int
+    num: str
+    center_x: float
+    center_y: float
+    pad_angle: float
+    default_pad: Any
+    hole: Any = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PourPrimitive:
+    id: str
+    ticket: int
+    net_name: str
+    layer_id: int
+    name: str
+    order: int
+    path: list[Any]
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PouredPrimitive:
+    id: str
+    ticket: int
+    target_pour_id: str
+    fills: list[dict[str, Any]]  # Each item has "path": complex polygon
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class RegionPrimitive:
+    id: str
+    ticket: int
+    layer_id: int
+    prohibit_types: list[str]
+    path: list[Any]
+    region_type: str = "PROHIBIT"
+    name: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def prohibits_copper_or_plane(self) -> bool:
+        upper = {str(x).upper() for x in self.prohibit_types}
+        return bool(upper & {"COPPER", "PLANE", "4", "7", "8"})
+
+
+@dataclass
+class ComponentPrimitive:
+    id: str
+    ticket: int
+    layer_id: int
+    x: float
+    y: float
+    angle: float
+    designator: str = ""
+    attrs: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PcbDocument:
+    source_path: Path
+    doc_uuid: str
+    client: str
+    max_ticket: int
+    pcb_block_end_line: int
+    layers: dict[int, LayerInfo] = field(default_factory=dict)
+    layer_phys: dict[int, LayerPhysInfo] = field(default_factory=dict)
+    lines: dict[str, LinePrimitive] = field(default_factory=dict)
+    arcs: dict[str, ArcPrimitive] = field(default_factory=dict)
+    vias: dict[str, ViaPrimitive] = field(default_factory=dict)
+    pads: dict[str, PadPrimitive] = field(default_factory=dict)
+    pours: dict[str, PourPrimitive] = field(default_factory=dict)
+    poured: dict[str, PouredPrimitive] = field(default_factory=dict)
+    regions: dict[str, RegionPrimitive] = field(default_factory=dict)
+    components: dict[str, ComponentPrimitive] = field(default_factory=dict)
+    component_pin_nets: dict[str, dict[str, str]] = field(default_factory=dict)
+    board_outline: list[LinePrimitive] = field(default_factory=list)
+    compacted_records: dict[tuple[str, str], RawRecord] = field(default_factory=dict)
+
+    def net_lines(self, net_name: str, layer_id: int | None = None) -> list[LinePrimitive]:
+        return [
+            ln
+            for ln in self.lines.values()
+            if ln.net_name == net_name and (layer_id is None or ln.layer_id == layer_id)
+        ]
+
+    def net_arcs(self, net_name: str, layer_id: int | None = None) -> list[ArcPrimitive]:
+        return [
+            arc
+            for arc in self.arcs.values()
+            if arc.net_name == net_name and (layer_id is None or arc.layer_id == layer_id)
+        ]
+
+    def net_vias(self, net_name: str) -> list[ViaPrimitive]:
+        return [v for v in self.vias.values() if v.net_name == net_name]
+
+    def copper_layer_ids(self) -> list[int]:
+        copper_types = {"TOP", "BOTTOM", "SIGNAL", "PLANE"}
+        ordered = [
+            l for l in self.layers.values() if l.used and l.layer_type in copper_types
+        ]
+        # Per v4.1.128 TLayerWire docs: physical stacking order comes from LAYER_PHYS.zIndex
+        ordered.sort(
+            key=lambda l: (
+                self.layer_phys[l.layer_id].z_index if l.layer_id in self.layer_phys else 10000 + l.order_index,
+                l.order_index,
+            )
+        )
+        return [l.layer_id for l in ordered]
+
+
+def _parse_encoded_id_index(raw_id: Any) -> int | None:
+    """Parse layer IDs encoded either as int or JSON string '["LAYER",1]'."""
+    if isinstance(raw_id, int):
+        return raw_id
+    if isinstance(raw_id, str):
+        s = raw_id.strip()
+        if s.isdigit():
+            return int(s)
+        if s.startswith("["):
+            try:
+                arr = json.loads(s)
+                if isinstance(arr, list) and len(arr) >= 2 and isinstance(arr[1], int):
+                    return arr[1]
+            except json.JSONDecodeError:
+                return None
+    return None
+
+
+def _parse_poured_target_id(raw_id: str, inner: dict[str, Any]) -> str:
+    if "targetId" in inner and inner["targetId"]:
+        return str(inner["targetId"])
+    if isinstance(raw_id, str) and raw_id.strip().startswith("["):
+        try:
+            arr = json.loads(raw_id)
+            if isinstance(arr, list) and len(arr) >= 2:
+                return str(arr[1])
+        except json.JSONDecodeError:
+            pass
+    return str(raw_id)
+
+
+def parse_epcb2_line(raw_line: str) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+    """Parse one `outer||inner|` line from an EasyEDA V3 log file."""
+    line = raw_line.strip()
+    if not line:
+        return None
+    sep = line.find("||")
+    if sep == -1:
+        return None
+    outer_str = line[:sep].strip()
+    inner_str = line[sep + 2 :].strip()
+    if inner_str.endswith("|"):
+        inner_str = inner_str[:-1].strip()
+    outer = json.loads(outer_str)
+    if inner_str == "" or inner_str == '""':
+        inner = None
+    else:
+        inner = json.loads(inner_str)
+    return outer, inner
+
+
+def find_epcb2_files(project_path: str | Path) -> list[Path]:
+    """Locate .epcb2 files from either a .eprj3 directory or a direct .epcb2 path."""
+    p = Path(project_path)
+    if p.is_file() and p.suffix.lower() == ".epcb2":
+        return [p]
+    if p.is_dir():
+        pcb_dir = p / "pcb"
+        if pcb_dir.is_dir():
+            files = sorted(pcb_dir.glob("*.epcb2"))
+            if files:
+                return files
+        return sorted(p.rglob("*.epcb2"))
+    raise FileNotFoundError(f"Could not locate .epcb2 under: {p}")
+
+
+def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
+    """Parse an EasyEDA Pro V3 .epcb2 file and compact its PCB document log."""
+    path = Path(epcb2_path)
+    raw_lines = path.read_text(encoding="utf-8").splitlines()
+
+    current_doc_type = ""
+    current_doc_uuid = ""
+    current_client = ""
+
+    pcb_uuid = ""
+    pcb_client = ""
+    pcb_records: dict[tuple[str, str], RawRecord] = {}
+    footprint_pad_records: dict[str, dict[str, RawRecord]] = {}
+    device_to_footprint: dict[str, str] = {}
+    max_ticket = 0
+    pcb_block_end_line = len(raw_lines)
+    in_pcb = False
+
+    for idx, raw_line in enumerate(raw_lines):
+        parsed = parse_epcb2_line(raw_line)
+        if parsed is None:
+            continue
+        outer, inner = parsed
+        rec_type = str(outer.get("type", ""))
+
+        if rec_type == "DOCHEAD":
+            if in_pcb:
+                pcb_block_end_line = idx
+                in_pcb = False
+            if isinstance(inner, dict):
+                current_doc_type = str(inner.get("docType", ""))
+                current_doc_uuid = str(inner.get("uuid", ""))
+                current_client = str(inner.get("client", ""))
+                if current_doc_type == "PCB":
+                    in_pcb = True
+                    pcb_uuid = current_doc_uuid
+                    pcb_client = current_client
+            continue
+
+        # Capture embedded FOOTPRINT pads and DEVICE -> FOOTPRINT mappings for accurate component obstacle expansion
+        if current_doc_type == "FOOTPRINT" and rec_type == "PAD":
+            ticket = int(outer.get("ticket", 0))
+            rec_id = str(outer.get("id", ""))
+            fp_bucket = footprint_pad_records.setdefault(current_doc_uuid, {})
+            prev = fp_bucket.get(rec_id)
+            cand = RawRecord(current_doc_type, current_doc_uuid, current_client, rec_type, rec_id, ticket, inner, idx)
+            if prev is None or cand.ticket >= prev.ticket:
+                fp_bucket[rec_id] = cand
+            continue
+
+        if current_doc_type == "DEVICE" and rec_type == "META" and isinstance(inner, dict):
+            attrs = inner.get("attributes") or {}
+            fp_uuid = attrs.get("Footprint")
+            if fp_uuid:
+                device_to_footprint[current_doc_uuid] = str(fp_uuid)
+            continue
+
+        if not in_pcb:
+            continue
+
+        ticket = int(outer.get("ticket", 0))
+        if ticket > max_ticket:
+            max_ticket = ticket
+        rec_id = str(outer.get("id", rec_type))
+        key = (rec_type, rec_id)
+        candidate = RawRecord(
+            doc_type=current_doc_type,
+            doc_uuid=current_doc_uuid,
+            client=current_client,
+            rec_type=rec_type,
+            rec_id=rec_id,
+            ticket=ticket,
+            data=inner,
+            line_index=idx,
+        )
+        prev = pcb_records.get(key)
+        if prev is None:
+            pcb_records[key] = candidate
+        elif candidate.ticket > prev.ticket:
+            pcb_records[key] = candidate
+        elif candidate.ticket == prev.ticket and candidate.client <= prev.client:
+            pcb_records[key] = candidate
+
+    if in_pcb:
+        pcb_block_end_line = len(raw_lines)
+
+    # Filter out deleted records
+    live_records = {k: v for k, v in pcb_records.items() if v.data is not None}
+
+    doc = PcbDocument(
+        source_path=path,
+        doc_uuid=pcb_uuid,
+        client=pcb_client,
+        max_ticket=max_ticket,
+        pcb_block_end_line=pcb_block_end_line,
+        compacted_records=live_records,
+    )
+
+    pad_nets: dict[tuple[str, str], str] = {}  # (comp_id, pad_elem_id or pad_num) -> net_name
+    layer_order = 0
+    for rec in sorted(live_records.values(), key=lambda r: r.line_index):
+        d = rec.data
+        assert d is not None
+        t = rec.rec_type
+
+        if t == "PAD_NET":
+            try:
+                arr = json.loads(rec.rec_id)
+                if isinstance(arr, list) and len(arr) >= 4:
+                    comp_id = str(arr[1])
+                    pad_num = str(arr[2])
+                    pad_eid = str(arr[3])
+                    net_val = str(d.get("padNet") or "")
+                    pad_nets[(comp_id, pad_eid)] = net_val
+                    pad_nets[(comp_id, pad_num)] = net_val
+                    if net_val:
+                        doc.component_pin_nets.setdefault(comp_id, {})[pad_num] = net_val
+            except json.JSONDecodeError:
+                pass
+            continue
+
+        if t == "LAYER":
+            lid = _parse_encoded_id_index(rec.rec_id)
+            if lid is not None:
+                use_val = d.get("use")
+                if use_val is None:
+                    use_val = bool(int(d.get("status", 1)) & 1)
+                doc.layers[lid] = LayerInfo(
+                    layer_id=lid,
+                    layer_type=str(d.get("layerType", "")),
+                    layer_name=str(d.get("layerName", f"Layer{lid}")),
+                    used=bool(use_val),
+                    order_index=layer_order,
+                )
+                layer_order += 1
+
+        elif t == "LAYER_PHYS":
+            lid = _parse_encoded_id_index(rec.rec_id)
+            if lid is not None:
+                doc.layer_phys[lid] = LayerPhysInfo(
+                    layer_id=lid,
+                    material=d.get("material"),
+                    thickness_mil=float(d.get("thickness") or 0.0),
+                    permittivity=float(d["permittivity"]) if d.get("permittivity") is not None else None,
+                    loss_tangent=float(d["lossTangent"]) if d.get("lossTangent") is not None else None,
+                    z_index=int(d.get("zIndex") or 0),
+                )
+
+        elif t == "LINE":
+            lp = LinePrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                net_name=str(d.get("netName") or ""),
+                layer_id=int(d.get("layerId", 1)),
+                start_x=float(d.get("startX", 0.0)),
+                start_y=float(d.get("startY", 0.0)),
+                end_x=float(d.get("endX", 0.0)),
+                end_y=float(d.get("endY", 0.0)),
+                width=float(d.get("width", 0.0)),
+                locked=bool(d.get("locked", False)),
+                raw=d,
+            )
+            if lp.layer_id == 11:
+                doc.board_outline.append(lp)
+            else:
+                doc.lines[lp.id] = lp
+
+        elif t == "ARC":
+            ap = ArcPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                net_name=str(d.get("netName") or ""),
+                layer_id=int(d.get("layerId", 1)),
+                start_x=float(d.get("startX", 0.0)),
+                start_y=float(d.get("startY", 0.0)),
+                end_x=float(d.get("endX", 0.0)),
+                end_y=float(d.get("endY", 0.0)),
+                angle=float(d.get("angle", 0.0)),
+                width=float(d.get("width", 0.0)),
+                locked=bool(d.get("locked", False)),
+                arc_type=str(d.get("arcType") or "DOT"),
+                raw=d,
+            )
+            if ap.layer_id != 11:
+                doc.arcs[ap.id] = ap
+
+        elif t == "VIA":
+            raw_vt = d.get("viaType", "NORMAL")
+            if raw_vt in (1, "1"):
+                vt_norm = "SUTURE"
+            elif raw_vt in (0, "0", None, ""):
+                vt_norm = "NORMAL"
+            else:
+                vt_norm = str(raw_vt).upper()
+            vp = ViaPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                net_name=str(d.get("netName") or ""),
+                center_x=float(d.get("centerX", 0.0)),
+                center_y=float(d.get("centerY", 0.0)),
+                hole_diameter=float(d.get("holeDiameter", 12.0)),
+                via_diameter=float(d.get("viaDiameter", 24.0)),
+                via_type=vt_norm,
+                locked=bool(d.get("locked", False)),
+                raw=d,
+            )
+            doc.vias[vp.id] = vp
+
+        elif t == "PAD":
+            pp = PadPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                net_name=str(d.get("netName") or ""),
+                layer_id=int(d.get("layerId", 1)),
+                num=str(d.get("num", "")),
+                center_x=float(d.get("centerX", 0.0)),
+                center_y=float(d.get("centerY", 0.0)),
+                pad_angle=float(d.get("padAngle", 0.0)),
+                default_pad=d.get("defaultPad"),
+                hole=d.get("hole"),
+                raw=d,
+            )
+            doc.pads[pp.id] = pp
+
+        elif t == "POUR":
+            pr = PourPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                net_name=str(d.get("netName") or ""),
+                layer_id=int(d.get("layerId", 1)),
+                name=str(d.get("name", "")),
+                order=int(d.get("order", 0)),
+                path=list(d.get("path") or []),
+                raw=d,
+            )
+            doc.pours[pr.id] = pr
+
+        elif t == "POURED":
+            target_id = _parse_poured_target_id(rec.rec_id, d)
+            fills: list[dict[str, Any]] = []
+            if "pourFill" in d and isinstance(d["pourFill"], list):
+                fills = d["pourFill"]
+            elif "path" in d:
+                fills = [{"strokeWidth": d.get("strokeWidth", 0), "fill": bool(d.get("fill", 1)), "path": d["path"]}]
+            doc.poured[rec.rec_id] = PouredPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                target_pour_id=target_id,
+                fills=fills,
+                raw=d,
+            )
+
+        elif t == "REGION":
+            rg = RegionPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                layer_id=int(d.get("layerId", 1)),
+                prohibit_types=[str(x) for x in (d.get("prohibitType") or [])],
+                path=list(d.get("path") or []),
+                region_type=str(d.get("regionType") or "PROHIBIT"),
+                name=str(d.get("name") or ""),
+                raw=d,
+            )
+            doc.regions[rg.id] = rg
+
+        elif t == "COMPONENT":
+            attrs = d.get("attrs") or {}
+            designator = str(attrs.get("Designator") or attrs.get("Name") or "")
+            cp = ComponentPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                layer_id=int(d.get("layerId", 1)),
+                x=float(d.get("x", 0.0)),
+                y=float(d.get("y", 0.0)),
+                angle=float(d.get("angle", 0.0)),
+                designator=designator,
+                attrs=attrs,
+                raw=d,
+            )
+            doc.components[cp.id] = cp
+
+    # Expand embedded FOOTPRINT pads for every placed COMPONENT into world PCB coordinates
+    for comp in doc.components.values():
+        fp_uuid = None
+        dev_raw = comp.attrs.get("DeviceName")
+        if isinstance(dev_raw, str) and dev_raw.strip().startswith("{"):
+            try:
+                dev_obj = json.loads(dev_raw)
+                dev_uuid = dev_obj.get("uuid")
+                if dev_uuid and str(dev_uuid) in device_to_footprint:
+                    fp_uuid = device_to_footprint[str(dev_uuid)]
+            except json.JSONDecodeError:
+                pass
+        if not fp_uuid or fp_uuid not in footprint_pad_records:
+            continue
+
+        rad = math.radians(comp.angle)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        on_bottom = comp.layer_id == 2
+        for pad_rec in footprint_pad_records[fp_uuid].values():
+            pd = pad_rec.data
+            if pd is None:
+                continue
+            lx = float(pd.get("centerX", 0.0))
+            ly = float(pd.get("centerY", 0.0))
+            if on_bottom:
+                lx = -lx
+            wx = comp.x + lx * cos_a - ly * sin_a
+            wy = comp.y + lx * sin_a + ly * cos_a
+            local_layer = int(pd.get("layerId", 1))
+            if on_bottom and local_layer == 1:
+                world_layer = 2
+            elif on_bottom and local_layer == 2:
+                world_layer = 1
+            else:
+                world_layer = local_layer
+            pnum = str(pd.get("num", ""))
+            net_name = (
+                pad_nets.get((comp.id, pad_rec.rec_id))
+                or pad_nets.get((comp.id, pnum))
+                or str(pd.get("netName") or "")
+            )
+            world_id = f"{comp.id}{pad_rec.rec_id}"
+            if world_id not in doc.pads:
+                doc.pads[world_id] = PadPrimitive(
+                    id=world_id,
+                    ticket=comp.ticket,
+                    net_name=net_name,
+                    layer_id=world_layer,
+                    num=pnum,
+                    center_x=wx,
+                    center_y=wy,
+                    pad_angle=float(pd.get("padAngle", 0.0)) + comp.angle,
+                    default_pad=pd.get("defaultPad"),
+                    hole=pd.get("hole"),
+                    raw=pd,
+                )
+
+    return doc
+
+
+class SafeEpcb2Patcher:
+    """Append-only V3 .epcb2 writer that preserves all original log history safely."""
+
+    def __init__(self, doc: PcbDocument):
+        self.doc = doc
+        self._next_ticket = doc.max_ticket + 1
+        self._pending_lines: list[str] = []
+
+    def _alloc_ticket(self) -> int:
+        t = self._next_ticket
+        self._next_ticket += 1
+        return t
+
+    @staticmethod
+    def _new_id() -> str:
+        # Per v4.1.128 TElementId: 16-char lowercase hexadecimal string
+        return uuid.uuid4().hex[:16]
+
+    @staticmethod
+    def _format_record(rec_type: str, rec_id: str, ticket: int, inner: dict[str, Any] | None) -> str:
+        outer_str = json.dumps(
+            {"type": rec_type, "ticket": ticket, "id": rec_id},
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        if inner is None:
+            return f"{outer_str}|||"
+        inner_str = json.dumps(inner, separators=(",", ":"), ensure_ascii=False)
+        return f"{outer_str}||{inner_str}|"
+
+    def update_line(self, line: LinePrimitive, **updates: Any) -> str:
+        payload = dict(line.raw)
+        payload.setdefault("partitionId", "")
+        payload.setdefault("groupId", 0)
+        payload.setdefault("netName", line.net_name)
+        payload.setdefault("layerId", line.layer_id)
+        payload.setdefault("startX", line.start_x)
+        payload.setdefault("startY", line.start_y)
+        payload.setdefault("endX", line.end_x)
+        payload.setdefault("endY", line.end_y)
+        payload.setdefault("width", line.width)
+        payload.setdefault("locked", line.locked)
+        payload.setdefault("zIndex", -1)
+        payload.update(updates)
+        rec = self._format_record("LINE", line.id, self._alloc_ticket(), payload)
+        self._pending_lines.append(rec)
+        return line.id
+
+    def update_arc(self, arc: ArcPrimitive, **updates: Any) -> str:
+        payload = dict(arc.raw)
+        payload.setdefault("partitionId", "")
+        payload.setdefault("groupId", 0)
+        payload.setdefault("netName", arc.net_name)
+        payload.setdefault("layerId", arc.layer_id)
+        payload.setdefault("startX", arc.start_x)
+        payload.setdefault("startY", arc.start_y)
+        payload.setdefault("endX", arc.end_x)
+        payload.setdefault("endY", arc.end_y)
+        payload.setdefault("angle", arc.angle)
+        payload.setdefault("width", arc.width)
+        payload.setdefault("locked", arc.locked)
+        payload.setdefault("arcType", arc.arc_type)
+        payload.setdefault("zIndex", -1)
+        payload.update(updates)
+        rec = self._format_record("ARC", arc.id, self._alloc_ticket(), payload)
+        self._pending_lines.append(rec)
+        return arc.id
+
+    def add_line(
+        self,
+        net_name: str,
+        layer_id: int,
+        start_x: float,
+        start_y: float,
+        end_x: float,
+        end_y: float,
+        width: float,
+    ) -> str:
+        rec_id = self._new_id()
+        payload = {
+            "partitionId": "",
+            "groupId": 0,
+            "netName": net_name,
+            "layerId": layer_id,
+            "startX": round(start_x, 4),
+            "startY": round(start_y, 4),
+            "endX": round(end_x, 4),
+            "endY": round(end_y, 4),
+            "width": round(width, 4),
+            "locked": False,
+            "zIndex": -1,
+        }
+        self._pending_lines.append(self._format_record("LINE", rec_id, self._alloc_ticket(), payload))
+        return rec_id
+
+    def delete_line(self, line_id: str) -> None:
+        self._pending_lines.append(self._format_record("LINE", line_id, self._alloc_ticket(), None))
+
+    def add_stitching_via(
+        self,
+        center_x: float,
+        center_y: float,
+        net_name: str = "GND",
+        hole_diameter: float = 11.811,  # 0.3 mm standard JLCPCB via
+        via_diameter: float = 23.622,  # 0.6 mm outer pad
+    ) -> str:
+        rec_id = self._new_id()
+        payload = {
+            "partitionId": "",
+            "groupId": 0,
+            "locked": False,
+            "zIndex": 1,
+            "netName": net_name,
+            "ruleName": "default",
+            "centerX": round(center_x, 4),
+            "centerY": round(center_y, 4),
+            "holeDiameter": round(hole_diameter, 4),
+            "viaDiameter": round(via_diameter, 4),
+            "viaType": "SUTURE",  # v4.1.128 EViaType.SUTURE (stitching via)
+            "topSolderExpansion": None,
+            "bottomSolderExpansion": None,
+            "unusedInnerLayers": [],
+        }
+        self._pending_lines.append(self._format_record("VIA", rec_id, self._alloc_ticket(), payload))
+        return rec_id
+
+    def add_keepout_region(
+        self,
+        layer_id: int,
+        rect_xywh: tuple[float, float, float, float],
+        name: str = "RF_ANT_KEEPOUT",
+        prohibit_types: list[str] | None = None,
+    ) -> str:
+        rec_id = self._new_id()
+        x, y, w, h = rect_xywh
+        # Build explicit closed L-polygon so both EasyEDA & Shapely read unambiguously
+        poly = [
+            round(x, 4),
+            round(y, 4),
+            "L",
+            round(x + w, 4),
+            round(y, 4),
+            round(x + w, 4),
+            round(y + h, 4),
+            round(x, 4),
+            round(y + h, 4),
+            round(x, 4),
+            round(y, 4),
+        ]
+        payload = {
+            "partitionId": "",
+            "groupId": 0,
+            "locked": False,
+            "layerId": layer_id,
+            "width": 1,
+            "regionType": "PROHIBIT",
+            "prohibitType": prohibit_types or ["TRACK", "COPPER", "PLANE"],
+            "path": [poly],
+            "name": name,
+        }
+        self._pending_lines.append(self._format_record("REGION", rec_id, self._alloc_ticket(), payload))
+        return rec_id
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending_lines)
+
+    def write_to_project(self, output_project_dir: str | Path) -> Path:
+        """Clone the source .eprj3 project to output_project_dir and append patches cleanly (LF)."""
+        src_epcb2 = self.doc.source_path
+        out_dir = Path(output_project_dir)
+
+        # Detect if source lives inside a .eprj3 folder (e.g., <proj>/pcb/PCB1.epcb2)
+        if src_epcb2.parent.name.lower() == "pcb":
+            src_proj_dir = src_epcb2.parent.parent
+            if out_dir.exists():
+                shutil.rmtree(out_dir)
+            shutil.copytree(src_proj_dir, out_dir)
+            target_epcb2 = out_dir / "pcb" / src_epcb2.name
+        else:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target_epcb2 = out_dir / src_epcb2.name
+            shutil.copy2(src_epcb2, target_epcb2)
+
+        raw_lines = src_epcb2.read_text(encoding="utf-8").splitlines()
+        insert_at = self.doc.pcb_block_end_line
+        # Guard against source files whose final deletion line ends with `||` missing closing `|`
+        if insert_at > 0 and raw_lines[insert_at - 1].rstrip().endswith("||"):
+            raw_lines[insert_at - 1] = raw_lines[insert_at - 1].rstrip() + "|"
+        patched_lines = raw_lines[:insert_at] + self._pending_lines + raw_lines[insert_at:]
+        with target_epcb2.open("w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(patched_lines) + "\n")
+        return target_epcb2

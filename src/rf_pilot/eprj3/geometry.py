@@ -1,0 +1,198 @@
+"""Convert EasyEDA V3 polygon & primitive definitions into Shapely 2D geometries (units: mil)."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from shapely import affinity
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import unary_union
+
+from .parser import ArcPrimitive, LinePrimitive, PadPrimitive, PcbDocument, ViaPrimitive
+
+
+def _sample_arc(
+    x1: float, y1: float, x2: float, y2: float, angle_deg: float, segments: int = 16
+) -> list[tuple[float, float]]:
+    """Sample an EasyEDA two-point arc into polyline vertices."""
+    if abs(angle_deg) < 1e-6:
+        return [(x2, y2)]
+    dx, dy = x2 - x1, y2 - y1
+    chord = math.hypot(dx, dy)
+    if chord < 1e-9:
+        return [(x2, y2)]
+    theta = math.radians(angle_deg)
+    half_sin = math.sin(abs(theta) / 2.0)
+    if half_sin < 1e-9:
+        return [(x2, y2)]
+    radius = chord / (2.0 * half_sin)
+    mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    h = math.sqrt(max(radius * radius - (chord / 2.0) ** 2, 0.0))
+    # Normal unit vector (CCW left of chord)
+    nx, ny = -dy / chord, dx / chord
+    sign = 1.0 if theta > 0 else -1.0
+    if abs(angle_deg) > 180.0:
+        sign = -sign
+    cx, cy = mx + sign * h * nx, my + sign * h * ny
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    pts: list[tuple[float, float]] = []
+    for i in range(1, segments + 1):
+        a = a1 + theta * (i / segments)
+        pts.append((cx + radius * math.cos(a), cy + radius * math.sin(a)))
+    return pts
+
+
+def parse_single_polygon(tokens: list[Any]) -> Polygon | None:
+    """Parse one EasyEDA V3 single polygon list into a Shapely Polygon."""
+    if not tokens:
+        return None
+    head = tokens[0]
+    if head == "R" and len(tokens) >= 5:
+        x, y, w, h = float(tokens[1]), float(tokens[2]), float(tokens[3]), float(tokens[4])
+        rot = float(tokens[5]) if len(tokens) >= 6 else 0.0
+        # Verified against official EasyEDA Pro PCB1.epcb2 & RK3566:
+        # (x, y) is top-left in Y-up PCB coordinates -> x in [x, x+w], y in [y-h, y]
+        x0, x1 = min(x, x + w), max(x, x + w)
+        y0, y1 = min(y, y - h), max(y, y - h)
+        poly = box(x0, y0, x1, y1)
+        if abs(rot) > 1e-6:
+            poly = affinity.rotate(poly, rot, origin=(x, y))
+        return poly
+
+    if head == "CIRCLE" and len(tokens) >= 4:
+        cx, cy, r = float(tokens[1]), float(tokens[2]), float(tokens[3])
+        return Point(cx, cy).buffer(abs(r), resolution=24)
+
+    # Coordinate stream: [x0, y0, "L", x1, y1, ..., "ARC", angle, x2, y2, ...]
+    coords: list[tuple[float, float]] = []
+    i = 0
+    n = len(tokens)
+    mode = "L"
+    while i < n:
+        tok = tokens[i]
+        if isinstance(tok, str):
+            mode = tok.upper()
+            i += 1
+            if mode in ("ARC", "CARC") and i + 2 < n and coords:
+                angle = float(tokens[i])
+                ex, ey = float(tokens[i + 1]), float(tokens[i + 2])
+                sx, sy = coords[-1]
+                coords.extend(_sample_arc(sx, sy, ex, ey, angle))
+                i += 3
+                mode = "L"
+            continue
+        if i + 1 < n and not isinstance(tokens[i + 1], str):
+            coords.append((float(tok), float(tokens[i + 1])))
+            i += 2
+        else:
+            i += 1
+
+    if len(coords) < 3:
+        return None
+    poly = Polygon(coords)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    return poly if not poly.is_empty else None
+
+
+def parse_complex_polygon(complex_path: list[Any]) -> BaseGeometry | None:
+    """Parse an EasyEDA V3 complex polygon [[outer], [hole1], ...] into a Shapely geometry."""
+    if not complex_path:
+        return None
+    # Distinguish single polygon passed directly vs list of polygons
+    if not isinstance(complex_path[0], list):
+        return parse_single_polygon(complex_path)
+
+    polys = [parse_single_polygon(sub) for sub in complex_path]
+    polys = [p for p in polys if p is not None and not p.is_empty]
+    if not polys:
+        return None
+    outer = polys[0]
+    if len(polys) > 1:
+        holes_union = unary_union(polys[1:])
+        outer = outer.difference(holes_union)
+    return outer if not outer.is_empty else None
+
+
+def line_to_geometry(line: LinePrimitive) -> BaseGeometry:
+    seg = LineString([(line.start_x, line.start_y), (line.end_x, line.end_y)])
+    return seg.buffer(max(line.width / 2.0, 0.1), cap_style="round")
+
+
+def arc_to_linestring(arc: ArcPrimitive, segments: int = 12) -> LineString:
+    pts = [(arc.start_x, arc.start_y)] + _sample_arc(
+        arc.start_x, arc.start_y, arc.end_x, arc.end_y, arc.angle, segments=segments
+    )
+    return LineString(pts)
+
+
+def arc_to_geometry(arc: ArcPrimitive, segments: int = 12) -> BaseGeometry:
+    return arc_to_linestring(arc, segments=segments).buffer(max(arc.width / 2.0, 0.1), cap_style="round")
+
+
+def via_to_geometry(via: ViaPrimitive) -> BaseGeometry:
+    return Point(via.center_x, via.center_y).buffer(max(via.via_diameter / 2.0, 0.5))
+
+
+def pad_to_geometry(pad: PadPrimitive) -> BaseGeometry:
+    dp = pad.default_pad
+    if isinstance(dp, dict):
+        w = float(dp.get("width", 20.0))
+        h = float(dp.get("height", 20.0))
+        ptype = str(dp.get("padType", "RECT")).upper()
+        if ptype == "ELLIPSE" or (ptype == "ROUND" and abs(w - h) < 1e-6):
+            geom = Point(pad.center_x, pad.center_y).buffer(max(w, h) / 2.0)
+        else:
+            geom = box(
+                pad.center_x - w / 2.0,
+                pad.center_y - h / 2.0,
+                pad.center_x + w / 2.0,
+                pad.center_y + h / 2.0,
+            )
+            if abs(pad.pad_angle) > 1e-6:
+                geom = affinity.rotate(geom, pad.pad_angle, origin=(pad.center_x, pad.center_y))
+        return geom
+    return Point(pad.center_x, pad.center_y).buffer(12.0)
+
+
+def build_layer_copper_geometry(doc: PcbDocument, layer_id: int, net_name: str = "GND") -> BaseGeometry:
+    """Build unioned actual poured copper geometry on a given layer for a given net."""
+    geoms: list[BaseGeometry] = []
+    matching_pour_ids = {
+        pid for pid, pr in doc.pours.items() if pr.layer_id == layer_id and pr.net_name == net_name
+    }
+
+    used_poured_targets: set[str] = set()
+    for pd in doc.poured.values():
+        if pd.target_pour_id in matching_pour_ids:
+            used_poured_targets.add(pd.target_pour_id)
+            parent_poly = parse_complex_polygon(doc.pours[pd.target_pour_id].path)
+            parent_span = 0.0
+            if parent_poly is not None and not parent_poly.is_empty:
+                px0, py0, px1, py1 = parent_poly.bounds
+                parent_span = max(px1 - px0, py1 - py0)
+            for fill in pd.fills:
+                if fill.get("fill") is False:
+                    continue
+                g = parse_complex_polygon(fill.get("path") or [])
+                if g is not None and not g.is_empty:
+                    # EasyEDA Pro v4.1 stores POURED.pourFill in 10-mil (0.01 inch) units
+                    # while POUR/LINE use 1-mil units. Auto-normalize 10x scale against parent POUR!
+                    if parent_span > 50.0:
+                        gx0, gy0, gx1, gy1 = g.bounds
+                        g_span = max(gx1 - gx0, gy1 - gy0)
+                        if g_span > 1.0 and 6.0 <= (parent_span / g_span) <= 15.0:
+                            g = affinity.scale(g, xfact=10.0, yfact=10.0, origin=(0.0, 0.0))
+                    geoms.append(g)
+
+    # Fallback: if a POUR exists without a cached POURED result yet, use its outline path
+    for pid in matching_pour_ids - used_poured_targets:
+        g = parse_complex_polygon(doc.pours[pid].path)
+        if g is not None and not g.is_empty:
+            geoms.append(g)
+
+    if not geoms:
+        return Polygon()
+    return unary_union(geoms)
