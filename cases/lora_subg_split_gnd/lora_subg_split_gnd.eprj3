@@ -1,0 +1,21 @@
+{
+  "name": "lora_subg_split_gnd",
+  "owner_uuid": "rf_pilot_benchmark",
+  "creator_uuid": "rf_pilot_benchmark",
+  "created_at": "2026-12-17 17:55:00",
+  "updated_at": "2026-12-17 17:55:00",
+  "content": "",
+  "archive": false,
+  "ticket": 1,
+  "g_ticket": 1,
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "board_rf_case2": {
+        "uuid": "board_rf_case2",
+        "title": "LORA_SX1262_868M_4L",
+        "zIndex": 1
+      }
+    }
+  }
+}

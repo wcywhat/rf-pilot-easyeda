@@ -1,0 +1,36 @@
+{"type":"DOCHEAD"}||{"docType":"SYMBOL","client":"rfpilot01","uuid":"sym_dummy_01","version":"1"}|
+{"type":"LINE","ticket":1,"id":"sym_line_ignore"}||{"netName":"RF_ANT","layerId":1,"startX":0,"startY":0,"endX":999,"endY":999,"width":1}|
+{"type":"DOCHEAD"}||{"docType":"PCB","client":"rfpilot01","uuid":"pcb_esp32_2g4_01","editVersion":"4.1.70"}|
+{"type":"CANVAS","ticket":1,"id":"CANVAS"}||{"originX":0,"originY":0,"unit":"mm"}|
+{"type":"LAYER","ticket":2,"id":"[\"LAYER\",1]"}||{"layerType":"TOP","layerName":"Top Layer","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":3,"id":"[\"LAYER\",50]"}||{"layerType":"SUBSTRATE","layerName":"Prepreg_7628","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":4,"id":"[\"LAYER\",15]"}||{"layerType":"PLANE","layerName":"Inner1_GND","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":5,"id":"[\"LAYER\",51]"}||{"layerType":"SUBSTRATE","layerName":"Core_FR4","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":6,"id":"[\"LAYER\",17]"}||{"layerType":"PLANE","layerName":"Inner2_PWR","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":7,"id":"[\"LAYER\",52]"}||{"layerType":"SUBSTRATE","layerName":"Prepreg_7628_Bot","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":8,"id":"[\"LAYER\",2]"}||{"layerType":"BOTTOM","layerName":"Bottom Layer","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":9,"id":"[\"LAYER\",11]"}||{"layerType":"OUTLINE","layerName":"Board Outline","use":true,"show":true,"locked":false}|
+{"type":"LAYER_PHYS","ticket":10,"id":"[\"LAYER_PHYS\",1]"}||{"material":"COPPER","thickness":1.378,"permittivity":null,"lossTangent":null,"zIndex":1}|
+{"type":"LAYER_PHYS","ticket":11,"id":"[\"LAYER_PHYS\",50]"}||{"material":"FR4_7628","thickness":8.2835,"permittivity":4.6,"lossTangent":0.02,"zIndex":2}|
+{"type":"LAYER_PHYS","ticket":12,"id":"[\"LAYER_PHYS\",15]"}||{"material":"COPPER","thickness":0.598,"permittivity":null,"lossTangent":null,"zIndex":3}|
+{"type":"RULE_TEMPLATE","ticket":13,"id":"RULE_TEMPLATE"}||{"name":"JLCPCB Capability(Four Layers Board)"}|
+{"type":"LINE","ticket":20,"id":"outline_b"}||{"netName":"","layerId":11,"startX":0,"startY":0,"endX":1400,"endY":0,"width":4,"locked":true}|
+{"type":"LINE","ticket":21,"id":"outline_r"}||{"netName":"","layerId":11,"startX":1400,"startY":0,"endX":1400,"endY":900,"width":4,"locked":true}|
+{"type":"LINE","ticket":22,"id":"outline_t"}||{"netName":"","layerId":11,"startX":1400,"startY":900,"endX":0,"endY":900,"width":4,"locked":true}|
+{"type":"LINE","ticket":23,"id":"outline_l"}||{"netName":"","layerId":11,"startX":0,"startY":900,"endX":0,"endY":0,"width":4,"locked":true}|
+{"type":"COMPONENT","ticket":30,"id":"comp_u1"}||{"layerId":1,"x":200,"y":360,"angle":0,"attrs":{"Designator":"U1_ESP32S3","DeviceName":"ESP32-S3-FN8"}}|
+{"type":"COMPONENT","ticket":31,"id":"comp_pi"}||{"layerId":1,"x":400,"y":360,"angle":0,"attrs":{"Designator":"PI_MATCH","DeviceName":"0402_Pi_Match"}}|
+{"type":"COMPONENT","ticket":32,"id":"comp_ant1"}||{"layerId":1,"x":1180,"y":620,"angle":0,"attrs":{"Designator":"ANT1","DeviceName":"2.4GHz_Chip_Antenna"}}|
+{"type":"PAD","ticket":40,"id":"pad_rf_src"}||{"netName":"RF_ANT","layerId":1,"num":"1","centerX":260,"centerY":360,"padAngle":0,"defaultPad":{"padType":"RECT","width":24,"height":20,"radius":0}}|
+{"type":"PAD","ticket":41,"id":"pad_rf_ant"}||{"netName":"RF_ANT","layerId":1,"num":"1","centerX":1100,"centerY":620,"padAngle":0,"defaultPad":{"padType":"RECT","width":24,"height":20,"radius":0}}|
+{"type":"PAD","ticket":42,"id":"pad_spi_obs"}||{"netName":"SPI_CLK","layerId":1,"num":"1","centerX":500,"centerY":415,"padAngle":0,"defaultPad":{"padType":"RECT","width":26,"height":26,"radius":0}}|
+{"type":"LINE","ticket":50,"id":"rf_seg_old_deleted"}||{"netName":"RF_ANT","layerId":1,"startX":0,"startY":0,"endX":100,"endY":100,"width":5,"locked":false}|
+{"type":"LINE","ticket":51,"id":"rf_seg_old_deleted"}|||
+{"type":"LINE","ticket":52,"id":"rf_seg_1"}||{"partitionId":"","groupId":0,"netName":"RF_ANT","layerId":1,"startX":260,"startY":360,"endX":640,"endY":360,"width":6.0,"locked":false,"zIndex":-1}|
+{"type":"LINE","ticket":53,"id":"rf_seg_2"}||{"partitionId":"","groupId":0,"netName":"RF_ANT","layerId":1,"startX":640,"startY":360,"endX":640,"endY":620,"width":6.0,"locked":false,"zIndex":-1}|
+{"type":"LINE","ticket":54,"id":"rf_seg_3"}||{"partitionId":"","groupId":0,"netName":"RF_ANT","layerId":1,"startX":640,"startY":620,"endX":1100,"endY":620,"width":6.0,"locked":false,"zIndex":-1}|
+{"type":"LINE","ticket":60,"id":"obs_spi_1"}||{"partitionId":"","groupId":0,"netName":"SPI_CLK","layerId":1,"startX":380,"startY":415,"endX":560,"endY":415,"width":8.0,"locked":false,"zIndex":-1}|
+{"type":"LINE","ticket":61,"id":"obs_pwr_1"}||{"partitionId":"","groupId":0,"netName":"3V3_PWR","layerId":1,"startX":780,"startY":540,"endX":1020,"endY":540,"width":15.0,"locked":false,"zIndex":-1}|
+{"type":"POUR","ticket":70,"id":"pour_l2_gnd"}||{"netName":"GND","layerId":15,"width":1,"name":"L2_GND_PLANE","order":0,"path":[["R",20,20,1080,860,0,0]],"pourType":{"pourType":"SOLID","fineness":8},"keepIsland":false,"locked":false}|
+{"type":"POURED","ticket":71,"id":"[\"POURED\",\"pour_l2_gnd\"]"}||{"pourFill":[{"strokeWidth":0,"fill":true,"path":[[20,20,"L",1100,20,1100,880,20,880,20,20]]}]}|
+{"type":"VIA","ticket":80,"id":"via_gnd_orig1"}||{"netName":"GND","centerX":220,"centerY":300,"holeDiameter":11.811,"viaDiameter":23.622,"viaType":0,"locked":false}|

@@ -1,0 +1,27 @@
+{"type":"DOCHEAD"}||{"docType":"PCB","client":"rfpilot02","uuid":"pcb_lora_subg_02","editVersion":"4.1.128"}|
+{"type":"CANVAS","ticket":1,"id":"CANVAS"}||{"originX":0,"originY":0,"unit":"mm"}|
+{"type":"LAYER","ticket":2,"id":"[\"LAYER\",1]"}||{"layerType":"TOP","layerName":"Top Layer","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":3,"id":"[\"LAYER\",15]"}||{"layerType":"PLANE","layerName":"Inner1_GND","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":4,"id":"[\"LAYER\",17]"}||{"layerType":"PLANE","layerName":"Inner2_PWR","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":5,"id":"[\"LAYER\",2]"}||{"layerType":"BOTTOM","layerName":"Bottom Layer","use":true,"show":true,"locked":false}|
+{"type":"LAYER","ticket":6,"id":"[\"LAYER\",11]"}||{"layerType":"OUTLINE","layerName":"Board Outline","use":true,"show":true,"locked":false}|
+{"type":"RULE_TEMPLATE","ticket":10,"id":"RULE_TEMPLATE"}||{"name":"JLCPCB Capability(Four Layers Board)"}|
+{"type":"LINE","ticket":20,"id":"outline_b"}||{"netName":"","layerId":11,"startX":0,"startY":0,"endX":1500,"endY":0,"width":4,"locked":true}|
+{"type":"LINE","ticket":21,"id":"outline_r"}||{"netName":"","layerId":11,"startX":1500,"startY":0,"endX":1500,"endY":900,"width":4,"locked":true}|
+{"type":"LINE","ticket":22,"id":"outline_t"}||{"netName":"","layerId":11,"startX":1500,"startY":900,"endX":0,"endY":900,"width":4,"locked":true}|
+{"type":"LINE","ticket":23,"id":"outline_l"}||{"netName":"","layerId":11,"startX":0,"startY":900,"endX":0,"endY":0,"width":4,"locked":true}|
+{"type":"COMPONENT","ticket":30,"id":"comp_sx1262"}||{"layerId":1,"x":200,"y":450,"angle":0,"attrs":{"Designator":"U1_SX1262","DeviceName":"SX1262IMLTRT"}}|
+{"type":"COMPONENT","ticket":31,"id":"comp_cm1"}||{"layerId":1,"x":360,"y":450,"angle":0,"attrs":{"Designator":"C_MATCH1","DeviceName":"0402_3.3pF"}}|
+{"type":"COMPONENT","ticket":32,"id":"comp_ant_lora"}||{"layerId":1,"x":1240,"y":650,"angle":0,"attrs":{"Designator":"ANT_LORA","DeviceName":"SMA_868MHz_ANT"}}|
+{"type":"PAD","ticket":40,"id":"pad_lora_src"}||{"netName":"LORA_RF","layerId":1,"num":"1","centerX":250,"centerY":450,"padAngle":0,"defaultPad":{"padType":"RECT","width":20,"height":18,"radius":0}}|
+{"type":"PAD","ticket":41,"id":"comp_cm1e1"}||{"netName":"LORA_RF","layerId":1,"num":"1","centerX":360,"centerY":450,"padAngle":0,"defaultPad":{"padType":"RECT","width":18,"height":18,"radius":0}}|
+{"type":"PAD","ticket":42,"id":"comp_cm1e2"}||{"netName":"GND","layerId":1,"num":"2","centerX":360,"centerY":410,"padAngle":0,"defaultPad":{"padType":"RECT","width":18,"height":18,"radius":0}}|
+{"type":"PAD","ticket":43,"id":"pad_sma_launch"}||{"netName":"LORA_RF","layerId":1,"num":"1","centerX":1160,"centerY":650,"padAngle":0,"defaultPad":{"padType":"RECT","width":48,"height":36,"radius":0}}|
+{"type":"LINE","ticket":50,"id":"lora_seg_1"}||{"partitionId":"","groupId":0,"netName":"LORA_RF","layerId":1,"startX":250,"startY":450,"endX":720,"endY":450,"width":5.0,"locked":false,"zIndex":-1}|
+{"type":"LINE","ticket":51,"id":"lora_seg_2"}||{"partitionId":"","groupId":0,"netName":"LORA_RF","layerId":1,"startX":720,"startY":450,"endX":720,"endY":650,"width":5.0,"locked":false,"zIndex":-1}|
+{"type":"LINE","ticket":52,"id":"lora_seg_3"}||{"partitionId":"","groupId":0,"netName":"LORA_RF","layerId":1,"startX":720,"startY":650,"endX":1160,"endY":650,"width":5.0,"locked":false,"zIndex":-1}|
+{"type":"LINE","ticket":53,"id":"lora_tp_stub"}||{"partitionId":"","groupId":0,"netName":"LORA_RF","layerId":1,"startX":720,"startY":450,"endX":880,"endY":450,"width":5.0,"locked":false,"zIndex":-1}|
+{"type":"LINE","ticket":60,"id":"aggr_spi_sck"}||{"partitionId":"","groupId":0,"netName":"SPI_SCK","layerId":1,"startX":400,"startY":474,"endX":640,"endY":474,"width":6.0,"locked":false,"zIndex":-1}|
+{"type":"POUR","ticket":70,"id":"pour_l2_gnd_split"}||{"netName":"GND","layerId":15,"width":1,"name":"L2_GND_SPLIT","order":0,"path":[["R",20,880,1160,860,0,0]],"pourType":{"pourType":"SOLID","fineness":8},"keepIsland":false,"locked":false}|
+{"type":"POURED","ticket":71,"id":"[\"POURED\",\"pour_l2_gnd_split\"]"}||{"pourFill":[{"strokeWidth":0,"fill":true,"path":[[20,20,"L",1180,20,1180,880,20,880,20,20],[460,380,"L",530,380,530,520,460,520,460,380]]}]}|
+{"type":"VIA","ticket":80,"id":"via_gnd_far"}||{"netName":"GND","centerX":180,"centerY":320,"holeDiameter":11.811,"viaDiameter":23.622,"viaType":"NORMAL","locked":false}|

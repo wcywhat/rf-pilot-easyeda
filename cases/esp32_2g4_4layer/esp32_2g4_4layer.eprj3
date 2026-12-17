@@ -1,0 +1,21 @@
+{
+  "name": "esp32_2g4_4layer",
+  "owner_uuid": "rf_pilot_benchmark",
+  "creator_uuid": "rf_pilot_benchmark",
+  "created_at": "2026-12-17 16:00:00",
+  "updated_at": "2026-12-17 16:00:00",
+  "content": "",
+  "archive": false,
+  "ticket": 1,
+  "g_ticket": 1,
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "board_rf_case1": {
+        "uuid": "board_rf_case1",
+        "title": "ESP32_2G4_RF_4L",
+        "zIndex": 1
+      }
+    }
+  }
+}

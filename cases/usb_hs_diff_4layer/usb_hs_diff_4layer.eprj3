@@ -1,0 +1,21 @@
+{
+  "name": "usb_hs_diff_4layer",
+  "owner_uuid": "rf_pilot_benchmark",
+  "creator_uuid": "rf_pilot_benchmark",
+  "created_at": "2026-12-17 17:55:00",
+  "updated_at": "2026-12-17 17:55:00",
+  "content": "",
+  "archive": false,
+  "ticket": 1,
+  "g_ticket": 1,
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "board_rf_case3": {
+        "uuid": "board_rf_case3",
+        "title": "USB_HS_DIFF_90R_4L",
+        "zIndex": 1
+      }
+    }
+  }
+}

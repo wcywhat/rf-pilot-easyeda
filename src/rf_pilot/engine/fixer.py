@@ -1,0 +1,434 @@
+"""Collision-safe deterministic RF PCB fixer & offline geometric DRC verifier."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import unary_union
+
+from rf_pilot.eprj3.geometry import arc_to_linestring, line_to_geometry, pad_to_geometry, via_to_geometry
+from rf_pilot.eprj3.parser import LinePrimitive, PcbDocument, SafeEpcb2Patcher, parse_epcb2
+from rf_pilot.physics.impedance import max_stitching_via_pitch_mil, solve_width_for_impedance_mil
+from rf_pilot.physics.stackups import resolve_stackup
+from .analyzer import DiagnosisReport, analyze_rf_pcb, detect_antenna_zone, detect_sharp_corners
+
+
+@dataclass
+class FixActionLog:
+    action: str
+    detail: str
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class OfflineDrcResult:
+    passed: bool
+    violation_count: int
+    violations: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FixSummary:
+    output_epcb2: str
+    before: DiagnosisReport
+    after: DiagnosisReport
+    offline_drc: OfflineDrcResult
+    actions: list[FixActionLog] = field(default_factory=list)
+    added_via_coords: list[tuple[float, float]] = field(default_factory=list)
+    chamfered_vertices: list[tuple[float, float]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _build_foreign_obstacles(doc: PcbDocument, ignore_nets: set[str], layer_id: int) -> Any:
+    """Union of all copper obstacles NOT belonging to ignore_nets on the given layer (+ through vias)."""
+    geoms = []
+    for ln in doc.lines.values():
+        if ln.layer_id == layer_id and ln.net_name not in ignore_nets:
+            geoms.append(line_to_geometry(ln))
+    for pad in doc.pads.values():
+        if (pad.layer_id == layer_id or pad.layer_id == 12) and pad.net_name not in ignore_nets:
+            geoms.append(pad_to_geometry(pad))
+    for via in doc.vias.values():
+        if via.net_name not in ignore_nets:
+            geoms.append(via_to_geometry(via))
+    return unary_union(geoms) if geoms else Polygon()
+
+
+def _board_bounds_polygon(doc: PcbDocument) -> Polygon | None:
+    if not doc.board_outline:
+        return None
+    xs = [ln.start_x for ln in doc.board_outline] + [ln.end_x for ln in doc.board_outline]
+    ys = [ln.start_y for ln in doc.board_outline] + [ln.end_y for ln in doc.board_outline]
+    if not xs or not ys:
+        return None
+    from shapely.geometry import box
+
+    return box(min(xs), min(ys), max(xs), max(ys))
+
+
+def run_offline_geometric_drc(
+    doc: PcbDocument,
+    rf_net: str = "RF_ANT",
+    min_clearance_mil: float = 5.5,
+) -> OfflineDrcResult:
+    """Verify zero shorts / clearance violations for RF traces and all stitching vias."""
+    violations: list[str] = []
+    rf_lines = doc.net_lines(rf_net)
+    if not rf_lines:
+        return OfflineDrcResult(passed=False, violation_count=1, violations=[f"Missing RF net {rf_net}"])
+
+    primary_layer = rf_lines[0].layer_id
+    foreign_rf = _build_foreign_obstacles(doc, ignore_nets={rf_net}, layer_id=primary_layer)
+    for ln in rf_lines:
+        g = line_to_geometry(ln)
+        if not foreign_rf.is_empty:
+            dist = g.distance(foreign_rf)
+            if dist < min_clearance_mil:
+                violations.append(
+                    f"RF LINE {ln.id} clearance {dist:.2f} mil < {min_clearance_mil} mil to foreign net"
+                )
+
+    # Check stitching vias against non-GND nets across top & bottom layers
+    non_gnd_all = unary_union(
+        [
+            g
+            for g in (
+                _build_foreign_obstacles(doc, ignore_nets={"GND"}, layer_id=1),
+                _build_foreign_obstacles(doc, ignore_nets={"GND"}, layer_id=2),
+            )
+            if not g.is_empty
+        ]
+    ) if doc.lines or doc.pads or doc.vias else Polygon()
+
+    for via in doc.net_vias("GND"):
+        if not via.is_stitching:
+            continue
+        vg = via_to_geometry(via)
+        if not non_gnd_all.is_empty:
+            dist = vg.distance(non_gnd_all)
+            if dist < min_clearance_mil:
+                violations.append(
+                    f"Stitching VIA {via.id} at ({via.center_x:.1f},{via.center_y:.1f}) "
+                    f"clearance {dist:.2f} mil < {min_clearance_mil} mil"
+                )
+
+    return OfflineDrcResult(
+        passed=len(violations) == 0,
+        violation_count=len(violations),
+        violations=violations,
+    )
+
+
+def apply_rf_optimization(
+    doc: PcbDocument,
+    output_project_dir: str | Path,
+    net_name: str = "RF_ANT",
+    freq_ghz: float = 2.45,
+    target_z0_ohm: float = 50.0,
+    stackup_name: str | None = None,
+    coplanar_gap_mil: float = 8.0,
+    min_clearance_mil: float = 6.0,
+) -> FixSummary:
+    """Deterministically fix RF impedance, 90° corners, GND stitching vias, and antenna keepout."""
+    before = analyze_rf_pcb(
+        doc,
+        net_name=net_name,
+        freq_ghz=freq_ghz,
+        target_z0_ohm=target_z0_ohm,
+        stackup_name=stackup_name,
+        coplanar_gap_mil=coplanar_gap_mil,
+    )
+    stackup = resolve_stackup(doc, stackup_name)
+    target_w = round(before.recommended_width_mil, 2)
+    target_imp = solve_width_for_impedance_mil(
+        target_z0_ohm,
+        stackup,
+        coplanar_gap_mil=(coplanar_gap_mil if before.recommended_mode == "cpwg" else None),
+        freq_ghz=freq_ghz,
+    )
+    max_pitch_mil = max_stitching_via_pitch_mil(freq_ghz, target_imp.er_eff, fraction=20.0)
+
+    patcher = SafeEpcb2Patcher(doc)
+    actions: list[FixActionLog] = []
+    chamfered_vertices: list[tuple[float, float]] = []
+
+    rf_lines = doc.net_lines(net_name)
+    primary_layer = rf_lines[0].layer_id
+    foreign_top = _build_foreign_obstacles(doc, ignore_nets={net_name}, layer_id=primary_layer)
+
+    # Track updated endpoints for chamfering before writing lines
+    mutable_lines: dict[str, dict[str, Any]] = {
+        ln.id: {
+            "line": ln,
+            "start": [ln.start_x, ln.start_y],
+            "end": [ln.end_x, ln.end_y],
+            "width": ln.width,
+        }
+        for ln in rf_lines
+    }
+    added_chamfer_segs: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+
+    # 1. Collision-safe width tuning to target 50 ohm
+    for ln_id, item in mutable_lines.items():
+        ln: LinePrimitive = item["line"]
+        if ln.locked:
+            continue
+        seg = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+        safe_w = target_w
+        if not foreign_top.is_empty:
+            max_allow_w = 2.0 * (seg.distance(foreign_top) - min_clearance_mil)
+            if max_allow_w < target_w:
+                safe_w = max(ln.width, round(max(4.0, max_allow_w), 2))
+        if abs(safe_w - ln.width) > 0.2:
+            item["width"] = safe_w
+            actions.append(
+                FixActionLog(
+                    action="TUNE_TRACE_WIDTH",
+                    detail=f"调整线段 {ln_id} 宽度 {ln.width:.2f} -> {safe_w:.2f} mil (目标 {target_z0_ohm}Ω)",
+                    metrics={"line_id": ln_id, "old_width_mil": ln.width, "new_width_mil": safe_w},
+                )
+            )
+
+    # 1b. Collision-safe width tuning for curved ARC segments on the RF net
+    for arc in doc.net_arcs(net_name):
+        if arc.locked:
+            continue
+        arc_ls = arc_to_linestring(arc)
+        safe_w = target_w
+        if not foreign_top.is_empty:
+            max_allow_w = 2.0 * (arc_ls.distance(foreign_top) - min_clearance_mil)
+            if max_allow_w < target_w:
+                safe_w = max(arc.width, round(max(4.0, max_allow_w), 2))
+        if abs(safe_w - arc.width) > 0.2:
+            patcher.update_arc(arc, width=round(safe_w, 4))
+            actions.append(
+                FixActionLog(
+                    action="TUNE_TRACE_WIDTH",
+                    detail=f"调整圆弧 {arc.id} 宽度 {arc.width:.2f} -> {safe_w:.2f} mil (目标 {target_z0_ohm}Ω)",
+                    metrics={"arc_id": arc.id, "old_width_mil": arc.width, "new_width_mil": safe_w},
+                )
+            )
+
+    # 2. Chamfer 90-degree corners into 45-degree miters
+    corners = detect_sharp_corners(rf_lines)
+    for c in corners:
+        a = mutable_lines[c.line_a_id]
+        b = mutable_lines[c.line_b_id]
+        vx, vy = c.vertex
+
+        def _pull_back(item: dict[str, Any], chamfer_len: float) -> tuple[float, float] | None:
+            sx, sy = item["start"]
+            ex, ey = item["end"]
+            if math.hypot(sx - vx, sy - vy) <= 0.6:
+                dx, dy = ex - sx, ey - sy
+                L = math.hypot(dx, dy)
+                if L < 2.5 * chamfer_len:
+                    return None
+                nx, ny = sx + dx / L * chamfer_len, sy + dy / L * chamfer_len
+                item["start"] = [nx, ny]
+                return (nx, ny)
+            if math.hypot(ex - vx, ey - vy) <= 0.6:
+                dx, dy = sx - ex, sy - ey
+                L = math.hypot(dx, dy)
+                if L < 2.5 * chamfer_len:
+                    return None
+                nx, ny = ex + dx / L * chamfer_len, ey + dy / L * chamfer_len
+                item["end"] = [nx, ny]
+                return (nx, ny)
+            return None
+
+        chamfer = min(max(1.4 * target_w, 18.0), 40.0)
+        p1 = _pull_back(a, chamfer)
+        p2 = _pull_back(b, chamfer)
+        if p1 and p2:
+            added_chamfer_segs.append((p1, p2, target_w))
+            chamfered_vertices.append(c.vertex)
+            actions.append(
+                FixActionLog(
+                    action="CHAMFER_CORNER_45",
+                    detail=f"将 ({vx:.1f}, {vy:.1f}) mil 处 {c.interior_angle_deg}° 拐角替换为 45° 倒角",
+                    metrics={"vertex": list(c.vertex), "chamfer_mil": round(chamfer, 2)},
+                )
+            )
+
+    # Commit updated & chamfered RF line records
+    active_rf_geoms = []
+    final_rf_segments: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+    for ln_id, item in mutable_lines.items():
+        ln = item["line"]
+        sx, sy = item["start"]
+        ex, ey = item["end"]
+        w = item["width"]
+        if (
+            abs(sx - ln.start_x) > 1e-3
+            or abs(sy - ln.start_y) > 1e-3
+            or abs(ex - ln.end_x) > 1e-3
+            or abs(ey - ln.end_y) > 1e-3
+            or abs(w - ln.width) > 1e-3
+        ):
+            patcher.update_line(
+                ln,
+                startX=round(sx, 4),
+                startY=round(sy, 4),
+                endX=round(ex, 4),
+                endY=round(ey, 4),
+                width=round(w, 4),
+            )
+        final_rf_segments.append(((sx, sy), (ex, ey), w))
+        active_rf_geoms.append(LineString([(sx, sy), (ex, ey)]).buffer(w / 2.0, cap_style="round"))
+
+    for p1, p2, w in added_chamfer_segs:
+        patcher.add_line(net_name, primary_layer, p1[0], p1[1], p2[0], p2[1], w)
+        final_rf_segments.append((p1, p2, w))
+        active_rf_geoms.append(LineString([p1, p2]).buffer(w / 2.0, cap_style="round"))
+
+    rf_union = unary_union(active_rf_geoms)
+
+    # 3. Collision-free viaType=1 GND stitching vias along both sides of RF path
+    via_dia = 23.622  # 0.6 mm
+    hole_dia = 11.811  # 0.3 mm
+    via_r = via_dia / 2.0
+    rf_clearance = max(coplanar_gap_mil, 8.0)
+    board_poly = _board_bounds_polygon(doc)
+    ant_rect = detect_antenna_zone(doc)
+    ant_keepout_poly = None
+    if ant_rect is not None:
+        from shapely.geometry import box
+
+        ant_keepout_poly = box(ant_rect[0], ant_rect[1], ant_rect[0] + ant_rect[2], ant_rect[1] + ant_rect[3])
+
+    # Obstacles for GND vias: all non-GND primitives on top/bottom + RF trace itself
+    non_gnd_obstacles = unary_union(
+        [
+            g
+            for g in (
+                _build_foreign_obstacles(doc, ignore_nets={"GND"}, layer_id=1),
+                _build_foreign_obstacles(doc, ignore_nets={"GND"}, layer_id=2),
+                rf_union,
+            )
+            if not g.is_empty
+        ]
+    )
+    existing_gnd_via_pts = [Point(v.center_x, v.center_y) for v in doc.net_vias("GND")]
+    added_via_coords: list[tuple[float, float]] = []
+
+    pitch = min(max_pitch_mil * 0.72, 85.0)  # conservative <= 0.72 * lambda_g / 20
+    for p0, p1, w in final_rf_segments:
+        ls = LineString([p0, p1])
+        if ls.length < 30.0:
+            continue
+        dx = (p1[0] - p0[0]) / ls.length
+        dy = (p1[1] - p0[1]) / ls.length
+        nx, ny = -dy, dx
+        offset = w / 2.0 + rf_clearance + via_r + 2.0
+        n_vias = max(1, int(ls.length / pitch))
+        for k in range(n_vias + 1):
+            d = min(18.0 + k * pitch, ls.length - 12.0)
+            if d <= 0 or d >= ls.length:
+                continue
+            base_pt = ls.interpolate(d)
+            for side in (-1.0, 1.0):
+                cx = base_pt.x + side * offset * nx
+                cy = base_pt.y + side * offset * ny
+                cand = Point(cx, cy)
+                cand_circle = cand.buffer(via_r)
+                # Keep inside board margin
+                if board_poly is not None and not board_poly.buffer(-15.0).contains(cand_circle):
+                    continue
+                # Never place GND via inside antenna keepout
+                if ant_keepout_poly is not None and ant_keepout_poly.buffer(8.0).intersects(cand_circle):
+                    continue
+                # Enforce clearance to all non-GND copper & RF trace
+                if not non_gnd_obstacles.is_empty and cand_circle.distance(non_gnd_obstacles) < min_clearance_mil:
+                    continue
+                # Avoid crowding existing/new GND vias
+                if any(cand.distance(ep) < (via_dia + 12.0) for ep in existing_gnd_via_pts):
+                    continue
+                patcher.add_stitching_via(cx, cy, net_name="GND", hole_diameter=hole_dia, via_diameter=via_dia)
+                existing_gnd_via_pts.append(cand)
+                added_via_coords.append((round(cx, 2), round(cy, 2)))
+
+    if added_via_coords:
+        actions.append(
+            FixActionLog(
+                action="ADD_STITCHING_VIAS",
+                detail=f"沿射频走线两侧安全避让区新增 {len(added_via_coords)} 颗 SUTURE GND 缝合过孔 (间距 <= {pitch:.1f} mil)",
+                metrics={"added_count": len(added_via_coords), "pitch_mil": round(pitch, 1)},
+            )
+        )
+
+    # 3b. Auto-add symmetric GND return-path vias next to any RF layer-transition via
+    return_vias_added = 0
+    for rv in doc.net_vias(net_name):
+        rp = Point(rv.center_x, rv.center_y)
+        nearby_gnd = sum(1 for ep in existing_gnd_via_pts if rp.distance(ep) <= 45.0)
+        if nearby_gnd >= 2:
+            continue
+        r_off = max(rv.via_diameter / 2.0 + via_r + min_clearance_mil + 2.0, 34.0)
+        for angle_deg in (0, 180, 90, 270, 45, 225, 135, 315):
+            if nearby_gnd >= 2:
+                break
+            rad = math.radians(angle_deg)
+            cx = rv.center_x + r_off * math.cos(rad)
+            cy = rv.center_y + r_off * math.sin(rad)
+            cand = Point(cx, cy)
+            cand_circle = cand.buffer(via_r)
+            if board_poly is not None and not board_poly.buffer(-15.0).contains(cand_circle):
+                continue
+            if not non_gnd_obstacles.is_empty and cand_circle.distance(non_gnd_obstacles) < min_clearance_mil:
+                continue
+            if any(cand.distance(ep) < (via_dia + 8.0) for ep in existing_gnd_via_pts):
+                continue
+            patcher.add_stitching_via(cx, cy, net_name="GND", hole_diameter=hole_dia, via_diameter=via_dia)
+            existing_gnd_via_pts.append(cand)
+            added_via_coords.append((round(cx, 2), round(cy, 2)))
+            nearby_gnd += 1
+            return_vias_added += 1
+
+    if return_vias_added:
+        actions.append(
+            FixActionLog(
+                action="ADD_RETURN_PATH_VIAS",
+                detail=f"在射频换层过孔旁自动补全 {return_vias_added} 颗伴随 GND 回流地过孔",
+                metrics={"added_return_vias": return_vias_added},
+            )
+        )
+
+    # 4. Add Antenna Keepout REGION if missing
+    if not before.has_antenna_keepout and ant_rect is not None:
+        patcher.add_keepout_region(layer_id=primary_layer, rect_xywh=ant_rect, name="RF_ANT_KEEPOUT")
+        actions.append(
+            FixActionLog(
+                action="ADD_ANT_KEEPOUT",
+                detail=f"在天线辐射区添加原生禁铺铜/禁内电层 REGION (prohibitType=[5,7,8])",
+                metrics={"rect_mil": list(ant_rect)},
+            )
+        )
+
+    out_epcb2 = patcher.write_to_project(output_project_dir)
+    patched_doc = parse_epcb2(out_epcb2)
+    after = analyze_rf_pcb(
+        patched_doc,
+        net_name=net_name,
+        freq_ghz=freq_ghz,
+        target_z0_ohm=target_z0_ohm,
+        stackup_name=stackup_name,
+        coplanar_gap_mil=coplanar_gap_mil,
+    )
+    drc = run_offline_geometric_drc(patched_doc, rf_net=net_name, min_clearance_mil=min_clearance_mil - 0.5)
+
+    return FixSummary(
+        output_epcb2=str(out_epcb2),
+        before=before,
+        after=after,
+        offline_drc=drc,
+        actions=actions,
+        added_via_coords=added_via_coords,
+        chamfered_vertices=chamfered_vertices,
+    )
