@@ -1,0 +1,150 @@
+# RF-Pilot for EasyEDA
+
+> **嘉立创EDA「AI驱动硬件开发—工具生态热身赛」参赛作品（AI Agent 赛道）**  
+> 面向 2/4/6/8 层射频与高速 PCB 的**电磁感知诊断 + 碰撞安全 `.eprj3`/`.epcb2` 调优 + 嘉立创EDA 官方原生重铺铜与 DRC 闭环** AI Agent。
+
+---
+
+## 一、项目背景与核心痛点
+
+在射频（Wi-Fi / BLE / LoRa / GNSS）与高速（USB / MIPI / HDMI）PCB 设计中，普通通用大模型直接修改 PCB 存在三大硬伤：
+1. **不懂真实电磁场物理**：容易凭空估算错误线宽，忽略真实同层共面间距 $G(x)$、频率色散、介质高度 $H$ 与介电常数 $\varepsilon_r$；
+2. **看不懂 `.epcb2` V3 底层结构**：直接改文件极易破坏追加日志的 `ticket` 一致性，或打出的缝合过孔/调宽走线撞上器件焊盘导致满屏 DRC 报错；
+3. **缺少原生软件闭环**：离线脚本改完线宽后未触发嘉立创EDA 重新铺铜（Repour）与原生 DRC 终审，无法保证真实可打样。
+
+**RF-Pilot for EasyEDA** 采用 **「确定性电磁物理与几何引擎（Python） + 标准化 MCP / Skill + 多厂商 AI Agent 编排」** 架构：
+- **所有精确计算、空间碰撞避让和文件安全写回**交给确定性 Python 工具完成（零幻觉、可复现）；
+- **意图理解、匿名射频链追踪、叠层确认与原生 DRC 报错自纠迭代**交给 AI Agent 自主编排，并天然兼容 **Google Antigravity、Claude Code、Cursor、Trae、嘉立创官方 Agent** 及全球主流大模型厂商。
+
+---
+
+## 二、核心能力一览
+
+### 1. 底层 `.epcb2` V3 解析与安全补丁引擎（`src/rf_pilot/eprj3/`）
+- 完整支持嘉立创EDA V3 追加日志压缩回放（`(type, id, max ticket)`、`|||` 删除回放、LF 换行符与文件尾保护）；
+- 支持 `LINE` 直线与 **`ARC` 圆弧导线**（精确圆弧长度、折线几何与调宽补丁）；
+- 支持 `DEVICE` → `FOOTPRINT` → `PAD` + `PAD_NET` 世界坐标焊盘展开（旋转/底层镜像），保证改线打孔不撞异网 SMD 焊盘；
+- 自动兼容嘉立创EDA v4.1 `POURED.pourFill` 的 `10 mil` 单位归一化与 `LAYER_PHYS.zIndex` 物理叠层排序；
+- 追加写入 100% 符合 `lceda-pro v4.1.128` 规范的 `SUTURE` 缝合过孔与 `PROHIBIT` 净空区（`format validate` 0 新增报错）。
+
+### 2. TXLINE 级 6 拓扑阻抗与损耗求解器（`src/rf_pilot/physics/`）
+- 内置 **6 种传输线物理求解器**：微带线（Hammerstad-Jensen + Kirschning-Jansen 频率色散）、带状线（Wheeler 1978）、无地共面波导 CPW（Gauss AGM 椭圆积分）、接地共面波导 CPWG（Ghione-Naldi + 侧壁电容修正）、耦合微带差分对（Kirschning-Jansen 1984）、耦合带状线差分对（Cohn）；
+- 同步计算导体/介质插入损耗（dB/cm）、电长度（°）、$\lambda_g/20$ 缝合过孔最大间距；
+- 内置嘉立创官方 2/4/6/8 层（1.6mm / 1.2mm / 1.0mm）及 Rogers RO4350B / RO4003C / RT5880 / F4BM-220 叠层材料库，并在 `.epcb2` 缺失 `LAYER_PHYS` 时显式告警，绝不静默瞎猜。
+
+### 3. 10 项射频体检 + 高速差分对 + 匿名射频链自动发现（`src/rf_pilot/engine/`）
+- **10 项确定性射频体检**：实测同层间隙 $G(x)$ 自动判别 CPWG/微带线（含短引脚扇出豁免）、L2 参考地跨分割、90°/锐角拐弯（自动过滤 `<15°` 折返微线段）、$\lambda_g/20$ 缝合过孔覆盖率、天线辐射净空区 `REGION`、叠层未声明告警、3W/3H 邻线串扰隔离、悬空 T 型射频枝节 Stub 及 $\lambda_g/4$ 陷波频率、换层信号孔伴随回流地孔检测、并联匹配焊盘回流电感与大焊盘反焊盘提示；
+- **高速差分对（90Ω / 100Ω）诊断与调优**：中位数耦合间距测量、$Z_{\text{diff}}$ 保持中心距调宽、含圆弧精确 P/N 等长偏斜（mil / ps）与对称回流地过孔自动补齐；
+- **自动顺藤摸瓜发现射频链（`trace_rf_chain`）**：从天线座（`IPEX`/`SMA`/`ANT`）穿过 π/T 型匹配元件自动追踪到射频芯片（`AP6212`/`ESP32`/`SX1262` 等），轻松定位真实板卡中的匿名射频网络（如 `$23N14149`）。
+
+### 4. 嘉立创EDA 官方客户端实机闭环（`src/rf_pilot/eda/lceda_cli.py`）
+- 自动定位本机 `lceda-pro`（v4.1.70+），依次执行：官方 `format validate` → 无头模式打开工程并调用 `eda.pcb_PrimitivePour.rebuildAllCopperRegions()` 重新铺铜 + `save()` → 执行原生 `eda.pcb_Drc.check(true, false, true)` 并将嵌套报错树归类统计。
+
+### 5. 标准 MCP Server（9 个工具）+ Agent Skill + 多模型编排器
+- 暴露 9 个标准 MCP 工具：`inspect_project`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
+- 已在 **Google Antigravity** 宿主实机接入并通过端到端自动诊断修复验证；同时内置零第三方 HTTP 依赖的多厂商 OpenAI 兼容适配层（支持 12 家主流厂商），自动记录 `trace.jsonl` 与 `run_record.json` 以便跨厂商同版本复现评测。
+
+---
+
+## 三、目标验收表（量化验收指标）
+
+| 验收维度 | 测试样例 / 对象 | 量化通过标准 | 当前实测结果 | 状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Case 1：4层 2.45GHz ESP32 射频板** | `cases/esp32_2g4_4layer` | 阻抗误差 ≤ 5%、90° 拐角 = 0、缝合孔覆盖率 ≥ 90%、具备天线净空、离线 DRC = 0 | `Z0: 69.16 → 50.0Ω`、拐角 `2 → 0`、过孔覆盖 `11.8% → 100%`、评分 `41 → 100` | ✅ PASS |
+| **Case 2：4层 868MHz LoRa 跨分割板** | `cases/lora_subg_split_gnd` | 检出跨分割/3W串扰/Stub/并联电感/叠层缺失；自动调优至 50Ω±5%、拐角=0、覆盖≥90%、离线 DRC=0 | `Z0: 73.96 → 50.0Ω`、拐角 `3 → 0`、过孔覆盖 `20% → 100%`、评分 `14 → 88` | ✅ PASS |
+| **Case 3：4层 USB 90Ω 差分板** | `cases/usb_hs_diff_4layer` | 差分阻抗 90Ω±10%、补齐全部漏回流地过孔（=0）、离线 DRC = 0 | `Zdiff: 150.49 → 89.99Ω`、漏回流孔 `2 → 0`、评分 `45 → 100` | ✅ PASS |
+| **官方客户端实机闭环** | 官方 `eprj3-example` + `lceda-pro v4.1.128` | `format validate` 0 新增报错、无头重铺铜保存成功、原生 DRC 间距冲突 = 0 | `0` 新增格式错误、重铺铜成功、原生 DRC `clearance_error_count = 0` | ✅ PASS |
+| **8 层真实商业大板压测** | 立创·泰山派 RK3566（6.7MB, 8层, 497器件, 5339条弧线） | 1 秒内完成扫描；自动发现匿名 Wi-Fi 射频链；USB 差分与 Wi-Fi 阻抗/等长解析准确无误报 | `0.006s` 发现 `BWIPX <-> $23N14128 -> $23N14149 <-> AP6212`；Wi-Fi `50.64Ω`；USB `88.84Ω` / 偏斜 `4.4mil`（耗时 `0.63s`） | ✅ PASS |
+| **多厂商模型兼容性评测** | 同一代码版本 + Cases 1–3 | 接入并实测通过多家全球主流模型厂商，附完整可复现日志 | Google Antigravity 宿主实测通过；多厂商批量评测持续推进中 | 🚧 进行中 |
+| **物理仪器实测闭环** | 4 层 2.45GHz 对比打样板（VNA + SA） | 嘉立创打样前后对比板，实测 S11/S21 与频谱杂散对比验证 | 规划中（2027-01 打样实测） | 📋 计划中 |
+
+---
+
+## 四、快速开始
+
+### 1. 环境安装（Python 3.11+）
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip.exe install -e ".[dev]"
+```
+
+### 2. 运行全部自动化测试与三大核心基准验收
+
+```powershell
+# 运行单元测试与集成测试（29 项快速测试）
+.venv\Scripts\pytest.exe tests -k "not test_lceda_cli" -v
+
+# 若本机已安装嘉立创EDA专业版 v4.1.70+，运行官方 CLI 实机闭环测试
+.venv\Scripts\pytest.exe tests\test_lceda_cli.py -v
+
+# 一键验证 3 个可复现核心测试案例
+.venv\Scripts\python.exe -m rf_pilot.cli verify-all --cases-dir cases --out output/verify_all
+```
+
+### 3. 常用 CLI 命令
+
+```powershell
+# 自动追踪板子里的匿名射频链（支持 IPEX/SMA -> π型匹配 -> 射频芯片）
+.venv\Scripts\python.exe -m rf_pilot.cli trace-rf cases/esp32_2g4_4layer
+
+# 单端射频诊断 + 安全自动修补 + 生成交互式前后对比 report.html
+.venv\Scripts\python.exe -m rf_pilot.cli fix cases/lora_subg_split_gnd --net RF_LORA --freq-ghz 0.868 --stackup JLC04161H-7628 --out output/lora_fixed
+
+# 高速差分对诊断与优化（90Ω USB）
+.venv\Scripts\python.exe -m rf_pilot.cli fix-diff cases/usb_hs_diff_4layer --pos USB_DP --neg USB_DM --zdiff 90 --stackup JLC04161H-7628 --out output/usb_fixed
+
+# 启动标准 MCP Server（供 Google Antigravity / Claude Code / Cursor / Trae 接入）
+.venv\Scripts\python.exe -m rf_pilot.cli mcp
+
+# 查看内置支持的 12 家全球大模型厂商预设
+.venv\Scripts\python.exe -m rf_pilot.cli vendors
+```
+
+---
+
+## 五、在 AI Agent 宿主中接入（MCP + Skill）
+
+将以下配置加入宿主（如 Google Antigravity、Claude Code、Cursor）的 `mcp_config.json`，并加载本仓库的 [SKILL.md](SKILL.md)：
+
+```json
+{
+  "mcpServers": {
+    "rf-pilot-easyeda": {
+      "command": "<你的项目路径>/.venv/Scripts/python.exe",
+      "args": ["-m", "rf_pilot.cli", "mcp"],
+      "env": {
+        "PYTHONPATH": "<你的项目路径>/src"
+      }
+    }
+  }
+}
+```
+
+配置完成后，直接在对话框用自然语言下达指令即可，例如：
+> “帮我用 RF-Pilot 检查并修复 `cases/lora_subg_split_gnd` 这块 868MHz LoRa 4层板，按嘉立创 7628 叠层修到 50Ω，并生成对比报告。”
+
+---
+
+## 六、目录结构
+
+```text
+rf-pilot-easyeda/
+├── cases/                       # 3 个可复现核心测试工程 (.eprj3 / .epcb2)
+├── src/rf_pilot/
+│   ├── eprj3/                   # .epcb2 V3 日志解析器、ARC/多边形几何转换、安全补丁器
+│   ├── physics/                 # 6 拓扑传输线阻抗/损耗引擎 + 嘉立创/Rogers 叠层材料库
+│   ├── engine/                  # 10 项射频体检、碰撞安全修补、差分对优化、匿名射频链发现
+│   ├── eda/                     # 嘉立创EDA 官方 lceda-pro CLI 无头重铺铜与原生 DRC 闭环
+│   ├── report/                  # 零依赖交互式 HTML/SVG 前后对比报告生成器
+│   ├── agent/                   # 12 厂商 OpenAI 兼容适配层 + ReAct 自纠编排与评测日志
+│   ├── mcp_server.py            # 标准 MCP Server（9 个确定性工具）
+│   └── cli.py                   # rf-pilot 命令行入口
+├── tests/                       # 32 项单元、集成与官方 lceda-pro 实机测试
+├── SKILL.md                     # Agent Skill 标准操作手册
+└── vendors.example.yaml         # 多厂商模型配置模板（不含密钥）
+```
+
+## License
+
+MIT License — 详见 [LICENSE](LICENSE)。

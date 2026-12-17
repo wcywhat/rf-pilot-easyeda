@@ -1,0 +1,38 @@
+---
+name: rf-pilot-easyeda
+description: >-
+  RF/High-Speed PCB electromagnetic-aware diagnosis, collision-safe .eprj3 optimization,
+  and official EasyEDA Pro (lceda-pro v4.1.70+) repour & native DRC closed-loop skill.
+  Use when checking or optimizing RF/antenna/high-speed traces (50Ω/90Ω impedance,
+  reference GND splits, 90° corners, lambda/20 GND stitching vias, antenna keepout,
+  3W/3H crosstalk, stubs, return-path vias) on EasyEDA Pro .eprj3 projects.
+license: MIT
+---
+
+# RF-Pilot for EasyEDA — Agent Skill
+
+This skill equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or JLCEDA's official Agent) with deterministic RF physics & EasyEDA `.eprj3` optimization tools.
+
+## MCP Server Configuration
+
+```json
+{
+  "mcpServers": {
+    "rf-pilot-easyeda": {
+      "command": "<repo>/.venv/Scripts/python.exe",
+      "args": ["-m", "rf_pilot.cli", "mcp"],
+      "env": {
+        "PYTHONPATH": "<repo>/src"
+      }
+    }
+  }
+}
+```
+
+## Mandatory Workflow
+
+1. **Inspect First**: Always call `inspect_project(project_path)` to discover candidate RF/high-speed nets, expanded component pads, and whether `LAYER_PHYS` defines dielectric stackup parameters. If RF traces use anonymous auto-generated net names (e.g., `$23N14149`), call `trace_rf_chain(project_path)` to automatically trace the RF chain from IPEX/SMA/ANT connectors across matching passives to the RF IC.
+2. **Never Guess Stackup**: If `stackup_resolution.source == "inferred_fallback"`, explicitly confirm the board stackup (e.g., `JLC04161H-7628`, `JLC04161H-3313`, `ROGERS_RO4350B_20MIL`) or call `list_stackups()`.
+3. **Run 10-Rule RF Diagnosis**: Call `diagnose_rf_pcb(...)` to obtain quantified defects (impedance error, L2 GND splits, 90° corners, stitching coverage, keepout, 3W/3H crosstalk, stubs, missing return vias, pad parasitics).
+4. **Apply Collision-Safe Fix**: Call `apply_rf_fix(...)` to append V3 log patches (50Ω width tuning, 45° chamfering, `SUTURE` GND stitching & return vias, `PROHIBIT` keepout `REGION`) and generate `report.html`.
+5. **Verify with Live EasyEDA Pro**: Call `validate_with_lceda(...)` to run official `lceda-pro format validate`, headless `rebuildAllCopperRegions()`, save, and native `eda.pcb_Drc.check`. If `clearance_error_count > 0`, increase `min_clearance_mil` (e.g., `8.0`) or switch to a thinner dielectric preset and re-run `apply_rf_fix(...)` until `clearance_error_count == 0`.
