@@ -88,3 +88,46 @@ def test_live_repour_eliminates_clearance_drc_errors(tmp_path: Path):
     assert res.raw.get("rfLineCount") == 3
     assert res.raw.get("gndViaCount") >= 6
     assert res.clearance_error_count == 0, f"Unexpected clearance errors after repour: {res.summary}"
+
+
+def test_all_3_benchmark_cases_pass_format_validate_and_live_native_drc(tmp_path: Path):
+    """Verify all 3 core repo cases pass official format validate (0 errors) and live native DRC (0 clearance errors)."""
+    from rf_pilot.eprj3.parser import parse_epcb2
+    from rf_pilot.engine.diff_pair import apply_diff_pair_optimization
+    from rf_pilot.engine.fixer import apply_rf_optimization
+
+    cases_dir = Path(__file__).resolve().parents[1] / "cases"
+    cli = LcedaCli()
+
+    # 1. Source cases must all pass official format validate with 0 errors and 0 warnings
+    for name in ("esp32_2g4_4layer", "lora_subg_split_gnd", "usb_hs_diff_4layer"):
+        fv = cli.format_validate(cases_dir / name / "pcb" / "PCB1.epcb2")
+        assert fv.ok is True and fv.error_count == 0 and fv.warning_count == 0, f"{name} failed format validate: {fv.by_code}"
+
+    # 2. Patched Case 1 (ESP32 2.45GHz) -> 0 format errors, 0 native DRC errors total!
+    c1_out = tmp_path / "c1_fixed"
+    c1_fix = apply_rf_optimization(
+        parse_epcb2(cases_dir / "esp32_2g4_4layer" / "pcb" / "PCB1.epcb2"),
+        output_project_dir=c1_out,
+        net_name="RF_ANT",
+        freq_ghz=2.45,
+        stackup_name="JLC04161H-7628",
+    )
+    assert cli.format_validate(c1_fix.output_epcb2).error_count == 0
+    c1_drc = cli.run_native_drc(c1_out / "esp32_2g4_4layer.eprj3", rf_net="RF_ANT", headless=True, rebuild_copper=True)
+    assert c1_drc.ran is True and c1_drc.passed is True and c1_drc.clearance_error_count == 0
+
+    # 3. Patched Case 3 (USB 90R Diff Pair) -> 0 format errors, 0 native DRC errors total!
+    c3_out = tmp_path / "c3_fixed"
+    c3_fix = apply_diff_pair_optimization(
+        parse_epcb2(cases_dir / "usb_hs_diff_4layer" / "pcb" / "PCB1.epcb2"),
+        output_project_dir=c3_out,
+        pos_net="USB_DP",
+        neg_net="USB_DM",
+        freq_ghz=0.48,
+        target_zdiff_ohm=90.0,
+    )
+    assert cli.format_validate(c3_fix.output_epcb2).error_count == 0
+    c3_drc = cli.run_native_drc(c3_out / "usb_hs_diff_4layer.eprj3", rf_net="USB_DP", headless=True, rebuild_copper=True)
+    assert c3_drc.ran is True and c3_drc.passed is True and c3_drc.clearance_error_count == 0
+
