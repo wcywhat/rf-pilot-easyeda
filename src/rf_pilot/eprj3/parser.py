@@ -12,7 +12,9 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 import shutil
+import time
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -221,6 +223,10 @@ class PcbDocument:
     footprint_body_bboxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
     board_outline: list[LinePrimitive] = field(default_factory=list)
     compacted_records: dict[tuple[str, str], RawRecord] = field(default_factory=dict)
+    pcb_block_start_line: int = 0
+    footprint_uuids: set[str] = field(default_factory=set)
+    device_uuids: set[str] = field(default_factory=set)
+    footprint_pad_eids: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def net_lines(self, net_name: str, layer_id: int | None = None) -> list[LinePrimitive]:
         return [
@@ -429,6 +435,8 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     footprint_pad_records: dict[str, dict[str, RawRecord]] = {}
     footprint_body_pts: dict[str, list[tuple[float, float]]] = {}
     footprint_titles: dict[str, str] = {}
+    footprint_uuids_seen: set[str] = set()
+    device_uuids_seen: set[str] = set()
     symbol_pin_attrs: dict[str, dict[str, dict[str, str]]] = {}  # sym_uuid -> pin_id -> {key: val}
     device_to_footprint: dict[str, str] = {}
     device_to_symbol: dict[str, str] = {}
@@ -447,6 +455,10 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
         inner: dict[str, Any] | None,
         line_idx: int,
     ) -> None:
+        if doc_type == "FOOTPRINT" and doc_uuid:
+            footprint_uuids_seen.add(doc_uuid)
+        if doc_type == "DEVICE" and doc_uuid:
+            device_uuids_seen.add(doc_uuid)
         if doc_type == "FOOTPRINT" and rec_type == "META" and isinstance(inner, dict):
             title = str(inner.get("title") or "")
             if title:
@@ -558,6 +570,7 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     pcb_client = ""
     pcb_records: dict[tuple[str, str], RawRecord] = {}
     max_ticket = 0
+    pcb_block_start_line = 0
     pcb_block_end_line = len(raw_lines)
     in_pcb = False
 
@@ -576,8 +589,13 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 current_doc_type = str(inner.get("docType", ""))
                 current_doc_uuid = str(inner.get("uuid", ""))
                 current_client = str(inner.get("client", ""))
+                if current_doc_type == "FOOTPRINT" and current_doc_uuid:
+                    footprint_uuids_seen.add(current_doc_uuid)
+                elif current_doc_type == "DEVICE" and current_doc_uuid:
+                    device_uuids_seen.add(current_doc_uuid)
                 if current_doc_type == "PCB":
                     in_pcb = True
+                    pcb_block_start_line = idx
                     pcb_uuid = current_doc_uuid
                     pcb_client = current_client
             continue
@@ -622,6 +640,9 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
         max_ticket=max_ticket,
         pcb_block_end_line=pcb_block_end_line,
         compacted_records=live_records,
+        pcb_block_start_line=pcb_block_start_line,
+        footprint_uuids=footprint_uuids_seen,
+        device_uuids=device_uuids_seen,
     )
 
     pad_nets: dict[tuple[str, str], str] = {}  # (comp_id, pad_elem_id or pad_num) -> net_name
@@ -953,10 +974,16 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     # Store footprint pad & silkscreen/body bounding boxes (used for module PCB antenna overhang audit)
     for fp_uuid, pad_map in footprint_pad_records.items():
         pxs, pys = [], []
+        eid_map: dict[str, str] = {}
         for pr in pad_map.values():
             if pr.data:
                 pxs.append(float(pr.data.get("centerX", 0.0)))
                 pys.append(float(pr.data.get("centerY", 0.0)))
+                pnum_fp = str(pr.data.get("num", "")).strip()
+                if pnum_fp:
+                    eid_map[pnum_fp] = pr.rec_id
+        if eid_map:
+            doc.footprint_pad_eids[fp_uuid] = eid_map
         if pxs and pys:
             doc.footprint_pad_bboxes[fp_uuid] = (min(pxs), min(pys), max(pxs), max(pys))
     for fp_uuid, bpts in footprint_body_pts.items():
@@ -1076,6 +1103,15 @@ class SafeEpcb2Patcher:
         self.doc = doc
         self._next_ticket = doc.max_ticket + 1
         self._pending_lines: list[str] = []
+        self._pending_lib_blocks: list[tuple[str, str, list[str]]] = []
+        self._added_lib_uuids: set[tuple[str, str]] = set()
+        self._std_fp_uuids: dict[str, str] = {}
+        self._emitted_nets: set[str] = set(doc.net_types.keys())
+        self._allocated_unique_ids: set[str] = {
+            str(c.attrs.get("Unique ID") or "").strip()
+            for c in doc.components.values()
+            if str(c.attrs.get("Unique ID") or "").strip()
+        }
 
     def _alloc_ticket(self) -> int:
         t = self._next_ticket
@@ -1169,6 +1205,765 @@ class SafeEpcb2Patcher:
 
     def delete_arc(self, arc_id: str) -> None:
         self._pending_lines.append(self._format_record("ARC", arc_id, self._alloc_ticket(), None))
+
+    @staticmethod
+    def _format_dochead(doc_type: str, doc_uuid: str, client: str = "rf_pilot") -> str:
+        now_ms = int(time.time() * 1000)
+        inner = {
+            "docType": doc_type,
+            "client": client or "rf_pilot",
+            "uuid": doc_uuid,
+            "updateTime": now_ms,
+            "version": str(now_ms),
+            "editVersion": "2.3.0",
+            "user": {},
+        }
+        return f'{{"type":"DOCHEAD"}}||{json.dumps(inner, separators=(",", ":"), ensure_ascii=False)}|'
+
+    def _ensure_net_record(self, net_name: str) -> None:
+        n = (net_name or "").strip()
+        if not n or n in self._emitted_nets:
+            return
+        self._emitted_nets.add(n)
+        self.doc.net_types.setdefault(n, "")
+        rec_id = json.dumps(["NET", n], separators=(",", ":"), ensure_ascii=False)
+        self._pending_lines.append(
+            self._format_record(
+                "NET",
+                rec_id,
+                self._alloc_ticket(),
+                {
+                    "netType": None,
+                    "specialColor": None,
+                    "retLine": True,
+                    "differentialName": None,
+                    "isPositiveNet": False,
+                    "equalLengthGroupName": None,
+                },
+            )
+        )
+
+    def add_via(
+        self,
+        center_x: float,
+        center_y: float,
+        net_name: str = "GND",
+        hole_diameter: float = 11.811,
+        via_diameter: float = 23.622,
+        via_type: str = "NORMAL",
+    ) -> str:
+        """Append a PCB VIA record supporting both NORMAL (power/signal) and SUTURE (stitching) vias."""
+        self._ensure_net_record(net_name)
+        rec_id = self._new_id()
+        vt = str(via_type or "NORMAL").upper()
+        t_val = self._alloc_ticket()
+        payload = {
+            "partitionId": "",
+            "groupId": 0,
+            "locked": False,
+            "zIndex": 1,
+            "netName": net_name,
+            "ruleName": "default",
+            "centerX": round(center_x, 4),
+            "centerY": round(center_y, 4),
+            "holeDiameter": round(hole_diameter, 4),
+            "viaDiameter": round(via_diameter, 4),
+            "viaType": vt,
+            "topSolderExpansion": None,
+            "bottomSolderExpansion": None,
+            "unusedInnerLayers": [],
+        }
+        self._pending_lines.append(self._format_record("VIA", rec_id, t_val, payload))
+        self.doc.vias[rec_id] = ViaPrimitive(
+            id=rec_id,
+            ticket=t_val,
+            net_name=net_name,
+            center_x=round(center_x, 4),
+            center_y=round(center_y, 4),
+            hole_diameter=round(hole_diameter, 4),
+            via_diameter=round(via_diameter, 4),
+            via_type=vt,
+            locked=False,
+            raw=payload,
+        )
+        return rec_id
+
+    def update_pad_net(
+        self,
+        comp_id: str,
+        pad_num: str,
+        pad_eid: str = "",
+        new_net: str = "",
+    ) -> str:
+        """Append a PAD_NET record (deriving pad_eid from PadPrimitive.id when empty) and sync standalone PAD."""
+        pnum_str = str(pad_num).strip()
+        resolved_eid = str(pad_eid or "").strip()
+
+        if not resolved_eid:
+            # 1) Derive from expanded PadPrimitive.id (`f"{comp.id}{pad_rec.rec_id}"`)
+            for pad in self.doc.pads.values():
+                if pad.id.startswith(comp_id) and len(pad.id) > len(comp_id) and str(pad.num).strip() == pnum_str:
+                    resolved_eid = pad.id[len(comp_id) :]
+                    break
+        if not resolved_eid:
+            # 2) Look up existing PAD_NET records
+            for rec in self.doc.compacted_records.values():
+                if rec.rec_type == "PAD_NET":
+                    try:
+                        arr = json.loads(rec.rec_id)
+                        if isinstance(arr, list) and len(arr) >= 4 and str(arr[1]) == comp_id and str(arr[2]) == pnum_str:
+                            resolved_eid = str(arr[3])
+                            break
+                    except json.JSONDecodeError:
+                        continue
+        if not resolved_eid:
+            # 3) Look up component's FOOTPRINT pad records
+            comp_obj = self.doc.components.get(comp_id)
+            fp_uuid = str(comp_obj.attrs.get("Footprint") or "") if comp_obj else ""
+            if fp_uuid and fp_uuid in self.doc.footprint_pad_eids:
+                resolved_eid = self.doc.footprint_pad_eids[fp_uuid].get(pnum_str, "")
+        if not resolved_eid:
+            resolved_eid = f"p{pnum_str}"
+
+        if new_net:
+            self._ensure_net_record(new_net)
+
+        rec_id = json.dumps(["PAD_NET", comp_id, pnum_str, resolved_eid], separators=(",", ":"), ensure_ascii=False)
+        t_val = self._alloc_ticket()
+        payload = {
+            "partitionId": "",
+            "padNet": new_net,
+            "padLen": None,
+            "propagationDelay": None,
+            "attrsMap": {},
+        }
+        self._pending_lines.append(self._format_record("PAD_NET", rec_id, t_val, payload))
+
+        # Also update standalone PAD record if one exists directly in PCB records
+        for cand_pad_id in (resolved_eid, f"{comp_id}{resolved_eid}"):
+            if ("PAD", cand_pad_id) in self.doc.compacted_records and cand_pad_id in self.doc.pads:
+                pad_obj = self.doc.pads[cand_pad_id]
+                pad_payload = dict(pad_obj.raw)
+                pad_payload["netName"] = new_net
+                self._pending_lines.append(self._format_record("PAD", cand_pad_id, self._alloc_ticket(), pad_payload))
+                pad_obj.net_name = new_net
+
+        # Update in-memory PcbDocument state
+        self.doc.component_pin_nets.setdefault(comp_id, {})[pnum_str] = new_net
+        if comp_id in self.doc.component_pin_meta and pnum_str in self.doc.component_pin_meta[comp_id]:
+            self.doc.component_pin_meta[comp_id][pnum_str]["net"] = new_net
+        for pad in self.doc.pads.values():
+            if (pad.id == f"{comp_id}{resolved_eid}") or (
+                pad.id.startswith(comp_id) and str(pad.num).strip() == pnum_str
+            ):
+                pad.net_name = new_net
+        return rec_id
+
+    @staticmethod
+    def _normalize_smd_package(package: str) -> str:
+        u = (package or "").upper()
+        for code in ("0402", "0603", "0805", "1206"):
+            if code in u:
+                return code
+        return "0603"
+
+    def _ensure_passive_footprint(self, pkg_norm: str, footprint_uuid: str | None = None) -> tuple[str, dict[str, tuple[str, float, dict[str, Any]]]]:
+        dims_map = {
+            "0402": (17.717, 19.685, 21.26, 39.37, 19.685),
+            "0603": (31.496, 31.496, 35.433, 62.992, 31.496),
+            "0805": (39.37, 39.37, 49.213, 78.74, 49.213),
+            "1206": (62.992, 43.307, 62.992, 125.984, 62.992),
+        }
+        pad_cx, pad_w, pad_h, body_w, body_h = dims_map.get(pkg_norm, dims_map["0603"])
+
+        if footprint_uuid and footprint_uuid in self.doc.footprint_uuids and footprint_uuid in self.doc.footprint_pad_eids:
+            eids = self.doc.footprint_pad_eids[footprint_uuid]
+            e1 = eids.get("1", "e1")
+            e2 = eids.get("2", "e2")
+            return footprint_uuid, {
+                "1": (e1, -pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
+                "2": (e2, pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
+            }
+
+        if footprint_uuid is None and pkg_norm in self._std_fp_uuids:
+            fp_uuid = self._std_fp_uuids[pkg_norm]
+            return fp_uuid, {
+                "1": ("e1", -pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
+                "2": ("e2", pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
+            }
+
+        fp_uuid = footprint_uuid or self._new_id()
+        if ("FOOTPRINT", fp_uuid) not in self._added_lib_uuids and fp_uuid not in self.doc.footprint_uuids:
+            fp_title = f"SMD_{pkg_norm}"
+            dp1 = {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}
+            dp2 = {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}
+            fp_layers = [
+                (1, "TOP", "Top Layer"),
+                (2, "BOTTOM", "Bottom Layer"),
+                (3, "TOP_SILK", "Top Silkscreen Layer"),
+                (4, "BOT_SILK", "Bottom Silkscreen Layer"),
+                (5, "TOP_SOLDER_MASK", "Top Solder Mask Layer"),
+                (6, "BOT_SOLDER_MASK", "Bottom Solder Mask Layer"),
+                (7, "TOP_PASTE_MASK", "Top Paste Mask Layer"),
+                (8, "BOT_PASTE_MASK", "Bottom Paste Mask Layer"),
+                (11, "OUTLINE", "Board Outline Layer"),
+                (12, "MULTI", "Multi-Layer"),
+                (13, "DOCUMENT", "Document Layer"),
+                (14, "MECHANICAL", "Mechanical Layer"),
+                (48, "COMPONENT_SHAPE", "Component Shape Layer"),
+                (49, "COMPONENT_MARKING", "Component Marking Layer"),
+                (50, "PIN_SOLDERING", "Pin Soldering Layer"),
+                (51, "PIN_FLOATING", "Pin Floating Layer"),
+                (52, "COMPONENT_MODEL", "Component Model Layer"),
+            ]
+            blk: list[str] = [
+                self._format_dochead("FOOTPRINT", fp_uuid, self.doc.client or "rf_pilot"),
+                self._format_record("META", "META", 1, {"title": fp_title, "description": pkg_norm, "tags": [pkg_norm], "source": ""}),
+            ]
+            tk = 2
+            for lid, ltype, lname in fp_layers:
+                blk.append(
+                    self._format_record(
+                        "LAYER",
+                        json.dumps(["LAYER", lid], separators=(",", ":")),
+                        tk,
+                        {
+                            "layerType": ltype,
+                            "layerName": lname,
+                            "use": True,
+                            "show": True,
+                            "locked": False,
+                            "activeColor": "#FFFFFF",
+                            "activateTransparency": 1,
+                            "inactiveColor": "#7F7F7F",
+                            "inactiveTransparency": 1,
+                        },
+                    )
+                )
+                tk += 1
+            blk.append(self._format_record("ACTIVE_LAYER", "ACTIVE_LAYER", tk, {"layerId": 1}))
+            tk += 1
+            blk.append(
+                self._format_record(
+                    "CANVAS",
+                    "CANVAS",
+                    tk,
+                    {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5, "snapXSize": 5, "snapYSize": 5, "gridType": "NONE", "multiGridType": "NONE", "highlightValue": 0.5, "layerBrightness": "NORMAL"},
+                )
+            )
+            tk += 1
+            for pad_eid, pnum, pcx, dp in (("e1", "1", -pad_cx, dp1), ("e2", "2", pad_cx, dp2)):
+                blk.append(
+                    self._format_record(
+                        "PAD",
+                        pad_eid,
+                        tk,
+                        {
+                            "groupId": 0,
+                            "netName": "",
+                            "layerId": 1,
+                            "num": pnum,
+                            "centerX": pcx,
+                            "centerY": 0,
+                            "padAngle": 0,
+                            "hole": None,
+                            "defaultPad": dp,
+                            "specialPad": [],
+                            "padOffsetX": 0,
+                            "padOffsetY": 0,
+                            "relativeAngle": 0,
+                            "plated": True,
+                            "padType": "NORMAL",
+                            "topSolderExpansion": 2,
+                            "bottomSolderExpansion": 2,
+                            "topPasteExpansion": None,
+                            "bottomPasteExpansion": None,
+                            "locked": False,
+                            "zIndex": tk,
+                            "connectMode": None,
+                            "spokeSpace": None,
+                            "spokeWidth": None,
+                            "spokeAngle": None,
+                            "padLen": 0,
+                        },
+                    )
+                )
+                tk += 1
+            hx, hy = round(body_w / 2.0, 3), round(body_h / 2.0, 3)
+            blk.append(
+                self._format_record(
+                    "POLY",
+                    "e3",
+                    tk,
+                    {"groupId": 0, "netName": "", "layerId": 48, "width": 2, "path": [-hx, -hy, "L", -hx, hy, hx, hy, hx, -hy, -hx, -hy], "locked": False, "zIndex": tk, "polyType": "NORMAL"},
+                )
+            )
+            tk += 1
+            for akey, aval in (("Footprint", fp_title), ("Designator", "U?")):
+                blk.append(
+                    self._format_record(
+                        "ATTR",
+                        self._new_id(),
+                        tk,
+                        {"groupId": 0, "parentId": "", "layerId": 3, "x": None, "y": None, "key": akey, "value": aval, "keyVisible": False, "valueVisible": False, "fontFamily": "default", "fontSize": 45, "strokeWidth": 6, "bold": False, "italic": False, "origin": "LEFT_BOTTOM", "angle": 0, "reverse": False, "expansion": 0, "mirror": False, "locked": False, "zIndex": tk},
+                    )
+                )
+                tk += 1
+            blk.append(
+                self._format_record(
+                    "NET",
+                    '["NET",""]',
+                    tk,
+                    {"netType": None, "specialColor": None, "retLine": True, "differentialName": None, "isPositiveNet": False, "equalLengthGroupName": None},
+                )
+            )
+            self._pending_lib_blocks.append(("FOOTPRINT", fp_uuid, blk))
+            self._added_lib_uuids.add(("FOOTPRINT", fp_uuid))
+            self.doc.footprint_uuids.add(fp_uuid)
+            self.doc.footprint_pad_eids[fp_uuid] = {"1": "e1", "2": "e2"}
+            self.doc.footprint_pad_bboxes[fp_uuid] = (-pad_cx, 0.0, pad_cx, 0.0)
+            self.doc.footprint_body_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
+            if footprint_uuid is None:
+                self._std_fp_uuids[pkg_norm] = fp_uuid
+
+        return fp_uuid, {
+            "1": ("e1", -pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
+            "2": ("e2", pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
+        }
+
+    def _board_outline_polygon(self) -> Any:
+        from shapely.geometry import LineString, Polygon, box
+        from shapely.ops import polygonize, unary_union
+
+        if not self.doc.board_outline:
+            return None
+        segs = [LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)]) for ln in self.doc.board_outline]
+        polys = list(polygonize(segs))
+        if polys:
+            u = unary_union(polys)
+            if not u.is_empty:
+                return u
+        xs = [ln.start_x for ln in self.doc.board_outline] + [ln.end_x for ln in self.doc.board_outline]
+        ys = [ln.start_y for ln in self.doc.board_outline] + [ln.end_y for ln in self.doc.board_outline]
+        if xs and ys and (max(xs) > min(xs)) and (max(ys) > min(ys)):
+            return box(min(xs), min(ys), max(xs), max(ys))
+        return None
+
+    def find_free_placement(
+        self,
+        clearance_radius_mil: float = 55.0,
+        layer_id: int = 1,
+    ) -> tuple[float, float]:
+        """Find a collision-free (x, y) placement inside board_outline avoiding existing pads/components/vias/keepouts."""
+        from shapely.geometry import Point
+        from shapely.ops import unary_union
+        from .geometry import pad_to_geometry, parse_complex_polygon, via_to_geometry
+
+        board_poly = self._board_outline_polygon()
+        if board_poly is None or board_poly.is_empty:
+            xs = [c.x for c in self.doc.components.values()] or [200.0]
+            ys = [c.y for c in self.doc.components.values()] or [200.0]
+            return (round(max(xs) + 120.0, 2), round(sum(ys) / len(ys), 2))
+
+        safe_zone = board_poly.buffer(-max(clearance_radius_mil, 25.0))
+        if safe_zone.is_empty:
+            safe_zone = board_poly.buffer(-10.0)
+        if safe_zone.is_empty:
+            c = board_poly.centroid
+            return (round(c.x, 2), round(c.y, 2))
+
+        obs = []
+        for pad in self.doc.pads.values():
+            if pad.layer_id in (layer_id, 12):
+                obs.append(pad_to_geometry(pad))
+        for via in self.doc.vias.values():
+            obs.append(via_to_geometry(via))
+        for comp in self.doc.components.values():
+            if comp.layer_id == layer_id:
+                obs.append(Point(comp.x, comp.y).buffer(35.0))
+        for rg in self.doc.regions.values():
+            if rg.layer_id in (layer_id, 0, 12):
+                g = parse_complex_polygon(rg.path)
+                if g is not None and not g.is_empty:
+                    obs.append(g)
+        obs_union = unary_union(obs) if obs else None
+
+        minx, miny, maxx, maxy = safe_zone.bounds
+        step = 40.0
+        y = miny + 10.0
+        while y <= maxy - 10.0:
+            x = minx + 10.0
+            while x <= maxx - 10.0:
+                cand = Point(x, y)
+                if safe_zone.contains(cand):
+                    footprint_area = cand.buffer(clearance_radius_mil)
+                    if obs_union is None or not footprint_area.intersects(obs_union):
+                        return (round(x, 2), round(y, 2))
+                x += step
+            y += step
+        c = safe_zone.centroid
+        return (round(c.x, 2), round(c.y, 2))
+
+    def add_passive_component_pcb(
+        self,
+        designator: str,
+        value: str,
+        package: str,
+        lcsc_id: str,
+        mpn: str,
+        x: float | None,
+        y: float | None,
+        net_a: str,
+        net_b: str,
+        voltage_rating: str = "",
+        unique_id: str = "",
+        footprint_uuid: str | None = None,
+        device_uuid: str | None = None,
+        angle: float = 0.0,
+        layer_id: int = 1,
+        manufacturer: str = "",
+    ) -> dict[str, Any]:
+        """Append FOOTPRINT (if needed) + COMPONENT + PAD_NET (pins 1/2) on PCB."""
+        pkg_norm = self._normalize_smd_package(package)
+        fp_uuid, pad_specs = self._ensure_passive_footprint(pkg_norm, footprint_uuid=footprint_uuid)
+        if x is None or y is None:
+            px, py = self.find_free_placement(layer_id=layer_id)
+        else:
+            px, py = round(float(x), 4), round(float(y), 4)
+
+        uid_val = (unique_id or "").strip()
+        if not uid_val:
+            max_n = 0
+            for u in self._allocated_unique_ids:
+                m = re.match(r"^gge(\d+)$", u, re.IGNORECASE)
+                if m:
+                    max_n = max(max_n, int(m.group(1)))
+            uid_val = f"gge{max_n + 1}"
+            while uid_val in self._allocated_unique_ids:
+                max_n += 1
+                uid_val = f"gge{max_n + 1}"
+        self._allocated_unique_ids.add(uid_val)
+
+        dev_uuid = device_uuid or self._new_id()
+        if ("DEVICE", dev_uuid) not in self._added_lib_uuids and dev_uuid not in self.doc.device_uuids:
+            dev_attrs: dict[str, Any] = {
+                "Value": value,
+                "Supplier Footprint": pkg_norm,
+                "Footprint": fp_uuid,
+                "Add into BOM": "yes",
+                "Convert to PCB": "yes",
+            }
+            if lcsc_id:
+                dev_attrs["Supplier Part"] = lcsc_id
+                dev_attrs["Supplier"] = "LCSC"
+            if mpn:
+                dev_attrs["Manufacturer Part"] = mpn
+            if manufacturer:
+                dev_attrs["Manufacturer"] = manufacturer
+            if voltage_rating:
+                dev_attrs["Voltage Rating"] = voltage_rating
+            dev_blk = [
+                self._format_dochead("DEVICE", dev_uuid, self.doc.client or "rf_pilot"),
+                self._format_record(
+                    "META",
+                    "META",
+                    1,
+                    {"title": mpn or value or designator, "tags": [pkg_norm], "source": "", "images": [], "attributes": dev_attrs},
+                ),
+            ]
+            self._pending_lib_blocks.append(("DEVICE", dev_uuid, dev_blk))
+            self._added_lib_uuids.add(("DEVICE", dev_uuid))
+            self.doc.device_uuids.add(dev_uuid)
+
+        comp_id = self._new_id()
+        e1_eid, lx1, dp1 = pad_specs["1"]
+        e2_eid, lx2, dp2 = pad_specs["2"]
+
+        if net_a:
+            self._ensure_net_record(net_a)
+        if net_b:
+            self._ensure_net_record(net_b)
+
+        # Emit PAD_NETs before COMPONENT (matching official EasyEDA Pro PCB1.epcb2 order)
+        pn1_id = json.dumps(["PAD_NET", comp_id, "1", e1_eid], separators=(",", ":"), ensure_ascii=False)
+        pn2_id = json.dumps(["PAD_NET", comp_id, "2", e2_eid], separators=(",", ":"), ensure_ascii=False)
+        self._pending_lines.append(
+            self._format_record("PAD_NET", pn1_id, self._alloc_ticket(), {"partitionId": "", "padNet": net_a, "padLen": None, "propagationDelay": None, "attrsMap": {}})
+        )
+        self._pending_lines.append(
+            self._format_record("PAD_NET", pn2_id, self._alloc_ticket(), {"partitionId": "", "padNet": net_b, "padLen": None, "propagationDelay": None, "attrsMap": {}})
+        )
+
+        comp_attrs: dict[str, Any] = {
+            "Designator": designator,
+            "Value": value,
+            "Unique ID": uid_val,
+            "Footprint": fp_uuid,
+            "Device": dev_uuid,
+            "DeviceName": json.dumps({"name": mpn or value or designator, "source": "", "uuid": dev_uuid}, separators=(",", ":"), ensure_ascii=False),
+            "Supplier Footprint": pkg_norm,
+        }
+        if lcsc_id:
+            comp_attrs["Supplier Part"] = lcsc_id
+            comp_attrs["Supplier"] = "LCSC"
+        if mpn:
+            comp_attrs["Manufacturer Part"] = mpn
+        if manufacturer:
+            comp_attrs["Manufacturer"] = manufacturer
+        if voltage_rating:
+            comp_attrs["Voltage Rating"] = voltage_rating
+
+        comp_ticket = self._alloc_ticket()
+        comp_payload = {
+            "partitionId": "",
+            "groupId": 0,
+            "layerId": layer_id,
+            "x": px,
+            "y": py,
+            "angle": float(angle),
+            "attrs": comp_attrs,
+            "locked": False,
+            "zIndex": -1,
+            "pinSwap": False,
+            "pinSwapInfo": {
+                f"{comp_id}{e1_eid}": {"pinClass": "", "differentialPairClass": ""},
+                f"{comp_id}{e2_eid}": {"pinClass": "", "differentialPairClass": ""},
+            },
+            "footprintPrimitives": True,
+        }
+        self._pending_lines.append(self._format_record("COMPONENT", comp_id, comp_ticket, comp_payload))
+
+        silk_layer = 3 if layer_id == 1 else 4
+        for idx_a, (akey, aval, vis, ax, ay) in enumerate(
+            [
+                ("Footprint", fp_uuid, False, None, None),
+                ("Designator", designator, True, round(px - 20.0, 4), round(py + 28.0, 4)),
+                ("Device", dev_uuid, False, None, None),
+                ("Value", value, False, None, None),
+            ],
+            start=1,
+        ):
+            self._pending_lines.append(
+                self._format_record(
+                    "ATTR",
+                    self._new_id(),
+                    self._alloc_ticket(),
+                    {
+                        "partitionId": "",
+                        "groupID": 0,
+                        "parentId": comp_id,
+                        "layerId": silk_layer,
+                        "x": ax,
+                        "y": ay,
+                        "key": akey,
+                        "value": str(aval),
+                        "keyVisible": False,
+                        "valueVisible": vis,
+                        "fontFamily": "default",
+                        "fontSize": 45,
+                        "strokeWidth": 6,
+                        "bold": 0,
+                        "italic": 0,
+                        "origin": "LEFT_BOTTOM",
+                        "angle": float(angle),
+                        "reverse": False,
+                        "expansion": 0,
+                        "mirror": False,
+                        "locked": False,
+                        "zIndex": idx_a,
+                        "specialColor": None,
+                    },
+                )
+            )
+
+        # Update in-memory PcbDocument
+        self.doc.components[comp_id] = ComponentPrimitive(
+            id=comp_id,
+            ticket=comp_ticket,
+            layer_id=layer_id,
+            x=px,
+            y=py,
+            angle=float(angle),
+            designator=designator,
+            attrs=dict(comp_attrs),
+            raw=comp_payload,
+        )
+        self.doc.component_pin_nets[comp_id] = {"1": net_a, "2": net_b}
+
+        rad = math.radians(angle)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        pad_ids: list[str] = []
+        for pnum, (peid, lx, dp, pnet) in (("1", (e1_eid, lx1, dp1, net_a)), ("2", (e2_eid, lx2, dp2, net_b))):
+            wx = round(px + lx * cos_a, 4)
+            wy = round(py + lx * sin_a, 4)
+            wid = f"{comp_id}{peid}"
+            self.doc.pads[wid] = PadPrimitive(
+                id=wid,
+                ticket=comp_ticket,
+                net_name=pnet,
+                layer_id=layer_id,
+                num=pnum,
+                center_x=wx,
+                center_y=wy,
+                pad_angle=float(angle),
+                default_pad=dp,
+                hole=None,
+                raw={"num": pnum, "centerX": lx, "centerY": 0.0, "layerId": layer_id, "defaultPad": dp},
+            )
+            pad_ids.append(wid)
+
+        return {
+            "component_id": comp_id,
+            "designator": designator,
+            "unique_id": uid_val,
+            "footprint_uuid": fp_uuid,
+            "device_uuid": dev_uuid,
+            "x": px,
+            "y": py,
+            "pad_ids": pad_ids,
+        }
+
+    def _clip_pour_polygon(
+        self,
+        coords: list[tuple[float, float]],
+        layer_id: int,
+        outline_inset_mil: float = 10.0,
+    ) -> list[list[Any]]:
+        from shapely.geometry import Polygon
+        from .geometry import parse_complex_polygon
+
+        if len(coords) < 3:
+            raise ValueError("Pour polygon requires at least 3 vertices")
+        poly = Polygon(coords)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+
+        board_poly = self._board_outline_polygon()
+        if board_poly is not None and not board_poly.is_empty:
+            inset_board = board_poly.buffer(-max(outline_inset_mil, 0.0)) if outline_inset_mil > 0 else board_poly
+            if inset_board.is_empty:
+                inset_board = board_poly
+            poly = poly.intersection(inset_board)
+
+        for rg in self.doc.regions.values():
+            if not rg.prohibits_copper_or_plane and str(rg.region_type).upper() != "PROHIBIT":
+                continue
+            if rg.layer_id not in (layer_id, 0, 12):
+                continue
+            kg = parse_complex_polygon(rg.path)
+            if kg is not None and not kg.is_empty:
+                poly = poly.difference(kg)
+
+        if poly.is_empty:
+            raise ValueError("Pour polygon became empty after board_outline inset and PROHIBIT keepout clipping")
+        if hasattr(poly, "geoms"):
+            polys = [g for g in poly.geoms if hasattr(g, "exterior") and not g.is_empty]
+            if not polys:
+                raise ValueError("Pour polygon produced no valid polygon after clipping")
+            poly = max(polys, key=lambda g: g.area)
+
+        def _ring_to_v3(ring_coords: Any) -> list[Any]:
+            pts = [(round(float(x), 4), round(float(y), 4)) for x, y in ring_coords]
+            if len(pts) >= 2 and (abs(pts[0][0] - pts[-1][0]) > 1e-4 or abs(pts[0][1] - pts[-1][1]) > 1e-4):
+                pts.append(pts[0])
+            arr: list[Any] = [pts[0][0], pts[0][1], "L"]
+            for px_v, py_v in pts[1:]:
+                arr.extend([px_v, py_v])
+            return arr
+
+        v3_path: list[list[Any]] = [_ring_to_v3(poly.exterior.coords)]
+        for interior in poly.interiors:
+            v3_path.append(_ring_to_v3(interior.coords))
+        return v3_path
+
+    def reshape_pour(
+        self,
+        pour: PourPrimitive,
+        new_coords: list[tuple[float, float]],
+        net_name: str | None = None,
+        outline_inset_mil: float = 10.0,
+    ) -> str:
+        """Reshape a POUR polygon (clipped to board_outline inset & PROHIBIT keepouts) and delete stale POURED records."""
+        target_net = net_name if net_name is not None else pour.net_name
+        if target_net:
+            self._ensure_net_record(target_net)
+        clipped_path = self._clip_pour_polygon(new_coords, pour.layer_id, outline_inset_mil=outline_inset_mil)
+
+        payload = dict(pour.raw)
+        payload.setdefault("partitionId", "")
+        payload.setdefault("groupId", 0)
+        payload.setdefault("width", 1)
+        payload.setdefault("pourType", {"pourType": "SOLID", "fineness": 8})
+        payload.setdefault("keepIsland", False)
+        payload.setdefault("locked", False)
+        payload.setdefault("zIndex", -1)
+        payload["netName"] = target_net
+        payload["layerId"] = pour.layer_id
+        payload["name"] = pour.name
+        payload["order"] = pour.order
+        payload["path"] = clipped_path
+
+        t_val = self._alloc_ticket()
+        self._pending_lines.append(self._format_record("POUR", pour.id, t_val, payload))
+        self.doc.pours[pour.id] = PourPrimitive(
+            id=pour.id,
+            ticket=t_val,
+            net_name=target_net,
+            layer_id=pour.layer_id,
+            name=pour.name,
+            order=pour.order,
+            path=clipped_path,
+            raw=payload,
+        )
+
+        # Delete stale POURED records targeting this POUR so offline Shapely checks read the reshaped POUR polygon
+        stale_ids = [pd.id for pd in self.doc.poured.values() if pd.target_pour_id == pour.id]
+        for pd_id in stale_ids:
+            self._pending_lines.append(self._format_record("POURED", pd_id, self._alloc_ticket(), None))
+            self.doc.poured.pop(pd_id, None)
+        return pour.id
+
+    def add_pour(
+        self,
+        net_name: str,
+        layer_id: int,
+        coords: list[tuple[float, float]],
+        name: str = "",
+        order: int = 0,
+        outline_inset_mil: float = 10.0,
+    ) -> str:
+        """Append a new POUR copper polygon (clipped against board_outline inset & PROHIBIT keepouts)."""
+        self._ensure_net_record(net_name)
+        clipped_path = self._clip_pour_polygon(coords, layer_id, outline_inset_mil=outline_inset_mil)
+        rec_id = self._new_id()
+        pour_name = name or f"POUR_{net_name}_{layer_id}"
+        t_val = self._alloc_ticket()
+        payload = {
+            "partitionId": "",
+            "groupId": 0,
+            "netName": net_name,
+            "layerId": layer_id,
+            "width": 1,
+            "name": pour_name,
+            "order": int(order),
+            "path": clipped_path,
+            "pourType": {"pourType": "SOLID", "fineness": 8},
+            "keepIsland": False,
+            "locked": False,
+            "zIndex": -1,
+        }
+        self._pending_lines.append(self._format_record("POUR", rec_id, t_val, payload))
+        self.doc.pours[rec_id] = PourPrimitive(
+            id=rec_id,
+            ticket=t_val,
+            net_name=net_name,
+            layer_id=layer_id,
+            name=pour_name,
+            order=int(order),
+            path=clipped_path,
+            raw=payload,
+        )
+        return rec_id
 
     def add_stitching_via(
         self,
@@ -1409,20 +2204,41 @@ class SafeEpcb2Patcher:
 
     @property
     def pending_count(self) -> int:
-        return len(self._pending_lines)
+        return len(self._pending_lines) + sum(len(blk[2]) for blk in self._pending_lib_blocks)
 
     def write_to_project(
         self,
         output_project_dir: str | Path,
         sch_replacements_by_des: dict[str, dict[str, str]] | None = None,
+        sch_patchers: Any | None = None,
     ) -> Path:
         """Clone the source .eprj3 project to output_project_dir and append PCB (+ optional SCH) patches cleanly (LF)."""
         src_epcb2 = self.doc.source_path
         out_dir = Path(output_project_dir)
 
+        is_pcb_subdir = src_epcb2.parent.name.lower() == "pcb"
+        src_proj_dir = src_epcb2.parent.parent if is_pcb_subdir else src_epcb2.parent
+        sibling_exts = {".esch2", ".eprj3", ".elib2", ".efoo2", ".edev2", ".esym2"}
+        is_flat_project = (not is_pcb_subdir) and any(
+            (sib.is_file() and sib.suffix.lower() in sibling_exts)
+            or (sib.is_dir() and sib.name.lower() in ("sch", "library"))
+            for sib in src_epcb2.parent.iterdir()
+        )
+        out_resolved = out_dir.resolve()
+        src_resolved = src_proj_dir.resolve()
+        if out_resolved == src_resolved:
+            raise ValueError(
+                f"Refusing to overwrite source project directory: out={out_resolved}, src={src_resolved}"
+            )
+        if (is_pcb_subdir or is_flat_project) and (
+            src_resolved in out_resolved.parents or out_resolved in src_resolved.parents
+        ):
+            raise ValueError(
+                f"Refusing to nest output directory inside/around source project directory: out={out_resolved}, src={src_resolved}"
+            )
+
         # Detect if source lives inside a .eprj3 folder (e.g., <proj>/pcb/PCB1.epcb2)
-        if src_epcb2.parent.name.lower() == "pcb":
-            src_proj_dir = src_epcb2.parent.parent
+        if is_pcb_subdir:
             if out_dir.exists():
                 shutil.rmtree(out_dir)
             shutil.copytree(src_proj_dir, out_dir)
@@ -1431,8 +2247,14 @@ class SafeEpcb2Patcher:
             out_dir.mkdir(parents=True, exist_ok=True)
             target_epcb2 = out_dir / src_epcb2.name
             shutil.copy2(src_epcb2, target_epcb2)
+            # Copy sibling project files when .epcb2 sits at project root (e.g. LAB5)
+            sibling_exts = {".esch2", ".eprj3", ".elib2", ".efoo2", ".edev2", ".esym2"}
+            src_epcb2_res = src_epcb2.resolve()
+            for sib in sorted(src_epcb2.parent.iterdir()):
+                if sib.is_file() and sib.suffix.lower() in sibling_exts and sib.resolve() != src_epcb2_res:
+                    shutil.copy2(sib, out_dir / sib.name)
 
-        raw_lines = src_epcb2.read_text(encoding="utf-8").splitlines()
+        raw_lines = src_epcb2.read_text(encoding="utf-8", errors="replace").splitlines()
         insert_at = self.doc.pcb_block_end_line
         # Guard against source files whose final record before insertion omits closing `|` (or deletion `||` missing 3rd `|`)
         if insert_at > 0:
@@ -1440,6 +2262,64 @@ class SafeEpcb2Patcher:
             if prev_ln.endswith("||") or (prev_ln and not prev_ln.endswith("|")):
                 raw_lines[insert_at - 1] = prev_ln + "|"
         patched_lines = raw_lines[:insert_at] + self._pending_lines + raw_lines[insert_at:]
+
+        # Insert any newly created FOOTPRINT / DEVICE DOCHEAD blocks before pcb_block_start_line
+        if self._pending_lib_blocks:
+            existing_lib_keys: set[tuple[str, str]] = set()
+            for ln in patched_lines:
+                parsed = parse_epcb2_line(ln)
+                if parsed and str(parsed[0].get("type", "")) == "DOCHEAD" and isinstance(parsed[1], dict):
+                    dt = str(parsed[1].get("docType", ""))
+                    du = str(parsed[1].get("uuid", ""))
+                    if dt in ("FOOTPRINT", "DEVICE", "SYMBOL") and du:
+                        existing_lib_keys.add((dt, du))
+            lib_lines: list[str] = []
+            for dtype, duuid, blk in self._pending_lib_blocks:
+                if (dtype, duuid) not in existing_lib_keys:
+                    lib_lines.extend(blk)
+                    existing_lib_keys.add((dtype, duuid))
+            if lib_lines:
+                lib_ins = min(self.doc.pcb_block_start_line, len(patched_lines))
+                if lib_ins > 0:
+                    prev_ln = patched_lines[lib_ins - 1].rstrip()
+                    if prev_ln.endswith("||") or (prev_ln and not prev_ln.endswith("|")):
+                        patched_lines[lib_ins - 1] = prev_ln + "|"
+                patched_lines = patched_lines[:lib_ins] + lib_lines + patched_lines[lib_ins:]
+
+        # Apply attached SafeEschPatcher instance(s) if provided
+        if sch_patchers is not None:
+            if isinstance(sch_patchers, dict):
+                sp_list = list(sch_patchers.values())
+            elif isinstance(sch_patchers, (list, tuple, set)):
+                sp_list = list(sch_patchers)
+            else:
+                sp_list = [sch_patchers]
+
+            cloned_eschs = sorted(out_dir.rglob("*.esch2"))
+            src_epcb2_res = src_epcb2.resolve()
+            for sp in sp_list:
+                if not (hasattr(sp, "apply_to_lines") and hasattr(sp, "doc")):
+                    continue
+                sp_src = Path(sp.doc.source_path)
+                if sp_src.resolve() == src_epcb2_res:
+                    patched_lines = sp.apply_to_lines(patched_lines)
+                else:
+                    # Match by relative path or filename inside out_dir
+                    matched_esch: Path | None = None
+                    try:
+                        rel = sp_src.resolve().relative_to(src_resolved)
+                        cand = out_dir / rel
+                        if cand.is_file():
+                            matched_esch = cand
+                    except ValueError:
+                        pass
+                    if matched_esch is None:
+                        matched_esch = next((p for p in cloned_eschs if p.name == sp_src.name), None)
+                    if matched_esch is not None and matched_esch.is_file():
+                        sch_raw = matched_esch.read_text(encoding="utf-8", errors="replace").splitlines()
+                        new_sch_lines = sp.apply_to_lines(sch_raw)
+                        with matched_esch.open("w", encoding="utf-8", newline="\n") as sf:
+                            sf.write("\n".join(new_sch_lines) + "\n")
 
         if sch_replacements_by_des:
             # 1) Patch embedded SCH_PAGE blocks if present inside .epru / combined source

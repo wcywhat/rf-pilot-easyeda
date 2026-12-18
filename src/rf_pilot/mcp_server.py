@@ -962,6 +962,142 @@ def mcp_sync_bom_and_run_erc(
     return _mcp_json_with_trace("sync_bom_and_run_erc", kw, lambda: sync_bom_and_run_erc_json(**kw))
 
 
+def plan_board_reshape_json(
+    project_path: str | None = None,
+    output_dir: str | None = None,
+    goals: list[str] | None = None,
+    include_cost_down: bool = True,
+    include_power_upgrade: bool = True,
+    include_gpio_remap: bool = True,
+    live_session_id: str | None = None,
+    remap_requests: list[dict[str, Any]] | None = None,
+    new_signal_nets: list[str] | None = None,
+    upgrade_requests: list[dict[str, Any]] | None = None,
+    allow_uart0_pins: bool = False,
+    allow_live_lcsc_lookup: bool = False,
+) -> dict[str, Any]:
+    """Read-only whole-board audit and tiered HITL reshape proposal generator (`P0_CRITICAL`, `P1_RECOMMENDED`, `P2_OPTIMIZE`, `MANUAL_REVIEW`)."""
+    from rf_pilot.engine.reshape_planner import plan_board_reshape
+
+    return plan_board_reshape(
+        project_path=project_path,
+        output_dir=output_dir,
+        goals=goals,
+        include_cost_down=include_cost_down,
+        include_power_upgrade=include_power_upgrade,
+        include_gpio_remap=include_gpio_remap,
+        live_session_id=live_session_id,
+        remap_requests=remap_requests,
+        new_signal_nets=new_signal_nets,
+        upgrade_requests=upgrade_requests,
+        allow_uart0_pins=allow_uart0_pins,
+        allow_live_lcsc_lookup=allow_live_lcsc_lookup,
+    )
+
+
+@mcp.tool(name="plan_board_reshape")
+def mcp_plan_board_reshape(
+    project_path: str | None = None,
+    output_dir: str | None = None,
+    goals: list[str] | None = None,
+    include_cost_down: bool = True,
+    include_power_upgrade: bool = True,
+    include_gpio_remap: bool = True,
+    live_session_id: str | None = None,
+    remap_requests: list[dict[str, Any]] | None = None,
+    new_signal_nets: list[str] | None = None,
+    upgrade_requests: list[dict[str, Any]] | None = None,
+    allow_uart0_pins: bool = False,
+    allow_live_lcsc_lookup: bool = False,
+) -> str:
+    """Strictly read-only whole-board audit + tiered Human-in-the-Loop (HITL) reshape proposal across 60+ preflight checks, JLCPCB Basic Library cost-down, power supply upgrade, and safe GPIO auto-remapping. Writes `reshape_plan.json`, `reshape_plan.md`, and interactive `report_reshape_plan.html` without mutating any design files."""
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        goals=goals,
+        include_cost_down=include_cost_down,
+        include_power_upgrade=include_power_upgrade,
+        include_gpio_remap=include_gpio_remap,
+        live_session_id=live_session_id,
+        remap_requests=remap_requests,
+        new_signal_nets=new_signal_nets,
+        upgrade_requests=upgrade_requests,
+        allow_uart0_pins=allow_uart0_pins,
+        allow_live_lcsc_lookup=allow_live_lcsc_lookup,
+    )
+    return _mcp_json_with_trace("plan_board_reshape", kw, lambda: plan_board_reshape_json(**kw))
+
+
+def execute_board_reshape_json(
+    project_path: str,
+    output_dir: str,
+    plan_path: str | None = None,
+    plan_dict: dict[str, Any] | None = None,
+    confirmed: bool = False,
+    approved_item_ids: list[str] | None = None,
+    rejected_item_ids: list[str] | None = None,
+    item_overrides: dict[str, dict[str, Any]] | None = None,
+    expected_plan_hash: str | None = None,
+    allow_session_mismatch: bool = False,
+    validate_erc_drc: bool = False,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+) -> dict[str, Any]:
+    """Confirmation-gated whole-board reshape executor across Schematic, PCB, copper pours, and JLCPCB SMT BOM."""
+    from rf_pilot.engine.reshape_planner import execute_board_reshape
+
+    return execute_board_reshape(
+        project_path=project_path,
+        output_dir=output_dir,
+        plan_path=plan_path,
+        plan_dict=plan_dict,
+        confirmed=confirmed,
+        approved_item_ids=approved_item_ids,
+        rejected_item_ids=rejected_item_ids,
+        item_overrides=item_overrides,
+        expected_plan_hash=expected_plan_hash,
+        allow_session_mismatch=allow_session_mismatch,
+        validate_erc_drc=validate_erc_drc,
+        apply_to_live_easyeda=apply_to_live_easyeda,
+        live_session_id=live_session_id,
+    )
+
+
+@mcp.tool(name="execute_board_reshape")
+def mcp_execute_board_reshape(
+    project_path: str,
+    output_dir: str,
+    plan_path: str | None = None,
+    plan_dict: dict[str, Any] | None = None,
+    confirmed: bool = False,
+    approved_item_ids: list[str] | None = None,
+    rejected_item_ids: list[str] | None = None,
+    item_overrides: dict[str, dict[str, Any]] | None = None,
+    expected_plan_hash: str | None = None,
+    allow_session_mismatch: bool = False,
+    validate_erc_drc: bool = False,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+) -> str:
+    """Execute engineer-confirmed whole-board reshape items (SCH primitives, PCB geometry/pours, GPIO remap, 3-way BOM sync, ECO.md, board_pins.h, optional ERC/DRC & live EasyEDA sync). Strictly refuses mutation (`CONFIRMATION_REQUIRED`) unless `confirmed=True` is explicitly provided."""
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        plan_path=plan_path,
+        plan_dict=plan_dict,
+        confirmed=confirmed,
+        approved_item_ids=approved_item_ids,
+        rejected_item_ids=rejected_item_ids,
+        item_overrides=item_overrides,
+        expected_plan_hash=expected_plan_hash,
+        allow_session_mismatch=allow_session_mismatch,
+        validate_erc_drc=validate_erc_drc,
+        apply_to_live_easyeda=apply_to_live_easyeda,
+        live_session_id=live_session_id,
+    )
+    return _mcp_json_with_trace("execute_board_reshape", kw, lambda: execute_board_reshape_json(**kw))
+
+
 def run_mcp_server(transport: str = "stdio") -> None:
     mcp.run(transport=transport)  # type: ignore[arg-type]
 

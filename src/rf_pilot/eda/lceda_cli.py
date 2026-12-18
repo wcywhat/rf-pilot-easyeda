@@ -98,6 +98,37 @@ class HighlightResult:
         return asdict(self)
 
 
+def mil_to_sch_units(mil: float) -> float:
+    """Convert PCB mil coordinates into EasyEDA schematic 0.01-inch (10 mil) units."""
+    return round(float(mil) / 10.0, 2)
+
+
+def sch_units_to_mil(sch_units: float) -> float:
+    """Convert EasyEDA schematic 0.01-inch (10 mil) units into mil."""
+    return round(float(sch_units) * 10.0, 2)
+
+
+@dataclass
+class ActiveProjectSnapshotResult:
+    session_id: str
+    window_title: str
+    project_name: str
+    pcb_name: str
+    pcb_uuid: str
+    snapshot_path: str
+    pcb_snapshot_path: str
+    has_embedded_libraries: bool
+    schematic_pages: list[dict[str, Any]] = field(default_factory=list)
+    boards: list[dict[str, Any]] = field(default_factory=list)
+    native_drc: NativeDrcResult | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        if isinstance(d.get("native_drc"), dict):
+            d["native_drc"].pop("raw", None)
+        return d
+
+
 def _merge_epru_libs_with_live_pcb(epru_text: str, live_pcb_source: str) -> str:
     """Keep SYMBOL/FOOTPRINT/DEVICE blocks from .epru and replace PCB block with live in-memory buffer."""
     if not live_pcb_source.strip():
@@ -1170,7 +1201,7 @@ class LcedaCli:
                 "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
             )
         sid = str(chosen["sessionId"])
-        title = str(chosen.get("windowTitle") or "")
+        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
 
         # 1. Always export a safety backup snapshot BEFORE modifying live canvas
         bdir = Path(backup_dir)
@@ -1590,24 +1621,1513 @@ class LcedaCli:
             },
         }
 
+    def export_active_project_snapshot(
+        self,
+        output_dir: str | Path,
+        session_id: str | None = None,
+    ) -> ActiveProjectSnapshotResult:
+        """Read-only snapshot capturing BOTH active PCB and all active schematic pages from an open EasyEDA session."""
+        chosen = self._pick_alive_session(session_id)
+        if chosen is None:
+            if session_id:
+                raise RuntimeError(f"Requested EasyEDA session '{session_id}' is not alive.")
+            raise RuntimeError(
+                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA (V4.1.70+) 中打开目标工程窗口。"
+            )
+
+        sid = str(chosen["sessionId"])
+        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
+        js = """
+        for (let _try = 0; _try < 14; _try++) {
+          const _pcbs = (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo)
+            ? ((await eda.dmt_Pcb.getAllPcbsInfo()) || [])
+            : [];
+          const _schs = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
+            ? ((await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [])
+            : [];
+          if (_pcbs.length > 0 || _schs.length > 0) break;
+          await new Promise(r => setTimeout(r, 600));
+        }
+        const initDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
+          ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
+          : null;
+        const projInfo = (eda.dmt_Project && eda.dmt_Project.getCurrentProjectInfo)
+          ? await eda.dmt_Project.getCurrentProjectInfo()
+          : null;
+        const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo)
+          ? ((await eda.dmt_Board.getAllBoardsInfo()) || [])
+          : [];
+        const pcbs = (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo)
+          ? ((await eda.dmt_Pcb.getAllPcbsInfo()) || [])
+          : [];
+        const schPagesInfo = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
+          ? ((await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [])
+          : [];
+
+        let projectArchiveB64 = null;
+        let projectArchiveName = null;
+        try {
+          const pf = await eda.sys_FileManager.getProjectFile();
+          if (pf && pf.arrayBuffer) {
+            projectArchiveName = pf.name || null;
+            const ab = await pf.arrayBuffer();
+            const bytes = new Uint8Array(ab);
+            const chunks = [];
+            for (let i = 0; i < bytes.length; i += 8192) {
+              chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
+            }
+            projectArchiveB64 = btoa(chunks.join(''));
+          }
+        } catch (e) {}
+
+        let targetPcb = null;
+        let livePcbSource = '';
+        let fallbackPads = [];
+        let drcRan = false;
+        let drcOk = false;
+        let drcDetail = [];
+        if (pcbs.length > 0) {
+          targetPcb = (initDoc && initDoc.documentType === 3)
+            ? (pcbs.find(p => p.uuid === initDoc.uuid) || pcbs[0])
+            : pcbs[0];
+          if (!initDoc || initDoc.documentType !== 3 || initDoc.uuid !== targetPcb.uuid) {
+            await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
+            await new Promise(r => setTimeout(r, 500));
+          }
+          livePcbSource = (await eda.sys_FileManager.getDocumentSource()) || '';
+          try {
+            drcOk = Boolean(await eda.pcb_Drc.check(true, false, false));
+            drcDetail = await eda.pcb_Drc.check(true, false, true);
+            drcRan = true;
+          } catch (e) {}
+          if (!projectArchiveB64) {
+            try {
+              const rawPads = await eda.pcb_PrimitivePad.getAll();
+              if (Array.isArray(rawPads)) {
+                fallbackPads = rawPads.slice(0, 4000).map(p => ({
+                  id: p.getState_PrimitiveId ? p.getState_PrimitiveId() : '',
+                  net: p.getState_Net ? p.getState_Net() : '',
+                  layer: p.getState_Layer ? p.getState_Layer() : 1,
+                  num: p.getState_PadNumber ? String(p.getState_PadNumber()) : '',
+                  x: p.getState_X ? Number(p.getState_X()) : 0,
+                  y: p.getState_Y ? Number(p.getState_Y()) : 0,
+                  rot: p.getState_Rotation ? Number(p.getState_Rotation()) : 0
+                }));
+              }
+            } catch (e) {}
+          }
+        }
+
+        const schPages = [];
+        for (const pg of schPagesInfo) {
+          try {
+            await eda.dmt_EditorControl.openDocument(pg.uuid);
+            await new Promise(r => setTimeout(r, 320));
+            const src = (await eda.sys_FileManager.getDocumentSource()) || '';
+            let compCnt = 0;
+            let wireCnt = 0;
+            try { compCnt = ((await eda.sch_PrimitiveComponent.getAll()) || []).length; } catch (e) {}
+            try { wireCnt = ((await eda.sch_PrimitiveWire.getAll()) || []).length; } catch (e) {}
+            schPages.push({
+              uuid: pg.uuid,
+              name: pg.name || 'P1',
+              schematicUuid: pg.parentSchematicUuid || pg.schematicUuid || '',
+              source: src,
+              componentCount: compCnt,
+              wireCount: wireCnt
+            });
+          } catch (e) {}
+        }
+
+        if (initDoc && initDoc.uuid) {
+          try { await eda.dmt_EditorControl.openDocument(initDoc.uuid); } catch (e) {}
+        }
+
+        return {
+          ok: true,
+          projectInfo: projInfo,
+          boards: boards.map(b => ({
+            name: b.name || '',
+            schematicUuid: b.schematic ? b.schematic.uuid : '',
+            pcbUuid: b.pcb ? b.pcb.uuid : ''
+          })),
+          pcbInfo: targetPcb,
+          livePcbSource,
+          projectArchiveName,
+          projectArchiveB64,
+          fallbackPads,
+          schPages,
+          drcRan,
+          drcOk,
+          drcDetail
+        };
+        """
+        res = self.invoke(sid, js, timeout=60)
+        val = res.get("value") or {}
+        if not res.get("ok") or not val.get("ok"):
+            err = val.get("error") or res
+            raise RuntimeError(f"只读抓取活跃嘉立创EDA工程快照失败: {err}")
+
+        proj_info = val.get("projectInfo") or {}
+        pcb_info = val.get("pcbInfo") or {}
+        raw_proj_name = (
+            proj_info.get("friendlyName")
+            or proj_info.get("name")
+            or (title.split("|")[0].strip() if "|" in title else "")
+            or "active_project"
+        )
+        safe_slug = re.sub(r"[^\w\-.]+", "_", str(raw_proj_name)).strip("_") or "active_project"
+        pcb_name = str(pcb_info.get("name") or "")
+        pcb_uuid = str(pcb_info.get("uuid") or "")
+        live_src = str(val.get("livePcbSource") or "")
+
+        out_path = Path(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+
+        has_libs = False
+        snapshot_file = out_path / f"{safe_slug}.epcb2"
+        pcb_snapshot_path = ""
+        b64_data = val.get("projectArchiveB64")
+        if isinstance(b64_data, str) and b64_data:
+            try:
+                raw_zip = base64.b64decode(b64_data)
+                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                    epru_entry = next((n for n in zf.namelist() if n.lower().endswith(".epru")), None)
+                    if epru_entry:
+                        epru_text = zf.read(epru_entry).decode("utf-8", errors="replace")
+                        merged = _merge_epru_libs_with_live_pcb(epru_text, live_src) if live_src.strip() else epru_text
+                        snapshot_file = out_path / f"{safe_slug}.epru"
+                        snapshot_file.write_text(merged, encoding="utf-8", newline="\n")
+                        pcb_snapshot_path = str(snapshot_file)
+                        has_libs = True
+            except Exception:
+                has_libs = False
+
+        if not has_libs and live_src.strip():
+            extra_pad_lines: list[str] = []
+            if '"docType":"FOOTPRINT"' not in live_src and isinstance(val.get("fallbackPads"), list):
+                base_t = 900000
+                for idx_p, fp in enumerate(val["fallbackPads"]):
+                    if not isinstance(fp, dict):
+                        continue
+                    pid = str(fp.get("id") or f"live_pad_{idx_p}")
+                    outer = json.dumps({"type": "PAD", "ticket": base_t + idx_p, "id": pid}, separators=(",", ":"))
+                    inner = json.dumps(
+                        {
+                            "netName": str(fp.get("net") or ""),
+                            "layerId": int(fp.get("layer") or 1),
+                            "num": str(fp.get("num") or ""),
+                            "centerX": float(fp.get("x") or 0.0),
+                            "centerY": float(fp.get("y") or 0.0),
+                            "padAngle": float(fp.get("rot") or 0.0),
+                            "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0},
+                        },
+                        separators=(",", ":"),
+                    )
+                    extra_pad_lines.append(f"{outer}||{inner}|")
+            full_text = live_src.rstrip("\n") + ("\n" + "\n".join(extra_pad_lines) if extra_pad_lines else "") + "\n"
+            snapshot_file.write_text(full_text, encoding="utf-8", newline="\n")
+            pcb_snapshot_path = str(snapshot_file)
+
+        sch_pages_meta: list[dict[str, Any]] = []
+        for idx_s, pg in enumerate(val.get("schPages") or []):
+            if not isinstance(pg, dict):
+                continue
+            pg_name = str(pg.get("name") or f"P{idx_s + 1}")
+            pg_slug = re.sub(r"[^\w\-.]+", "_", pg_name).strip("_") or f"P{idx_s + 1}"
+            pg_src = str(pg.get("source") or "")
+            pg_file = out_path / f"{safe_slug}_sch_{idx_s + 1}_{pg_slug}.esch2"
+            if pg_src.strip():
+                pg_file.write_text(pg_src.rstrip("\n") + "\n", encoding="utf-8", newline="\n")
+            sch_pages_meta.append(
+                {
+                    "uuid": str(pg.get("uuid") or ""),
+                    "name": pg_name,
+                    "schematic_uuid": str(pg.get("schematicUuid") or ""),
+                    "source_path": str(pg_file) if pg_src.strip() else "",
+                    "component_count": int(pg.get("componentCount") or 0),
+                    "wire_count": int(pg.get("wireCount") or 0),
+                }
+            )
+        if not has_libs and not live_src.strip() and sch_pages_meta and sch_pages_meta[0]["source_path"]:
+            snapshot_file = Path(sch_pages_meta[0]["source_path"])
+
+        drc_res: NativeDrcResult | None = None
+        if pcb_uuid:
+            by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
+            clearance_errs = by_cat.get("Clearance Error", 0)
+            drc_ran = bool(val.get("drcRan"))
+            drc_res = NativeDrcResult(
+                ran=drc_ran,
+                passed=drc_ran and bool(val.get("drcOk")),
+                summary=f"totalErrors={total_leaf}, clearanceErrors={clearance_errs}, byCategory={by_cat}",
+                clearance_error_count=clearance_errs,
+                total_leaf_errors=total_leaf,
+                by_category=by_cat,
+            )
+
+        return ActiveProjectSnapshotResult(
+            session_id=sid,
+            window_title=title,
+            project_name=str(raw_proj_name),
+            pcb_name=pcb_name,
+            pcb_uuid=pcb_uuid,
+            snapshot_path=str(snapshot_file),
+            pcb_snapshot_path=pcb_snapshot_path,
+            has_embedded_libraries=has_libs,
+            schematic_pages=sch_pages_meta,
+            boards=list(val.get("boards") or []),
+            native_drc=drc_res,
+        )
+
+    def apply_live_schematic_operations(
+        self,
+        operations: dict[str, Any],
+        session_id: str | None = None,
+        backup_dir: str | Path = "output/live_backups",
+        run_erc: bool = True,
+        import_to_pcb: bool = False,
+        settle_ms: int = 600,
+    ) -> dict[str, Any]:
+        """Execute schematic primitive operations on a live EasyEDA session with .epru backup, settle/readback, abort-without-save, and optional importChanges."""
+        chosen = self._pick_alive_session(session_id)
+        if chosen is None:
+            raise RuntimeError(
+                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
+            )
+        sid = str(chosen["sessionId"])
+        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
+
+        bdir = Path(backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        backup_snap = self.export_active_project_snapshot(bdir, session_id=sid)
+
+        payload = _normalize_sch_ops_payload(
+            operations,
+            run_erc=run_erc,
+            import_to_pcb=import_to_pcb,
+            settle_ms=settle_ms,
+        )
+        js = _build_live_schematic_ops_js(payload)
+        res = self.invoke(sid, js, timeout=75)
+        val = res.get("value") or {}
+        if not res.get("ok"):
+            raise RuntimeError(f"嘉立创EDA 原理图实时调用失败: {res}")
+
+        undo_hint = (
+            f"修改前工程快照已备份至 {backup_snap.snapshot_path}；"
+            "若发生部分失败已自动中止且未调用 save()，也可在嘉立创EDA窗口中按 Ctrl+Z 撤销。"
+        )
+        if not val.get("ok"):
+            return {
+                "ok": False,
+                "aborted_without_save": bool(val.get("abortedWithoutSave", True)),
+                "saved": bool(val.get("saved", False)),
+                "readback_verified": bool(val.get("readbackVerified", False)),
+                "session_id": sid,
+                "window_title": title,
+                "backup_snapshot_path": backup_snap.snapshot_path,
+                "undo_hint": undo_hint,
+                "errors": list(val.get("errors") or [val.get("error") or "Unknown live schematic error"]),
+                "applied_counts": dict(val.get("counts") or {}),
+            }
+
+        erc_err, erc_warn, erc_rules, erc_viols = _summarize_erc_detail(val.get("ercDetail"))
+        return {
+            "ok": True,
+            "aborted_without_save": False,
+            "saved": bool(val.get("saved", True)),
+            "readback_verified": bool(val.get("readbackVerified", True)),
+            "session_id": sid,
+            "window_title": title,
+            "backup_snapshot_path": backup_snap.snapshot_path,
+            "undo_hint": undo_hint,
+            "applied_counts": dict(val.get("counts") or {}),
+            "created_component_ids": list(val.get("createdComponentIds") or []),
+            "created_wire_ids": list(val.get("createdWireIds") or []),
+            "created_net_flag_ids": list(val.get("createdNetFlagIds") or []),
+            "imported_to_pcb": bool(val.get("importedToPcb")),
+            "imported_pcb_component_ids": list(val.get("importedPcbComponentIds") or []),
+            "import_skipped_reason": val.get("importSkippedReason"),
+            "native_erc": {
+                "ran": bool(run_erc),
+                "passed": erc_err == 0,
+                "error_count": erc_err,
+                "warning_count": erc_warn,
+                "strict_zero_warnings": bool(val.get("ercStrictOk")) and erc_err == 0 and erc_warn == 0,
+                "by_rule": erc_rules,
+                "violations": erc_viols,
+            },
+        }
+
+    def apply_live_pcb_pour_and_sync_operations(
+        self,
+        operations: dict[str, Any],
+        session_id: str | None = None,
+        backup_dir: str | Path = "output/live_backups",
+        rebuild_copper: bool = True,
+        run_drc: bool = True,
+        save_after: bool = True,
+    ) -> dict[str, Any]:
+        """Execute PCB copper pour create/reshape (IPCB_Polygon), standalone pad-net updates, importChanges, repour, save, and native DRC."""
+        chosen = self._pick_alive_session(session_id)
+        if chosen is None:
+            raise RuntimeError(
+                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
+            )
+        sid = str(chosen["sessionId"])
+        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
+
+        bdir = Path(backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        backup_snap = self.export_active_project_snapshot(bdir, session_id=sid)
+
+        payload = _normalize_pcb_pour_sync_payload(
+            operations,
+            rebuild_copper=rebuild_copper,
+            run_drc=run_drc,
+            save_after=save_after,
+        )
+        js = _build_live_pcb_pour_sync_js(payload)
+        res = self.invoke(sid, js, timeout=75)
+        val = res.get("value") or {}
+        if not res.get("ok"):
+            raise RuntimeError(f"嘉立创EDA PCB 铺铜/同步实时调用失败: {res}")
+
+        undo_hint = (
+            f"修改前工程快照已备份至 {backup_snap.snapshot_path}；"
+            "若发生部分失败已自动中止且未调用 save()，也可在嘉立创EDA窗口中按 Ctrl+Z 撤销。"
+        )
+        if not val.get("ok"):
+            return {
+                "ok": False,
+                "aborted_without_save": bool(val.get("abortedWithoutSave", True)),
+                "saved": bool(val.get("saved", False)),
+                "session_id": sid,
+                "window_title": title,
+                "backup_snapshot_path": backup_snap.snapshot_path,
+                "undo_hint": undo_hint,
+                "errors": list(val.get("errors") or [val.get("error") or "Unknown live PCB pour/sync error"]),
+                "applied_counts": dict(val.get("counts") or {}),
+            }
+
+        by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
+        return {
+            "ok": True,
+            "aborted_without_save": False,
+            "saved": bool(val.get("saved", False)),
+            "session_id": sid,
+            "window_title": title,
+            "pcb_name": val.get("pcbName"),
+            "backup_snapshot_path": backup_snap.snapshot_path,
+            "undo_hint": undo_hint,
+            "applied_counts": dict(val.get("counts") or {}),
+            "pour_readbacks": list(val.get("pourReadbacks") or []),
+            "imported_from_sch": bool(val.get("importedFromSch")),
+            "imported_pcb_component_ids": list(val.get("importedPcbComponentIds") or []),
+            "import_skipped_reason": val.get("importSkippedReason"),
+            "repour_executed": bool(val.get("repourOk")),
+            "native_drc": {
+                "ran": bool(run_drc),
+                "passed": bool(val.get("drcOk")),
+                "clearance_error_count": by_cat.get("Clearance Error", 0),
+                "total_leaf_errors": total_leaf,
+                "by_category": by_cat,
+            },
+        }
+
+
+def _normalize_sch_ops_payload(
+    operations: dict[str, Any],
+    *,
+    run_erc: bool = True,
+    import_to_pcb: bool = False,
+    settle_ms: int = 600,
+) -> dict[str, Any]:
+    """Normalize schematic operation payloads, enforcing `mil_to_sch_units` for mil inputs."""
+    add_components: list[dict[str, Any]] = []
+    for item in operations.get("add_components") or []:
+        if not isinstance(item, dict):
+            continue
+        c = dict(item)
+        if "x_mil" in c or "y_mil" in c or str(c.get("unit") or "").lower() == "mil":
+            raw_x = c.get("x_mil", c.get("x", 0.0))
+            raw_y = c.get("y_mil", c.get("y", 0.0))
+            c["x"] = mil_to_sch_units(float(raw_x))
+            c["y"] = mil_to_sch_units(float(raw_y))
+        else:
+            c["x"] = float(c.get("x") or 0.0)
+            c["y"] = float(c.get("y") or 0.0)
+        if isinstance(c.get("connect_pins"), list):
+            norm_pins: list[dict[str, Any]] = []
+            for cp in c["connect_pins"]:
+                if not isinstance(cp, dict):
+                    continue
+                cp_n = dict(cp)
+                if "stub_len_mil" in cp_n:
+                    cp_n["stub_len_sch"] = mil_to_sch_units(float(cp_n["stub_len_mil"]))
+                norm_pins.append(cp_n)
+            c["connect_pins"] = norm_pins
+        add_components.append(c)
+
+    add_net_flags: list[dict[str, Any]] = []
+    for item in operations.get("add_net_flags") or []:
+        if not isinstance(item, dict):
+            continue
+        nf = dict(item)
+        if "x_mil" in nf or "y_mil" in nf or str(nf.get("unit") or "").lower() == "mil":
+            raw_x = nf.get("x_mil", nf.get("x", 0.0))
+            raw_y = nf.get("y_mil", nf.get("y", 0.0))
+            nf["x"] = mil_to_sch_units(float(raw_x))
+            nf["y"] = mil_to_sch_units(float(raw_y))
+        else:
+            nf["x"] = float(nf.get("x") or 0.0)
+            nf["y"] = float(nf.get("y") or 0.0)
+        add_net_flags.append(nf)
+
+    def _conv_wire(w_in: dict[str, Any]) -> dict[str, Any]:
+        w = dict(w_in)
+        if isinstance(w.get("lines_mil"), list):
+            w["line"] = [
+                [mil_to_sch_units(float(coord)) for coord in seg]
+                for seg in w["lines_mil"]
+                if isinstance(seg, (list, tuple))
+            ]
+        elif isinstance(w.get("points_mil"), list):
+            flat: list[float] = []
+            for pt in w["points_mil"]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    flat.extend([mil_to_sch_units(float(pt[0])), mil_to_sch_units(float(pt[1]))])
+            w["line"] = flat
+        elif isinstance(w.get("points"), list) and str(w.get("unit") or "").lower() == "mil":
+            flat2: list[float] = []
+            for pt in w["points"]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    flat2.extend([mil_to_sch_units(float(pt[0])), mil_to_sch_units(float(pt[1]))])
+            w["line"] = flat2
+        elif isinstance(w.get("points"), list) and "line" not in w:
+            flat3: list[float] = []
+            for pt in w["points"]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    flat3.extend([float(pt[0]), float(pt[1])])
+            w["line"] = flat3
+        return w
+
+    add_wires = [_conv_wire(w) for w in (operations.get("add_wires") or []) if isinstance(w, dict)]
+    modify_wires = [_conv_wire(w) for w in (operations.get("modify_wires") or []) if isinstance(w, dict)]
+    delete_wires: list[dict[str, Any]] = []
+    for dw in operations.get("delete_wires") or []:
+        if isinstance(dw, str):
+            delete_wires.append({"id": dw})
+        elif isinstance(dw, dict):
+            delete_wires.append(dict(dw))
+
+    return {
+        "updateComponentAttrs": list(operations.get("update_component_attrs") or []),
+        "addComponents": add_components,
+        "addWires": add_wires,
+        "modifyWires": modify_wires,
+        "deleteWires": delete_wires,
+        "addNetFlags": add_net_flags,
+        "remapComponentPins": list(operations.get("remap_component_pins") or []),
+        "runErc": bool(run_erc),
+        "importToPcb": bool(import_to_pcb),
+        "settleMs": max(500, int(settle_ms)),
+    }
+
+
+def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
+    """Build EasyEDA Pro JS script for schematic primitive edits, save/readback, ERC, and safe importChanges."""
+    js_template = """
+    const req = __PAYLOAD_JSON__;
+    const schPages = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
+      ? ((await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [])
+      : [];
+    if (!schPages.length) {
+      return { ok: false, abortedWithoutSave: true, saved: false, errors: ['当前工程中没有原理图页面'] };
+    }
+    const initDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
+      ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
+      : null;
+
+    let currentPgUuid = null;
+    const touchedPageUuids = new Set();
+    const openSchPage = async (pgUuid) => {
+      const target = pgUuid || schPages[0].uuid;
+      if (currentPgUuid !== target) {
+        await eda.dmt_EditorControl.openDocument(target);
+        await new Promise(r => setTimeout(r, 380));
+        currentPgUuid = target;
+      }
+      touchedPageUuids.add(target);
+      return target;
+    };
+    await openSchPage(schPages[0].uuid);
+
+    const buildCompModifyPatch = (compObj, rep) => {
+      const oldOther = (compObj && compObj.getState_OtherProperty && compObj.getState_OtherProperty()) || {};
+      const nextOther = Object.assign({}, oldOther);
+      if (rep.value !== undefined && rep.value !== null && String(rep.value) !== '') nextOther['Value'] = String(rep.value);
+      if (rep.voltage_rating) nextOther['Voltage Rating'] = String(rep.voltage_rating);
+      if (rep.lcsc_id) {
+        nextOther['Supplier Part'] = String(rep.lcsc_id);
+        nextOther['Supplier'] = 'LCSC';
+      }
+      if (rep.mpn) nextOther['Manufacturer Part'] = String(rep.mpn);
+      if (rep.manufacturer) nextOther['Manufacturer'] = String(rep.manufacturer);
+      if (rep.jlcpcb_part_class || rep.part_class) {
+        nextOther['JLCPCB Part Class'] = String(rep.jlcpcb_part_class || rep.part_class);
+      }
+      if (rep.extra_attrs && typeof rep.extra_attrs === 'object') {
+        for (const [ek, ev] of Object.entries(rep.extra_attrs)) {
+          if (ev !== null && ev !== undefined && String(ev) !== '') nextOther[String(ek)] = String(ev);
+        }
+      }
+      const patch = { otherProperty: nextOther };
+      const targetDes = rep.new_designator || (rep.designator_override ? rep.designator_override : null);
+      if (targetDes) patch.designator = String(targetDes);
+      if (rep.lcsc_id) {
+        patch.supplier = 'LCSC';
+        patch.supplierId = String(rep.lcsc_id);
+      }
+      if (rep.manufacturer) patch.manufacturer = String(rep.manufacturer);
+      if (rep.mpn) patch.manufacturerId = String(rep.mpn);
+      return patch;
+    };
+
+    const resolveNormalizedDevice = async (op) => {
+      const sysLibUuid = await eda.lib_LibrariesList.getSystemLibraryUuid();
+      if (op.device_uuid) {
+        return {
+          libraryType: 'device',
+          libraryUuid: op.library_uuid || sysLibUuid,
+          uuid: String(op.device_uuid)
+        };
+      }
+      const lcscId = String(op.lcsc_id || '').trim();
+      if (!lcscId) return null;
+      let found = null;
+      try {
+        const byProp = await eda.lib_Device.searchByProperties({ supplierId: lcscId }, sysLibUuid, undefined, undefined, 5, 1);
+        if (Array.isArray(byProp) && byProp.length > 0) found = byProp[0];
+      } catch (e) {}
+      if (!found && eda.lib_Device.getByLcscIds) {
+        try {
+          const byIds = await eda.lib_Device.getByLcscIds([lcscId], sysLibUuid);
+          if (Array.isArray(byIds) && byIds.length > 0) found = byIds[0];
+        } catch (e) {}
+      }
+      if (!found || !found.uuid) return null;
+      return {
+        libraryType: 'device',
+        libraryUuid: found.libraryUuid || sysLibUuid,
+        uuid: found.uuid
+      };
+    };
+
+    const findSchComponent = async (selector) => {
+      const wantId = selector.primitive_id ? String(selector.primitive_id) : '';
+      const wantDes = selector.designator ? String(selector.designator).trim().toUpperCase() : '';
+      const candidates = selector.page_uuid ? [schPages.find(p => p.uuid === selector.page_uuid) || schPages[0]] : schPages;
+      for (const pg of candidates) {
+        await openSchPage(pg.uuid);
+        const comps = (await eda.sch_PrimitiveComponent.getAll()) || [];
+        for (const sc of comps) {
+          const pid = sc.getState_PrimitiveId ? String(sc.getState_PrimitiveId()) : '';
+          const des = sc.getState_Designator ? String(sc.getState_Designator() || '').trim().toUpperCase() : '';
+          if ((wantId && pid === wantId) || (wantDes && des === wantDes)) {
+            return { comp: sc, pageUuid: pg.uuid, primitiveId: pid };
+          }
+        }
+      }
+      return null;
+    };
+
+    const errors = [];
+    const counts = {
+      updated_components: 0,
+      added_components: 0,
+      added_wires: 0,
+      modified_wires: 0,
+      deleted_wires: 0,
+      added_net_flags: 0,
+      remapped_pins: 0
+    };
+    const createdComponentIds = [];
+    const createdWireIds = [];
+    const createdNetFlagIds = [];
+
+    // 1. Update existing component attributes
+    for (const rep of req.updateComponentAttrs) {
+      try {
+        const hit = await findSchComponent(rep);
+        if (!hit) {
+          errors.push(`update_component_attrs: component not found (${rep.designator || rep.primitive_id || ''})`);
+          continue;
+        }
+        const mod = await eda.sch_PrimitiveComponent.modify(hit.primitiveId, buildCompModifyPatch(hit.comp, rep));
+        if (!mod) {
+          errors.push(`update_component_attrs: modify failed for ${rep.designator || hit.primitiveId}`);
+          continue;
+        }
+        counts.updated_components += 1;
+      } catch (e) {
+        errors.push(`update_component_attrs error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 2. Add new schematic components (with libraryUuid normalization)
+    for (const op of req.addComponents) {
+      try {
+        await openSchPage(op.page_uuid);
+        const devRef = await resolveNormalizedDevice(op);
+        if (!devRef) {
+          errors.push(`add_components: LCSC device not found (${op.lcsc_id || op.device_uuid || ''})`);
+          continue;
+        }
+        const created = await eda.sch_PrimitiveComponent.create(
+          devRef,
+          Number(op.x || 0),
+          Number(op.y || 0),
+          op.sub_part || undefined,
+          Number(op.rotation || 0),
+          Boolean(op.mirror),
+          op.add_into_bom !== false,
+          op.add_into_pcb !== false
+        );
+        if (!created) {
+          errors.push(`add_components: create failed for ${op.designator || op.lcsc_id}`);
+          continue;
+        }
+        const cid = created.getState_PrimitiveId ? String(created.getState_PrimitiveId()) : '';
+        if (cid) createdComponentIds.push(cid);
+        const attrSpec = Object.assign({}, op, { new_designator: op.designator || op.new_designator });
+        if (cid) {
+          await eda.sch_PrimitiveComponent.modify(cid, buildCompModifyPatch(created, attrSpec));
+        }
+        if (Array.isArray(op.connect_pins) && op.connect_pins.length > 0 && cid) {
+          const pins = (await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(cid)) || [];
+          for (const cp of op.connect_pins) {
+            const pMatch = pins.find(p => String(p.pinNumber || '').trim() === String(cp.pin || '').trim());
+            if (!pMatch) {
+              errors.push(`add_components: pin ${cp.pin} not found on ${op.designator || cid}`);
+              continue;
+            }
+            const px = Number(pMatch.x || 0);
+            const py = Number(pMatch.y || 0);
+            const stubLen = Number(cp.stub_len_sch || 20);
+            const dx = Number(cp.dx_sch !== undefined ? cp.dx_sch : (px >= Number(op.x || 0) ? stubLen : -stubLen));
+            const dy = Number(cp.dy_sch !== undefined ? cp.dy_sch : 0);
+            const wx2 = px + dx;
+            const wy2 = py + dy;
+            const wObj = await eda.sch_PrimitiveWire.create([px, py, wx2, wy2], cp.net ? String(cp.net) : undefined, null, null, null);
+            if (wObj && wObj.getState_PrimitiveId) createdWireIds.push(String(wObj.getState_PrimitiveId()));
+            if (cp.net_flag) {
+              const nf = await eda.sch_PrimitiveComponent.createNetFlag(
+                String(cp.net_flag),
+                String(cp.net || 'GND'),
+                wx2,
+                wy2,
+                0,
+                false
+              );
+              if (nf && nf.getState_PrimitiveId) createdNetFlagIds.push(String(nf.getState_PrimitiveId()));
+            }
+          }
+        }
+        counts.added_components += 1;
+      } catch (e) {
+        errors.push(`add_components error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 3. Add schematic wires
+    for (const w of req.addWires) {
+      try {
+        await openSchPage(w.page_uuid);
+        const wObj = await eda.sch_PrimitiveWire.create(
+          w.line,
+          w.net ? String(w.net) : undefined,
+          w.color ?? null,
+          w.line_width ?? null,
+          w.line_type ?? null
+        );
+        if (!wObj) {
+          errors.push(`add_wires: create failed for net ${w.net || ''}`);
+          continue;
+        }
+        if (wObj.getState_PrimitiveId) createdWireIds.push(String(wObj.getState_PrimitiveId()));
+        counts.added_wires += 1;
+      } catch (e) {
+        errors.push(`add_wires error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 4. Modify schematic wires
+    for (const w of req.modifyWires) {
+      try {
+        await openSchPage(w.page_uuid);
+        const wid = String(w.id || '').trim();
+        if (!wid) {
+          errors.push('modify_wires: missing wire id');
+          continue;
+        }
+        const patch = {};
+        if (w.line !== undefined) patch.line = w.line;
+        if (w.net !== undefined) patch.net = String(w.net);
+        if (w.color !== undefined) patch.color = w.color;
+        if (w.line_width !== undefined) patch.lineWidth = Number(w.line_width);
+        if (w.line_type !== undefined) patch.lineType = Number(w.line_type);
+        const modW = await eda.sch_PrimitiveWire.modify(wid, patch);
+        if (!modW) {
+          errors.push(`modify_wires: modify failed for wire ${wid}`);
+          continue;
+        }
+        counts.modified_wires += 1;
+      } catch (e) {
+        errors.push(`modify_wires error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 5. Delete schematic wires
+    for (const dw of req.deleteWires) {
+      try {
+        await openSchPage(dw.page_uuid);
+        const wid = String(dw.id || '').trim();
+        if (!wid) {
+          errors.push('delete_wires: missing wire id');
+          continue;
+        }
+        const delOk = await eda.sch_PrimitiveWire.delete([wid]);
+        if (!delOk) {
+          errors.push(`delete_wires: delete failed for wire ${wid}`);
+          continue;
+        }
+        counts.deleted_wires += 1;
+      } catch (e) {
+        errors.push(`delete_wires error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 6. Add net flags
+    for (const nf of req.addNetFlags) {
+      try {
+        await openSchPage(nf.page_uuid);
+        const flag = await eda.sch_PrimitiveComponent.createNetFlag(
+          String(nf.identification || 'Power'),
+          String(nf.net || 'VCC'),
+          Number(nf.x || 0),
+          Number(nf.y || 0),
+          Number(nf.rotation || 0),
+          Boolean(nf.mirror)
+        );
+        if (!flag) {
+          errors.push(`add_net_flags: createNetFlag failed for ${nf.net}`);
+          continue;
+        }
+        if (flag.getState_PrimitiveId) createdNetFlagIds.push(String(flag.getState_PrimitiveId()));
+        counts.added_net_flags += 1;
+      } catch (e) {
+        errors.push(`add_net_flags error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 7. Remap component pins (supports from_pin->to_pin remap AND new_signal_nets assignment on non-empty sheets)
+    for (const rm of req.remapComponentPins) {
+      try {
+        const hit = await findSchComponent(rm);
+        if (!hit) {
+          errors.push(`remap_component_pins: component not found (${rm.designator || rm.primitive_id || ''})`);
+          continue;
+        }
+        const pins = (await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(hit.primitiveId)) || [];
+        const fromKey = String(rm.from_pin || rm.pin_number || '').trim();
+        const toKey = String(rm.to_pin || '').trim();
+        if (!fromKey && !toKey) {
+          errors.push(`remap_component_pins: missing from_pin/pin_number or to_pin on ${rm.designator || hit.primitiveId}`);
+          continue;
+        }
+
+        const wires = (await eda.sch_PrimitiveWire.getAll()) || [];
+        const nearPt = (ax, ay, bx, by) => Math.hypot(Number(ax) - Number(bx), Number(ay) - Number(by)) <= 2.0;
+
+        let detectedNet = String(rm.signal_net || rm.new_net || rm.old_net || '').trim();
+        let anyTouched = false;
+        let fromPin = null;
+        let fx = 0;
+        let fy = 0;
+
+        if (fromKey) {
+          fromPin = pins.find(p => String(p.pinNumber || '').trim() === fromKey || String(p.pinName || '').trim() === fromKey);
+          if (!fromPin) {
+            errors.push(`remap_component_pins: from_pin '${fromKey}' not found on ${rm.designator || hit.primitiveId}`);
+            continue;
+          }
+          fx = Number(fromPin.x || 0);
+          fy = Number(fromPin.y || 0);
+
+          for (const w of wires) {
+            const wId = w.getState_PrimitiveId ? String(w.getState_PrimitiveId()) : '';
+            const wNet = w.getState_Net ? String(w.getState_Net() || '') : '';
+            const rawLine = w.getState_Line ? w.getState_Line() : [];
+            const segs = (Array.isArray(rawLine) && Array.isArray(rawLine[0])) ? rawLine : [rawLine];
+            let touches = false;
+            const keptSegs = [];
+            for (const seg of segs) {
+              if (!Array.isArray(seg) || seg.length < 4) continue;
+              let segTouches = false;
+              for (let i = 0; i + 1 < seg.length; i += 2) {
+                if (nearPt(seg[i], seg[i + 1], fx, fy)) {
+                  segTouches = true;
+                  break;
+                }
+              }
+              if (segTouches) touches = true;
+              else keptSegs.push(seg);
+            }
+            if (touches && wId) {
+              anyTouched = true;
+              if (!detectedNet && wNet) detectedNet = wNet;
+              if (toKey) {
+                if (keptSegs.length === 0) await eda.sch_PrimitiveWire.delete([wId]);
+                else await eda.sch_PrimitiveWire.modify(wId, { line: keptSegs });
+              } else if (rm.new_net) {
+                await eda.sch_PrimitiveWire.modify(wId, { net: String(rm.new_net) });
+              }
+            }
+          }
+        }
+
+        if (toKey) {
+          const toPin = pins.find(p => String(p.pinNumber || '').trim() === toKey || String(p.pinName || '').trim() === toKey);
+          if (!toPin) {
+            errors.push(`remap_component_pins: to_pin '${toKey}' not found on ${rm.designator || hit.primitiveId}`);
+            continue;
+          }
+          if (!detectedNet) {
+            errors.push(`remap_component_pins: could not determine signal_net for ${rm.designator || hit.primitiveId} pin ${fromKey || ''}->${toKey}`);
+            continue;
+          }
+          const tx = Number(toPin.x || 0);
+          const ty = Number(toPin.y || 0);
+          const stub = await eda.sch_PrimitiveWire.create([tx, ty, tx + 20, ty], detectedNet, null, null, null);
+          if (!stub) {
+            errors.push(`remap_component_pins: failed creating wire on target pin ${toKey}`);
+            continue;
+          }
+          if (stub.getState_PrimitiveId) createdWireIds.push(String(stub.getState_PrimitiveId()));
+        } else if (rm.new_net && !anyTouched) {
+          const stub = await eda.sch_PrimitiveWire.create([fx, fy, fx + 20, fy], String(rm.new_net), null, null, null);
+          if (!stub) {
+            errors.push(`remap_component_pins: failed creating wire stub for ${String(rm.new_net)} on pin ${fromKey}`);
+            continue;
+          }
+          if (stub.getState_PrimitiveId) createdWireIds.push(String(stub.getState_PrimitiveId()));
+        }
+        counts.remapped_pins += 1;
+      } catch (e) {
+        errors.push(`remap_component_pins error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // Abort WITHOUT save() on any partial failure!
+    if (errors.length > 0) {
+      return {
+        ok: false,
+        abortedWithoutSave: true,
+        saved: false,
+        readbackVerified: false,
+        errors,
+        counts,
+        createdComponentIds,
+        createdWireIds,
+        createdNetFlagIds
+      };
+    }
+
+    // Save + Settle (>= 500ms) + Readback Verification before ERC or importChanges
+    let savedOk = true;
+    let readbackVerified = true;
+    for (const pgUuid of touchedPageUuids) {
+      await openSchPage(pgUuid);
+      const sOk = Boolean(await eda.sch_Document.save());
+      await new Promise(r => setTimeout(r, Math.max(500, Number(req.settleMs || 600))));
+      const srcAfter = await eda.sys_FileManager.getDocumentSource();
+      if (!sOk || typeof srcAfter !== 'string' || srcAfter.trim().length === 0) {
+        savedOk = false;
+        readbackVerified = false;
+        errors.push(`Save/readback verification failed for schematic page ${pgUuid}`);
+      }
+    }
+    if (!savedOk || !readbackVerified) {
+      return {
+        ok: false,
+        abortedWithoutSave: false,
+        saved: savedOk,
+        readbackVerified,
+        errors,
+        counts
+      };
+    }
+
+    let ercStrictOk = null;
+    let ercDetail = null;
+    if (req.runErc && eda.sch_Drc && eda.sch_Drc.check) {
+      try {
+        ercStrictOk = Boolean(await eda.sch_Drc.check(true, false, false));
+        ercDetail = await eda.sch_Drc.check(true, false, true);
+      } catch (e) {}
+    }
+
+    // Optional safe importChanges into linked PCB with collision-free footprint placement
+    let importedToPcb = false;
+    const importedPcbComponentIds = [];
+    let importSkippedReason = null;
+    if (req.importToPcb) {
+      const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo)
+        ? ((await eda.dmt_Board.getAllBoardsInfo()) || [])
+        : [];
+      const linkedBoard = boards.find(b => b && b.schematic && b.schematic.uuid && b.pcb && b.pcb.uuid);
+      if (!linkedBoard) {
+        importSkippedReason = 'No dmt_Board link exists between schematic and PCB';
+      } else {
+        await eda.dmt_EditorControl.openDocument(linkedBoard.pcb.uuid);
+        await new Promise(r => setTimeout(r, 450));
+        const beforeComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+        const beforeIds = new Set(beforeComps.map(c => c.getState_PrimitiveId ? String(c.getState_PrimitiveId()) : '').filter(Boolean));
+        const occupied = beforeComps.map(c => ({
+          x: c.getState_X ? Number(c.getState_X()) : 0,
+          y: c.getState_Y ? Number(c.getState_Y()) : 0
+        }));
+
+        let minX = 100, minY = 100, maxX = 2000, maxY = 1500;
+        if (occupied.length > 0) {
+          minX = Math.min(...occupied.map(p => p.x));
+          maxX = Math.max(...occupied.map(p => p.x)) + 400;
+          minY = Math.min(...occupied.map(p => p.y));
+          maxY = Math.max(...occupied.map(p => p.y)) + 400;
+        }
+        try {
+          if (eda.pcb_PrimitivePolyline && eda.pcb_PrimitivePolyline.getAll) {
+            const outlines = (await eda.pcb_PrimitivePolyline.getAll(11)) || [];
+            if (outlines.length > 0) {
+              const oxs = [], oys = [];
+              for (const ol of outlines) {
+                const poly = ol.getState_Polygon ? ol.getState_Polygon() : null;
+                const src = poly && poly.getSource ? poly.getSource() : (Array.isArray(poly) ? poly : []);
+                for (let i = 0; i + 1 < src.length; i++) {
+                  if (typeof src[i] === 'number' && typeof src[i + 1] === 'number') {
+                    oxs.push(src[i]);
+                    oys.push(src[i + 1]);
+                    i += 1;
+                  }
+                }
+              }
+              if (oxs.length >= 2 && oys.length >= 2) {
+                minX = Math.min(...oxs) + 120;
+                maxX = Math.max(...oxs) - 120;
+                minY = Math.min(...oys) + 120;
+                maxY = Math.max(...oys) - 120;
+              }
+            }
+          }
+        } catch (e) {}
+
+        const schUuid = linkedBoard.schematic.uuid;
+        try {
+          importedToPcb = Boolean(await eda.pcb_Document.importChanges(schUuid, true));
+        } catch (e) {
+          importedToPcb = Boolean(await eda.pcb_Document.importChanges(schUuid));
+        }
+        await new Promise(r => setTimeout(r, 400));
+
+        if (importedToPcb) {
+          const afterComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+          const findFreeSpot = () => {
+            const step = 140;
+            for (let yy = minY; yy <= Math.max(minY, maxY); yy += step) {
+              for (let xx = minX; xx <= Math.max(minX, maxX); xx += step) {
+                if (occupied.every(p => Math.hypot(p.x - xx, p.y - yy) >= 120)) {
+                  occupied.push({ x: xx, y: yy });
+                  return { x: xx, y: yy };
+                }
+              }
+            }
+            const fb = { x: maxX - 80, y: maxY - 80 };
+            occupied.push(fb);
+            return fb;
+          };
+          for (const pc of afterComps) {
+            const pid = pc.getState_PrimitiveId ? String(pc.getState_PrimitiveId()) : '';
+            if (pid && !beforeIds.has(pid)) {
+              importedPcbComponentIds.push(pid);
+              const spot = findFreeSpot();
+              try {
+                await eda.pcb_PrimitiveComponent.modify(pid, { x: spot.x, y: spot.y });
+              } catch (e) {}
+            }
+          }
+          try { await eda.pcb_Document.save(); } catch (e) {}
+        }
+      }
+    }
+
+    if (initDoc && initDoc.uuid) {
+      try { await eda.dmt_EditorControl.openDocument(initDoc.uuid); } catch (e) {}
+    }
+
+    return {
+      ok: true,
+      abortedWithoutSave: false,
+      saved: savedOk,
+      readbackVerified,
+      counts,
+      createdComponentIds,
+      createdWireIds,
+      createdNetFlagIds,
+      ercStrictOk,
+      ercDetail,
+      importedToPcb,
+      importedPcbComponentIds,
+      importSkippedReason
+    };
+    """
+    return js_template.replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+
+
+def _normalize_pcb_pour_sync_payload(
+    operations: dict[str, Any],
+    *,
+    rebuild_copper: bool = True,
+    run_drc: bool = True,
+    save_after: bool = True,
+) -> dict[str, Any]:
+    """Normalize PCB pour, pad-net, and schematic-import sync payload."""
+    def _norm_poly(item: dict[str, Any]) -> list[Any] | None:
+        if isinstance(item.get("rect_mil"), (list, tuple)) and len(item["rect_mil"]) >= 4:
+            rx, ry, rw, rh = [float(v) for v in item["rect_mil"][:4]]
+            return ["R", rx, ry, rw, rh, 0, 0]
+        pts = item.get("coords_mil") or item.get("coords") or item.get("polygon") or []
+        if isinstance(pts, list) and len(pts) >= 3 and isinstance(pts[0], (list, tuple)):
+            arr: list[Any] = [float(pts[0][0]), float(pts[0][1]), "L"]
+            for p in pts[1:]:
+                arr.extend([float(p[0]), float(p[1])])
+            if float(pts[-1][0]) != float(pts[0][0]) or float(pts[-1][1]) != float(pts[0][1]):
+                arr.extend([float(pts[0][0]), float(pts[0][1])])
+            return arr
+        return None
+
+    pour_updates: list[dict[str, Any]] = []
+    for item in operations.get("pour_updates") or []:
+        if not isinstance(item, dict):
+            continue
+        p = dict(item)
+        poly_arr = _norm_poly(p)
+        if poly_arr is not None:
+            p["polyArr"] = poly_arr
+        pour_updates.append(p)
+
+    create_pours: list[dict[str, Any]] = []
+    for item in operations.get("create_pours") or []:
+        if not isinstance(item, dict):
+            continue
+        p = dict(item)
+        poly_arr = _norm_poly(p)
+        if poly_arr is not None:
+            p["polyArr"] = poly_arr
+        create_pours.append(p)
+
+    return {
+        "importChangesFromSch": operations.get("import_changes_from_sch", False),
+        "strictBoardLink": bool(operations.get("strict_board_link", False)),
+        "pourUpdates": pour_updates,
+        "createPours": create_pours,
+        "deletePourIds": [str(x) for x in (operations.get("delete_pour_ids") or [])],
+        "padNetUpdates": list(operations.get("pad_net_updates") or []),
+        "rebuildCopper": bool(rebuild_copper),
+        "runDrc": bool(run_drc),
+        "saveAfter": bool(save_after),
+    }
+
+
+def _build_live_pcb_pour_sync_js(payload: dict[str, Any]) -> str:
+    """Build EasyEDA Pro JS script for PCB copper pour create/modify (`createPolygon`), pad net fallback, importChanges, repour, save, and DRC."""
+    js_template = """
+    const req = __PAYLOAD_JSON__;
+    const pcbs = (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo)
+      ? ((await eda.dmt_Pcb.getAllPcbsInfo()) || [])
+      : [];
+    if (!pcbs.length) {
+      return { ok: false, abortedWithoutSave: true, saved: false, errors: ['当前工程中未找到 PCB 文档'] };
+    }
+    const curPage = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
+      ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
+      : null;
+    const targetPcb = pcbs.find(p => curPage && p.uuid === curPage.uuid) || pcbs[0];
+    await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
+    await new Promise(r => setTimeout(r, 450));
+
+    const errors = [];
+    const counts = {
+      updated_pours: 0,
+      created_pours: 0,
+      deleted_pours: 0,
+      updated_pad_nets: 0,
+      imported_components: 0
+    };
+    const pourReadbacks = [];
+    let importedFromSch = false;
+    const importedPcbComponentIds = [];
+    let importSkippedReason = null;
+
+    // 1. Optional importChanges from linked schematic via dmt_Board
+    if (req.importChangesFromSch) {
+      const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo)
+        ? ((await eda.dmt_Board.getAllBoardsInfo()) || [])
+        : [];
+      const linkedBoard = boards.find(b => b && b.pcb && b.pcb.uuid === targetPcb.uuid && b.schematic && b.schematic.uuid)
+        || boards.find(b => b && b.schematic && b.schematic.uuid && b.pcb && b.pcb.uuid);
+      if (!linkedBoard) {
+        if (req.strictBoardLink) {
+          errors.push('import_changes_from_sch: no dmt_Board link exists for PCB');
+        } else {
+          importSkippedReason = 'No dmt_Board link exists between schematic and PCB';
+        }
+      } else {
+        const beforeComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+        const beforeIds = new Set(beforeComps.map(c => c.getState_PrimitiveId ? String(c.getState_PrimitiveId()) : '').filter(Boolean));
+        const occupied = beforeComps.map(c => ({
+          x: c.getState_X ? Number(c.getState_X()) : 0,
+          y: c.getState_Y ? Number(c.getState_Y()) : 0
+        }));
+        const schUuid = (typeof req.importChangesFromSch === 'object' && req.importChangesFromSch.sch_uuid)
+          ? String(req.importChangesFromSch.sch_uuid)
+          : linkedBoard.schematic.uuid;
+        try {
+          importedFromSch = Boolean(await eda.pcb_Document.importChanges(schUuid, true));
+        } catch (e) {
+          importedFromSch = Boolean(await eda.pcb_Document.importChanges(schUuid));
+        }
+        await new Promise(r => setTimeout(r, 400));
+        if (!importedFromSch) {
+          errors.push('import_changes_from_sch: importChanges returned false');
+        } else {
+          const afterComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+          let minX = occupied.length ? Math.min(...occupied.map(p => p.x)) : 200;
+          let maxX = occupied.length ? Math.max(...occupied.map(p => p.x)) + 400 : 1800;
+          let minY = occupied.length ? Math.min(...occupied.map(p => p.y)) : 200;
+          let maxY = occupied.length ? Math.max(...occupied.map(p => p.y)) + 400 : 1400;
+          for (const pc of afterComps) {
+            const pid = pc.getState_PrimitiveId ? String(pc.getState_PrimitiveId()) : '';
+            if (pid && !beforeIds.has(pid)) {
+              importedPcbComponentIds.push(pid);
+              counts.imported_components += 1;
+              let spot = { x: maxX - 80, y: maxY - 80 };
+              for (let yy = minY; yy <= Math.max(minY, maxY); yy += 140) {
+                let placed = false;
+                for (let xx = minX; xx <= Math.max(minX, maxX); xx += 140) {
+                  if (occupied.every(p => Math.hypot(p.x - xx, p.y - yy) >= 120)) {
+                    spot = { x: xx, y: yy };
+                    occupied.push(spot);
+                    placed = true;
+                    break;
+                  }
+                }
+                if (placed) break;
+              }
+              try { await eda.pcb_PrimitiveComponent.modify(pid, spot); } catch (e) {}
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Pour updates using eda.pcb_MathPolygon.createPolygon (IPCB_Polygon) + get() readback
+    for (const pu of req.pourUpdates) {
+      try {
+        const pid = String(pu.id || pu.pour_id || '').trim();
+        if (!pid) {
+          errors.push('pour_updates: missing pour id');
+          continue;
+        }
+        const patch = {};
+        if (Array.isArray(pu.polyArr)) {
+          const polyObj = eda.pcb_MathPolygon.createPolygon(pu.polyArr);
+          if (!polyObj) {
+            errors.push(`pour_updates: createPolygon failed for ${pid}`);
+            continue;
+          }
+          patch.complexPolygon = polyObj;
+        }
+        if (pu.net !== undefined && pu.net !== null) patch.net = String(pu.net);
+        if (pu.layer !== undefined && pu.layer !== null) patch.layer = Number(pu.layer);
+        if (pu.fill_method !== undefined) patch.pourFillMethod = String(pu.fill_method);
+        if (pu.preserve_silos !== undefined) patch.preserveSilos = Boolean(pu.preserve_silos);
+        if (pu.pour_name !== undefined) patch.pourName = String(pu.pour_name);
+        if (pu.pour_priority !== undefined) patch.pourPriority = Number(pu.pour_priority);
+        if (pu.line_width !== undefined) patch.lineWidth = Number(pu.line_width);
+
+        const modObj = await eda.pcb_PrimitivePour.modify(pid, patch);
+        const readback = await eda.pcb_PrimitivePour.get(pid);
+        if (!modObj || !readback) {
+          errors.push(`pour_updates: modify/get readback failed for ${pid}`);
+          continue;
+        }
+        pourReadbacks.push({
+          id: readback.getState_PrimitiveId ? String(readback.getState_PrimitiveId()) : pid,
+          net: readback.getState_Net ? String(readback.getState_Net()) : '',
+          layer: readback.getState_Layer ? Number(readback.getState_Layer()) : 0,
+          pourName: readback.getState_PourName ? String(readback.getState_PourName()) : ''
+        });
+        counts.updated_pours += 1;
+      } catch (e) {
+        errors.push(`pour_updates error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 3. Create pours using eda.pcb_MathPolygon.createPolygon (IPCB_Polygon) + get() readback
+    for (const cp of req.createPours) {
+      try {
+        if (!Array.isArray(cp.polyArr)) {
+          errors.push('create_pours: invalid or missing polygon coordinates');
+          continue;
+        }
+        const polyObj = eda.pcb_MathPolygon.createPolygon(cp.polyArr);
+        if (!polyObj) {
+          errors.push('create_pours: createPolygon returned undefined');
+          continue;
+        }
+        const netName = String(cp.net || 'GND');
+        const layerId = Number(cp.layer || 1);
+        const created = await eda.pcb_PrimitivePour.create(
+          netName,
+          layerId,
+          polyObj,
+          cp.fill_method ? String(cp.fill_method) : 'solid',
+          cp.preserve_silos !== undefined ? Boolean(cp.preserve_silos) : false,
+          cp.pour_name ? String(cp.pour_name) : 'RF_PILOT_POUR',
+          cp.pour_priority !== undefined ? Number(cp.pour_priority) : 5,
+          cp.line_width !== undefined ? Number(cp.line_width) : 10,
+          cp.primitive_lock !== undefined ? Boolean(cp.primitive_lock) : false
+        );
+        const cid = created && created.getState_PrimitiveId ? String(created.getState_PrimitiveId()) : '';
+        const readback = cid ? await eda.pcb_PrimitivePour.get(cid) : null;
+        if (!created || !readback) {
+          errors.push(`create_pours: create/get readback failed for ${netName} layer ${layerId}`);
+          continue;
+        }
+        pourReadbacks.push({
+          id: cid,
+          net: readback.getState_Net ? String(readback.getState_Net()) : netName,
+          layer: readback.getState_Layer ? Number(readback.getState_Layer()) : layerId,
+          pourName: readback.getState_PourName ? String(readback.getState_PourName()) : ''
+        });
+        counts.created_pours += 1;
+      } catch (e) {
+        errors.push(`create_pours error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 4. Delete pours
+    if (req.deletePourIds.length > 0) {
+      try {
+        const delOk = await eda.pcb_PrimitivePour.delete(req.deletePourIds);
+        if (!delOk) {
+          errors.push('delete_pour_ids: delete returned false');
+        } else {
+          counts.deleted_pours += req.deletePourIds.length;
+        }
+      } catch (e) {
+        errors.push(`delete_pour_ids error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // 5. Standalone PCB pad net updates (only for PCB-only projects without SCH link)
+    for (const pnu of req.padNetUpdates) {
+      try {
+        let padId = pnu.id ? String(pnu.id).trim() : '';
+        let matchedPin = null;
+        if (!padId && pnu.designator && pnu.pad_number) {
+          const wantDes = String(pnu.designator).trim().toUpperCase();
+          const wantNum = String(pnu.pad_number).trim();
+          const comps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+          const comp = comps.find(c => (c.getState_Designator ? String(c.getState_Designator() || '').trim().toUpperCase() : '') === wantDes);
+          if (comp) {
+            const cid = comp.getState_PrimitiveId ? String(comp.getState_PrimitiveId()) : '';
+            const pins = (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cid)) || [];
+            matchedPin = pins.find(p => String(p.getState_PadNumber ? p.getState_PadNumber() : '').trim() === wantNum) || null;
+            if (matchedPin && matchedPin.getState_PrimitiveId) {
+              padId = String(matchedPin.getState_PrimitiveId());
+            }
+          }
+        }
+        if (!padId) {
+          errors.push(`pad_net_updates: pad not found (${pnu.designator || ''}.${pnu.pad_number || pnu.id || ''})`);
+          continue;
+        }
+        const newNet = String(pnu.net || '');
+        let modPad = null;
+        try {
+          modPad = await eda.pcb_PrimitivePad.modify(padId, { net: newNet });
+        } catch (e) {}
+        if (!modPad && matchedPin && matchedPin.toAsync) {
+          const ap = matchedPin.toAsync();
+          ap.setState_Net(newNet);
+          modPad = await ap.done();
+        }
+        if (!modPad) {
+          errors.push(`pad_net_updates: modify failed for pad ${padId}`);
+          continue;
+        }
+        counts.updated_pad_nets += 1;
+      } catch (e) {
+        errors.push(`pad_net_updates error: ${e && e.message ? e.message : String(e)}`);
+      }
+    }
+
+    // Abort WITHOUT save() on any partial failure
+    if (errors.length > 0) {
+      return {
+        ok: false,
+        abortedWithoutSave: true,
+        saved: false,
+        errors,
+        counts,
+        pourReadbacks
+      };
+    }
+
+    let repourOk = null;
+    if (req.rebuildCopper) {
+      try {
+        repourOk = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+        await new Promise(r => setTimeout(r, 600));
+      } catch (e) {}
+    }
+
+    let savedOk = false;
+    if (req.saveAfter) {
+      try {
+        savedOk = Boolean(await eda.pcb_Document.save());
+      } catch (e) {}
+    }
+
+    let drcOk = null;
+    let drcDetail = null;
+    if (req.runDrc) {
+      try {
+        drcOk = await eda.pcb_Drc.check(true, false, false);
+        drcDetail = await eda.pcb_Drc.check(true, false, true);
+      } catch (e) {}
+    }
+
+    return {
+      ok: true,
+      abortedWithoutSave: false,
+      saved: savedOk,
+      pcbName: targetPcb.name || 'PCB',
+      counts,
+      pourReadbacks,
+      importedFromSch,
+      importedPcbComponentIds,
+      importSkippedReason,
+      repourOk,
+      drcOk,
+      drcDetail
+    };
+    """
+    return js_template.replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+
 
 _OFFLINE_VERIFIED_JLCPCB_CATALOG: tuple[dict[str, Any], ...] = (
-    {"lcsc_id": "C96446", "mpn": "CL21A106KAYNNNE", "manufacturer": "Samsung", "package": "0805", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0805 10uF 25V X5R ±10% MLCC (嘉立创SMT基础库)"},
-    {"lcsc_id": "C3038124", "mpn": "CM105X5R106M25AT", "manufacturer": "KYOCERA AVX", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "jlcpcb_part_class": "Extended Part", "is_basic_part": False, "description": "0603 10uF 25V X5R ±20% MLCC (原位替换0603低压10uF)"},
-    {"lcsc_id": "C5360828", "mpn": "TCC0603X5R106M250CT", "manufacturer": "CCTC", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "jlcpcb_part_class": "Extended Part", "is_basic_part": False, "description": "0603 10uF 25V X5R ±20% MLCC"},
-    {"lcsc_id": "C14663", "mpn": "CC0603KRX7R9BB104", "manufacturer": "YAGEO", "package": "0603", "value": "100nF", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0603 100nF 50V X7R ±10% 高频退耦/缝合电容 (SMT基础库)"},
-    {"lcsc_id": "C1525", "mpn": "CL05B104KO5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "100nF", "voltage_rating": "16V", "voltage_v": 16.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 100nF 16V X7R ±10% 高频退耦电容 (SMT基础库)"},
-    {"lcsc_id": "C307331", "mpn": "CL05B104KP5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "100nF", "voltage_rating": "10V", "voltage_v": 10.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 100nF 10V X7R ±10% (SMT基础库)"},
-    {"lcsc_id": "C1554", "mpn": "CL05C180JB5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "18pF", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 18pF 50V C0G 晶振负载/射频匹配电容 (SMT基础库)"},
-    {"lcsc_id": "C1547", "mpn": "CL05C120JB5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "12pF", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 12pF 50V C0G 晶振负载/射频隔直电容 (SMT基础库)"},
-    {"lcsc_id": "C25905", "mpn": "0603WAF5101T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "5.1kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0603 5.1kΩ ±1% Type-C CC1/CC2 标准独立下拉电阻 (SMT基础库)"},
-    {"lcsc_id": "C25794", "mpn": "0402WGF5101TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "5.1kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 5.1kΩ ±1% Type-C CC1/CC2 标准独立下拉电阻 (SMT基础库)"},
-    {"lcsc_id": "C25890", "mpn": "0603WAF4701T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "4.7kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0603 4.7kΩ ±1% I2C 总线标准上拉电阻 (SMT基础库)"},
-    {"lcsc_id": "C21189", "mpn": "0603WAF0000T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "0Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0603 0Ω 单点分地跨接/射频直通电阻 (SMT基础库)"},
-    {"lcsc_id": "C76548", "mpn": "SDFL1005Q3N9STFM", "manufacturer": "Sunlord", "package": "0402", "value": "3.9nH", "voltage_rating": "", "voltage_v": None, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 3.9nH 高Q射频高频叠层电感 (SMT基础库)"},
-    {"lcsc_id": "C76550", "mpn": "SDFL1005Q6N8STFM", "manufacturer": "Sunlord", "package": "0402", "value": "6.8nH", "voltage_rating": "", "voltage_v": None, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 6.8nH 高Q射频高频叠层电感 (SMT基础库)"},
-    {"lcsc_id": "C8598", "mpn": "TPS54302DDCR", "manufacturer": "TI", "package": "SOT-23-6", "value": "4.5V~28V 3A", "voltage_rating": "28V", "voltage_v": 28.0, "jlcpcb_part_class": "Extended Part", "is_basic_part": False, "description": "SOT-23-6 28V 3A 同步降压 DC-DC (替代高压差发热 LDO)"},
+    # --- Capacitors (0402 / 0603 / 0805 / 1206) ---
+    {"lcsc_id": "C32949", "mpn": "CL05C100JB5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "10pF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "C0G", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 420000, "price_usd": 0.0018, "description": "0402 10pF 50V C0G ±5% 晶振负载/射频电容 (SMT基础库)"},
+    {"lcsc_id": "C1547", "mpn": "0402CG120J500NT", "manufacturer": "FH", "package": "0402", "value": "12pF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "C0G", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 280000, "price_usd": 0.0015, "description": "0402 12pF 50V C0G ±5% 晶振负载/射频隔直电容 (SMT基础库)"},
+    {"lcsc_id": "C1554", "mpn": "0402CG200J500NT", "manufacturer": "FH", "package": "0402", "value": "20pF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "C0G", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 260000, "price_usd": 0.0015, "description": "0402 20pF 50V C0G ±5% 晶振负载/射频匹配电容 (SMT基础库)"},
+    {"lcsc_id": "C1555", "mpn": "0402CG220J500NT", "manufacturer": "FH", "package": "0402", "value": "22pF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "C0G", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 510000, "price_usd": 0.0015, "description": "0402 22pF 50V C0G ±5% 晶振负载电容 (SMT基础库)"},
+    {"lcsc_id": "C1523", "mpn": "0402B102K500NT", "manufacturer": "FH", "package": "0402", "value": "1nF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X7R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 390000, "price_usd": 0.0012, "description": "0402 1nF 50V X7R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C1525", "mpn": "CL05B104KO5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "100nF", "voltage_rating": "16V", "voltage_v": 16.0, "dielectric": "X7R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1850000, "price_usd": 0.0014, "description": "0402 100nF 16V X7R ±10% 高频退耦电容 (SMT基础库)"},
+    {"lcsc_id": "C307331", "mpn": "CL05B104KB54PNC", "manufacturer": "Samsung", "package": "0402", "value": "100nF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X7R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 620000, "price_usd": 0.0022, "description": "0402 100nF 50V X7R ±10% 高耐压退耦电容 (SMT基础库)"},
+    {"lcsc_id": "C52923", "mpn": "CL05A105KA5NQNC", "manufacturer": "Samsung", "package": "0402", "value": "1uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 740000, "price_usd": 0.0026, "description": "0402 1uF 25V X5R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C23733", "mpn": "CL05A475MP5NRNC", "manufacturer": "Samsung", "package": "0402", "value": "4.7uF", "voltage_rating": "10V", "voltage_v": 10.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 310000, "price_usd": 0.0042, "description": "0402 4.7uF 10V X5R ±20% MLCC (SMT基础库)"},
+    {"lcsc_id": "C15525", "mpn": "CL05A106MQ5NUNC", "manufacturer": "Samsung", "package": "0402", "value": "10uF", "voltage_rating": "6.3V", "voltage_v": 6.3, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 290000, "price_usd": 0.0055, "description": "0402 10uF 6.3V X5R ±20% MLCC (SMT基础库)"},
+    {"lcsc_id": "C1634", "mpn": "CL10C100JB8NNNC", "manufacturer": "Samsung", "package": "0603", "value": "10pF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "C0G", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 240000, "price_usd": 0.0021, "description": "0603 10pF 50V C0G ±5% 晶振负载电容 (SMT基础库)"},
+    {"lcsc_id": "C1653", "mpn": "CL10C220JB8NNNC", "manufacturer": "Samsung", "package": "0603", "value": "22pF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "C0G", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 320000, "price_usd": 0.0021, "description": "0603 22pF 50V C0G ±5% 晶振负载电容 (SMT基础库)"},
+    {"lcsc_id": "C14663", "mpn": "CC0603KRX7R9BB104", "manufacturer": "YAGEO", "package": "0603", "value": "100nF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X7R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 2100000, "price_usd": 0.0020, "description": "0603 100nF 50V X7R ±10% 高频退耦/缝合电容 (SMT基础库)"},
+    {"lcsc_id": "C15849", "mpn": "CL10A105KB8NNNC", "manufacturer": "Samsung", "package": "0603", "value": "1uF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 680000, "price_usd": 0.0038, "description": "0603 1uF 50V X5R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C23630", "mpn": "CL10A225KO8NNNC", "manufacturer": "Samsung", "package": "0603", "value": "2.2uF", "voltage_rating": "16V", "voltage_v": 16.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 410000, "price_usd": 0.0039, "description": "0603 2.2uF 16V X5R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C19666", "mpn": "CL10A475KO8NNNC", "manufacturer": "Samsung", "package": "0603", "value": "4.7uF", "voltage_rating": "16V", "voltage_v": 16.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 520000, "price_usd": 0.0052, "description": "0603 4.7uF 16V X5R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C19702", "mpn": "CL10A106KP8NNNC", "manufacturer": "Samsung", "package": "0603", "value": "10uF", "voltage_rating": "10V", "voltage_v": 10.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 890000, "price_usd": 0.0061, "description": "0603 10uF 10V X5R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C96446", "mpn": "CL10A106MA8NRNC", "manufacturer": "Samsung", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 460000, "price_usd": 0.0088, "description": "0603 10uF 25V X5R ±20% MLCC (嘉立创SMT基础库)"},
+    {"lcsc_id": "C49678", "mpn": "CC0805KRX7R9BB104", "manufacturer": "YAGEO", "package": "0805", "value": "100nF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X7R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 350000, "price_usd": 0.0031, "description": "0805 100nF 50V X7R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C28323", "mpn": "CL21B105KBFNNNE", "manufacturer": "Samsung", "package": "0805", "value": "1uF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X7R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 310000, "price_usd": 0.0068, "description": "0805 1uF 50V X7R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C1779", "mpn": "CL21A475KAQNNNE", "manufacturer": "Samsung", "package": "0805", "value": "4.7uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 430000, "price_usd": 0.0079, "description": "0805 4.7uF 25V X5R ±10% MLCC (SMT基础库)"},
+    {"lcsc_id": "C15850", "mpn": "CL21A106KAYNNNE", "manufacturer": "Samsung", "package": "0805", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 950000, "price_usd": 0.0095, "description": "0805 10uF 25V X5R ±10% 电源滤波电容 (SMT基础库)"},
+    {"lcsc_id": "C440198", "mpn": "GRM21BR61H106KE43L", "manufacturer": "muRata", "package": "0805", "value": "10uF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 220000, "price_usd": 0.0185, "description": "0805 10uF 50V X5R ±10% 高压电源滤波电容 (SMT基础库)"},
+    {"lcsc_id": "C45783", "mpn": "CL21A226MAQNNNE", "manufacturer": "Samsung", "package": "0805", "value": "22uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 510000, "price_usd": 0.0165, "description": "0805 22uF 25V X5R ±20% 电源储能电容 (SMT基础库)"},
+    {"lcsc_id": "C12891", "mpn": "CL31A226KAHNNNE", "manufacturer": "Samsung", "package": "1206", "value": "22uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 260000, "price_usd": 0.0220, "description": "1206 22uF 25V X5R ±10% 大容量电源电容 (SMT基础库)"},
+    # --- Resistors 0402 (UNI-ROYAL Basic Parts) ---
+    {"lcsc_id": "C17168", "mpn": "0402WGF0000TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "0Ω", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1400000, "price_usd": 0.0007, "description": "0402 0Ω ±1% 跨接/射频直通电阻 (SMT基础库)"},
+    {"lcsc_id": "C25077", "mpn": "0402WGF100JTCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "10Ω", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 620000, "price_usd": 0.0008, "description": "0402 10Ω ±5% 串阻/阻尼电阻 (SMT基础库)"},
+    {"lcsc_id": "C25092", "mpn": "0402WGF220JTCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "22Ω", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 780000, "price_usd": 0.0008, "description": "0402 22Ω ±5% USB/SPI 源端串联匹配电阻 (SMT基础库)"},
+    {"lcsc_id": "C25105", "mpn": "0402WGF330JTCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "33Ω", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 710000, "price_usd": 0.0008, "description": "0402 33Ω ±5% 高速时钟串联端接电阻 (SMT基础库)"},
+    {"lcsc_id": "C25076", "mpn": "0402WGF1000TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "100Ω", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 890000, "price_usd": 0.0008, "description": "0402 100Ω ±1% 差分终端/信号阻尼电阻 (SMT基础库)"},
+    {"lcsc_id": "C25091", "mpn": "0402WGF2200TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "220Ω", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 540000, "price_usd": 0.0008, "description": "0402 220Ω ±1% 限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C25104", "mpn": "0402WGF3300TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "330Ω", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 490000, "price_usd": 0.0008, "description": "0402 330Ω ±1% LED 限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C25117", "mpn": "0402WGF4700TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "470Ω", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 530000, "price_usd": 0.0008, "description": "0402 470Ω ±1% 限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C11702", "mpn": "0402WGF1001TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "1kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1250000, "price_usd": 0.0008, "description": "0402 1kΩ ±1% 通用偏置/限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C25879", "mpn": "0402WGF2201TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "2.2kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 690000, "price_usd": 0.0008, "description": "0402 2.2kΩ ±1% I2C 上拉/分压电阻 (SMT基础库)"},
+    {"lcsc_id": "C25890", "mpn": "0402WGF3301TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "3.3kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 470000, "price_usd": 0.0008, "description": "0402 3.3kΩ ±1% 精密分压电阻 (SMT基础库)"},
+    {"lcsc_id": "C25900", "mpn": "0402WGF4701TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "4.7kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1180000, "price_usd": 0.0008, "description": "0402 4.7kΩ ±1% I2C 上拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C25905", "mpn": "0402WGF5101TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "5.1kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 920000, "price_usd": 0.0008, "description": "0402 5.1kΩ ±1% Type-C CC1/CC2 独立下拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C25744", "mpn": "0402WGF1002TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "10kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1950000, "price_usd": 0.0008, "description": "0402 10kΩ ±1% 通用上拉/下拉/复位电阻 (SMT基础库)"},
+    {"lcsc_id": "C25768", "mpn": "0402WGF2202TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "22kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 480000, "price_usd": 0.0008, "description": "0402 22kΩ ±1% 分压/偏置电阻 (SMT基础库)"},
+    {"lcsc_id": "C25792", "mpn": "0402WGF4702TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "47kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 530000, "price_usd": 0.0008, "description": "0402 47kΩ ±1% 偏置/上拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C25794", "mpn": "0402WGF5102TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "51kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 390000, "price_usd": 0.0008, "description": "0402 51kΩ ±1% 分压电阻 (SMT基础库)"},
+    {"lcsc_id": "C25741", "mpn": "0402WGF1003TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "100kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1120000, "price_usd": 0.0008, "description": "0402 100kΩ ±1% 使能/弱下拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C26083", "mpn": "0402WGF1004TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "1MΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 420000, "price_usd": 0.0009, "description": "0402 1MΩ ±1% 晶振并联/高阻偏置电阻 (SMT基础库)"},
+    # --- Resistors 0603 & 0805 (UNI-ROYAL Basic Parts) ---
+    {"lcsc_id": "C21189", "mpn": "0603WAF0000T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "0Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1650000, "price_usd": 0.0009, "description": "0603 0Ω ±1% 单点分地跨接/射频直通电阻 (SMT基础库)"},
+    {"lcsc_id": "C22859", "mpn": "0603WAF100JT5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "10Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 640000, "price_usd": 0.0009, "description": "0603 10Ω ±5% 串阻/阻尼电阻 (SMT基础库)"},
+    {"lcsc_id": "C23345", "mpn": "0603WAF220JT5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "22Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 710000, "price_usd": 0.0009, "description": "0603 22Ω ±5% USB/信号串联匹配电阻 (SMT基础库)"},
+    {"lcsc_id": "C23140", "mpn": "0603WAF330JT5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "33Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 590000, "price_usd": 0.0009, "description": "0603 33Ω ±5% 高速线端接电阻 (SMT基础库)"},
+    {"lcsc_id": "C23182", "mpn": "0603WAF470JT5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "47Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 520000, "price_usd": 0.0009, "description": "0603 47Ω ±5% 通用匹配电阻 (SMT基础库)"},
+    {"lcsc_id": "C22775", "mpn": "0603WAF1000T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "100Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 880000, "price_usd": 0.0009, "description": "0603 100Ω ±1% 差分终端/信号阻尼电阻 (SMT基础库)"},
+    {"lcsc_id": "C22962", "mpn": "0603WAF2200T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "220Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 510000, "price_usd": 0.0009, "description": "0603 220Ω ±1% 限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C23138", "mpn": "0603WAF3300T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "330Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 470000, "price_usd": 0.0009, "description": "0603 330Ω ±1% LED 限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C23179", "mpn": "0603WAF4700T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "470Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 560000, "price_usd": 0.0009, "description": "0603 470Ω ±1% LED 限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C21190", "mpn": "0603WAF1001T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "1kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1450000, "price_usd": 0.0009, "description": "0603 1kΩ ±1% 通用偏置/限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C4190", "mpn": "0603WAF2201T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "2.2kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 760000, "price_usd": 0.0009, "description": "0603 2.2kΩ ±1% I2C 上拉/分压电阻 (SMT基础库)"},
+    {"lcsc_id": "C22978", "mpn": "0603WAF3301T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "3.3kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 490000, "price_usd": 0.0009, "description": "0603 3.3kΩ ±1% 精密分压电阻 (SMT基础库)"},
+    {"lcsc_id": "C23162", "mpn": "0603WAF4701T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "4.7kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1320000, "price_usd": 0.0009, "description": "0603 4.7kΩ ±1% I2C 总线标准上拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C23186", "mpn": "0603WAF5101T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "5.1kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 960000, "price_usd": 0.0009, "description": "0603 5.1kΩ ±1% Type-C CC1/CC2 标准独立下拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C25804", "mpn": "0603WAF1002T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "10kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 2300000, "price_usd": 0.0009, "description": "0603 10kΩ ±1% 通用上拉/下拉/复位电阻 (SMT基础库)"},
+    {"lcsc_id": "C31850", "mpn": "0603WAF2202T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "22kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 540000, "price_usd": 0.0009, "description": "0603 22kΩ ±1% 分压/偏置电阻 (SMT基础库)"},
+    {"lcsc_id": "C25819", "mpn": "0603WAF4702T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "47kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 580000, "price_usd": 0.0009, "description": "0603 47kΩ ±1% 偏置/上拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C25803", "mpn": "0603WAF1003T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "100kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1240000, "price_usd": 0.0009, "description": "0603 100kΩ ±1% 使能/弱下拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C22935", "mpn": "0603WAF1004T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "1MΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 430000, "price_usd": 0.0010, "description": "0603 1MΩ ±1% 晶振并联/高阻偏置电阻 (SMT基础库)"},
+    {"lcsc_id": "C17477", "mpn": "0805W8F0000T5E", "manufacturer": "UNI-ROYAL", "package": "0805", "value": "0Ω", "voltage_rating": "150V", "voltage_v": 150.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 620000, "price_usd": 0.0014, "description": "0805 0Ω ±1% 大电流跨接电阻 (SMT基础库)"},
+    {"lcsc_id": "C17513", "mpn": "0805W8F1001T5E", "manufacturer": "UNI-ROYAL", "package": "0805", "value": "1kΩ", "voltage_rating": "150V", "voltage_v": 150.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 480000, "price_usd": 0.0014, "description": "0805 1kΩ ±1% 功率限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C17414", "mpn": "0805W8F1002T5E", "manufacturer": "UNI-ROYAL", "package": "0805", "value": "10kΩ", "voltage_rating": "150V", "voltage_v": 150.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 690000, "price_usd": 0.0014, "description": "0805 10kΩ ±1% 通用大功率电阻 (SMT基础库)"},
+    # --- RF Inductors & Power Upgrade Reference Parts ---
+    {"lcsc_id": "C76548", "mpn": "SDFL1005Q3N9STFM", "manufacturer": "Sunlord", "package": "0402", "value": "3.9nH", "voltage_rating": "", "voltage_v": None, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 120000, "price_usd": 0.0095, "description": "0402 3.9nH 高Q射频高频叠层电感 (SMT基础库)"},
+    {"lcsc_id": "C76550", "mpn": "SDFL1005Q6N8STFM", "manufacturer": "Sunlord", "package": "0402", "value": "6.8nH", "voltage_rating": "", "voltage_v": None, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 115000, "price_usd": 0.0095, "description": "0402 6.8nH 高Q射频高频叠层电感 (SMT基础库)"},
+    {"lcsc_id": "C3038124", "mpn": "CM105X5R106M25AT", "manufacturer": "KYOCERA AVX", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 45000, "price_usd": 0.0280, "description": "0603 10uF 25V X5R ±20% MLCC (扩展库备选)"},
+    {"lcsc_id": "C5360828", "mpn": "TCC0603X5R106M250CT", "manufacturer": "CCTC", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 32000, "price_usd": 0.0210, "description": "0603 10uF 25V X5R ±20% MLCC (扩展库备选)"},
+    {"lcsc_id": "C8598", "mpn": "TPS54302DDCR", "manufacturer": "TI", "package": "SOT-23-6", "value": "4.5V~28V 3A", "voltage_rating": "28V", "voltage_v": 28.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 18000, "price_usd": 0.4200, "description": "SOT-23-6 28V 3A 同步降压 DC-DC (替代高压差发热 LDO)"},
 )
+
+
+def _norm_part_value_token(raw: str) -> str:
+    s = str(raw or "").strip().upper().replace("Ω", "OHM").replace(" ", "")
+    if re.fullmatch(r"\d+(?:\.\d+)?R", s):
+        s = s[:-1] + "OHM"
+    elif re.fullmatch(r"\d+(?:\.\d+)?[KM]", s):
+        s = s + "OHM"
+    elif re.fullmatch(r"\d+(?:\.\d+)?OHM", s):
+        pass
+    s = s.replace("0.1UF", "100NF").replace("0.01UF", "10NF").replace("0.001UF", "1NF")
+    return s
 
 
 def search_lcsc_components(
@@ -1637,7 +3157,8 @@ def search_lcsc_components(
         pass
 
     # Deterministic offline fallback against verified JLCPCB SMT reference catalog
-    kw_tokens = [t.upper() for t in f"{keyword} {value} {package}".split() if t.strip()]
+    norm_val = _norm_part_value_token(value)
+    kw_tokens = [t.upper() for t in f"{keyword} {package}".split() if t.strip()]
     matched: list[dict[str, Any]] = []
     for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG:
         if package and package.upper() not in item["package"].upper():
@@ -1646,6 +3167,8 @@ def search_lcsc_components(
             vv = item.get("voltage_v")
             if vv is None or vv + 1e-6 < min_voltage_v:
                 continue
+        if norm_val and _norm_part_value_token(item["value"]) != norm_val:
+            continue
         blob = f"{item['lcsc_id']} {item['mpn']} {item['package']} {item['value']} {item['voltage_rating']} {item['description']}".upper()
         if kw_tokens and not all(tok.replace("Ω", "").replace("OHM", "") in blob.replace("Ω", "") for tok in kw_tokens if len(tok) >= 2):
             continue

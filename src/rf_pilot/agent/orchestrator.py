@@ -16,11 +16,13 @@ from rf_pilot.mcp_server import (
     calculate_transmission_line,
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
+    execute_board_reshape_json,
     extract_circuit_digest_json,
     highlight_in_easyeda_json,
     inspect_active_easyeda_json,
     inspect_project_overview,
     list_stackups_and_materials,
+    plan_board_reshape_json,
     preflight_check_json,
     search_lcsc_part_json,
     sync_bom_and_run_erc_json,
@@ -47,6 +49,10 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
      a) 若 `apply_rf_fix` 返回 `acceptance_passed == false` 且 `width_clamped_segments` 非空（说明当前厚介质叠层如 `JLC04161H-7628` 所需 50Ω 线宽太宽，被邻近异网走线/焊盘净距钳位），你必须主动调用 `list_stackups` / `calculate_impedance`，切换为薄介质叠层（如 `JLC04161H-3313` 或 `JLC04101H-3313`，使 50Ω 线宽降至 ~6.7 mil 穿过狭窄通道）并重新调用 `apply_rf_fix` 自纠！
      b) 若 `validate_with_lceda` 返回 `clearance_error_count > 0`，必须调大 `min_clearance_mil`（如 6 -> 8 -> 10）或切换更薄介质叠层重修，直到 `acceptance_passed == true` 且原生 DRC 间距报错清零！
 5. 清晰交付：用精炼专业中文汇报优化前后量化指标对比、推荐的立创商城 `Cxxxxxx` 替换料号、交付的 `report.html` / `ECO.md` / `board_pins.h` 路径及残留人工复核建议。
+6. 整板重塑与工程改版的人机协同确认（HITL）铁律：
+   - 当用户提出整板重塑、工程改版、60+项体检联动改板、全板降本换料、供电升规或 GPIO 重映射需求时（注意：常规单网络射频/差分线专项调优如 `apply_rf_fix` / `apply_diff_pair_fix` 仍按第4条自主闭环执行），你**必须**先调用只读工具 `plan_board_reshape` 生成分级重塑方案（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`）；
+   - 随后用通俗直白的“大白话”向工程师汇报分级建议、`plan_hash`、条目编号（如 `RSH-001`）、可调参数（如 `lcsc_id`、`to_pin`、`target_width_mil`）及人工边界提醒，并**立刻停下来等待工程师确认勾选或调整参数**；
+   - 在工程师明确回复确认之前，**严禁擅自调用 `execute_board_reshape(confirmed=True)`**，绝不越权改板！仅当工程师明确确认后，才按其勾选的 `approved_item_ids` / `rejected_item_ids` / `item_overrides` 调用 `execute_board_reshape(confirmed=True, ...)` 执行。
 """
 
 
@@ -332,6 +338,56 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_board_reshape",
+            "description": "只读全板体检与分级重塑方案规划器（绝不改动工程文件或画布）：整合 60+ 项防呆体检、嘉立创基础库降本换料、供电升规与安全 GPIO 重映射，输出 P0/P1/P2/人工核对 四级清单、`plan_hash`、大白话说明及交互式 `report_reshape_plan.html` 供工程师确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string", "description": "工程路径；传空或 'live' 表示只读抓取当前打开的嘉立创EDA窗口"},
+                    "output_dir": {"type": "string"},
+                    "goals": {"type": "array", "items": {"type": "string"}},
+                    "include_cost_down": {"type": "boolean", "default": True},
+                    "include_power_upgrade": {"type": "boolean", "default": True},
+                    "include_gpio_remap": {"type": "boolean", "default": True},
+                    "live_session_id": {"type": "string"},
+                    "remap_requests": {"type": "array", "items": {"type": "object"}},
+                    "new_signal_nets": {"type": "array", "items": {"type": "string"}},
+                    "upgrade_requests": {"type": "array", "items": {"type": "object"}},
+                    "allow_uart0_pins": {"type": "boolean", "default": False},
+                    "allow_live_lcsc_lookup": {"type": "boolean", "default": False},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_board_reshape",
+            "description": "受人机确认门禁保护的整板协同重塑执行器：联动执行原理图图元修补、PCB 几何/铺铜重塑、GPIO 跨端重映射、SCH+PCB+BOM 三端同步与可选原生 ERC/DRC 验签。仅当工程师明确确认并传入 confirmed=true 时才允许执行修改，否则返回 CONFIRMATION_REQUIRED。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "plan_path": {"type": "string"},
+                    "plan_dict": {"type": "object"},
+                    "confirmed": {"type": "boolean", "default": False},
+                    "approved_item_ids": {"type": "array", "items": {"type": "string"}},
+                    "rejected_item_ids": {"type": "array", "items": {"type": "string"}},
+                    "item_overrides": {"type": "object"},
+                    "expected_plan_hash": {"type": "string"},
+                    "allow_session_mismatch": {"type": "boolean", "default": False},
+                    "validate_erc_drc": {"type": "boolean", "default": False},
+                    "apply_to_live_easyeda": {"type": "boolean", "default": False},
+                    "live_session_id": {"type": "string"},
+                },
+                "required": ["project_path", "output_dir"],
+            },
+        },
+    },
 ]
 
 
@@ -353,6 +409,8 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "apply_board_fix": apply_board_fix_json,
         "sync_bom_and_run_erc": sync_bom_and_run_erc_json,
         "validate_with_lceda": validate_with_lceda_json,
+        "plan_board_reshape": plan_board_reshape_json,
+        "execute_board_reshape": execute_board_reshape_json,
     }
 
 
@@ -494,6 +552,11 @@ def run_rf_agent(
                     if "acceptance_passed" not in result_obj:
                         result_obj["acceptance_passed"] = True
                     last_fix = result_obj
+                elif tc.name == "execute_board_reshape" and "error" not in result_obj:
+                    if result_obj.get("executed") is True:
+                        if "acceptance_passed" not in result_obj:
+                            result_obj["acceptance_passed"] = True
+                        last_fix = result_obj
                 elif tc.name == "validate_with_lceda" and "error" not in result_obj:
                     last_lceda = result_obj
 
