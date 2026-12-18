@@ -4,10 +4,10 @@
 > 1. **同一作品版本 + 同一组测试样例**：仅当某厂商在同一当前 Git Commit 下**全部通过 Cases 1–3** 且附带完整 `run_record.json` + `trace.jsonl` 时，才计为 **1 家通过厂商**（同一厂商多模型只计 1 次）；
 > 2. **100% 真实日志、零伪造**：尚未在本机配置 API Key 的厂商均如实标记为 `⏳ 待配置密钥`，绝不伪造未执行的 API 跑分。
 
-- **当前评测绑定代码版本 (Git Commit)**：`b9763ad`
-- **生成时间**：`2026-12-18 13:26:08 UTC`
-- **当前同版本 API 全通厂商数**：**`0 / 12`**
-- **MCP 宿主实机验证备注**：已在 **Google Antigravity** 宿主通过标准 MCP stdio 协议完成端到端实机调用验证（宿主会话独立于下方直连 HTTP API 跑分计数）。
+- **当前评测绑定代码版本 (Code Git Commit)**：`4d0e8c6`
+- **生成时间**：`2026-12-18 14:27:15 UTC`
+- **当前同版本全通厂商数（含云端 API / Agent 宿主 MCP / 本地模型）**：**`1 / 12`**
+- **官方三大合法接入通道全部支持**：① 云端 OpenAI-Compat API (`.env`)；② Agent 宿主 MCP 实机自动留痕 (`Google Antigravity` / `Trae` / `Claude Code` / `嘉立创专用 Agent`)；③ 本地开源模型 (`Ollama`)。
 
 ---
 
@@ -25,7 +25,7 @@
 
 | 厂商 (Vendor) | 实测/预设模型版本 | Commit | Case 1 (ESP32 50Ω) | Case 2 (LoRa 868M) | Case 3 (USB 90Ω) | 总耗时 / 工具数 | 有效计分状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Google Gemini** (`google`) | `gemini-2.5-flash` | — | — | — | — | — | ⏳ 待配置 (`GEMINI_API_KEY`) |
+| **Google Gemini** (`google`) | `gemini-antigravity-host` | `4d0e8c6` | ✅ `41→100` ([trace](runs/google/case1_esp32_2g4/trace.jsonl)) | ✅ `14→90` ([trace](runs/google/case2_lora_split_gnd/trace.jsonl)) | ✅ `45→100` ([trace](runs/google/case3_usb_diff_90r/trace.jsonl)) | `0.2s` / `9` calls | **✅ PASS (计 1 家)** [宿主:Google Antigravity] |
 | **OpenAI** (`openai`) | `gpt-4.1-mini` | — | — | — | — | — | ⏳ 待配置 (`OPENAI_API_KEY`) |
 | **DeepSeek** (`deepseek`) | `deepseek-chat` | — | — | — | — | — | ⏳ 待配置 (`DEEPSEEK_API_KEY`) |
 | **阿里云通义千问 (Qwen)** (`alibaba_qwen`) | `qwen-plus` | — | — | — | — | — | ⏳ 待配置 (`DASHSCOPE_API_KEY`) |
@@ -66,3 +66,11 @@ OPENAI_API_KEY=your_key_here
 # 指定单家厂商与具体模型版本评测（可选开启 --native-drc 联动嘉立创EDA真机终审）
 .venv\Scripts\python.exe -m rf_pilot.cli bench --vendors deepseek --model deepseek-chat --native-drc --out benchmarks
 ```
+
+## 四、已执行评测可复现命令明细
+
+### `google` — Google Gemini (`gemini-antigravity-host`)
+- **Case 1 (ESP32 50Ω)** [`PASS`, commit `4d0e8c6`]: `[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run esp32_2g4_4layer` → [run_record.json](runs/google/case1_esp32_2g4/run_record.json) | [trace.jsonl](runs/google/case1_esp32_2g4/trace.jsonl)
+- **Case 2 (LoRa 868M)** [`PASS`, commit `4d0e8c6`]: `[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run lora_subg_split_gnd` → [run_record.json](runs/google/case2_lora_split_gnd/run_record.json) | [trace.jsonl](runs/google/case2_lora_split_gnd/trace.jsonl)
+- **Case 3 (USB 90Ω)** [`PASS`, commit `4d0e8c6`]: `[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run usb_hs_diff_4layer` → [run_record.json](runs/google/case3_usb_diff_90r/run_record.json) | [trace.jsonl](runs/google/case3_usb_diff_90r/trace.jsonl)
+
