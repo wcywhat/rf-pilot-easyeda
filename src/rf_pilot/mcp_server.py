@@ -615,8 +615,9 @@ def inspect_active_easyeda_json(
     for ch in rf_chains.get("chains") or []:
         if ch.get("chain_category") != "rf_high_freq":
             continue
-        for n in ch.get("nets") or []:
-            if n not in rf_target_nets and n not in diff_nets and (doc.net_lines(n) or doc.net_arcs(n)):
+        for raw_n in ch.get("nets") or []:
+            n = str(raw_n.get("net_name") or "") if isinstance(raw_n, dict) else str(raw_n or "")
+            if n and n not in rf_target_nets and n not in diff_nets and (doc.net_lines(n) or doc.net_arcs(n)):
                 rf_target_nets.append(n)
     for n in overview.get("likely_rf_or_hs_nets") or []:
         u = n.upper()

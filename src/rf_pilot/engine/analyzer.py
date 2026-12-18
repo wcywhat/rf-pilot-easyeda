@@ -117,6 +117,7 @@ class DiagnosisReport:
     missing_return_via_count: int
     pad_parasitic_warning_count: int
     health_score: int
+    edge_radiation_count: int = 0
     segments: list[SegmentProfile] = field(default_factory=list)
     corners: list[CornerFinding] = field(default_factory=list)
     defects: list[DefectItem] = field(default_factory=list)
@@ -1004,6 +1005,22 @@ def analyze_rf_pcb(
     pad_defects = _detect_pad_parasitics_and_antipad(doc, net_name, freq_ghz, rec.width_mil, ref_gnd_poly)
     defects.extend(pad_defects)
 
+    # 11. Board-edge RF radiation & edge GND shielding via fence audit
+    from .pi_emc import check_board_edge_radiation
+
+    edge_issues = check_board_edge_radiation(doc, target_nets={net_name})
+    edge_defects = [
+        DefectItem(
+            code=ei.code,
+            severity=ei.severity,
+            message=ei.message,
+            location_mil=ei.location_mil,
+            metrics=ei.metrics,
+        )
+        for ei in edge_issues
+    ]
+    defects.extend(edge_defects)
+
     avg_z0 = weighted_z0 / total_len if total_len > 0 else 0.0
     ref_cov_pct = (covered_len / total_len * 100.0) if total_len > 0 else 0.0
 
@@ -1020,6 +1037,7 @@ def analyze_rf_pcb(
     score -= min(10.0, len(return_via_defects) * 8.0)
     shunt_ind_count = sum(1 for d in pad_defects if d.code == "HIGH_GND_RETURN_INDUCTANCE")
     score -= min(10.0, shunt_ind_count * 6.0)
+    score -= min(10.0, len(edge_defects) * 5.0)
     health_score = max(0, min(100, int(round(score))))
 
     return DiagnosisReport(
@@ -1052,6 +1070,7 @@ def analyze_rf_pcb(
         missing_return_via_count=len(return_via_defects),
         pad_parasitic_warning_count=len(pad_defects),
         health_score=health_score,
+        edge_radiation_count=len(edge_defects),
         segments=segments,
         corners=corners,
         defects=defects,

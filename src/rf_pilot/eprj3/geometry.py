@@ -52,11 +52,18 @@ def parse_single_polygon(tokens: list[Any]) -> Polygon | None:
     if head == "R" and len(tokens) >= 5:
         x, y, w, h = float(tokens[1]), float(tokens[2]), float(tokens[3]), float(tokens[4])
         rot = float(tokens[5]) if len(tokens) >= 6 else 0.0
-        # Verified against official EasyEDA Pro PCB1.epcb2 & RK3566:
+        corner_r = float(tokens[6]) if len(tokens) >= 7 else 0.0
+        # Verified against official EasyEDA Pro PCB1.epcb2, watch_board, WIFI3 & RK3566:
         # (x, y) is top-left in Y-up PCB coordinates -> x in [x, x+w], y in [y-h, y]
         x0, x1 = min(x, x + w), max(x, x + w)
         y0, y1 = min(y, y - h), max(y, y - h)
         poly = box(x0, y0, x1, y1)
+        max_r = min(abs(w), abs(h)) * 0.49
+        r_eff = min(max(corner_r, 0.0), max_r)
+        if r_eff > 1.0:
+            rounded = poly.buffer(-r_eff, join_style="mitre").buffer(r_eff, resolution=10)
+            if not rounded.is_empty and isinstance(rounded, Polygon):
+                poly = rounded
         if abs(rot) > 1e-6:
             poly = affinity.rotate(poly, rot, origin=(x, y))
         return poly

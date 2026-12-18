@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
 
 from rf_pilot.eprj3.geometry import arc_to_linestring, line_to_geometry, pad_to_geometry, via_to_geometry
 from rf_pilot.eprj3.parser import LinePrimitive, PcbDocument, SafeEpcb2Patcher, parse_epcb2
@@ -531,6 +531,74 @@ def apply_rf_optimization(
                 metrics={"added_return_vias": return_vias_added},
             )
         )
+
+    # 3c. Auto-add compact board-edge GND shielding via fence when RF trace cruises close to board outline
+    if doc.board_outline and any(d.code == "BOARD_EDGE_RADIATION_NO_FENCE" for d in before.defects):
+        outline_segs = [
+            LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+            for ln in doc.board_outline
+            if math.hypot(ln.end_x - ln.start_x, ln.end_y - ln.start_y) > 1.0
+        ]
+        if outline_segs:
+            outline_geom = unary_union(outline_segs)
+            fence_hole = 11.811  # 0.3 mm
+            fence_dia = 19.685   # 0.5 mm compact JLCPCB via
+            fence_r = fence_dia / 2.0
+            fence_pitch = min(pitch, 60.0)
+            edge_vias_added = 0
+            for p0, p1, w in final_rf_segments:
+                ls = LineString([p0, p1])
+                if ls.length < 25.0:
+                    continue
+                n_pts = max(1, int(ls.length / fence_pitch))
+                for k in range(n_pts + 1):
+                    d_along = min(15.0 + k * fence_pitch, ls.length - 12.0)
+                    if d_along <= 0 or d_along >= ls.length:
+                        continue
+                    base_pt = ls.interpolate(d_along)
+                    edge_pt = nearest_points(outline_geom, base_pt)[0]
+                    vx = edge_pt.x - base_pt.x
+                    vy = edge_pt.y - base_pt.y
+                    dist_c_edge = math.hypot(vx, vy)
+                    if dist_c_edge < 1e-3:
+                        continue
+                    edge_clr = dist_c_edge - w / 2.0
+                    if edge_clr < 33.5 or edge_clr > 68.0:
+                        continue
+                    d_min = w / 2.0 + min_clearance_mil + fence_r
+                    d_max = dist_c_edge - 8.0 - fence_r
+                    if d_max < d_min:
+                        continue
+                    d_mid = 0.5 * (d_min + d_max)
+                    cx = base_pt.x + (vx / dist_c_edge) * d_mid
+                    cy = base_pt.y + (vy / dist_c_edge) * d_mid
+                    cand = Point(cx, cy)
+                    cand_circle = cand.buffer(fence_r)
+                    if board_poly is not None and not board_poly.buffer(-7.8).contains(cand_circle):
+                        continue
+                    if outline_geom.distance(cand_circle) < 7.8:
+                        continue
+                    if ant_keepout_poly is not None and ant_keepout_poly.buffer(8.0).intersects(cand_circle):
+                        continue
+                    if not non_gnd_obstacles.is_empty and cand_circle.distance(non_gnd_obstacles) < min_clearance_mil:
+                        continue
+                    if any(cand.distance(ep) < (fence_dia + 8.0) for ep in existing_gnd_via_pts):
+                        continue
+                    patcher.add_stitching_via(
+                        cx, cy, net_name="GND", hole_diameter=fence_hole, via_diameter=fence_dia
+                    )
+                    existing_gnd_via_pts.append(cand)
+                    added_via_coords.append((round(cx, 2), round(cy, 2)))
+                    edge_vias_added += 1
+
+            if edge_vias_added:
+                actions.append(
+                    FixActionLog(
+                        action="ADD_EDGE_SHIELD_VIAS",
+                        detail=f"沿贴近板边的射频走线外侧自动补打 {edge_vias_added} 颗 0.3/0.5mm 板边 GND 屏蔽栅栏过孔",
+                        metrics={"added_edge_shield_vias": edge_vias_added, "pitch_mil": round(fence_pitch, 1)},
+                    )
+                )
 
     # 4. Add Antenna Keepout REGION if missing
     if not before.has_antenna_keepout and ant_rect is not None:

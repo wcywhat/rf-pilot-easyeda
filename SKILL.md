@@ -33,7 +33,7 @@ This skill equips any MCP-capable Agent host (Google Antigravity, Claude Code, C
 
 - `inspect_active_easyeda`: Directly capture the active PCB (read-only, including unsaved canvas edits and embedded symbol/footprint libraries) from an open EasyEDA client window, run preflight, RF chain discovery, RF/differential diagnosis, live native DRC, and generate SVG `report.html`.
 - `inspect_project`: Inspect nets, components, copper layers, and stackup status of an `.eprj3`/`.epcb2`/`.epru`/`.epro2` project.
-- `preflight_check`: Deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit (unrouted copper nets, LDO & IC decoupling cap proximity, crystal protection, EN/USB polarity/Type-C CC/UART TX-RX sanity, and wireless module onboard PCB-antenna keepout) with optional SVG `report.html`.
+- `preflight_check`: Deterministic Pre-Flight Board Bring-Up, PI & EMC Sign-Off Audit (unrouted copper nets, LDO & IC decoupling cap proximity, crystal protection, EN/USB polarity/Type-C CC/UART TX-RX sanity, wireless module onboard PCB-antenna keepout, IPC-2152 power trunk/via current bottlenecks, DC-DC `SW` node & hot-loop area in mm², interface ESD/TVS inline routing order & T-stub length, and board-edge radiation GND fence) with SVG `report.html`.
 - `trace_rf_chain`: Auto-discover RF signal chains (connectors -> matching passives -> RF IC) and distinguish high-freq RF from low-freq analog chains.
 - `list_stackups`: List verified JLCPCB (1.0/1.2/1.6mm 2/4/6/8-layer) & Rogers stackup presets and dielectric constants.
 - `calculate_impedance`: Compute 6 PCB transmission line topologies (microstrip, CPWG, CPW, stripline, coupled microstrip, coupled stripline) with frequency dispersion and attenuation (dB/cm).

@@ -35,6 +35,12 @@ from rf_pilot.eprj3.geometry import (
 )
 from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument
 from .analyzer import audit_module_antenna_keepouts
+from .pi_emc import (
+    check_board_edge_radiation,
+    check_dcdc_sw_and_hot_loop,
+    check_esd_tvs_routing_order,
+    check_power_trunk_capacity,
+)
 from .rf_chain import GROUND_NET_EXACT, POWER_PREFIXES, _build_comp_net_maps, _extract_device_name
 
 
@@ -88,9 +94,10 @@ class PreflightReport:
     crystal_issue_count: int
     boot_interface_issue_count: int
     module_keepout_issue_count: int
-    confirmed_critical_count: int
-    needs_manual_check_count: int
-    bringup_ready: bool
+    pi_emc_issue_count: int = 0
+    confirmed_critical_count: int = 0
+    needs_manual_check_count: int = 0
+    bringup_ready: bool = True
     findings: list[PreflightFinding] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -703,7 +710,28 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         for d in mod_defects
     ]
 
-    all_findings = conn_findings + pwr_findings + xtal_findings + boot_findings + mod_findings
+    raw_pi_emc = (
+        check_power_trunk_capacity(doc, pad_to_comp)
+        + check_dcdc_sw_and_hot_loop(doc, pad_to_comp)
+        + check_esd_tvs_routing_order(doc, pad_to_comp)
+        + check_board_edge_radiation(doc)
+    )
+    pi_emc_findings = [
+        PreflightFinding(
+            code=it.code,
+            severity=it.severity,
+            confidence=it.confidence,
+            category=it.category,
+            message=it.message,
+            designators=it.designators,
+            net_name=it.net_name,
+            location_mil=it.location_mil,
+            metrics=it.metrics,
+        )
+        for it in raw_pi_emc
+    ]
+
+    all_findings = conn_findings + pwr_findings + xtal_findings + boot_findings + mod_findings + pi_emc_findings
     confirmed_crit = sum(1 for f in all_findings if f.severity == "CRITICAL" and f.confidence == "CONFIRMED")
     manual_cnt = sum(1 for f in all_findings if f.confidence == "NEEDS_MANUAL_CHECK")
 
@@ -719,6 +747,7 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         crystal_issue_count=len(xtal_findings),
         boot_interface_issue_count=len(boot_findings),
         module_keepout_issue_count=len(mod_findings),
+        pi_emc_issue_count=len(pi_emc_findings),
         confirmed_critical_count=confirmed_crit,
         needs_manual_check_count=manual_cnt,
         bringup_ready=(confirmed_crit == 0),

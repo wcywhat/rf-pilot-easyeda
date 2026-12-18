@@ -656,6 +656,39 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             )
             doc.regions[rg.id] = rg
 
+        elif t == "POLY":
+            lid_poly = int(d.get("layerId", 0))
+            ptype_poly = str(d.get("polyType") or "")
+            if lid_poly == 11 or ptype_poly == "BOARD_OUTLINE":
+                from .geometry import parse_complex_polygon
+
+                poly_geom = parse_complex_polygon(list(d.get("path") or []))
+                if poly_geom is not None and not poly_geom.is_empty:
+                    polys = [poly_geom] if hasattr(poly_geom, "exterior") else list(getattr(poly_geom, "geoms", []))
+                    w_out = float(d.get("width", 6.0))
+                    for p_idx, pg in enumerate(polys):
+                        if not hasattr(pg, "exterior"):
+                            continue
+                        coords = list(pg.exterior.coords)
+                        for s_idx in range(len(coords) - 1):
+                            x0, y0 = coords[s_idx]
+                            x1, y1 = coords[s_idx + 1]
+                            if math.hypot(x1 - x0, y1 - y0) > 0.2:
+                                doc.board_outline.append(
+                                    LinePrimitive(
+                                        id=f"{rec.rec_id}_p{p_idx}_{s_idx}",
+                                        ticket=rec.ticket,
+                                        net_name="",
+                                        layer_id=11,
+                                        start_x=float(x0),
+                                        start_y=float(y0),
+                                        end_x=float(x1),
+                                        end_y=float(y1),
+                                        width=w_out,
+                                        locked=bool(d.get("locked", False)),
+                                    )
+                                )
+
         elif t == "ATTR":
             parent_id = str(d.get("parentId") or "")
             key_name = str(d.get("key") or "")
