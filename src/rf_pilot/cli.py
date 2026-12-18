@@ -66,8 +66,11 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("--out", default="output/verify_all")
 
     p_trace = sub.add_parser("trace-rf", help="Auto-discover RF signal chains (including anonymous nets) from connectors/ICs")
-    p_trace.add_argument("project", help="Path to .eprj3 directory or .epcb2 file")
+    p_trace.add_argument("project", help="Path to .eprj3 directory or .epcb2/.epru file")
     p_trace.add_argument("--max-hops", type=int, default=6)
+
+    p_pre = sub.add_parser("preflight", help="Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit")
+    p_pre.add_argument("project", help="Path to .eprj3 directory or .epcb2/.epru file")
 
     sub.add_parser("vendors", help="List all built-in supported global LLM vendors")
 
@@ -218,6 +221,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{tag}] {name}: {info}")
             all_ok = all_ok and ok
         return 0 if all_ok else 1
+
+    if args.cmd == "preflight":
+        from rf_pilot.engine.preflight import run_preflight_audit
+
+        doc = _load_primary_pcb(args.project)
+        print(json.dumps(run_preflight_audit(doc).to_dict(), indent=2, ensure_ascii=False))
+        return 0
 
     if args.cmd == "trace-rf":
         from rf_pilot.engine.rf_chain import discover_rf_chains

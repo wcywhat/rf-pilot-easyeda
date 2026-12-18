@@ -57,10 +57,39 @@ RF_TRANSCEIVER_KEYWORDS = (
     "ATGM",
     "MAX-M",
     "NEO-M",
+    "ERA-",
+    "MAX275",
+    "ADE-",
+    "ADF4",
+    "HMC",
+    "BGA2",
+    "SPF5",
+    "PGA-",
     "GPS",
     "GNSS",
     "LORA",
     "WIFI",
+)
+
+LOW_FREQ_ANALOG_KEYWORDS = (
+    "MCP49",
+    "MCP47",
+    "DAC",
+    "TL972",
+    "TL07",
+    "TL08",
+    "LM321",
+    "LM358",
+    "LM324",
+    "LM317",
+    "NE5532",
+    "OPA",
+    "OP07",
+    "AD8",
+    "ADS11",
+    "INA2",
+    "CH340",
+    "AMS1117",
 )
 
 PASSIVE_DEVICE_HINTS = (
@@ -114,6 +143,7 @@ class RfChainNetInfo:
 class RfChain:
     chain_id: str
     anchor_component: RfChainComponent
+    chain_category: str = "rf_high_freq"  # "rf_high_freq" | "low_freq_analog"
     endpoint_components: list[RfChainComponent] = field(default_factory=list)
     nets: list[RfChainNetInfo] = field(default_factory=list)
     series_components: list[RfChainComponent] = field(default_factory=list)
@@ -311,8 +341,17 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
         net_infos = [_summarize_net(doc, n) for n in chain_nets_order]
         anchor_info = _make_comp_info(anchor_id, "connector")
         ep_names = [ep.device_name for ep in endpoint_comps.values()] or ["(unknown IC)"]
+        ep_upper = " ".join(ep_names).upper()
+        has_rf_ep = any(kw in ep_upper for kw in RF_TRANSCEIVER_KEYWORDS)
+        has_lf_ep = any(kw in ep_upper for kw in LOW_FREQ_ANALOG_KEYWORDS)
+        if (has_lf_ep and not has_rf_ep) or len(series_comps) >= 6:
+            category = "low_freq_analog"
+            cat_tag = "[低频模拟/混合链路：无需强套 GHz 50Ω 规则] "
+        else:
+            category = "rf_high_freq"
+            cat_tag = "[高频射频链路] "
         summary = (
-            f"{anchor_info.device_name}({anchor_info.designator}) <-> "
+            f"{cat_tag}{anchor_info.device_name}({anchor_info.designator}) <-> "
             f"{' -> '.join(chain_nets_order)} <-> {', '.join(ep_names)} "
             f"(串联匹配 {len(series_comps)} 颗, 并联匹配 {len(shunt_comps)} 颗)"
         )
@@ -320,6 +359,7 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
             RfChain(
                 chain_id=f"rf_chain_{idx}",
                 anchor_component=anchor_info,
+                chain_category=category,
                 endpoint_components=list(endpoint_comps.values()),
                 nets=net_infos,
                 series_components=list(series_comps.values()),

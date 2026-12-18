@@ -17,6 +17,7 @@ from rf_pilot.mcp_server import (
     diagnose_rf_pcb_json,
     inspect_project_overview,
     list_stackups_and_materials,
+    preflight_check_json,
     trace_rf_chain_json,
     validate_with_lceda_json,
 )
@@ -42,6 +43,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "inspect_project",
             "description": "查看 .eprj3/.epcb2 工程的网络列表、器件、铜层以及 LAYER_PHYS 物理叠层是否填写。",
+            "parameters": {
+                "type": "object",
+                "properties": {"project_path": {"type": "string"}},
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "preflight_check",
+            "description": "执行上电启动与致命走线前置防呆体检（铜皮断路/飞线、LDO与芯片退耦电容距离、晶振保护、EN/USB极性/UART收发错接、无线模组板载天线净空）。",
             "parameters": {
                 "type": "object",
                 "properties": {"project_path": {"type": "string"}},
@@ -201,6 +214,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
     return {
         "inspect_project": inspect_project_overview,
+        "preflight_check": preflight_check_json,
         "trace_rf_chain": trace_rf_chain_json,
         "list_stackups": list_stackups_and_materials,
         "calculate_impedance": calculate_transmission_line,

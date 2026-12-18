@@ -199,6 +199,9 @@ class PcbDocument:
     regions: dict[str, RegionPrimitive] = field(default_factory=dict)
     components: dict[str, ComponentPrimitive] = field(default_factory=dict)
     component_pin_nets: dict[str, dict[str, str]] = field(default_factory=dict)
+    component_pin_meta: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
+    footprint_pad_bboxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
+    footprint_body_bboxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
     board_outline: list[LinePrimitive] = field(default_factory=list)
     compacted_records: dict[tuple[str, str], RawRecord] = field(default_factory=dict)
 
@@ -224,10 +227,20 @@ class PcbDocument:
         ordered = [
             l for l in self.layers.values() if l.used and l.layer_type in copper_types
         ]
-        # Per v4.1.128 TLayerWire docs: physical stacking order comes from LAYER_PHYS.zIndex
+        # Per v4.1.128 TLayerWire docs: physical stacking order comes from LAYER_PHYS.zIndex.
+        # When LAYER_PHYS is omitted (common on cloud exports), TOP (1) is top, inner layers (15..46) are middle, BOTTOM (2) is bottom!
+        def _fallback_stack_rank(l: LayerInfo) -> int:
+            if l.layer_id == 1 or l.layer_type == "TOP":
+                return 0
+            if l.layer_id == 2 or l.layer_type == "BOTTOM":
+                return 90000
+            return 1000 + l.layer_id
+
         ordered.sort(
             key=lambda l: (
-                self.layer_phys[l.layer_id].z_index if l.layer_id in self.layer_phys else 10000 + l.order_index,
+                self.layer_phys[l.layer_id].z_index
+                if (l.layer_id in self.layer_phys and self.layer_phys[l.layer_id].z_index > 0)
+                else _fallback_stack_rank(l),
                 l.order_index,
             )
         )
@@ -318,8 +331,11 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     pcb_client = ""
     pcb_records: dict[tuple[str, str], RawRecord] = {}
     footprint_pad_records: dict[str, dict[str, RawRecord]] = {}
+    footprint_body_pts: dict[str, list[tuple[float, float]]] = {}
     footprint_titles: dict[str, str] = {}
+    symbol_pin_attrs: dict[str, dict[str, dict[str, str]]] = {}  # sym_uuid -> pin_id -> {key: val}
     device_to_footprint: dict[str, str] = {}
+    device_to_symbol: dict[str, str] = {}
     device_titles: dict[str, str] = {}
     max_ticket = 0
     pcb_block_end_line = len(raw_lines)
@@ -363,11 +379,44 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 fp_bucket[rec_id] = cand
             continue
 
+        if current_doc_type == "FOOTPRINT" and rec_type in ("POLY", "LINE", "FILL") and isinstance(inner, dict):
+            lid = int(inner.get("layerId", 0))
+            if lid in (3, 13, 14, 49):
+                pts = footprint_body_pts.setdefault(current_doc_uuid, [])
+                if rec_type == "LINE":
+                    pts.append((float(inner.get("startX", 0.0)), float(inner.get("startY", 0.0))))
+                    pts.append((float(inner.get("endX", 0.0)), float(inner.get("endY", 0.0))))
+                else:
+                    raw_path = inner.get("path") or []
+                    flat = raw_path[0] if (raw_path and isinstance(raw_path[0], list)) else raw_path
+                    if flat and flat[0] == "CIRCLE" and len(flat) >= 4:
+                        cx, cy, r = float(flat[1]), float(flat[2]), abs(float(flat[3]))
+                        pts.extend([(cx - r, cy - r), (cx + r, cy + r)])
+                    else:
+                        k = 0
+                        while k + 1 < len(flat):
+                            if isinstance(flat[k], (int, float)) and isinstance(flat[k + 1], (int, float)):
+                                pts.append((float(flat[k]), float(flat[k + 1])))
+                                k += 2
+                            else:
+                                k += 1
+            continue
+
+        if current_doc_type == "SYMBOL" and rec_type == "ATTR" and isinstance(inner, dict):
+            pid = str(inner.get("parentId") or "")
+            kname = str(inner.get("key") or "")
+            if pid and kname in ("Pin Number", "Pin Name", "Pin Type"):
+                symbol_pin_attrs.setdefault(current_doc_uuid, {}).setdefault(pid, {})[kname] = str(inner.get("value") or "")
+            continue
+
         if current_doc_type == "DEVICE" and rec_type == "META" and isinstance(inner, dict):
             attrs = inner.get("attributes") or {}
             fp_uuid = attrs.get("Footprint")
             if fp_uuid:
                 device_to_footprint[current_doc_uuid] = str(fp_uuid)
+            sym_uuid = attrs.get("Symbol")
+            if sym_uuid:
+                device_to_symbol[current_doc_uuid] = str(sym_uuid)
             dtitle = str(
                 inner.get("title")
                 or attrs.get("Manufacturer Part")
@@ -627,6 +676,59 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             if fp_uuid_attr and fp_uuid_attr in footprint_titles and "FootprintName" not in comp.attrs:
                 comp.attrs["FootprintName"] = footprint_titles[fp_uuid_attr]
 
+    # Store footprint pad & silkscreen/body bounding boxes (used for module PCB antenna overhang audit)
+    for fp_uuid, pad_map in footprint_pad_records.items():
+        pxs, pys = [], []
+        for pr in pad_map.values():
+            if pr.data:
+                pxs.append(float(pr.data.get("centerX", 0.0)))
+                pys.append(float(pr.data.get("centerY", 0.0)))
+        if pxs and pys:
+            doc.footprint_pad_bboxes[fp_uuid] = (min(pxs), min(pys), max(pxs), max(pys))
+    for fp_uuid, bpts in footprint_body_pts.items():
+        if bpts:
+            bxs = [p[0] for p in bpts]
+            bys = [p[1] for p in bpts]
+            doc.footprint_body_bboxes[fp_uuid] = (min(bxs), min(bys), max(bxs), max(bys))
+
+    # Populate component_pin_meta from embedded SYMBOL pin tables + PAD_NET
+    sym_num_to_meta: dict[str, dict[str, dict[str, str]]] = {}
+    for sym_uuid, pin_dict in symbol_pin_attrs.items():
+        by_num: dict[str, dict[str, str]] = {}
+        for pmeta in pin_dict.values():
+            pnum = pmeta.get("Pin Number", "").strip()
+            if pnum:
+                by_num[pnum] = {
+                    "name": pmeta.get("Pin Name", "").strip(),
+                    "type": pmeta.get("Pin Type", "").strip(),
+                }
+        if by_num:
+            sym_num_to_meta[sym_uuid] = by_num
+
+    for comp in doc.components.values():
+        dev_uuid = str(comp.attrs.get("Device") or "")
+        if not dev_uuid:
+            dev_raw = comp.attrs.get("DeviceName")
+            if isinstance(dev_raw, str) and dev_raw.strip().startswith("{"):
+                try:
+                    dev_uuid = str(json.loads(dev_raw).get("uuid") or "")
+                except json.JSONDecodeError:
+                    pass
+        sym_uuid = device_to_symbol.get(dev_uuid, "")
+        pin_table = sym_num_to_meta.get(sym_uuid, {})
+        pmap = doc.component_pin_nets.get(comp.id, {})
+        all_nums = set(pin_table.keys()) | set(pmap.keys())
+        if all_nums:
+            cmeta: dict[str, dict[str, str]] = {}
+            for num in all_nums:
+                info = pin_table.get(num, {})
+                cmeta[num] = {
+                    "name": info.get("name", ""),
+                    "type": info.get("type", ""),
+                    "net": pmap.get(num, ""),
+                }
+            doc.component_pin_meta[comp.id] = cmeta
+
     # Expand embedded FOOTPRINT pads for every placed COMPONENT into world PCB coordinates
     for comp in doc.components.values():
         fp_uuid = None
@@ -658,7 +760,7 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             lx = float(pd.get("centerX", 0.0))
             ly = float(pd.get("centerY", 0.0))
             if on_bottom:
-                lx = -lx
+                ly = -ly
             wx = comp.x + lx * cos_a - ly * sin_a
             wy = comp.y + lx * sin_a + ly * cos_a
             local_layer = int(pd.get("layerId", 1))

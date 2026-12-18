@@ -27,7 +27,11 @@ from rf_pilot.eprj3.geometry import (
 )
 from rf_pilot.eprj3.parser import MIL_TO_MM, ArcPrimitive, LinePrimitive, PcbDocument, SafeEpcb2Patcher, parse_epcb2
 from rf_pilot.physics.impedance import C0_MM_PER_NS, coupled_microstrip_impedance_mil
-from rf_pilot.physics.stackups import StackupPreset, resolve_stackup_with_source
+from rf_pilot.physics.stackups import (
+    StackupPreset,
+    resolve_adjacent_reference_and_local_stackup,
+    resolve_stackup_with_source,
+)
 from .analyzer import DefectItem, _reference_layer_for, detect_sharp_corners
 from .fixer import FixActionLog, OfflineDrcResult, _board_bounds_polygon, _build_foreign_obstacles
 
@@ -214,7 +218,18 @@ def analyze_diff_pair(
     covered_len = 0.0
     split_count = 0
     ref_gnd_cache: dict[int, Any] = {}
+
+    def _get_ref_gnd(lid: int) -> Any:
+        if lid not in ref_gnd_cache:
+            ref_gnd_cache[lid] = build_layer_copper_geometry(doc, lid, "GND")
+        return ref_gnd_cache[lid]
+
     all_pair_prims: list[LinePrimitive | ArcPrimitive] = list(pos_lines) + list(neg_lines) + list(pos_arcs) + list(neg_arcs)
+    weighted_zdiff = 0.0
+    weighted_ze = 0.0
+    weighted_zo = 0.0
+    layer_impedances: dict[int, tuple[float, float]] = {}  # layer_id -> (local_h_mm, zdiff_ohm)
+
     for ln in all_pair_prims:
         if isinstance(ln, ArcPrimitive):
             ls = arc_to_linestring(ln)
@@ -225,12 +240,33 @@ def analyze_diff_pair(
         if seg_len < 1e-3:
             continue
         total_len += seg_len
-        ref_layer = _reference_layer_for(doc, ln.layer_id)
-        if ref_layer not in ref_gnd_cache:
-            ref_gnd_cache[ref_layer] = build_layer_copper_geometry(doc, ref_layer, "GND")
-        ref_gnd = ref_gnd_cache[ref_layer]
+        ref_layer, local_st = resolve_adjacent_reference_and_local_stackup(
+            doc,
+            ln.layer_id,
+            stackup,
+            has_gnd_on_layer_fn=lambda lid: not _get_ref_gnd(lid).is_empty,
+        )
+        local_cms = coupled_microstrip_impedance_mil(avg_w, avg_s, local_st, freq_ghz=freq_ghz)
+        weighted_zdiff += local_cms.z_diff_ohm * seg_len
+        weighted_ze += local_cms.z0_even_ohm * seg_len
+        weighted_zo += local_cms.z0_odd_ohm * seg_len
+        layer_impedances[ln.layer_id] = (round(local_st.prepreg_h_mm, 4), round(local_cms.z_diff_ohm, 2))
+
+        ref_gnd = _get_ref_gnd(ref_layer)
         if ref_gnd.is_empty:
             split_count += 1
+            lname = doc.layers[ref_layer].layer_name if ref_layer in doc.layers else f"L{ref_layer}"
+            defects.append(
+                DefectItem(
+                    code="REF_GND_SPLIT",
+                    severity="CRITICAL",
+                    message=(
+                        f"差分线 {ln.net_name} ({ln.id}, L{ln.layer_id}) 物理紧邻参考层 L{ref_layer}({lname}) 无 GND 参考铜皮！"
+                        f"实际回流跨至远层 (局部等效介质 H={local_st.prepreg_h_mm:.3f}mm -> 该层局部 Zdiff={local_cms.z_diff_ohm:.1f}Ω)"
+                    ),
+                    location_mil=((ln.start_x + ln.end_x) / 2.0, (ln.start_y + ln.end_y) / 2.0),
+                )
+            )
         else:
             inter = ls.intersection(ref_gnd)
             cov_ratio = (inter.length / ls.length) if ls.length > 1e-6 else 1.0
@@ -242,10 +278,45 @@ def analyze_diff_pair(
                     DefectItem(
                         code="REF_GND_SPLIT",
                         severity="CRITICAL",
-                        message=f"差分线 {ln.net_name} ({ln.id}) 在参考层 L{ref_layer} 上存在跨分割 ({seg_len - cov_len:.1f} mil)",
+                        message=f"差分线 {ln.net_name} ({ln.id}) 在紧邻参考层 L{ref_layer} 上存在跨分割 ({seg_len - cov_len:.1f} mil)",
                         location_mil=((ln.start_x + ln.end_x) / 2.0, (ln.start_y + ln.end_y) / 2.0),
                     )
                 )
+
+    if total_len > 0 and (len(layer_impedances) > 1 or abs(weighted_zdiff / total_len - cms.z_diff_ohm) > 0.2):
+        eff_zdiff = weighted_zdiff / total_len
+        eff_ze = weighted_ze / total_len
+        eff_zo = weighted_zo / total_len
+        err_pct = abs(eff_zdiff - target_zdiff_ohm) / target_zdiff_ohm * 100.0
+        # Update mismatch defect if layer transition shifted average Zdiff meaningfully
+        defects = [d for d in defects if d.code != "DIFF_IMPEDANCE_MISMATCH"]
+        if err_pct > zdiff_tolerance_pct or any(
+            abs(zd - target_zdiff_ohm) / target_zdiff_ohm * 100.0 > zdiff_tolerance_pct
+            for _, zd in layer_impedances.values()
+        ):
+            layer_desc = ", ".join(f"L{lid}: H={hm}mm/Zdiff={zd}Ω" for lid, (hm, zd) in sorted(layer_impedances.items()))
+            defects.insert(
+                1 if (defects and defects[0].code == "STACKUP_UNSPECIFIED") else 0,
+                DefectItem(
+                    code="DIFF_IMPEDANCE_MISMATCH",
+                    severity="CRITICAL",
+                    message=(
+                        f"差分对 ({pos_net}/{neg_net}) 跨层加权 Zdiff = {eff_zdiff:.1f}Ω (分层的局部阻抗: {layer_desc}; "
+                        f"主层保持中心距 {pitch:.1f} mil 下推荐 W={rec_w:.2f} mil / S={rec_s:.2f} mil)"
+                    ),
+                    metrics={
+                        "current_zdiff_ohm": round(eff_zdiff, 2),
+                        "per_layer_zdiff": {str(k): v[1] for k, v in layer_impedances.items()},
+                        "target_zdiff_ohm": target_zdiff_ohm,
+                        "rec_width_mil": rec_w,
+                        "rec_spacing_mil": rec_s,
+                    },
+                ),
+            )
+    else:
+        eff_zdiff = cms.z_diff_ohm
+        eff_ze = cms.z0_even_ohm
+        eff_zo = cms.z0_odd_ohm
 
     ref_cov_pct = min(100.0, (covered_len / total_len * 100.0)) if total_len > 0 else 100.0
 
@@ -302,9 +373,9 @@ def analyze_diff_pair(
         avg_width_mil=round(avg_w, 2),
         avg_spacing_mil=round(avg_s, 2),
         center_pitch_mil=round(pitch, 2),
-        z0_even_ohm=round(cms.z0_even_ohm, 2),
-        z0_odd_ohm=round(cms.z0_odd_ohm, 2),
-        z_diff_ohm=round(cms.z_diff_ohm, 2),
+        z0_even_ohm=round(eff_ze, 2),
+        z0_odd_ohm=round(eff_zo, 2),
+        z_diff_ohm=round(eff_zdiff, 2),
         z_diff_error_pct=round(err_pct, 2),
         recommended_width_mil=rec_w,
         recommended_spacing_mil=rec_s,

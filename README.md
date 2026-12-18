@@ -35,13 +35,14 @@
 ### 3. 10 项射频体检 + 高速差分对 + 匿名射频链自动发现（`src/rf_pilot/engine/`）
 - **10 项确定性射频体检**：实测同层间隙 $G(x)$ 自动判别 CPWG/微带线（含短引脚扇出豁免）、L2 参考地跨分割、90°/锐角拐弯（自动过滤 `<15°` 折返微线段）、$\lambda_g/20$ 缝合过孔覆盖率、天线辐射净空区 `REGION`、叠层未声明告警、3W/3H 邻线串扰隔离、悬空 T 型射频枝节 Stub 及 $\lambda_g/4$ 陷波频率、换层信号孔伴随回流地孔检测、并联匹配焊盘回流电感与大焊盘反焊盘提示；
 - **高速差分对（90Ω / 100Ω）诊断与调优**：中位数耦合间距测量、$Z_{\text{diff}}$ 保持中心距调宽、含圆弧精确 P/N 等长偏斜（mil / ps）与对称回流地过孔自动补齐；
-- **自动顺藤摸瓜发现射频链（`trace_rf_chain`）**：从天线座（`IPEX`/`SMA`/`ANT`）穿过 π/T 型匹配元件自动追踪到射频芯片（`AP6212`/`ESP32`/`SX1262` 等），轻松定位真实板卡中的匿名射频网络（如 `$23N14149`）。
+- **自动顺藤摸瓜发现射频链（`trace_rf_chain`）**：从天线座（`IPEX`/`SMA`/`ANT`）穿过 π/T 型匹配元件自动追踪到射频芯片（`AP6212`/`ESP32`/`SX1262`/`ERA-3SM+`/`MAX2750`/`ADE-25MH+` 等），自动区分“高频射频链”与“低频模拟链（运放/DAC）”；
+- **上电启动与致命走线前置防呆（`preflight_check`）**：基于 2D+跨层铜皮连通性并查集、内嵌 `SYMBOL` 官方引脚表与几何距离，100% 确定性检查：未连通断路/飞线、正电源脚悬空或对地短路、LDO 输入输出滤波、芯片供电脚就近退耦电容距离、晶振过长/下方穿线、主控 `EN`/`NRST` 死锁、USB `D+/D-` 极性接反、Type-C `CC1/CC2` 漏下拉或共用电阻、串口 `TX-TX` 撞车，以及 **`ESP32-WROOM` 等无线模组板载 PCB 天线全层净空入侵**。
 
 ### 4. 嘉立创EDA 官方客户端实机闭环（`src/rf_pilot/eda/lceda_cli.py`）
 - 自动定位本机 `lceda-pro`（v4.1.70+），依次执行：官方 `format validate` → 无头模式打开工程并调用 `eda.pcb_PrimitivePour.rebuildAllCopperRegions()` 重新铺铜 + `save()` → 执行原生 `eda.pcb_Drc.check(true, false, true)` 并将嵌套报错树归类统计。
 
-### 5. 标准 MCP Server（9 个工具）+ Agent Skill + 多模型编排器
-- 暴露 9 个标准 MCP 工具：`inspect_project`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
+### 5. 标准 MCP Server（10 个工具）+ Agent Skill + 多模型编排器
+- 暴露 10 个标准 MCP 工具：`inspect_project`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
 - 已在 **Google Antigravity** 宿主实机接入并通过端到端自动诊断修复验证；同时内置零第三方 HTTP 依赖的多厂商 OpenAI 兼容适配层（支持 12 家主流厂商），自动记录 `trace.jsonl` 与 `run_record.json` 以便跨厂商同版本复现评测。
 
 ---
@@ -140,7 +141,7 @@ rf-pilot-easyeda/
 │   ├── agent/                   # 12 厂商 OpenAI 兼容适配层 + ReAct 自纠编排与评测日志
 │   ├── mcp_server.py            # 标准 MCP Server（9 个确定性工具）
 │   └── cli.py                   # rf-pilot 命令行入口
-├── tests/                       # 33 项单元、集成与官方 lceda-pro 实机测试
+├── tests/                       # 37 项单元、集成与官方 lceda-pro 实机测试
 ├── SKILL.md                     # Agent Skill 标准操作手册
 └── vendors.example.yaml         # 多厂商模型配置模板（不含密钥）
 ```

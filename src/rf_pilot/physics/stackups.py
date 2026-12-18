@@ -325,3 +325,63 @@ def resolve_stackup_with_source(
 def resolve_stackup(doc: PcbDocument, preset_name: str | None = None) -> StackupPreset:
     """Convenience wrapper returning just the StackupPreset."""
     return resolve_stackup_with_source(doc, preset_name).stackup
+
+
+def resolve_adjacent_reference_and_local_stackup(
+    doc: PcbDocument,
+    sig_layer_id: int,
+    base_stackup: StackupPreset,
+    has_gnd_on_layer_fn: Any | None = None,
+) -> tuple[int, StackupPreset]:
+    """Return (physically_adjacent_ref_layer_id, local_stackup_for_sig_layer).
+
+    Fixes 6/8-layer bottom & inner layer accuracy:
+    - Picks the true physically adjacent copper layer from `doc.copper_layer_ids()`
+      (e.g. L1->L15, L2->L18 on 6L, L2->L20 on 8L) so missing reference copper on L18/L20 is caught!
+    - Sums actual `LAYER_PHYS` SUBSTRATE dielectric height H between `sig_layer_id` and the nearest
+      reference layer that actually carries GND copper (if `has_gnd_on_layer_fn` is provided).
+    """
+    copper = doc.copper_layer_ids()
+    if len(copper) < 2 or sig_layer_id not in copper:
+        fallback_ref = 2 if sig_layer_id == 1 else 1
+        return fallback_ref, base_stackup
+
+    idx = copper.index(sig_layer_id)
+    if idx == 0:
+        adj_ref = copper[1]
+        candidate_order = copper[1:]
+    elif idx == len(copper) - 1:
+        adj_ref = copper[-2]
+        candidate_order = list(reversed(copper[:-1]))
+    else:
+        adj_ref = copper[idx - 1]
+        candidate_order = [copper[idx - 1], copper[idx + 1]]
+
+    # Determine actual electromagnetic return plane (nearest plane with GND copper if callback supplied)
+    em_ref = adj_ref
+    if has_gnd_on_layer_fn is not None:
+        for cand in candidate_order:
+            if has_gnd_on_layer_fn(cand):
+                em_ref = cand
+                break
+
+    # Sum LAYER_PHYS substrate thickness strictly between sig_layer_id and em_ref
+    if sig_layer_id in doc.layer_phys and em_ref in doc.layer_phys:
+        z_a = doc.layer_phys[sig_layer_id].z_index
+        z_b = doc.layer_phys[em_ref].z_index
+        z_lo, z_hi = min(z_a, z_b), max(z_a, z_b)
+        sub_mils = [
+            lp.thickness_mil
+            for lp in doc.layer_phys.values()
+            if z_lo < lp.z_index < z_hi
+            and lp.thickness_mil > 0.5
+            and (doc.layers.get(lp.layer_id) is None or doc.layers[lp.layer_id].layer_type.upper() == "SUBSTRATE")
+        ]
+        if sub_mils:
+            local_h_mm = sum(sub_mils) * MIL_TO_MM
+            if abs(local_h_mm - base_stackup.prepreg_h_mm) > 0.005:
+                from dataclasses import replace
+
+                return adj_ref, replace(base_stackup, prepreg_h_mm=local_h_mm)
+
+    return adj_ref, base_stackup

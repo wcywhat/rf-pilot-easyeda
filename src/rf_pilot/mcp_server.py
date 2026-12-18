@@ -21,6 +21,7 @@ from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
+from rf_pilot.engine.preflight import run_preflight_audit
 from rf_pilot.engine.rf_chain import discover_rf_chains
 from rf_pilot.physics.impedance import (
     coupled_microstrip_impedance_mil,
@@ -486,6 +487,19 @@ def trace_rf_chain_json(project_path: str, max_hops: int = 6) -> dict[str, Any]:
 def mcp_trace_rf_chain(project_path: str, max_hops: int = 6) -> str:
     """Auto-discover RF signal chains (connectors -> matching passives -> RF IC), even when RF nets have anonymous names like $23N14149."""
     return json.dumps(trace_rf_chain_json(project_path, max_hops=max_hops), ensure_ascii=False, indent=2)
+
+
+def preflight_check_json(project_path: str) -> dict[str, Any]:
+    """Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit (unrouted nets, decoupling, crystal, boot/USB/UART pins, module antenna keepout)."""
+    files = find_epcb2_files(project_path)
+    doc = parse_epcb2(files[0])
+    return run_preflight_audit(doc).to_dict()
+
+
+@mcp.tool(name="preflight_check")
+def mcp_preflight_check(project_path: str) -> str:
+    """Run Pre-Flight Board Bring-Up Audit: unrouted copper nets, power/LDO/decoupling cap distance, crystal layout, boot/EN/USB/UART pin wiring, and module PCB antenna keepout."""
+    return json.dumps(preflight_check_json(project_path), ensure_ascii=False, indent=2)
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

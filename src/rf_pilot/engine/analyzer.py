@@ -21,7 +21,8 @@ import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from shapely.geometry import LineString, MultiLineString, Point, box
+from shapely import affinity
+from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
 
 from rf_pilot.eprj3.geometry import (
     arc_to_geometry,
@@ -39,7 +40,11 @@ from rf_pilot.physics.impedance import (
     max_stitching_via_pitch_mil,
     solve_width_for_impedance_mil,
 )
-from rf_pilot.physics.stackups import StackupPreset, resolve_stackup_with_source
+from rf_pilot.physics.stackups import (
+    StackupPreset,
+    resolve_adjacent_reference_and_local_stackup,
+    resolve_stackup_with_source,
+)
 
 
 AGGRESSOR_KEYWORDS = ("CLK", "SW", "PWM", "SPI", "OSC", "XTAL", "USB", "DDR", "BUCK", "BOOST", "PWR", "VCC", "3V3", "5V")
@@ -124,18 +129,22 @@ def _pts_close(p1: tuple[float, float], p2: tuple[float, float], tol: float = 0.
 
 
 def _reference_layer_for(doc: PcbDocument, sig_layer_id: int) -> int:
-    """Return adjacent inner reference layer for a signal layer (L1->L2/Inner1, L2->Inner2)."""
+    """Return true physically adjacent inner reference layer from ordered copper stackup."""
     copper = doc.copper_layer_ids()
+    if len(copper) >= 2 and sig_layer_id in copper:
+        idx = copper.index(sig_layer_id)
+        if idx == 0:
+            return copper[1]
+        if idx == len(copper) - 1:
+            return copper[-2]
+        return copper[idx - 1]
     if sig_layer_id == 1:
         for candidate in (15, 3, 2):
             if candidate in copper or any(pr.layer_id == candidate for pr in doc.pours.values()):
                 return candidate
         return 2
     if sig_layer_id == 2:
-        for candidate in (17, 15, 1):
-            if candidate in copper or any(pr.layer_id == candidate for pr in doc.pours.values()):
-                return candidate
-        return 1
+        return copper[-2] if len(copper) >= 2 else 1
     return 15 if 15 != sig_layer_id else 2
 
 
@@ -208,6 +217,20 @@ def detect_sharp_corners(
     return findings
 
 
+PCB_ANTENNA_MODULE_KEYWORDS = (
+    "WROOM",
+    "WROVER",
+    "ESP-12",
+    "ESP-07",
+    "ESP12",
+    "ESP32-S3-MINI",
+    "ESP32-C3-MINI",
+    "ESP32-C6-MINI",
+    "NRF52840-MDK",
+    "BT-MODULE",
+)
+
+
 def detect_antenna_zone(doc: PcbDocument) -> tuple[float, float, float, float] | None:
     """Find an antenna component (ANT*/J_ANT*) and return its expected keepout rectangle (x, y, w, h)."""
     for comp in doc.components.values():
@@ -216,6 +239,132 @@ def detect_antenna_zone(doc: PcbDocument) -> tuple[float, float, float, float] |
         if des.startswith("ANT") or "ANTENNA" in name or "ANT_" in des:
             return (comp.x - 40.0, comp.y - 80.0, 220.0, 160.0)
     return None
+
+
+def audit_module_antenna_keepouts(doc: PcbDocument) -> list[DefectItem]:
+    """Audit onboard PCB-antenna wireless modules (e.g., ESP32-S3-WROOM-1) for copper/trace intrusion across ALL layers."""
+    defects: list[DefectItem] = []
+    copper_layers = doc.copper_layer_ids() or [1, 2]
+
+    # Pre-parse all copper/plane PROHIBIT regions by layer (layer 12 applies to all layers)
+    keepout_polys_by_layer: dict[int, list[Any]] = {}
+    for rg in doc.regions.values():
+        if rg.prohibits_copper_or_plane:
+            gp = parse_complex_polygon(rg.path)
+            if gp is not None and not gp.is_empty:
+                if rg.layer_id == 12:
+                    for cl in copper_layers:
+                        keepout_polys_by_layer.setdefault(cl, []).append(gp)
+                else:
+                    keepout_polys_by_layer.setdefault(rg.layer_id, []).append(gp)
+
+    # Pre-collect all nets that have pours so we check GND AND power pours
+    pour_nets_by_layer: dict[int, set[str]] = {}
+    for pr in doc.pours.values():
+        if pr.net_name:
+            pour_nets_by_layer.setdefault(pr.layer_id, set()).add(pr.net_name)
+
+    for comp in doc.components.values():
+        dev_str = str(comp.attrs.get("DeviceName") or comp.attrs.get("Name") or "").upper()
+        fp_str = str(comp.attrs.get("FootprintName") or "").upper()
+        combined = f"{dev_str} {fp_str}"
+        if not any(kw in combined for kw in PCB_ANTENNA_MODULE_KEYWORDS):
+            continue
+        # External IPEX-only modules (e.g., WROOM-1U / WROOM-32U / WROVER-IE) have no PCB antenna
+        if any(ext_tag in combined for ext_tag in ("WROOM-1U", "WROOM-32U", "WROOM-02U", "-1U-", "-32U")):
+            continue
+
+        fp_uuid = str(comp.attrs.get("Footprint") or "")
+        pad_bb = doc.footprint_pad_bboxes.get(fp_uuid)
+        body_bb = doc.footprint_body_bboxes.get(fp_uuid)
+
+        local_ant_box: Polygon | None = None
+        if pad_bb and body_bb:
+            px0, py0, px1, py1 = pad_bb
+            bx0, by0, bx1, by1 = body_bb
+            overhangs = [
+                ("+Y", by1 - py1, box(bx0, py1 + 15.0, bx1, by1)),
+                ("-Y", py0 - by0, box(bx0, by0, bx1, py0 - 15.0)),
+                ("+X", bx1 - px1, box(px1 + 15.0, by0, bx1, by1)),
+                ("-X", px0 - bx0, box(bx0, by0, px0 - 15.0, by1)),
+            ]
+            best_dir, best_ov, cand_box = max(overhangs, key=lambda item: item[1])
+            if best_ov >= 120.0:
+                local_ant_box = cand_box
+
+        if local_ant_box is None:
+            # Standard WROOM fallback overhang (+Y side: 700 mil wide x 250 mil antenna section)
+            local_ant_box = box(-340.0, 355.0, 340.0, 620.0)
+
+        world_ant = local_ant_box
+        if comp.layer_id == 2:
+            world_ant = affinity.scale(world_ant, xfact=1.0, yfact=-1.0, origin=(0.0, 0.0))
+        if abs(comp.angle) > 1e-6:
+            world_ant = affinity.rotate(world_ant, comp.angle, origin=(0.0, 0.0))
+        world_ant = affinity.translate(world_ant, xoff=comp.x, yoff=comp.y)
+        ant_area = max(world_ant.area, 1.0)
+        ant_c = world_ant.centroid
+
+        invaded_pour_layers: list[str] = []
+        invaded_trace_count = 0
+        missing_keepout_layers: list[int] = []
+
+        for lid in copper_layers:
+            lname = doc.layers[lid].layer_name if lid in doc.layers else f"L{lid}"
+            kpolys = keepout_polys_by_layer.get(lid, [])
+            has_layer_keepout = any(kp.intersection(world_ant).area / ant_area >= 0.5 for kp in kpolys)
+            if not has_layer_keepout:
+                missing_keepout_layers.append(lid)
+
+            # Check actual poured copper intrusion (unless already blocked by a keepout region!)
+            for pnet in sorted(pour_nets_by_layer.get(lid, set())):
+                cgeom = build_layer_copper_geometry(doc, lid, pnet)
+                if not cgeom.is_empty and cgeom.intersects(world_ant):
+                    ov_pct = cgeom.intersection(world_ant).area / ant_area * 100.0
+                    if ov_pct >= 5.0 and not has_layer_keepout:
+                        invaded_pour_layers.append(f"L{lid}({lname}:{pnet} {ov_pct:.0f}%)")
+                        break
+
+            # Check signal traces / vias routed inside the module PCB antenna zone
+            for ln in doc.lines.values():
+                if ln.layer_id == lid and LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)]).intersects(world_ant):
+                    invaded_trace_count += 1
+            for arc in doc.arcs.values():
+                if arc.layer_id == lid and arc_to_linestring(arc).intersects(world_ant):
+                    invaded_trace_count += 1
+
+        for v in doc.vias.values():
+            if Point(v.center_x, v.center_y).within(world_ant):
+                invaded_trace_count += 1
+
+        if invaded_pour_layers or invaded_trace_count > 0 or missing_keepout_layers:
+            sev = "CRITICAL" if (invaded_pour_layers or invaded_trace_count > 0) else "WARNING"
+            details: list[str] = []
+            if invaded_pour_layers:
+                details.append(f"天线下方存在违禁铺铜入侵 [{', '.join(invaded_pour_layers)}]")
+            if invaded_trace_count > 0:
+                details.append(f"天线区下方穿过了 {invaded_trace_count} 个走线/过孔")
+            if missing_keepout_layers and not invaded_pour_layers:
+                details.append(f"层 {missing_keepout_layers} 缺少 PROHIBIT 禁铺铜净空区")
+            defects.append(
+                DefectItem(
+                    code="MODULE_ANTENNA_KEEPOUT_VIOLATION",
+                    severity=sev,
+                    message=(
+                        f"无线模组 {comp.designator} ({comp.attrs.get('DeviceName', '')}) 板载 PCB 天线辐射区 "
+                        f"({ant_c.x:.1f}, {ant_c.y:.1f}) mil 违规: {'; '.join(details)}（会导致 Wi-Fi/BLE 严重失谐、距离骤减）"
+                    ),
+                    location_mil=(round(ant_c.x, 1), round(ant_c.y, 1)),
+                    metrics={
+                        "designator": comp.designator,
+                        "antenna_bbox_mil": [round(x, 1) for x in world_ant.bounds],
+                        "invaded_pour_layers": invaded_pour_layers,
+                        "invaded_trace_or_via_count": invaded_trace_count,
+                        "missing_keepout_layers": missing_keepout_layers,
+                    },
+                )
+            )
+    return defects
 
 
 def _detect_rf_stubs(
@@ -314,18 +463,42 @@ def _detect_rf_stubs(
     return defects
 
 
+def _parallel_overlap_mil(a: LinePrimitive, b: LinePrimitive) -> float:
+    """Compute parallel projection overlap length (mil) between two segments (0 if >35° skew)."""
+    ax, ay = a.end_x - a.start_x, a.end_y - a.start_y
+    bx, by = b.end_x - b.start_x, b.end_y - b.start_y
+    la = math.hypot(ax, ay)
+    lb = math.hypot(bx, by)
+    if la < 1e-3 or lb < 1e-3:
+        return 0.0
+    ux, uy = ax / la, ay / la
+    cos_ang = abs((ax * bx + ay * by) / (la * lb))
+    if cos_ang < math.cos(math.radians(35.0)):
+        return 0.0  # Crossing / non-parallel trace -> negligible broadside coupling
+    p0 = (b.start_x - a.start_x) * ux + (b.start_y - a.start_y) * uy
+    p1 = (b.end_x - a.start_x) * ux + (b.end_y - a.start_y) * uy
+    lo = max(0.0, min(p0, p1))
+    hi = min(la, max(p0, p1))
+    return max(0.0, hi - lo)
+
+
 def _detect_crosstalk_3w(
     doc: PcbDocument,
     rf_lines: list[LinePrimitive],
     net_name: str,
     stackup: StackupPreset,
+    dominant_gap_mil: float | None = None,
 ) -> list[DefectItem]:
-    """Check 3W / 3H electromagnetic isolation from RF trace to neighboring non-GND nets."""
+    """Check 3W / 3H electromagnetic isolation from RF trace to neighboring parallel non-GND nets."""
     defects: list[DefectItem] = []
     reported_pairs: set[tuple[str, str]] = set()
     for rf in rf_lines:
         rf_geom = line_to_geometry(rf)
-        req_dist = max(3.0 * rf.width, 3.0 * stackup.prepreg_h_mil)
+        # For CPWG on thick 2-layer boards, coplanar ground shields lateral E-field beyond ~(2.5*G + W)
+        if dominant_gap_mil is not None and dominant_gap_mil < 50.0 and stackup.prepreg_h_mil > 25.0:
+            req_dist = max(3.0 * rf.width, 2.5 * dominant_gap_mil + rf.width)
+        else:
+            req_dist = max(3.0 * rf.width, min(3.0 * stackup.prepreg_h_mil, 90.0))
         rf_min_x = min(rf.start_x, rf.end_x) - rf.width / 2.0 - req_dist
         rf_max_x = max(rf.start_x, rf.end_x) + rf.width / 2.0 + req_dist
         rf_min_y = min(rf.start_y, rf.end_y) - rf.width / 2.0 - req_dist
@@ -335,7 +508,6 @@ def _detect_crosstalk_3w(
                 continue
             if other.net_name in (net_name, "GND", ""):
                 continue
-            # Fast O(1) AABB bounding-box pre-filter (critical on 10,000-line BGA boards)
             ow = other.width / 2.0
             if (
                 max(other.start_x, other.end_x) + ow < rf_min_x
@@ -349,6 +521,9 @@ def _detect_crosstalk_3w(
                 continue
             d_edge = float(rf_geom.distance(line_to_geometry(other)))
             if d_edge < req_dist:
+                par_len = _parallel_overlap_mil(rf, other)
+                if par_len < 18.0 and d_edge > 2.0 * rf.width:
+                    continue
                 reported_pairs.add(pair_key)
                 net_upper = other.net_name.upper()
                 is_aggressor = any(kw in net_upper for kw in AGGRESSOR_KEYWORDS)
@@ -580,14 +755,19 @@ def analyze_rf_pcb(
         total_len += length
         len_mm = length * MIL_TO_MM
 
-        # Real measured coplanar gap on this segment's own layer
+        # Real measured coplanar gap & true per-layer local dielectric height H on multi-layer boards
         seg_same_gnd = _get_gnd_copper(ln.layer_id)
-        seg_ref_layer = _reference_layer_for(doc, ln.layer_id)
+        seg_ref_layer, seg_stackup = resolve_adjacent_reference_and_local_stackup(
+            doc,
+            ln.layer_id,
+            stackup,
+            has_gnd_on_layer_fn=lambda lid: not _get_gnd_copper(lid).is_empty,
+        )
         seg_ref_gnd = _get_gnd_copper(seg_ref_layer)
         measured_g = measure_coplanar_gap_mil(ln, seg_same_gnd, fallback_gap_mil=coplanar_gap_mil)
-        use_gap = measured_g if (measured_g is not None and measured_g < 5.0 * stackup.prepreg_h_mil) else None
+        use_gap = measured_g if (measured_g is not None and measured_g < 5.0 * seg_stackup.prepreg_h_mil) else None
 
-        imp = evaluate_impedance_mil(ln.width, stackup, coplanar_gap_mil=use_gap, freq_ghz=freq_ghz)
+        imp = evaluate_impedance_mil(ln.width, seg_stackup, coplanar_gap_mil=use_gap, freq_ghz=freq_ghz)
         err_pct = abs(imp.z0_ohm - target_z0_ohm) / target_z0_ohm * 100.0
         seg_elec_deg = electrical_length_deg(len_mm, freq_ghz, imp.er_eff)
         seg_loss_db = imp.loss_db_per_cm * (len_mm / 10.0)
@@ -769,8 +949,14 @@ def analyze_rf_pcb(
                 )
             )
 
+    # 5b. Onboard PCB-antenna module keepout audit (e.g., ESP32-S3-WROOM-1)
+    mod_ant_defects = audit_module_antenna_keepouts(doc)
+    if mod_ant_defects:
+        has_keepout = False
+        defects.extend(mod_ant_defects)
+
     # 7. 3W / 3H Crosstalk isolation audit
-    crosstalk_defects = _detect_crosstalk_3w(doc, rf_lines, net_name, stackup)
+    crosstalk_defects = _detect_crosstalk_3w(doc, rf_lines, net_name, stackup, dominant_gap_mil=dominant_gap)
     defects.extend(crosstalk_defects)
 
     # 8. Open-circuited RF Stub audit
