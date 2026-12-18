@@ -346,18 +346,57 @@ def apply_diff_pair_optimization(
     target_w = before.recommended_width_mil
     pair_lines = doc.net_lines(pos_net) + doc.net_lines(neg_net)
     pair_arcs = doc.net_arcs(pos_net) + doc.net_arcs(neg_net)
+
+    # Pre-build per-layer third-party foreign obstacles + partner-net centerlines for collision-safe clamping
+    foreign_by_layer: dict[int, Any] = {}
+    partner_center_by_net_layer: dict[tuple[str, int], Any] = {}
+    for layer_id in {p.layer_id for p in pair_lines} | {a.layer_id for a in pair_arcs}:
+        foreign_by_layer[layer_id] = _build_foreign_obstacles(
+            doc, ignore_nets={pos_net, neg_net}, layer_id=layer_id
+        )
+        for net_n in (pos_net, neg_net):
+            segs = [
+                LineString([(l.start_x, l.start_y), (l.end_x, l.end_y)])
+                for l in doc.net_lines(net_n, layer_id=layer_id)
+            ] + [arc_to_linestring(a) for a in doc.net_arcs(net_n, layer_id=layer_id)]
+            partner_center_by_net_layer[(net_n, layer_id)] = unary_union(segs) if segs else Polygon()
+
+    def _safe_diff_width(seg_ls: LineString, net_name: str, layer_id: int, orig_w: float) -> float:
+        safe_w = target_w
+        f_obs = foreign_by_layer.get(layer_id)
+        if f_obs is not None and not f_obs.is_empty:
+            max_allow_foreign = 2.0 * (seg_ls.distance(f_obs) - min_clearance_mil)
+            if max_allow_foreign < safe_w:
+                safe_w = max(orig_w, round(max(4.0, max_allow_foreign), 2))
+        partner_net = neg_net if net_name == pos_net else pos_net
+        p_center = partner_center_by_net_layer.get((partner_net, layer_id))
+        if p_center is not None and not p_center.is_empty:
+            # Both P and N widen symmetrically -> center_dist - W >= min_clearance_mil
+            max_allow_pair = seg_ls.distance(p_center) - min_clearance_mil
+            if max_allow_pair < safe_w:
+                safe_w = max(orig_w, round(max(4.0, max_allow_pair), 2))
+        return safe_w
+
     updated_count = 0
+    clamped_count = 0
     for ln in pair_lines:
         if ln.locked:
             continue
-        if abs(ln.width - target_w) > 0.2:
-            patcher.update_line(ln, width=round(target_w, 4))
+        seg_ls = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+        safe_w = _safe_diff_width(seg_ls, ln.net_name, ln.layer_id, ln.width)
+        if safe_w < target_w - 0.1:
+            clamped_count += 1
+        if abs(ln.width - safe_w) > 0.2:
+            patcher.update_line(ln, width=round(safe_w, 4))
             updated_count += 1
     for arc in pair_arcs:
         if arc.locked:
             continue
-        if abs(arc.width - target_w) > 0.2:
-            patcher.update_arc(arc, width=round(target_w, 4))
+        safe_w = _safe_diff_width(arc_to_linestring(arc), arc.net_name, arc.layer_id, arc.width)
+        if safe_w < target_w - 0.1:
+            clamped_count += 1
+        if abs(arc.width - safe_w) > 0.2:
+            patcher.update_arc(arc, width=round(safe_w, 4))
             updated_count += 1
     if updated_count:
         actions.append(

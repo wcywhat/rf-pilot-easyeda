@@ -286,9 +286,9 @@ def parse_epcb2_line(raw_line: str) -> tuple[dict[str, Any], dict[str, Any] | No
 
 
 def find_epcb2_files(project_path: str | Path) -> list[Path]:
-    """Locate .epcb2 files from either a .eprj3 directory or a direct .epcb2 path."""
+    """Locate .epcb2 or .epru files from either a .eprj3 directory or a direct file path."""
     p = Path(project_path)
-    if p.is_file() and p.suffix.lower() == ".epcb2":
+    if p.is_file() and p.suffix.lower() in (".epcb2", ".epru"):
         return [p]
     if p.is_dir():
         pcb_dir = p / "pcb"
@@ -296,8 +296,13 @@ def find_epcb2_files(project_path: str | Path) -> list[Path]:
             files = sorted(pcb_dir.glob("*.epcb2"))
             if files:
                 return files
-        return sorted(p.rglob("*.epcb2"))
-    raise FileNotFoundError(f"Could not locate .epcb2 under: {p}")
+        epcb2s = sorted(p.rglob("*.epcb2"))
+        if epcb2s:
+            return epcb2s
+        eprus = sorted(p.rglob("*.epru"))
+        if eprus:
+            return eprus
+    raise FileNotFoundError(f"Could not locate .epcb2/.epru under: {p}")
 
 
 def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
@@ -313,7 +318,9 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     pcb_client = ""
     pcb_records: dict[tuple[str, str], RawRecord] = {}
     footprint_pad_records: dict[str, dict[str, RawRecord]] = {}
+    footprint_titles: dict[str, str] = {}
     device_to_footprint: dict[str, str] = {}
+    device_titles: dict[str, str] = {}
     max_ticket = 0
     pcb_block_end_line = len(raw_lines)
     in_pcb = False
@@ -339,7 +346,13 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                     pcb_client = current_client
             continue
 
-        # Capture embedded FOOTPRINT pads and DEVICE -> FOOTPRINT mappings for accurate component obstacle expansion
+        # Capture embedded FOOTPRINT pads/titles and DEVICE -> FOOTPRINT/title mappings
+        if current_doc_type == "FOOTPRINT" and rec_type == "META" and isinstance(inner, dict):
+            title = str(inner.get("title") or "")
+            if title:
+                footprint_titles[current_doc_uuid] = title
+            continue
+
         if current_doc_type == "FOOTPRINT" and rec_type == "PAD":
             ticket = int(outer.get("ticket", 0))
             rec_id = str(outer.get("id", ""))
@@ -355,6 +368,14 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             fp_uuid = attrs.get("Footprint")
             if fp_uuid:
                 device_to_footprint[current_doc_uuid] = str(fp_uuid)
+            dtitle = str(
+                inner.get("title")
+                or attrs.get("Manufacturer Part")
+                or attrs.get("Name")
+                or ""
+            )
+            if dtitle:
+                device_titles[current_doc_uuid] = dtitle
             continue
 
         if not in_pcb:
@@ -399,6 +420,7 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     )
 
     pad_nets: dict[tuple[str, str], str] = {}  # (comp_id, pad_elem_id or pad_num) -> net_name
+    comp_child_attrs: dict[str, dict[str, Any]] = {}
     layer_order = 0
     for rec in sorted(live_records.values(), key=lambda r: r.line_index):
         d = rec.data
@@ -565,6 +587,12 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             )
             doc.regions[rg.id] = rg
 
+        elif t == "ATTR":
+            parent_id = str(d.get("parentId") or "")
+            key_name = str(d.get("key") or "")
+            if parent_id and key_name:
+                comp_child_attrs.setdefault(parent_id, {})[key_name] = d.get("value")
+
         elif t == "COMPONENT":
             attrs = d.get("attrs") or {}
             designator = str(attrs.get("Designator") or attrs.get("Name") or "")
@@ -581,18 +609,41 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             )
             doc.components[cp.id] = cp
 
+    # Merge child ATTR records (Designator, Footprint, Device, Value) into COMPONENTs
+    for comp in doc.components.values():
+        child = comp_child_attrs.get(comp.id) or {}
+        if child:
+            for k, v in child.items():
+                if v is not None and k not in comp.attrs:
+                    comp.attrs[k] = v
+            if not comp.designator and child.get("Designator"):
+                comp.designator = str(child["Designator"])
+            dev_uuid = str(child.get("Device") or "")
+            fp_uuid_attr = str(child.get("Footprint") or "")
+            if "DeviceName" not in comp.attrs:
+                resolved_title = device_titles.get(dev_uuid) or footprint_titles.get(fp_uuid_attr) or ""
+                if resolved_title:
+                    comp.attrs["DeviceName"] = resolved_title
+            if fp_uuid_attr and fp_uuid_attr in footprint_titles and "FootprintName" not in comp.attrs:
+                comp.attrs["FootprintName"] = footprint_titles[fp_uuid_attr]
+
     # Expand embedded FOOTPRINT pads for every placed COMPONENT into world PCB coordinates
     for comp in doc.components.values():
         fp_uuid = None
-        dev_raw = comp.attrs.get("DeviceName")
-        if isinstance(dev_raw, str) and dev_raw.strip().startswith("{"):
-            try:
-                dev_obj = json.loads(dev_raw)
-                dev_uuid = dev_obj.get("uuid")
-                if dev_uuid and str(dev_uuid) in device_to_footprint:
-                    fp_uuid = device_to_footprint[str(dev_uuid)]
-            except json.JSONDecodeError:
-                pass
+        if comp.attrs.get("Footprint"):
+            fp_uuid = str(comp.attrs["Footprint"])
+        if not fp_uuid and comp.attrs.get("Device"):
+            fp_uuid = device_to_footprint.get(str(comp.attrs["Device"]))
+        if not fp_uuid:
+            dev_raw = comp.attrs.get("DeviceName")
+            if isinstance(dev_raw, str) and dev_raw.strip().startswith("{"):
+                try:
+                    dev_obj = json.loads(dev_raw)
+                    dev_uuid = dev_obj.get("uuid")
+                    if dev_uuid and str(dev_uuid) in device_to_footprint:
+                        fp_uuid = device_to_footprint[str(dev_uuid)]
+                except json.JSONDecodeError:
+                    pass
         if not fp_uuid or fp_uuid not in footprint_pad_records:
             continue
 

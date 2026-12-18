@@ -118,3 +118,27 @@ def test_auto_rf_chain_discovery_across_anonymous_nets(tmp_path: Path) -> None:
 def test_thin_board_stackup_presets_exist() -> None:
     for name in ("JLC04121H-3313", "JLC04101H-3313", "JLC06121H-3313", "JLC08121H-1080", "JLC08161H-2116"):
         assert name in JLCPCB_STACKUPS
+
+
+def test_layer_phys_ignores_solder_mask_and_infers_er_from_7628_material(tmp_path: Path) -> None:
+    from rf_pilot.physics.stackups import resolve_stackup_with_source
+
+    p = tmp_path / "solder_mask_trap.epcb2"
+    lines = [
+        _rec("DOCHEAD", "DOCHEAD", 1, {"docType": "PCB", "uuid": "sm-uuid", "client": "test"}),
+        _rec("LAYER", '["LAYER",5]', 2, {"layerType": "TOP_SOLDER_MASK", "layerName": "Top Solder Mask", "use": True}),
+        _rec("LAYER", '["LAYER",1]', 3, {"layerType": "TOP", "layerName": "Top", "use": True}),
+        _rec("LAYER", '["LAYER",361]', 4, {"layerType": "SUBSTRATE", "layerName": "Dielectric1", "use": True}),
+        _rec("LAYER", '["LAYER",15]', 5, {"layerType": "SIGNAL", "layerName": "Inner1", "use": True}),
+        _rec("LAYER", '["LAYER",2]', 6, {"layerType": "BOTTOM", "layerName": "Bottom", "use": True}),
+        # Solder mask appears BEFORE substrate in zIndex with Er=3.3 and 0.394 mil (0.01mm) thickness!
+        _rec("LAYER_PHYS", '["LAYER_PHYS",5]', 7, {"material": "", "thickness": 0.394, "permittivity": 3.3, "lossTangent": None, "zIndex": 3}),
+        _rec("LAYER_PHYS", '["LAYER_PHYS",361]', 8, {"material": "7628 RC49% 8.6mil", "thickness": 8.2835, "permittivity": 0.0, "lossTangent": None, "zIndex": 1001}),
+    ]
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    doc = parse_epcb2(p)
+    res = resolve_stackup_with_source(doc, None)
+    assert res.source == "epcb2_layer_phys"
+    assert abs(res.stackup.prepreg_h_mm - 0.2104) < 0.002
+    assert res.stackup.er == 4.6
+

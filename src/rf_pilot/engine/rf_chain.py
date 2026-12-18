@@ -150,10 +150,11 @@ def _is_ground_or_power(net_name: str) -> bool:
 
 def _is_rf_connector(comp: ComponentPrimitive, dev_name: str) -> bool:
     u_dev = dev_name.upper()
+    u_fp = str(comp.attrs.get("FootprintName") or "").upper()
     u_des = comp.designator.upper()
-    if u_des.startswith(("ANT", "J_ANT", "J_RF")):
+    if u_des.startswith(("ANT", "J_ANT", "J_RF", "RF", "SMA")):
         return True
-    return any(kw in u_dev for kw in RF_CONNECTOR_KEYWORDS)
+    return any(kw in u_dev or kw in u_fp for kw in RF_CONNECTOR_KEYWORDS)
 
 
 def _is_rf_transceiver(comp: ComponentPrimitive, dev_name: str) -> bool:

@@ -240,32 +240,67 @@ def resolve_stackup_with_source(
             )
         return StackupResolution(stackup=JLCPCB_STACKUPS[preset_name], source="explicit_preset")
 
-    # 1. Try reading directly from `.epcb2` LAYER_PHYS substrate between Top and Inner1
+    # 1. Try reading directly from `.epcb2` LAYER_PHYS SUBSTRATE between Top and Inner1/Bottom
+    # IMPORTANT: Explicitly exclude TOP_SOLDER_MASK / BOT_SOLDER_MASK (0.01mm, Er=3.3)!
+    def _is_substrate_layer(lid: int) -> bool:
+        linfo = doc.layers.get(lid)
+        if linfo is not None:
+            return linfo.layer_type.upper() == "SUBSTRATE"
+        return lid >= 50
+
+    def _infer_er_from_material(mat: str | None) -> float | None:
+        if not mat:
+            return None
+        m = mat.upper()
+        if "7628" in m:
+            return 4.6
+        if "3313" in m:
+            return 4.1
+        if "2116" in m:
+            return 4.2
+        if "1080" in m or "106" in m:
+            return 4.05
+        if "4350" in m:
+            return 3.66
+        if "4003" in m:
+            return 3.55
+        if "5880" in m or "F4BM" in m:
+            return 2.20
+        if "FR4" in m or "FR-4" in m:
+            return 4.5
+        return None
+
     substrates = [
         lp
         for lp in doc.layer_phys.values()
-        if lp.thickness_mil > 0 and lp.permittivity is not None and lp.permittivity > 1.0
+        if _is_substrate_layer(lp.layer_id) and lp.thickness_mil > 0.5
     ]
     if substrates:
         sub = sorted(substrates, key=lambda x: x.z_index)[0]
-        copper_count = len(doc.copper_layer_ids()) or 4
-        # Extract top copper thickness if explicitly filled
-        top_cu_mm = 0.035
-        if 1 in doc.layer_phys and doc.layer_phys[1].thickness_mil > 0:
-            top_cu_mm = doc.layer_phys[1].thickness_mil * MIL_TO_MM
-        st = StackupPreset(
-            name=f"EPCB2_{sub.material or 'SUBSTRATE'}_{copper_count}L",
-            layer_count=copper_count,
-            board_thickness_mm=1.6,
-            outer_copper_mm=top_cu_mm,
-            inner_copper_mm=0.0152,
-            prepreg_h_mm=sub.thickness_mil * MIL_TO_MM,
-            er=float(sub.permittivity),
-            loss_tangent=float(sub.loss_tangent) if sub.loss_tangent is not None else 0.02,
-            material_code=str(sub.material or "CUSTOM"),
-            description=f"直接从 .epcb2 LAYER_PHYS 提取: 介质={sub.material}, H={sub.thickness_mil * MIL_TO_MM:.4f}mm, Er={sub.permittivity}",
-        )
-        return StackupResolution(stackup=st, source="epcb2_layer_phys")
+        er_val = float(sub.permittivity) if (sub.permittivity is not None and sub.permittivity > 1.0) else None
+        inferred_er_note = None
+        if er_val is None:
+            er_val = _infer_er_from_material(sub.material)
+            if er_val is not None:
+                inferred_er_note = f"LAYER_PHYS 介质 '{sub.material}' 未填 Er，按材料库推定 Er={er_val}"
+        if er_val is not None and er_val > 1.0:
+            copper_count = len(doc.copper_layer_ids()) or 4
+            top_cu_mm = 0.035
+            if 1 in doc.layer_phys and doc.layer_phys[1].thickness_mil > 0:
+                top_cu_mm = doc.layer_phys[1].thickness_mil * MIL_TO_MM
+            st = StackupPreset(
+                name=f"EPCB2_{sub.material or 'SUBSTRATE'}_{copper_count}L",
+                layer_count=copper_count,
+                board_thickness_mm=round(sum(s.thickness_mil for s in substrates) * MIL_TO_MM, 2) or 1.6,
+                outer_copper_mm=top_cu_mm,
+                inner_copper_mm=0.0152,
+                prepreg_h_mm=sub.thickness_mil * MIL_TO_MM,
+                er=er_val,
+                loss_tangent=float(sub.loss_tangent) if (sub.loss_tangent is not None and sub.loss_tangent > 0) else 0.02,
+                material_code=str(sub.material or "CUSTOM"),
+                description=f"直接从 .epcb2 LAYER_PHYS 提取: 介质={sub.material}, H={sub.thickness_mil * MIL_TO_MM:.4f}mm, Er={er_val}",
+            )
+            return StackupResolution(stackup=st, source="epcb2_layer_phys", warning=inferred_er_note)
 
     # 2. Fallback by copper layer count, with explicit warning
     copper_count = len(doc.copper_layer_ids())
