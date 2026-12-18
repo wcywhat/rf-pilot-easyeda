@@ -64,6 +64,24 @@ class ActiveSnapshotResult:
         return d
 
 
+@dataclass
+class HighlightResult:
+    ok: bool
+    session_id: str
+    window_title: str
+    pcb_name: str
+    selected_count: int
+    matched_designators: list[str] = field(default_factory=list)
+    matched_nets: list[str] = field(default_factory=list)
+    marker_count: int = 0
+    viewport_region_mil: dict[str, float] | None = None
+    toast_shown: bool = False
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 def _merge_epru_libs_with_live_pcb(epru_text: str, live_pcb_source: str) -> str:
     """Keep SYMBOL/FOOTPRINT/DEVICE blocks from .epru and replace PCB block with live in-memory buffer."""
     if not live_pcb_source.strip():
@@ -454,6 +472,336 @@ class LcedaCli:
             snapshot_path=str(snapshot_file),
             has_embedded_libraries=has_libs,
             native_drc=drc_res,
+        )
+
+    def highlight_in_active_pcb(
+        self,
+        designators: list[str] | None = None,
+        nets: list[str] | None = None,
+        primitive_ids: list[str] | None = None,
+        location_mil: tuple[float, float] | None = None,
+        radius_mil: float = 90.0,
+        message: str = "",
+        clear_only: bool = False,
+        session_id: str | None = None,
+    ) -> HighlightResult:
+        """Select, highlight, place non-destructive radar markers, and zoom camera in the active EasyEDA PCB window."""
+        sessions = [s for s in self.list_sessions() if s.get("status") == "alive"]
+        chosen: dict[str, Any] | None = None
+        if session_id:
+            chosen = next((s for s in sessions if str(s.get("sessionId")) == str(session_id)), None)
+            if chosen is None:
+                raise RuntimeError(f"指定的嘉立创EDA会话 '{session_id}' 未运行。当前在线会话: {sessions}")
+        else:
+            gui_user = [s for s in sessions if not s.get("headless", False) and s.get("origin") == "user"]
+            gui_any = [s for s in sessions if not s.get("headless", False)]
+            chosen = (gui_user or gui_any or sessions or [None])[0]
+
+        if chosen is None:
+            raise RuntimeError(
+                "未检测到正在运行的嘉立创EDA客户端窗口。请先在嘉立创EDA (V4.1.70+) 中打开目标工程。"
+            )
+
+        sid = str(chosen["sessionId"])
+        title = str(chosen.get("title") or "")
+        des_list = [str(d).strip() for d in (designators or []) if str(d).strip()]
+        net_list = [str(n).strip() for n in (nets or []) if str(n).strip()]
+        pid_list = [str(p).strip() for p in (primitive_ids or []) if str(p).strip()]
+        loc_pair = [float(location_mil[0]), float(location_mil[1])] if location_mil is not None else None
+        rad = max(25.0, float(radius_mil or 90.0))
+
+        payload_json = json.dumps(
+            {
+                "designators": des_list,
+                "nets": net_list,
+                "primitiveIds": pid_list,
+                "locationMil": loc_pair,
+                "radiusMil": rad,
+                "message": message.strip(),
+                "clearOnly": bool(clear_only),
+            }
+        )
+
+        js = f"""
+        const req = {payload_json};
+        const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+        if (!Array.isArray(pcbs) || pcbs.length === 0) {{
+          return {{ ok: false, error: '当前打开的嘉立创EDA工程中没有 PCB 文档。' }};
+        }}
+        let curDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
+          ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
+          : null;
+        const targetPcb = (curDoc && curDoc.documentType === 3)
+          ? (pcbs.find(p => p.uuid === curDoc.uuid) || pcbs[0])
+          : pcbs[0];
+        const tabId = await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
+        if (tabId && eda.dmt_EditorControl.activateDocument) {{
+          await eda.dmt_EditorControl.activateDocument(tabId);
+        }}
+
+        try {{ await eda.pcb_SelectControl.clearSelected(); }} catch (e) {{}}
+        try {{ await eda.dmt_EditorControl.removeIndicatorMarkers(tabId); }} catch (e) {{}}
+
+        const showToast = (txt, kind) => {{
+          try {{
+            if (eda.sys_Message && eda.sys_Message.showToastMessage) {{
+              eda.sys_Message.showToastMessage(txt, kind || 'info', 6);
+              return true;
+            }}
+            if (eda.sys_ToastMessage && eda.sys_ToastMessage.showMessage) {{
+              eda.sys_ToastMessage.showMessage(txt, kind || 'info', 6);
+              return true;
+            }}
+          }} catch (e) {{}}
+          return false;
+        }};
+
+        if (req.clearOnly) {{
+          const tOk = showToast(req.message || 'RF-Pilot: 已清除画布高亮与定位标记', 'info');
+          return {{
+            ok: true,
+            pcbName: targetPcb.name || 'PCB',
+            selectedCount: 0,
+            matchedDesignators: [],
+            matchedNets: [],
+            markerCount: 0,
+            viewport: null,
+            toastShown: tOk
+          }};
+        }}
+
+        const selSet = new Set(req.primitiveIds || []);
+        const xs = [];
+        const ys = [];
+        const markers = [];
+        const matchedDes = [];
+        const matchedNets = [];
+
+        // 1. Match component designators
+        if (req.designators.length > 0 || req.primitiveIds.length > 0) {{
+          const wantDes = new Set(req.designators.map(s => s.toUpperCase()));
+          const wantIds = new Set(req.primitiveIds);
+          const comps = await eda.pcb_PrimitiveComponent.getAll();
+          if (Array.isArray(comps)) {{
+            for (const c of comps) {{
+              const cid = c.getState_PrimitiveId ? String(c.getState_PrimitiveId()) : '';
+              const cdes = c.getState_Designator ? String(c.getState_Designator() || '').trim() : '';
+              if ((cdes && wantDes.has(cdes.toUpperCase())) || (cid && wantIds.has(cid))) {{
+                if (cid) selSet.add(cid);
+                if (cdes && !matchedDes.includes(cdes)) matchedDes.push(cdes);
+                const cx = c.getState_X ? Number(c.getState_X()) : NaN;
+                const cy = c.getState_Y ? Number(c.getState_Y()) : NaN;
+                let cMinX = cx, cMaxX = cx, cMinY = cy, cMaxY = cy;
+                if (!Number.isNaN(cx) && !Number.isNaN(cy)) {{
+                  xs.push(cx);
+                  ys.push(cy);
+                }}
+                try {{
+                  const pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cid);
+                  if (Array.isArray(pins) && pins.length > 0) {{
+                    for (const p of pins) {{
+                      const px = p.getState_X ? Number(p.getState_X()) : NaN;
+                      const py = p.getState_Y ? Number(p.getState_Y()) : NaN;
+                      if (!Number.isNaN(px) && !Number.isNaN(py)) {{
+                        xs.push(px);
+                        ys.push(py);
+                        cMinX = Number.isNaN(cMinX) ? px : Math.min(cMinX, px);
+                        cMaxX = Number.isNaN(cMaxX) ? px : Math.max(cMaxX, px);
+                        cMinY = Number.isNaN(cMinY) ? py : Math.min(cMinY, py);
+                        cMaxY = Number.isNaN(cMaxY) ? py : Math.max(cMaxY, py);
+                      }}
+                    }}
+                  }}
+                }} catch (e) {{}}
+                if (!Number.isNaN(cMinX) && !Number.isNaN(cMinY)) {{
+                  const padM = 35;
+                  markers.push({{
+                    type: 'rectangle',
+                    left: cMinX - padM,
+                    right: cMaxX + padM,
+                    top: cMaxY + padM,
+                    bottom: cMinY - padM
+                  }});
+                }}
+              }}
+            }}
+          }}
+        }}
+
+        // 2. Match nets across LINE, ARC, and VIA primitives
+        for (const netName of req.nets) {{
+          let hitNet = false;
+          try {{
+            const lines = await eda.pcb_PrimitiveLine.getAll(netName);
+            if (Array.isArray(lines)) {{
+              for (const ln of lines) {{
+                const lid = ln.getState_PrimitiveId ? String(ln.getState_PrimitiveId()) : '';
+                if (lid) {{ selSet.add(lid); hitNet = true; }}
+                const sx = ln.getState_StartX ? Number(ln.getState_StartX()) : NaN;
+                const sy = ln.getState_StartY ? Number(ln.getState_StartY()) : NaN;
+                const ex = ln.getState_EndX ? Number(ln.getState_EndX()) : NaN;
+                const ey = ln.getState_EndY ? Number(ln.getState_EndY()) : NaN;
+                if (!Number.isNaN(sx) && !Number.isNaN(sy)) {{ xs.push(sx); ys.push(sy); }}
+                if (!Number.isNaN(ex) && !Number.isNaN(ey)) {{ xs.push(ex); ys.push(ey); }}
+              }}
+            }}
+          }} catch (e) {{}}
+          try {{
+            if (eda.pcb_PrimitiveArc && eda.pcb_PrimitiveArc.getAll) {{
+              const arcs = await eda.pcb_PrimitiveArc.getAll(netName);
+              if (Array.isArray(arcs)) {{
+                for (const ar of arcs) {{
+                  const aid = ar.getState_PrimitiveId ? String(ar.getState_PrimitiveId()) : '';
+                  if (aid) {{ selSet.add(aid); hitNet = true; }}
+                  const sx = ar.getState_StartX ? Number(ar.getState_StartX()) : NaN;
+                  const sy = ar.getState_StartY ? Number(ar.getState_StartY()) : NaN;
+                  const ex = ar.getState_EndX ? Number(ar.getState_EndX()) : NaN;
+                  const ey = ar.getState_EndY ? Number(ar.getState_EndY()) : NaN;
+                  if (!Number.isNaN(sx) && !Number.isNaN(sy)) {{ xs.push(sx); ys.push(sy); }}
+                  if (!Number.isNaN(ex) && !Number.isNaN(ey)) {{ xs.push(ex); ys.push(ey); }}
+                }}
+              }}
+            }}
+          }} catch (e) {{}}
+          try {{
+            const vias = await eda.pcb_PrimitiveVia.getAll(netName);
+            if (Array.isArray(vias)) {{
+              for (const v of vias) {{
+                const vid = v.getState_PrimitiveId ? String(v.getState_PrimitiveId()) : '';
+                if (vid) {{ selSet.add(vid); hitNet = true; }}
+                const vx = v.getState_X ? Number(v.getState_X()) : NaN;
+                const vy = v.getState_Y ? Number(v.getState_Y()) : NaN;
+                if (!Number.isNaN(vx) && !Number.isNaN(vy)) {{ xs.push(vx); ys.push(vy); }}
+              }}
+            }}
+          }} catch (e) {{}}
+          if (hitNet) matchedNets.push(netName);
+        }}
+
+        // 3. Explicit radar bullseye at location_mil
+        if (Array.isArray(req.locationMil) && req.locationMil.length === 2) {{
+          const lx = Number(req.locationMil[0]);
+          const ly = Number(req.locationMil[1]);
+          const r = Number(req.radiusMil || 90);
+          xs.push(lx - r, lx + r);
+          ys.push(ly - r, ly + r);
+          markers.push({{ type: 'circle', x: lx, y: ly, r: r }});
+          markers.push({{ type: 'circle', x: lx, y: ly, r: Math.max(20, r * 0.3) }});
+        }}
+
+        // 4. Select primitives (with cross-probe fallback if IDs were not matched directly)
+        const idArr = Array.from(selSet);
+        if (idArr.length > 0) {{
+          try {{ await eda.pcb_SelectControl.doSelectPrimitives(idArr); }} catch (e) {{}}
+        }} else if (req.designators.length > 0 || req.nets.length > 0) {{
+          try {{
+            await eda.pcb_SelectControl.doCrossProbeSelect(
+              req.designators.length > 0 ? req.designators : undefined,
+              undefined,
+              req.nets.length > 0 ? req.nets : undefined,
+              true,
+              true
+            );
+          }} catch (e) {{}}
+        }}
+
+        let actualSel = [];
+        try {{
+          actualSel = await eda.pcb_SelectControl.getAllSelectedPrimitives_PrimitiveId();
+        }} catch (e) {{}}
+        const selectedCount = Array.isArray(actualSel) && actualSel.length > 0 ? actualSel.length : idArr.length;
+
+        // 5. Render non-destructive red radar indicator markers & zoom camera smoothly
+        if (markers.length > 0 && eda.dmt_EditorControl.generateIndicatorMarkers) {{
+          try {{
+            await eda.dmt_EditorControl.generateIndicatorMarkers(
+              markers,
+              {{ r: 255, g: 59, b: 48, alpha: 1 }},
+              3,
+              false,
+              tabId
+            );
+          }} catch (e) {{}}
+        }}
+
+        let viewport = null;
+        if (xs.length > 0 && ys.length > 0) {{
+          const minX = Math.min(...xs);
+          const maxX = Math.max(...xs);
+          const minY = Math.min(...ys);
+          const maxY = Math.max(...ys);
+          const span = Math.max(maxX - minX, maxY - minY, 160);
+          const margin = Math.max(120, span * 0.45);
+          const left = minX - margin;
+          const right = maxX + margin;
+          const top = maxY + margin;
+          const bottom = minY - margin;
+          viewport = {{
+            left: Math.round(left * 10) / 10,
+            right: Math.round(right * 10) / 10,
+            top: Math.round(top * 10) / 10,
+            bottom: Math.round(bottom * 10) / 10
+          }};
+          let zoomed = false;
+          try {{
+            zoomed = Boolean(await eda.dmt_EditorControl.zoomToRegion(left, right, top, bottom, tabId));
+          }} catch (e) {{}}
+          if (!zoomed && selectedCount > 0) {{
+            try {{ await eda.dmt_EditorControl.zoomToSelectedPrimitives(tabId); }} catch (e) {{}}
+          }}
+        }} else if (selectedCount > 0) {{
+          try {{
+            const zb = await eda.dmt_EditorControl.zoomToSelectedPrimitives(tabId);
+            if (zb && typeof zb === 'object') viewport = zb;
+          }} catch (e) {{}}
+        }}
+
+        const autoLabel = [
+          matchedDes.length ? ('器件 ' + matchedDes.join(',')) : '',
+          matchedNets.length ? ('网络 ' + matchedNets.join(',')) : '',
+          req.locationMil ? ('坐标 (' + req.locationMil[0] + ',' + req.locationMil[1] + ') mil') : ''
+        ].filter(Boolean).join(' | ');
+        const toastTxt = req.message || ('RF-Pilot 已定位高亮: ' + (autoLabel || (selectedCount + ' 个图元')));
+        const toastShown = showToast(toastTxt, 'warn');
+
+        return {{
+          ok: true,
+          pcbName: targetPcb.name || 'PCB',
+          selectedCount,
+          matchedDesignators: matchedDes,
+          matchedNets: matchedNets,
+          markerCount: markers.length,
+          viewport,
+          toastShown
+        }};
+        """
+        res = self.invoke(sid, js, timeout=35)
+        val = res.get("value") or {}
+        if not res.get("ok") or not val.get("ok"):
+            err = val.get("error") or res
+            raise RuntimeError(f"嘉立创EDA 画布定位高亮失败: {err}")
+
+        sel_cnt = int(val.get("selectedCount") or 0)
+        m_des = [str(x) for x in (val.get("matchedDesignators") or [])]
+        m_nets = [str(x) for x in (val.get("matchedNets") or [])]
+        mk_cnt = int(val.get("markerCount") or 0)
+        vp = val.get("viewport") if isinstance(val.get("viewport"), dict) else None
+        pcb_name = str(val.get("pcbName") or "PCB")
+        return HighlightResult(
+            ok=True,
+            session_id=sid,
+            window_title=title,
+            pcb_name=pcb_name,
+            selected_count=sel_cnt,
+            matched_designators=m_des,
+            matched_nets=m_nets,
+            marker_count=mk_cnt,
+            viewport_region_mil=vp,
+            toast_shown=bool(val.get("toastShown")),
+            summary=(
+                f"已在 [{title}] 画布定位高亮: 选中图元={sel_cnt}, 器件={m_des}, "
+                f"网络={m_nets}, 雷达标记={mk_cnt}, 视口={vp}"
+            ),
         )
 
     def run_native_drc(

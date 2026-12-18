@@ -1,7 +1,9 @@
 # RF-Pilot for EasyEDA
 
-> **嘉立创EDA「AI驱动硬件开发—工具生态热身赛」参赛作品（AI Agent 赛道）**  
-> 面向 2/4/6/8 层射频与高速 PCB 的**电磁感知诊断 + 碰撞安全 `.eprj3`/`.epcb2` 调优 + 嘉立创EDA 官方原生重铺铜与 DRC 闭环** AI Agent。
+**统一参赛话题：`#嘉立创EDA AI生态热身赛`**
+
+> **嘉立创EDA「AI驱动硬件开发—工具生态热身赛」参赛作品（AI Agent 赛道）** | `#嘉立创EDA AI生态热身赛`  
+> 面向 2/4/6/8 层射频与高速 PCB 的**电磁感知诊断 + 阻容感物理参数签核 + 碰撞安全 `.eprj3` 调优 + 嘉立创EDA 实时画布高亮与原生 DRC 闭环** AI Agent。
 
 ---
 
@@ -39,15 +41,16 @@
 - **自动顺藤摸瓜发现射频链（`trace_rf_chain`）与整板电路摘要（`extract_circuit_digest`）**：从天线座（`IPEX`/`SMA`/`ANT`）穿过 π/T 型匹配元件自动追踪到射频芯片（自动区分高频射频载波链、MMIC Bias-Tee 直流偏置扼流圈支路与 VCO `TUNE` 直流调谐端口）；并可将全板电源树、稳压器规格、芯片引脚接线、射频二端口复数 ABCD 矩阵阻抗匹配与全板 `R/L/C` 物理数值浓缩为零坐标噪音的结构化摘要供 AI Agent 做原理级推理；
 - **上电启动、阻容感物理参数（`R/L/C`）与 PI/EMC 前置签核（`preflight_check` + `rlc_audit.py` + `pi_emc.py`）**：100% 确定性检查：
   - **连通与上电防呆**：未连通断路/飞线、正电源脚悬空或对地短路、芯片供电脚就近退耦距离、晶振过长/下方穿线、主控 `EN`/`NRST` 死锁、USB `D+/D-` 极性接反、Type-C `CC1/CC2` 共用下拉、串口 `TX-TX` 撞车、无线模组板载 PCB 天线全层净空入侵；
-  - **12 项 `R / L / C` 真实物理参数核验**：射频隔直耦合电容容抗 $|X_C|$ 与大容量低 SRF 拦截、射频电感 `nH` 误贴 `μH` 拦截（自动豁免 Bias-Tee 扼流圈与 `NC`/`DNP` 空贴占位）、L/π/T 匹配网络拓扑排序 **2×2 复数 ABCD 矩阵 $Z_{\text{in}}$ 与 $S_{11}/S_{21}$ 求解**、电源干路误串高阻电阻、DC-DC 功率电感误选 `nH`、`FB/ADJ` 反馈分压比输出电压核验、退耦误用 `pF` 小电容与 LDO 输出 `μF` 储能电容配对、无源晶振负载电容误贴 `nF/μF`、`EN/NRST` 上电延时 $\tau = R \cdot C$ 时间常数、Type-C `CC` 精确 `5.1kΩ` 核验、I2C 上拉阻值区间（`1kΩ~15kΩ`）及 LED 限流电阻欧姆定律烧灯/不亮核查；
+  - **15 项 `R / L / C` 真实物理参数核验**：射频隔直耦合电容容抗 $|X_C|$ 与大容量低 SRF 拦截、射频电感 `nH` 误贴 `μH` 拦截（自动豁免 Bias-Tee 扼流圈与 `NC`/`DNP` 空贴占位）、**串入相邻元件间真实微带线传输线矩阵（含电长度相位旋转 $\theta=\beta l$ 与损耗 $\alpha$）的 2×2 复数 ABCD 矩阵 $Z_{\text{in}}$ 与 $S_{11}/S_{21}$ 求解**、**电源轨电容额定耐压（Voltage Rating）击穿防爆与降额裕量核查**、**阻容感漏标 `Value` 的 SMT 生产防呆告警**、电源干路误串高阻电阻、DC-DC 功率电感误选 `nH`、`FB/ADJ` 反馈分压比输出电压核验、退耦误用 `pF` 小电容与 LDO 输出 `μF` 储能电容配对、无源晶振负载电容误贴 `nF/μF`、`EN/NRST` 上电延时 $\tau = R \cdot C$ 时间常数、Type-C `CC` 精确 `5.1kΩ` 核验、I2C 上拉阻值区间（`1kΩ~15kΩ`）及 LED 限流电阻欧姆定律烧灯/不亮核查；
   - **4 项实用 PI/EMC 规则**：IPC-2152 电源干路细脖子/过孔载流瓶颈、DC-DC `SW` 动点与高频热回路面积（$\text{mm}^2$）审计、接口 ESD/TVS 走线先后顺序与 T 型分叉 Stub 最短路检查、板边高速/射频辐射与板边 GND 屏蔽过孔栅栏检查及自动补孔，并输出**带 8 维 KPI 与全板坐标风险标号的 SVG `report.html`**。
 
-### 4. 嘉立创EDA 官方客户端实机闭环与活跃窗口只读直连（`src/rf_pilot/eda/lceda_cli.py`）
+### 4. 嘉立创EDA 官方客户端实机闭环、活跃窗口直连与画布镜头自动跳转高亮（`src/rf_pilot/eda/lceda_cli.py`）
 - **活跃窗口一键只读巡检（`inspect_active_easyeda` / `rf-pilot inspect-live`）**：无需手工导出文件，直接连上用户当前打开的嘉立创EDA 客户端窗口，只读抓取实时画布与内嵌器件库，一键输出前置防呆 SVG 报告、射频链/差分对诊断及实时原生 DRC 结果；
+- **画布镜头自动跳转与雷达高亮（`highlight_in_easyeda` / `rf-pilot highlight`）**：查出问题器件、网络或违规坐标后，AI 可直接遥控当前打开的嘉立创EDA 窗口自动缩放飞到目标位置、高亮选中问题器件/走线、绘制无损红色雷达定位圈并弹出客户端内提示条；
 - **无头重铺铜与原生 DRC 终审闭环**：自动定位本机 `lceda-pro`（v4.1.70+），依次执行官方 `format validate` → 无头模式调用 `eda.pcb_PrimitivePour.rebuildAllCopperRegions()` 重新铺铜 + `save()` → 执行原生 `eda.pcb_Drc.check(true, false, true)` 并将嵌套报错树归类统计。
 
-### 5. 标准 MCP Server（12 个工具）+ 多厂商模型同版本跑分套件（`rf-pilot bench`）
-- 暴露 12 个标准 MCP 工具：`inspect_active_easyeda`、`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
+### 5. 标准 MCP Server（13 个工具）+ 多厂商模型同版本跑分套件（`rf-pilot bench`）
+- 暴露 13 个标准 MCP 工具：`inspect_active_easyeda`、`highlight_in_easyeda`、`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
 - 已在 **Google Antigravity** 宿主实机接入并通过端到端自动诊断修复验证；内置零第三方 HTTP 依赖的 12 家全球主流厂商 OpenAI 兼容适配层与 **`rf-pilot bench` 批量评测套件**，支持同一 Git Commit 对 Cases 1–3 自动跑分、归档 `trace.jsonl` / `run_record.json` 并生成 [benchmarks/LEADERBOARD.md](benchmarks/LEADERBOARD.md)。
 
 ---
@@ -59,14 +62,14 @@
 | **Case 1：4层 2.45GHz ESP32 射频板** | `cases/esp32_2g4_4layer` | 阻抗误差 ≤ 5%、90° 拐角 = 0、缝合孔覆盖率 ≥ 90%、具备天线净空、格式校验 = 0 错、原生 DRC = 0 错 | `Z0: 69.16 → 50.0Ω`、拐角 `2 → 0`、过孔覆盖 `11.8% → 100%`、格式校验 `0` 错、真机原生 DRC **`0` 报错（全绿）**、评分 `41 → 100` | ✅ PASS |
 | **Case 2：4层 868MHz LoRa 跨分割板** | `cases/lora_subg_split_gnd` | 检出跨分割/3W串扰/Stub/并联电感/叠层缺失；剪除 Stub、补匹配地孔、调优至 50Ω±5%、拐角=0、覆盖≥90%、原生 DRC=0 | `Z0: 73.96 → 50.0Ω`、Stub `1 → 0`、拐角 `3 → 0`、过孔覆盖 `20% → 100%`、格式校验 `0` 错、真机原生 DRC **`0` 报错（全绿）**、评分 `14 → 90` | ✅ PASS |
 | **Case 3：4层 USB 90Ω 差分板** | `cases/usb_hs_diff_4layer` | 差分阻抗 90Ω±10%、补齐全部漏回流地过孔（=0）、格式校验 = 0 错、原生 DRC = 0 错 | `Zdiff: 151.9 → 89.99Ω`、漏回流孔 `2 → 0`、格式校验 `0` 错、真机原生 DRC **`0` 报错（全绿）**、评分 `45 → 100` | ✅ PASS |
-| **官方客户端实机闭环** | 全部 3 个基准工程 + 活跃窗口直连 + `lceda-pro v4.1.128` | `format validate` 0 错误 0 警告、无头重铺铜保存成功、全部 3 案真机原生 DRC = 0 报错 | 全部通过（50 项测试全绿，含 `lceda-pro` 实机、R/L/C 物理参数、PI/EMC 与跑分测试） | ✅ PASS |
-| **8 层真实商业大板压测** | 立创·泰山派 RK3566（6.7MB, 8层, 497器件, 5339条弧线） | 1 秒内完成扫描；解析全板 R/L/C 物理值与 DNP 空贴匹配网络；阻抗/等长解析准确 0 误报 | `414/414 (100%)` 阻容感与磁珠数值解析；识别 `C259/C260=NC` 空贴并算出 `C261(10pF)` $S_{11}=-23.8\text{ dB}$；Wi-Fi `50.64Ω`；USB `88.84Ω`（0 误报） | ✅ PASS |
+| **官方客户端实机闭环** | 全部 3 个基准工程 + 活跃窗口直连/高亮 + `lceda-pro v4.1.128` | `format validate` 0 错误 0 警告、无头重铺铜保存成功、全部 3 案真机原生 DRC = 0 报错 | 全部通过（51 项测试全绿，含 `lceda-pro` 实机、R/L/C 物理参数、PI/EMC 与跑分测试） | ✅ PASS |
+| **8 层真实商业大板压测** | 立创·泰山派 RK3566（6.7MB, 8层, 497器件, 5339条弧线） | 1 秒内完成扫描；100% 解析全板 R/L/C 与耐压；分布 ABCD 射频核算与阻抗解析准确 | `414/414 (100%)` 阻容感解析；精准揪出 `VCC12V_DCIN` 上 `C258` 误用 `10V` 耐压电容；分布 ABCD $S_{11}=-28.0\text{ dB}$ ($\theta=40.7^\circ$)；USB `88.84Ω` | ✅ PASS |
 | **多厂商模型兼容性评测** | 同一代码版本 + Cases 1–3 | 接入并实测通过多家全球主流模型厂商，附完整可复现日志 | Google Antigravity 宿主实测通过；多厂商批量评测持续推进中 | 🚧 进行中 |
 | **物理仪器实测闭环** | 4 层 2.45GHz 对比打样板（VNA + SA） | 嘉立创打样前后对比板，实测 S11/S21 与频谱杂散对比验证 | 规划中（2027-01 打样实测） | 📋 计划中 |
 
 ---
 
-## 四、快速开始
+## 四、快速开始与三大测试案例逐项复现说明
 
 ### 1. 环境安装（Python 3.11+）
 
@@ -75,45 +78,95 @@ python -m venv .venv
 .venv\Scripts\pip.exe install -e ".[dev]"
 ```
 
-### 2. 运行全部自动化测试与三大核心基准验收
+### 2. 运行全部自动化测试与一键三案总验收
 
 ```powershell
-# 运行单元测试与集成测试（46 项快速测试）
+# 运行离线单元与集成测试（47 项快速测试，无需启动桌面客户端，约 4 秒完成）
 .venv\Scripts\pytest.exe tests -k "not test_lceda_cli" -v
 
-# 若本机已安装嘉立创EDA专业版 v4.1.70+，运行官方 CLI 实机闭环测试
+# 若本机已安装嘉立创EDA专业版 v4.1.70+，运行官方 CLI 实机重铺铜与原生 DRC 闭环测试（4 项实机测试）
 .venv\Scripts\pytest.exe tests\test_lceda_cli.py -v
 
-# 一键验证 3 个可复现核心测试案例
+# 一键批量验证 3 个可运行核心测试案例
 .venv\Scripts\python.exe -m rf_pilot.cli verify-all --cases-dir cases --out output/verify_all
 ```
 
-### 3. 常用 CLI 命令
+**`verify-all` 预期控制台输出：**
+```text
+[PASS] Case 1 (ESP32 2.45GHz 4L): Z0 69.16->50.0Ω, Corners [2, 0], ViaCov [11.8, 100.0], Score 41->100
+[PASS] Case 2 (LoRa 868MHz Split-GND): Z0 73.96->50.0Ω, Corners [3, 0], ViaCov [20.0, 100.0], Score 14->90
+[PASS] Case 3 (USB 90Ω Diff Pair): Zdiff 151.9->89.99Ω, MissingRetVia [2, 0], Score 45->100
+```
+
+### 3. 三个可运行测试案例的独立运行命令与预期结果
+
+#### ▶ 案例 1：`cases/esp32_2g4_4layer`（4层 2.45GHz ESP32 Wi-Fi/BLE 射频馈线综合调优）
+- **预设缺陷**：射频线 `RF_ANT` 误画为 `8 mil`（实测 CPWG 阻抗 `69.16 Ω`，严重失配）、存在 `2` 处 90° 直角拐弯、两侧 $\lambda_g/20$ 缝合地过孔覆盖率仅 `11.8%`、天线辐射区缺少禁铺铜 `PROHIBIT` 净空区。
+- **独立运行命令**：
+  ```powershell
+  .venv\Scripts\python.exe -m rf_pilot.cli fix cases/esp32_2g4_4layer --net RF_ANT --freq-ghz 2.45 --stackup JLC04161H-7628 --out output/case1_fixed --native-drc
+  ```
+- **预期结果**：
+  - 线宽自动调优至 `12.54 mil`，特性阻抗从 `69.16 Ω` 收敛至 **`50.00 Ω`**（误差 `0.0% <= 5%`）；
+  - `2` 处 90° 拐角全部安全切为 45° 倒角（残留直角 `0` 处）；
+  - 自动避让焊盘补打 `SUTURE` 缝合地过孔，覆盖率从 `11.8%` 提升至 **`100.0%`**，并写入天线 `PROHIBIT` 净空区；
+  - 射频健康评分从 **`41` → `100`**；生成 `output/case1_fixed/report.html`；嘉立创EDA `format validate` 0 错误、重铺铜后原生 DRC **`totalErrors=0`（0 报错）**。
+
+#### ▶ 案例 2：`cases/lora_subg_split_gnd`（4层 868MHz LoRa 跨分割 + 悬空 Stub + 并联匹配地孔修复）
+- **预设缺陷**：空白 `LAYER_PHYS` 未声明叠层、L2 参考地平面被电源槽切开（**参考地跨分割**）、`6 mil` 细线（`73.96 Ω`）、`3` 处直角拐弯、存在悬空开路射频枝节 **Stub**、邻近 `SPI_CLK` 违反 3W 串扰间距、并联匹配元件接地焊盘缺少就近回流地过孔。
+- **独立运行命令**：
+  ```powershell
+  .venv\Scripts\python.exe -m rf_pilot.cli fix cases/lora_subg_split_gnd --net LORA_RF --freq-ghz 0.868 --stackup JLC04161H-7628 --out output/case2_fixed --native-drc
+  ```
+- **预期结果**：
+  - 诊断阶段 100% 检出未声明叠层、L2 参考地跨分割坐标段、3W 串扰、悬空 Stub 与并联接地寄生电感；
+  - 自动安全剪除悬空射频 Stub（`1 → 0`），为并联匹配元件 GND 焊盘自动生成防撞接地过孔与 `12 mil` 短接铜带；
+  - 阻抗从 `73.96 Ω` 收敛至 **`50.00 Ω`**，直角拐弯 `3 → 0`，缝合地孔覆盖率 `20.0% → 100.0%`；
+  - 射频健康评分从 **`14` → `90`**（保留跨分割告警提醒工程师补修 L2 内电层割槽，绝不掩盖物理隐患）；生成 `output/case2_fixed/report.html`；真机重铺铜后原生 DRC **`totalErrors=0`（0 报错）**。
+
+#### ▶ 案例 3：`cases/usb_hs_diff_4layer`（4层 USB 2.0 High-Speed 90Ω 耦合差分对调优）
+- **预设缺陷**：`USB_DP / USB_DM` 线宽过细导致差分阻抗高达 `151.90 Ω`（偏离 `90 Ω` 达 `+68.8%`），且差分换层过孔旁缺少 `2` 组对称伴随回流地过孔。
+- **独立运行命令**：
+  ```powershell
+  .venv\Scripts\python.exe -m rf_pilot.cli fix-diff cases/usb_hs_diff_4layer --pos USB_DP --neg USB_DM --zdiff 90 --stackup JLC04161H-7628 --out output/case3_fixed
+  ```
+- **预期结果**：
+  - 保持耦合中心距不变安全调宽，差分阻抗从 `151.90 Ω` 收敛至 **`89.99 Ω`**（误差 `< 0.1%`），并输出含圆弧精确 P/N 等长偏斜（mil / ps）；
+  - 自动在换层信号过孔旁补齐对称伴随回流地过孔（缺失回流孔 `2 → 0`）；
+  - 差分健康评分从 **`45` → `100`**；生成 `output/case3_fixed/report.html`；真机重铺铜后原生 DRC **`totalErrors=0`（0 报错）**。
+
+#### ▶ 条件变化与异常边界处理演示命令
+```powershell
+# 条件变化演示：将 Case 1 叠层从 7628 (介质厚 0.21mm) 切换为嘉立创 3313 (介质厚 0.10mm)，目标 50Ω 线宽自动收敛为 ~6.7 mil
+.venv\Scripts\python.exe -m rf_pilot.cli fix cases/esp32_2g4_4layer --net RF_ANT --freq-ghz 2.45 --stackup JLC04161H-3313 --out output/case1_3313
+
+# 异常拦截演示：不指定叠层直接诊断缺失 LAYER_PHYS 的 Case 2，引擎显式抛出 STACKUP_NOT_SPECIFIED 告警，拒绝静默瞎猜
+.venv\Scripts\python.exe -m rf_pilot.cli diagnose cases/lora_subg_split_gnd --net LORA_RF --freq-ghz 0.868
+```
+
+### 4. 其他常用 CLI 命令（实时巡检、画布高亮、整板摘要、多模型评测）
 
 ```powershell
-# 直接对当前打开的嘉立创EDA客户端窗口执行只读抓取、上电防呆体检、射频/差分诊断与实时 DRC
+# 直接对当前打开的嘉立创EDA客户端窗口执行只读抓取、上电+阻容耐压防呆体检、射频/差分诊断与实时 DRC
 .venv\Scripts\python.exe -m rf_pilot.cli inspect-live --out output/active_easyeda
 
-# 上电启动与致命走线前置防呆体检（自动输出带全板坐标标号的 SVG report.html）
+# 遥控当前打开的嘉立创EDA窗口：把画布镜头缩放飞到指定问题器件/网络/坐标处，高亮选中并绘制无损雷达圈
+.venv\Scripts\python.exe -m rf_pilot.cli highlight --designators U3,USB2 --nets "USB-D+,USB-D-" --location "639.1,-142.0" --message "RF-Pilot 已定位风险区域"
+
+# 上电启动、R/L/C 耐压/漏参、PI/EMC 前置防呆体检（输出带全板坐标风险标号的 8 维 KPI SVG report.html）
 .venv\Scripts\python.exe -m rf_pilot.cli preflight cases/esp32_2g4_4layer --out output/pf_esp32
 
-# 提取整板结构化电路连接摘要（电源树、芯片引脚连接、射频 ABCD 匹配、全板 R/L/C 数值清单）
-.venv\Scripts\python.exe -m rf_pilot.cli digest cases/esp32_2g4_4layer --out output/esp32_digest.json
+# 提取整板结构化电路连接摘要（电源树、芯片引脚连接、含微带电长度的分布 ABCD 匹配、全板 R/L/C 与耐压清单）
+.venv\Scripts\python.exe -m rf_pilot.cli digest cases/esp32_2g4_4layer
 
 # 自动追踪板子里的匿名射频链（支持 IPEX/SMA -> π型匹配 -> 射频芯片）
 .venv\Scripts\python.exe -m rf_pilot.cli trace-rf cases/esp32_2g4_4layer
-
-# 单端射频诊断 + 安全自动修补（含 Stub 剪除/匹配地孔）+ 生成交互式前后对比 report.html
-.venv\Scripts\python.exe -m rf_pilot.cli fix cases/lora_subg_split_gnd --net LORA_RF --freq-ghz 0.868 --stackup JLC04161H-7628 --out output/lora_fixed
-
-# 高速差分对诊断与优化（90Ω USB，自动生成前后对比 SVG report.html）
-.venv\Scripts\python.exe -m rf_pilot.cli fix-diff cases/usb_hs_diff_4layer --pos USB_DP --neg USB_DM --zdiff 90 --stackup JLC04161H-7628 --out output/usb_fixed
 
 # 多厂商大模型同版本兼容性自动跑分与排行榜生成（查看 12 家厂商就绪状态 / 批量执行）
 .venv\Scripts\python.exe -m rf_pilot.cli bench --status
 .venv\Scripts\python.exe -m rf_pilot.cli bench --vendors configured --out benchmarks
 
-# 启动标准 MCP Server（供 Google Antigravity / Claude Code / Cursor / Trae 接入）
+# 启动标准 MCP Server（供 Google Antigravity / Claude Code / Cursor / Trae / 嘉立创官方 Agent 接入）
 .venv\Scripts\python.exe -m rf_pilot.cli mcp
 ```
 
@@ -155,13 +208,27 @@ rf-pilot-easyeda/
 │   ├── eda/                     # 嘉立创EDA 官方 lceda-pro 活跃窗口抓取、无头重铺铜与原生 DRC 闭环
 │   ├── report/                  # 单端射频 / 高速差分 / 上电防呆零依赖 SVG HTML 报告生成器
 │   ├── agent/                   # 12 厂商 OpenAI 兼容适配层、ReAct 自纠编排与批量跑分套件
-│   ├── mcp_server.py            # 标准 MCP Server（12 个确定性工具）
+│   ├── mcp_server.py            # 标准 MCP Server（13 个确定性工具）
 │   └── cli.py                   # rf-pilot 命令行入口
-├── tests/                       # 50 项单元、R/L/C 物理参数、PI/EMC、集成与官方 lceda-pro 实机测试
+├── tests/                       # 51 项单元、R/L/C 物理参数、PI/EMC、集成与官方 lceda-pro 实机测试
 ├── SKILL.md                     # Agent Skill 标准操作手册
 └── vendors.example.yaml         # 多厂商模型配置模板（不含密钥）
 ```
 
+---
+
+## 七、现有限制（Known Limitations）
+
+为方便评委与工程师客观评估工具能力边界，当前版本存在以下已知限制：
+
+1. **离线“裸单文件 `.epcb2`”的外部封装焊盘依赖**：当输入完整 `.eprj3` 工程目录、`.epru`/`.epro2` 工程包或使用 `inspect_active_easyeda` 在线直连时，引擎可 100% 展开焊盘几何与原理图属性；若仅单独拷贝了脱离 `library/*.elib2` 外部库的单个 `.epcb2` 文件，离线模式下无法获取外部封装焊盘多边形（但仍可通过走线、过孔、`PAD_NET` 及标准 MPN 料号完成阻抗、射频链与阻容耐压核验）。
+2. **准静态电磁模型与分布 ABCD 矩阵的频段边界**：内置 6 拓扑传输线色散公式与级联微带 ABCD 矩阵面向常见板级射频与高速数字频段（`DC ~ 12 GHz` 准 TEM 主模），不能替代毫米波（`> 24 GHz`）、腔体谐振或 3D 天线远场辐射方向图的全波三维电磁仿真（如 HFSS / CST）。
+3. **自动改板的动作范围边界**：当前确定性修补器专注于单端射频与耦合差分走线的碰撞安全调宽、防撞 45° 倒角、悬空 Stub 剪除、缝合地孔/换层回流地孔/并联匹配地孔/板边屏蔽地孔补打及天线禁布区生成；对于需要大范围推挤邻近异网总线、跨层重布内电层割槽或反改原理图的场景，当前以输出精确定位报告与改版建议为主，不越权盲改整板拓扑。
+4. **桌面客户端实机闭环的环境要求**：`validate_with_lceda`（无头重铺铜与官方原生 DRC）、`inspect_active_easyeda` 与 `highlight_in_easyeda` 需本机已安装 **嘉立创EDA 专业版客户端（v4.1.70+）**；在无图形桌面的纯服务器 CI 环境中，引擎自动切换至内置 Shapely 离线几何安全 DRC 与 47 项离线测试套件运行。
+
+---
+
 ## License
 
-MIT License — 详见 [LICENSE](LICENSE)。
+MIT License — 详见 [LICENSE](LICENSE)。  
+参赛话题：`#嘉立创EDA AI生态热身赛`

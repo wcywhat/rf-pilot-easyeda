@@ -16,6 +16,7 @@ from rf_pilot.mcp_server import (
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
     extract_circuit_digest_json,
+    highlight_in_easyeda_json,
     inspect_active_easyeda_json,
     inspect_project_overview,
     list_stackups_and_materials,
@@ -51,6 +52,26 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "output_dir": {"type": "string", "default": "output/active_easyeda"},
                     "session_id": {"type": "string"},
                     "freq_ghz": {"type": "number", "default": 2.45},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "highlight_in_easyeda",
+            "description": "遥控当前打开的嘉立创EDA客户端 PCB 画布：将镜头自动缩放飞到指定器件位号(如 ['U3','C4'])、网络走线(如 ['VCC+3.3V'])、图元ID或(x,y) mil 坐标处，高亮选中目标并绘制无损雷达定位圈与吐司提示。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "designators": {"type": "array", "items": {"type": "string"}},
+                    "nets": {"type": "array", "items": {"type": "string"}},
+                    "primitive_ids": {"type": "array", "items": {"type": "string"}},
+                    "location_mil": {"type": "array", "items": {"type": "number"}},
+                    "radius_mil": {"type": "number", "default": 90.0},
+                    "message": {"type": "string"},
+                    "clear_only": {"type": "boolean", "default": False},
+                    "session_id": {"type": "string"},
                 },
             },
         },
@@ -243,6 +264,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
     return {
         "inspect_active_easyeda": inspect_active_easyeda_json,
+        "highlight_in_easyeda": highlight_in_easyeda_json,
         "inspect_project": inspect_project_overview,
         "extract_circuit_digest": extract_circuit_digest_json,
         "preflight_check": preflight_check_json,

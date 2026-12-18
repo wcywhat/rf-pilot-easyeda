@@ -679,6 +679,79 @@ def mcp_inspect_active_easyeda(
     )
 
 
+def highlight_in_easyeda_json(
+    designators: list[str] | str | None = None,
+    nets: list[str] | str | None = None,
+    primitive_ids: list[str] | str | None = None,
+    location_mil: list[float] | None = None,
+    radius_mil: float = 90.0,
+    message: str = "",
+    clear_only: bool = False,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Select, highlight, draw non-destructive radar markers, and fly/zoom camera in the active EasyEDA PCB window."""
+    from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable
+
+    exe = detect_lceda_executable()
+    if exe is None:
+        return {"ok": False, "error": "本机未检测到 lceda-pro / easyeda-pro 客户端。"}
+
+    def _to_str_list(v: list[str] | str | None) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [x.strip() for x in v.split(",") if x.strip()]
+        return [str(x).strip() for x in v if str(x).strip()]
+
+    loc_tuple: tuple[float, float] | None = None
+    if isinstance(location_mil, (list, tuple)) and len(location_mil) >= 2:
+        loc_tuple = (float(location_mil[0]), float(location_mil[1]))
+
+    cli = LcedaCli(exe)
+    try:
+        res = cli.highlight_in_active_pcb(
+            designators=_to_str_list(designators),
+            nets=_to_str_list(nets),
+            primitive_ids=_to_str_list(primitive_ids),
+            location_mil=loc_tuple,
+            radius_mil=radius_mil,
+            message=message,
+            clear_only=clear_only,
+            session_id=session_id,
+        )
+        return res.to_dict()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="highlight_in_easyeda")
+def mcp_highlight_in_easyeda(
+    designators: list[str] | None = None,
+    nets: list[str] | None = None,
+    primitive_ids: list[str] | None = None,
+    location_mil: list[float] | None = None,
+    radius_mil: float = 90.0,
+    message: str = "",
+    clear_only: bool = False,
+    session_id: str | None = None,
+) -> str:
+    """Fly the camera of the currently open EasyEDA PCB window directly to target component designators (e.g. ['U3','C4']), nets (e.g. ['VCC+3.3V']), primitive IDs, or (x, y) mil coordinates, highlight/select them, draw a non-destructive radar target marker, and display an in-app toast alert."""
+    return json.dumps(
+        highlight_in_easyeda_json(
+            designators=designators,
+            nets=nets,
+            primitive_ids=primitive_ids,
+            location_mil=location_mil,
+            radius_mil=radius_mil,
+            message=message,
+            clear_only=clear_only,
+            session_id=session_id,
+        ),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
 def run_mcp_server(transport: str = "stdio") -> None:
     mcp.run(transport=transport)  # type: ignore[arg-type]
 

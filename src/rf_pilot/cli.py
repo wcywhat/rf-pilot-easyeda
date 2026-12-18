@@ -92,6 +92,19 @@ def main(argv: list[str] | None = None) -> int:
     p_live.add_argument("--session", default=None, help="Optional specific EasyEDA session ID")
     p_live.add_argument("--freq-ghz", type=float, default=2.45)
 
+    p_hl = sub.add_parser(
+        "highlight",
+        help="Fly camera, select/highlight components or nets, and draw radar marker in the open EasyEDA window",
+    )
+    p_hl.add_argument("--designators", default="", help="Comma-separated component designators, e.g. U3,C4")
+    p_hl.add_argument("--nets", default="", help="Comma-separated net names, e.g. USB-D+,USB-D-")
+    p_hl.add_argument("--ids", default="", help="Comma-separated primitive IDs")
+    p_hl.add_argument("--location", default="", help="Target x,y coordinates in mil, e.g. 639.1,-142.0")
+    p_hl.add_argument("--radius", type=float, default=95.0, help="Radar marker radius in mil")
+    p_hl.add_argument("--message", default="", help="Optional toast message inside EasyEDA")
+    p_hl.add_argument("--clear", action="store_true", help="Clear existing canvas selection & radar markers")
+    p_hl.add_argument("--session", default=None, help="Optional specific EasyEDA session ID")
+
     sub.add_parser("vendors", help="List all built-in supported global LLM vendors")
 
     p_bench = sub.add_parser(
@@ -316,6 +329,27 @@ def main(argv: list[str] | None = None) -> int:
         for vid, v in VENDOR_PRESETS.items():
             print(f"{vid:<18} | {v.display_name:<38} | env={v.api_key_env:<18} | default={v.default_model}")
         return 0
+
+    if args.cmd == "highlight":
+        from rf_pilot.mcp_server import highlight_in_easyeda_json
+
+        loc_list = None
+        if args.location.strip():
+            parts = [float(x.strip()) for x in args.location.split(",") if x.strip()]
+            if len(parts) >= 2:
+                loc_list = parts[:2]
+        res_hl = highlight_in_easyeda_json(
+            designators=args.designators,
+            nets=args.nets,
+            primitive_ids=args.ids,
+            location_mil=loc_list,
+            radius_mil=args.radius,
+            message=args.message,
+            clear_only=args.clear,
+            session_id=args.session,
+        )
+        print(json.dumps(res_hl, indent=2, ensure_ascii=False))
+        return 0 if res_hl.get("ok") else 1
 
     if args.cmd == "agent":
         from rf_pilot.agent.benchmark import load_local_dotenv

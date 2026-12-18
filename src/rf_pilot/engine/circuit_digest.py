@@ -27,6 +27,7 @@ from .rlc_audit import (
     format_resistance,
     is_component_dnp,
     parse_capacitance_farad,
+    parse_capacitor_voltage_rating,
     parse_inductance_henry,
     parse_resistance_ohm,
 )
@@ -92,6 +93,10 @@ def extract_circuit_digest(doc: PcbDocument) -> dict[str, Any]:
             or comp.attrs.get("Tolerance")
             or ""
         )
+        if not rating and role == "capacitor" and not dnp:
+            v_rat = parse_capacitor_voltage_rating(comp)
+            if v_rat is not None:
+                rating = f"{v_rat:g}V"
         passives_table.append(
             {
                 "designator": des,

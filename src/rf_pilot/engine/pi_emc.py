@@ -144,7 +144,9 @@ def _is_power_net(net: str) -> bool:
         )
     ) or u.endswith(("_DET", "_KEY", "_BTN", "_EN", "_RST", "_INT", "_SENSE", "_MON", "_FAULT")):
         return False
-    if u.startswith(POWER_PREFIXES):
+    if u.startswith(POWER_PREFIXES) or re.match(r"^\+\d+(?:\.\d+)?V(?:_|$)", u):
+        return True
+    if re.search(r"(?<![A-Z0-9])(?:9|10|12|15|18|19|20|24|28|36|48)V(?:_|OUT|IN|BUS|SYS|DC|PWR|$)", u):
         return True
     return any(tok in u for tok in ("3V3", "3.3V", "5V", "1V8", "1.8V", "2.5V", "12V", "VCC", "VDD", "VBAT", "VBUS", "VIN", "VSYS"))
 

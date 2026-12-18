@@ -494,3 +494,119 @@ def test_extract_circuit_digest_and_clean_rlc_zero_false_positives(tmp_path: Pat
     assert rf_f == []
     assert [e["designator"] for e in abcd_nc["elements"]] == ["C261"]
     assert abcd_nc["s11_50r_db"] < -20.0
+
+
+def test_cap_voltage_overstress_missing_value_distributed_abcd_and_highlight(tmp_path: Path, monkeypatch) -> None:
+    """Verify capacitor voltage anti-explosion, missing Value SMT check, distributed TL ABCD matrix, and highlight tool."""
+    from rf_pilot.eprj3.parser import ComponentPrimitive
+    from rf_pilot.engine.rlc_audit import audit_rf_net_rlc, parse_capacitor_voltage_rating
+    from rf_pilot.mcp_server import highlight_in_easyeda_json, mcp
+
+    # 0) MCP exposes all 13 tools including highlight_in_easyeda
+    tool_names = set(mcp._tool_manager._tools.keys())
+    assert "highlight_in_easyeda" in tool_names
+    assert len(tool_names) >= 13
+
+    # 1) Exact quarter-wave (λ_g / 4 = 90°) microstrip ABCD transformer: Z0 = sqrt(50*100) = 70.7107Ω transforms 100Ω -> 50Ω!
+    freq_ghz = 2.45
+    er_eff = 3.24
+    lambda_g_m = (299_792_458.0 / (freq_ghz * 1e9)) / (er_eff ** 0.5)
+    qwave = evaluate_rf_matching_abcd(
+        [MatchingElement(topology="tline", kind="TL", value_si=lambda_g_m * 0.25, designator="TL_QW", z0_ohm=70.710678, er_eff=er_eff)],
+        freq_ghz=freq_ghz,
+        z_load_ohm=100.0,
+        z_source_ohm=50.0,
+    )
+    assert abs(qwave.total_electrical_length_deg - 90.0) < 0.05
+    assert abs(qwave.z_in_real_ohm - 50.0) < 0.1
+    assert abs(qwave.z_in_imag_ohm) < 0.1
+    assert qwave.s11_db < -45.0
+
+    # 2) MPN & explicit Voltage Rating decoding
+    assert parse_capacitor_voltage_rating(ComponentPrimitive("c1", 1, 1, 0, 0, 0, "C1", {"DeviceName": "CL05A475MQ5NRNC"})) == 6.3
+    assert parse_capacitor_voltage_rating(ComponentPrimitive("c2", 1, 1, 0, 0, 0, "C2", {"DeviceName": "CL21A106KAYNNNE"})) == 25.0
+    assert parse_capacitor_voltage_rating(ComponentPrimitive("c3", 1, 1, 0, 0, 0, "C3", {"DeviceName": "CC0603KRX7R9BB104"})) == 50.0
+    assert parse_capacitor_voltage_rating(ComponentPrimitive("c4", 1, 1, 0, 0, 0, "C4", {"Value": "22uF/10V"})) == 10.0
+
+    # 3) Board with:
+    # - C_BOOM: 6.3V cap (CL05A475MQ5NRNC) on +12V -> CAP_VOLTAGE_OVERSTRESS (CRITICAL)
+    # - C_TIGHT: 11V cap on +10V -> CAP_VOLTAGE_DERATING_INSUFFICIENT (WARNING)
+    # - C_SAFE: 25V cap (CL21A106KAYNNNE) on +12V -> SAFE (0 false positive)
+    # - R_BLANK: generic Res_0603 with empty Value="" on I2C_TEST -> PASSIVE_VALUE_MISSING (WARNING)
+    # - C_DNP: generic CAP_0402 with Value="NC" -> DNP (0 false positive)
+    # - Routed 300-mil RF microstrip between U1 (RF_PA) -> C_SER (100pF) -> RF_ANT (300 mil) -> J1 -> distributed TL interleaved!
+    p = tmp_path / "volt_bom_tl.epcb2"
+    recs = [
+        '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"vbt","client":"t"}|',
+        _rec("LAYER", '["LAYER",1]', 1, {"layerType": "TOP", "layerName": "Top", "use": True}),
+        _rec("LAYER", '["LAYER",15]', 2, {"layerType": "SIGNAL", "layerName": "L2", "use": True}),
+        _rec("LAYER", '["LAYER",2]', 3, {"layerType": "BOTTOM", "layerName": "Bot", "use": True}),
+        _rec("COMPONENT", "c_boom", 4, {"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {"Designator": "C1", "DeviceName": "CL05A475MQ5NRNC"}}),
+        _rec("COMPONENT", "c_tight", 5, {"layerId": 1, "x": 150, "y": 100, "angle": 0, "attrs": {"Designator": "C2", "Value": "10uF", "Voltage Rating": "11V"}}),
+        _rec("COMPONENT", "c_safe", 6, {"layerId": 1, "x": 200, "y": 100, "angle": 0, "attrs": {"Designator": "C3", "DeviceName": "CL21A106KAYNNNE"}}),
+        _rec("COMPONENT", "r_blank", 7, {"layerId": 1, "x": 250, "y": 100, "angle": 0, "attrs": {"Designator": "R9", "DeviceName": "Res_0603", "Value": ""}}),
+        _rec("COMPONENT", "c_dnp", 8, {"layerId": 1, "x": 300, "y": 100, "angle": 0, "attrs": {"Designator": "C99", "DeviceName": "CAP_0402", "Value": "NC"}}),
+        _rec("COMPONENT", "u_rf", 9, {"layerId": 1, "x": 100, "y": 400, "angle": 0, "attrs": {"Designator": "U1", "DeviceName": "SX1280"}}),
+        _rec("COMPONENT", "c_ser", 10, {"layerId": 1, "x": 400, "y": 400, "angle": 0, "attrs": {"Designator": "C10", "Value": "10pF"}}),
+        _rec("COMPONENT", "j_ant", 11, {"layerId": 1, "x": 700, "y": 400, "angle": 0, "attrs": {"Designator": "J1", "DeviceName": "SMA-KE"}}),
+        _rec("PAD_NET", '["PAD_NET","c_boom","1","p1"]', 20, {"padNet": "+12V"}),
+        _rec("PAD_NET", '["PAD_NET","c_boom","2","p2"]', 21, {"padNet": "GND"}),
+        _rec("PAD_NET", '["PAD_NET","c_tight","1","p1"]', 22, {"padNet": "10V_BUS"}),
+        _rec("PAD_NET", '["PAD_NET","c_tight","2","p2"]', 23, {"padNet": "GND"}),
+        _rec("PAD_NET", '["PAD_NET","c_safe","1","p1"]', 24, {"padNet": "+12V"}),
+        _rec("PAD_NET", '["PAD_NET","c_safe","2","p2"]', 25, {"padNet": "GND"}),
+        _rec("PAD_NET", '["PAD_NET","r_blank","1","p1"]', 26, {"padNet": "SIG_A"}),
+        _rec("PAD_NET", '["PAD_NET","r_blank","2","p2"]', 27, {"padNet": "GND"}),
+        _rec("PAD_NET", '["PAD_NET","c_dnp","1","p1"]', 28, {"padNet": "+12V"}),
+        _rec("PAD_NET", '["PAD_NET","c_dnp","2","p2"]', 29, {"padNet": "GND"}),
+        _rec("PAD_NET", '["PAD_NET","u_rf","1","p1"]', 30, {"padNet": "RF_PA"}),
+        _rec("PAD_NET", '["PAD_NET","c_ser","1","p1"]', 31, {"padNet": "RF_PA"}),
+        _rec("PAD_NET", '["PAD_NET","c_ser","2","p2"]', 32, {"padNet": "RF_ANT"}),
+        _rec("PAD_NET", '["PAD_NET","j_ant","1","p1"]', 33, {"padNet": "RF_ANT"}),
+        _rec("LINE", "l_rf1", 40, {"netName": "RF_PA", "layerId": 1, "startX": 100, "startY": 400, "endX": 400, "endY": 400, "width": 8.0}),
+        _rec("LINE", "l_rf2", 41, {"netName": "RF_ANT", "layerId": 1, "startX": 400, "startY": 400, "endX": 700, "endY": 400, "width": 13.5}),
+    ]
+    p.write_text("\n".join(recs) + "\n", encoding="utf-8")
+    doc = parse_epcb2(p)
+    rep = run_preflight_audit(doc)
+
+    over = [f for f in rep.findings if f.code == "CAP_VOLTAGE_OVERSTRESS"]
+    assert len(over) == 1 and over[0].designators == ["C1"]
+
+    tight = [f for f in rep.findings if f.code == "CAP_VOLTAGE_DERATING_INSUFFICIENT"]
+    assert len(tight) == 1 and tight[0].designators == ["C2"]
+
+    miss = [f for f in rep.findings if f.code == "PASSIVE_VALUE_MISSING"]
+    assert len(miss) == 1 and miss[0].designators == ["R9"]
+
+    _, abcd_dist = audit_rf_net_rlc(doc, {"RF_PA", "RF_ANT"}, freq_ghz=2.45)
+    kinds = [e["kind"] for e in abcd_dist["elements"]]
+    assert kinds == ["TL", "C", "TL"]
+    assert abcd_dist["total_electrical_length_deg"] > 20.0
+
+    # 4) Verify highlight_in_easyeda_json wrapper dispatches cleanly via mocked LcedaCli
+    from rf_pilot.eda import lceda_cli
+
+    fake_exe = tmp_path / "lceda-pro.exe"
+    fake_exe.write_text("stub", encoding="utf-8")
+    monkeypatch.setattr(lceda_cli, "detect_lceda_executable", lambda: fake_exe)
+    monkeypatch.setattr(
+        lceda_cli.LcedaCli,
+        "highlight_in_active_pcb",
+        lambda self, **kw: lceda_cli.HighlightResult(
+            ok=True,
+            session_id="sim-session",
+            window_title="watch_board | 嘉立创EDA",
+            pcb_name="PCB1",
+            selected_count=3,
+            matched_designators=list(kw.get("designators") or []),
+            matched_nets=list(kw.get("nets") or []),
+            marker_count=2,
+            viewport_region_mil={"left": 0.0, "right": 500.0, "top": 500.0, "bottom": 0.0},
+            toast_shown=True,
+            summary="mocked highlight ok",
+        ),
+    )
+    hl_res = highlight_in_easyeda_json(designators="U3,C4", nets=["3.3v"], location_mil=[100.0, 200.0])
+    assert hl_res["ok"] is True
+    assert hl_res["matched_designators"] == ["U3", "C4"]

@@ -20,6 +20,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rf_pilot.eprj3.parser import ComponentPrimitive, PcbDocument
+from rf_pilot.physics.impedance import (
+    C0_M_PER_S,
+    _conductor_loss_db_per_m,
+    _dielectric_loss_db_per_m,
+    microstrip_impedance,
+)
+from rf_pilot.physics.stackups import resolve_stackup_with_source
 from .pi_emc import DCDC_IC_KEYWORDS, LDO_OR_PMIC_KEYWORDS, TVS_KEYWORDS, _is_gnd_net, _is_power_net
 from .rf_chain import _build_comp_net_maps, _extract_device_name, _is_rf_connector, discover_rf_chains
 
@@ -322,6 +329,126 @@ def parse_resistance_ohm(comp: ComponentPrimitive) -> float | None:
     return None
 
 
+_SAMSUNG_VOLT_CODE = {
+    "R": 4.0,
+    "Q": 6.3,
+    "P": 10.0,
+    "O": 16.0,
+    "A": 25.0,
+    "L": 35.0,
+    "B": 50.0,
+    "C": 100.0,
+    "D": 200.0,
+    "E": 250.0,
+    "G": 500.0,
+    "H": 630.0,
+    "I": 1000.0,
+    "J": 2000.0,
+}
+
+_YAGEO_VOLT_CODE = {
+    "4": 4.0,
+    "5": 6.3,
+    "6": 10.0,
+    "7": 16.0,
+    "8": 25.0,
+    "9": 50.0,
+    "0": 100.0,
+    "A": 200.0,
+    "B": 500.0,
+    "C": 1000.0,
+}
+
+_MURATA_VOLT_CODE = {
+    "0E": 2.5,
+    "0G": 4.0,
+    "0J": 6.3,
+    "1A": 10.0,
+    "1C": 16.0,
+    "1E": 25.0,
+    "YA": 35.0,
+    "1V": 35.0,
+    "1H": 50.0,
+    "2A": 100.0,
+    "2D": 200.0,
+    "2E": 250.0,
+    "2W": 450.0,
+    "2H": 500.0,
+    "3A": 1000.0,
+}
+
+_TAIYO_VOLT_CODE = {
+    "A": 4.0,
+    "J": 6.3,
+    "L": 10.0,
+    "E": 16.0,
+    "T": 25.0,
+    "G": 35.0,
+    "U": 50.0,
+    "H": 100.0,
+    "Q": 250.0,
+}
+
+
+def _decode_capacitor_mpn_voltage(mpn: str) -> float | None:
+    """Decode rated DC voltage (Volts) from standard MLCC manufacturer part numbers."""
+    s = _strip_lcsc_suffix(mpn)
+    if not s:
+        return None
+    # 1) Samsung CL series: CL05A475MQ5NRNC -> 'Q' = 6.3V, CL21A106KAYNNNE -> 'A' = 25V
+    m = re.match(r"^CL\d{2}[A-Z](?:\d{2}[0-7]|\dR\d)[A-Z]([RQPOALBCDEGHIJ])[A-Z0-9]{4,8}$", s)
+    if m:
+        return _SAMSUNG_VOLT_CODE.get(m.group(1))
+    # 2) Yageo CC series: CC0603KRX7R9BB104 -> '9' = 50V
+    m = re.match(r"^CC\d{4}[A-Z]{2}(?:NPO|NP0|C0G|X5R|X7R|X6S|Y5V)([4567890ABC])[A-Z]{2}(?:\d{2}[0-7]|\dR\d)$", s)
+    if m:
+        return _YAGEO_VOLT_CODE.get(m.group(1))
+    # 3) Fenghua / Walsin / TDK CGA / FCC: 0402CG220J500NT -> '500' = 50V, 0603X106M100CT -> '100' = 10V, 6R3 -> 6.3V
+    m = re.match(
+        r"^(?:FCC|CGA)?(?:0201|0402|0603|0805|1206|1210)(?:CG|NP0|NPO|X5R|X7R|X6S|Y5V|B|X|F|Y)(?:\d{2}[0-7]|\dR\d)[A-Z](6R3|\d{3})[A-Z][A-Z0-9]*$",
+        s,
+    )
+    if m:
+        vc = m.group(1)
+        if vc == "6R3":
+            return 6.3
+        # TDK CGA uses 3-digit EIA (500=50V, 250=25V, 160=16V, 100=10V) or code (1C=16V already excluded by \d{3})
+        v_eia = _decode_eia_digit_code(vc, 1.0)
+        if v_eia is not None and 2.5 <= v_eia <= 3000.0:
+            return v_eia
+    # 4) Murata GRM / GCM / GJM: GRM155R71C104KA88D -> '1C' = 16V, GJM1555C1H2R2WB01D -> '1H' = 50V
+    m = re.match(r"^(?:GRM|GCM|GJM)\d{2}[A-Z0-9]{2}(0E|0G|0J|1A|1C|1E|YA|1V|1H|2A|2D|2E|2W|2H|3A)(?:\d{2}[0-7]|\dR\d)[A-Z][A-Z0-9]{3,6}$", s)
+    if m:
+        return _MURATA_VOLT_CODE.get(m.group(1))
+    # 5) Taiyo Yuden xMK series: JMK063ABJ105MP-F -> 'J' = 6.3V
+    m = re.match(r"^([AJLETGUHQ])MK\d{3}[A-Z0-9]{2,4}(?:\d{2}[0-7]|\dR\d)[A-Z][A-Z0-9-]*$", s)
+    if m:
+        return _TAIYO_VOLT_CODE.get(m.group(1))
+    return None
+
+
+def parse_capacitor_voltage_rating(comp: ComponentPrimitive) -> float | None:
+    """Parse capacitor DC voltage rating in Volts from `Voltage Rating`, `Value` ('10uF/6.3V'), or MPN."""
+    candidates: list[str] = []
+    vr_attr = comp.attrs.get("Voltage Rating")
+    if vr_attr not in (None, ""):
+        candidates.append(str(vr_attr))
+    candidates.extend(_candidate_value_strings(comp, "Voltage Rating"))
+    for raw in candidates:
+        s = raw.strip()
+        if not s or s.startswith("={"):
+            continue
+        # Match explicit voltage tokens like "6.3V", "16VDC", "50V", "2kV", "10uF/25V" (avoiding dielectric "Y5V"/"Z5V")
+        for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*([kK])?[vV](?:DC)?(?![A-Za-z0-9])", s):
+            num_v = float(m.group(1)) * (1000.0 if m.group(2) else 1.0)
+            if 1.5 <= num_v <= 5000.0:
+                return num_v
+        v_mpn = _decode_capacitor_mpn_voltage(s)
+        if v_mpn is not None:
+            return v_mpn
+    return None
+
+
 def parse_capacitance_farad(comp: ComponentPrimitive) -> float | None:
     """Parse exact capacitance in Farads from a capacitor component's attributes."""
     for idx, raw in enumerate(_candidate_value_strings(comp, "Capacitance")):
@@ -498,10 +625,13 @@ def classify_component_role(
 # ---------------------------------------------------------------------------
 @dataclass
 class MatchingElement:
-    topology: str  # "series" | "shunt"
-    kind: str  # "R" | "L" | "C"
-    value_si: float
+    topology: str  # "series" | "shunt" | "tline"
+    kind: str  # "R" | "L" | "C" | "TL"
+    value_si: float  # Ohms / Henries / Farads, or physical length in meters for kind == "TL"
     designator: str = ""
+    z0_ohm: float = 50.0
+    er_eff: float = 1.0
+    loss_db_per_cm: float = 0.0
 
 
 @dataclass
@@ -515,6 +645,7 @@ class AbcdMatchingResult:
     s11_db: float
     s21_db: float
     vswr: float
+    total_electrical_length_deg: float = 0.0
 
 
 def evaluate_rf_matching_abcd(
@@ -523,30 +654,47 @@ def evaluate_rf_matching_abcd(
     z_load_ohm: float = 50.0,
     z_source_ohm: float = 50.0,
 ) -> AbcdMatchingResult:
-    """Cascade series/shunt R/L/C elements from source toward load using 2x2 complex ABCD matrices."""
+    """Cascade lumped R/L/C elements AND distributed lossy microstrip transmission lines using 2x2 complex ABCD matrices."""
     omega = 2.0 * math.pi * max(freq_ghz, 1e-6) * 1e9
     A = complex(1.0, 0.0)
     B = complex(0.0, 0.0)
     C_m = complex(0.0, 0.0)
     D = complex(1.0, 0.0)
+    total_elec_deg = 0.0
 
     for el in elements:
         k = el.kind.upper()
         val = max(el.value_si, 0.0)
-        if k == "R":
-            z_el = complex(val, 0.0)
-        elif k == "L":
-            z_el = complex(0.0, omega * val)
-        elif k == "C":
-            z_el = complex(0.0, -1.0 / max(omega * val, 1e-30))
+        if k == "TL" or el.topology == "tline":
+            if val <= 0.0:
+                continue
+            z0_tl = max(el.z0_ohm, 1.0)
+            er_e = max(el.er_eff, 1.0)
+            beta = omega * math.sqrt(er_e) / C0_M_PER_S
+            alpha_np_per_m = (max(el.loss_db_per_cm, 0.0) * 100.0) / 8.685889638
+            gamma_l = complex(alpha_np_per_m, beta) * val
+            ch_gl = cmath.cosh(gamma_l)
+            sh_gl = cmath.sinh(gamma_l)
+            a2 = ch_gl
+            b2 = complex(z0_tl, 0.0) * sh_gl
+            c2 = sh_gl / complex(z0_tl, 0.0)
+            d2 = ch_gl
+            total_elec_deg += math.degrees(beta * val)
         else:
-            continue
+            if k == "R":
+                z_el = complex(val, 0.0)
+            elif k == "L":
+                z_el = complex(0.0, omega * val)
+            elif k == "C":
+                z_el = complex(0.0, -1.0 / max(omega * val, 1e-30))
+            else:
+                continue
 
-        if el.topology == "series":
-            a2, b2, c2, d2 = 1.0 + 0j, z_el, 0j, 1.0 + 0j
-        else:  # shunt to GND
-            y_el = (1.0 / z_el) if abs(z_el) > 1e-18 else complex(1e18, 0.0)
-            a2, b2, c2, d2 = 1.0 + 0j, 0j, y_el, 1.0 + 0j
+            if el.topology == "series":
+                a2, b2, c2, d2 = 1.0 + 0j, z_el, 0j, 1.0 + 0j
+            else:  # shunt to GND
+                y_el = (1.0 / z_el) if abs(z_el) > 1e-18 else complex(1e18, 0.0)
+                a2, b2, c2, d2 = 1.0 + 0j, 0j, y_el, 1.0 + 0j
 
         A, B, C_m, D = (
             A * a2 + B * c2,
@@ -580,6 +728,7 @@ def evaluate_rf_matching_abcd(
         s11_db=round(s11_db, 2),
         s21_db=round(s21_db, 2),
         vswr=round(min(vswr, 999.0), 2),
+        total_electrical_length_deg=round(total_elec_deg, 2),
     )
 
 
@@ -856,25 +1005,124 @@ def audit_rf_net_rlc(
             spatial = 0.0
         return (stage, round(spatial, 2), orig_idx)
 
-    elements: list[MatchingElement] = [
-        it[0]
+    sorted_items = [
+        it
         for _, it in sorted(enumerate(raw_elements), key=lambda pair: _topo_sort_key(pair[1], pair[0]))
     ]
+    lumped_elements: list[MatchingElement] = [it[0] for it in sorted_items]
+
+    # Interleave distributed lossy microstrip transmission-line (TL) segments for every routed RF net along the cascade!
+    stackup = resolve_stackup_with_source(doc, preset_name=None).stackup
+    unet_to_name: dict[str, str] = {}
+    for n in rf_nets:
+        if n and not _is_gnd_net(n) and not _is_power_net(n):
+            unet_to_name[n.upper()] = n
+
+    def _make_tl_element(unet: str, seg_len_mil: float, avg_w_mil: float, suffix: str = "") -> MatchingElement:
+        w_mm = max(avg_w_mil, 3.0) * 0.0254
+        z0_tl, er_eff_tl = microstrip_impedance(w_mm, stackup, include_solder_mask=True, freq_ghz=freq_ghz)
+        loss_m = _dielectric_loss_db_per_m(freq_ghz, stackup.er, er_eff_tl, stackup.loss_tangent) + _conductor_loss_db_per_m(
+            freq_ghz, z0_tl, w_mm
+        )
+        n_disp = unet_to_name.get(unet, unet)
+        return MatchingElement(
+            topology="tline",
+            kind="TL",
+            value_si=seg_len_mil * 2.54e-5,
+            designator=f"TL({n_disp}{suffix})",
+            z0_ohm=round(z0_tl, 2),
+            er_eff=round(er_eff_tl, 4),
+            loss_db_per_cm=round(loss_m / 100.0, 5),
+        )
+
+    net_trace_geom: dict[str, tuple[float, float]] = {}  # unet -> (total_len_mil, avg_width_mil)
+    active_path_unets = (signal_path_nets & set(unet_to_name)) if signal_path_nets else set(unet_to_name)
+    for unet in active_path_unets:
+        rname = unet_to_name[unet]
+        nlines = doc.net_lines(rname)
+        narcs = doc.net_arcs(rname)
+        w_len_sum = 0.0
+        tot_len = 0.0
+        for ln in nlines:
+            seg_l = math.hypot(ln.end_x - ln.start_x, ln.end_y - ln.start_y)
+            tot_len += seg_l
+            w_len_sum += seg_l * ln.width
+        for ar in narcs:
+            seg_l = ar.length_mil
+            tot_len += seg_l
+            w_len_sum += seg_l * ar.width
+        if tot_len >= 8.0:
+            net_trace_geom[unet] = (tot_len, w_len_sum / tot_len if tot_len > 0 else 12.0)
+
+    elements: list[MatchingElement] = []
+    if lumped_elements:
+        # Group shunts by net and interleave inter-component microstrip TL spans along hop order
+        emitted_tl_nets: set[str] = set()
+        shunts_on_net: dict[str, list[MatchingElement]] = defaultdict(list)
+        for el, u_a, _, _ in sorted_items:
+            if el.topology == "shunt":
+                shunts_on_net[u_a].append(el)
+
+        def _emit_net_tlines_if_needed(unet: str | None, split_count: int = 1, slot_idx: int = 0) -> None:
+            if not unet or unet not in net_trace_geom:
+                return
+            tot_l, avg_w = net_trace_geom[unet]
+            seg_l = tot_l / max(split_count, 1)
+            if seg_l >= 5.0:
+                sfx = f"#{slot_idx + 1}" if split_count > 1 else ""
+                elements.append(_make_tl_element(unet, seg_l, avg_w, suffix=sfx))
+
+        # Walk stages in order: for each net hop, interleave [TL_before_shunt -> Shunts -> TL_after_shunt] -> Series
+        shunt_seen_idx: dict[str, int] = defaultdict(int)
+        for idx_it, (el, u_a, u_b, _) in enumerate(sorted_items):
+            if el.topology == "shunt":
+                k_sh = len(shunts_on_net[u_a])
+                cur_s = shunt_seen_idx[u_a]
+                if cur_s == 0:
+                    _emit_net_tlines_if_needed(u_a, split_count=k_sh + 1, slot_idx=0)
+                    emitted_tl_nets.add(u_a)
+                elements.append(el)
+                _emit_net_tlines_if_needed(u_a, split_count=k_sh + 1, slot_idx=cur_s + 1)
+                shunt_seen_idx[u_a] += 1
+            else:
+                ha = net_hop.get(u_a, 0)
+                hb = net_hop.get(u_b, ha + 1) if u_b else (ha + 1)
+                u_enter, u_exit = (u_a, u_b) if ha <= hb else (u_b, u_a)
+                if u_enter and u_enter not in emitted_tl_nets and u_enter not in shunts_on_net:
+                    _emit_net_tlines_if_needed(u_enter, split_count=1, slot_idx=0)
+                    emitted_tl_nets.add(u_enter)
+                elements.append(el)
+                # Check if u_exit has no shunts and no further series elements entering from u_exit
+                later_touches_exit = any(
+                    u_exit in (it2[1], it2[2]) for it2 in sorted_items[idx_it + 1 :]
+                )
+                if u_exit and not later_touches_exit and u_exit not in emitted_tl_nets and u_exit not in shunts_on_net:
+                    _emit_net_tlines_if_needed(u_exit, split_count=1, slot_idx=0)
+                    emitted_tl_nets.add(u_exit)
 
     abcd_summary: dict[str, Any] = {}
-    if elements:
+    if lumped_elements:
         abcd = evaluate_rf_matching_abcd(elements, freq_ghz=freq_ghz, z_load_ohm=50.0, z_source_ohm=50.0)
+
+        def _fmt_abcd_el(e: MatchingElement) -> str:
+            if e.kind == "TL":
+                len_mil = e.value_si / 2.54e-5
+                beta = omega * math.sqrt(max(e.er_eff, 1.0)) / C0_M_PER_S
+                theta_deg = math.degrees(beta * e.value_si)
+                return f"{len_mil:.1f}mil (Z0={e.z0_ohm:.1f}Ω, θ={theta_deg:.1f}°)"
+            if e.kind == "C":
+                return format_capacitance(e.value_si)
+            if e.kind == "L":
+                return format_inductance(e.value_si)
+            return format_resistance(e.value_si)
+
         abcd_summary = {
             "elements": [
                 {
                     "designator": e.designator,
                     "topology": e.topology,
                     "kind": e.kind,
-                    "value": (
-                        format_capacitance(e.value_si)
-                        if e.kind == "C"
-                        else (format_inductance(e.value_si) if e.kind == "L" else format_resistance(e.value_si))
-                    ),
+                    "value": _fmt_abcd_el(e),
                 }
                 for e in elements
             ],
@@ -882,9 +1130,11 @@ def audit_rf_net_rlc(
             "s11_50r_db": abcd.s11_db,
             "s21_50r_db": abcd.s21_db,
             "vswr_50r": abcd.vswr,
+            "total_electrical_length_deg": abcd.total_electrical_length_deg,
         }
         # Flag extreme reactive transmission blockage (> 15 dB insertion loss in 50R system, unless resistive attenuator)
         if abcd.s21_db < -15.0 and not has_series_resistor and not findings:
+            lumped_des = [e.designator for e in lumped_elements]
             findings.append(
                 RlcFinding(
                     code="RF_MATCHING_ABCD_SEVERE_MISMATCH",
@@ -892,11 +1142,11 @@ def audit_rf_net_rlc(
                     confidence="CONFIRMED",
                     category="rlc_rf",
                     message=(
-                        f"射频匹配网络 {[e.designator for e in elements]} 在 {freq_ghz} GHz 下按 50Ω 端口 ABCD 矩阵核算传输损耗达 "
+                        f"射频匹配网络 {lumped_des} (含微带线电长度 {abcd.total_electrical_length_deg:.1f}°) 在 {freq_ghz} GHz 下按 50Ω 端口分布参数 ABCD 矩阵核算传输损耗达 "
                         f"S21 = {abcd.s21_db:.1f} dB (Z_in = {abcd_summary['z_in_ohm']} Ω, S11 = {abcd.s11_db:.1f} dB)，"
                         f"请核对匹配拓扑顺序与芯片共轭目标阻抗"
                     ),
-                    designators=[e.designator for e in elements],
+                    designators=lumped_des,
                     metrics=abcd_summary,
                 )
             )
@@ -1479,5 +1729,125 @@ def run_rlc_parameter_audit(
                     metrics={"resistance_ohm": rv, "est_current_ua": round(est_ua, 1), "supply_v": v_sup},
                 )
             )
+
+    # -----------------------------------------------------------------------
+    # 7. Capacitor Voltage Rating Anti-Explosion & Derating Audit
+    # -----------------------------------------------------------------------
+    for cid, comp in doc.components.items():
+        if roles.get(cid) != "capacitor" or is_component_dnp(comp):
+            continue
+        v_rated = parse_capacitor_voltage_rating(comp)
+        if v_rated is None or v_rated <= 0:
+            continue
+        nets = [n for n in comp_pins.get(cid, {}).values() if n]
+        if len(nets) != 2:
+            continue
+        n0, n1 = nets[0], nets[1]
+        pwr_net = ""
+        if _is_gnd_net(n0) and _is_power_net(n1):
+            pwr_net = n1
+        elif _is_gnd_net(n1) and _is_power_net(n0):
+            pwr_net = n0
+        if not pwr_net:
+            continue
+        v_rail = _infer_nominal_rail_voltage(pwr_net)
+        if v_rail is None or v_rail <= 0:
+            continue
+        des = comp.designator or cid
+        loc = (round(comp.x, 1), round(comp.y, 1))
+        c_str = format_capacitance(c_values[cid]) if cid in c_values else ""
+        cap_desc = f"{des} ({c_str + ', ' if c_str else ''}耐压 {v_rated:g}V)"
+
+        if v_rated <= v_rail * 1.02:
+            findings.append(
+                RlcFinding(
+                    code="CAP_VOLTAGE_OVERSTRESS",
+                    severity="CRITICAL",
+                    confidence="CONFIRMED",
+                    category="rlc_power",
+                    message=(
+                        f"电容耐压击穿/爆裂红牌警告：电源轨 '{pwr_net}' (~{v_rail:g}V) 上的电容 {cap_desc} "
+                        f"额定耐压 ≤ 工作电压！上电后极易介质击穿短路甚至起火爆裂，建议选用 ≥ {max(10.0, math.ceil(v_rail * 1.8)):g}V 耐压规格！"
+                    ),
+                    designators=[des],
+                    net_name=pwr_net,
+                    location_mil=loc,
+                    metrics={"rated_voltage_v": v_rated, "rail_voltage_v": v_rail},
+                )
+            )
+        elif v_rated < v_rail * 1.25:
+            findings.append(
+                RlcFinding(
+                    code="CAP_VOLTAGE_DERATING_INSUFFICIENT",
+                    severity="WARNING",
+                    confidence="CONFIRMED",
+                    category="rlc_power",
+                    message=(
+                        f"电容耐压降额裕量不足：电源轨 '{pwr_net}' (~{v_rail:g}V) 上的电容 {cap_desc} "
+                        f"耐压裕量仅 {(v_rated / v_rail - 1.0) * 100:.0f}% (< 25% 安全下限)，浪涌冲击易失效且 MLCC 直流偏置容量严重衰减，"
+                        f"建议升级至 ≥ {math.ceil(v_rail * 1.6):g}V 耐压"
+                    ),
+                    designators=[des],
+                    net_name=pwr_net,
+                    location_mil=loc,
+                    metrics={"rated_voltage_v": v_rated, "rail_voltage_v": v_rail},
+                )
+            )
+
+    # -----------------------------------------------------------------------
+    # 8. Unvalued Passive (Missing `Value` / Unbound MPN) SMT Production Mistake Check
+    # -----------------------------------------------------------------------
+    missing_passives: list[tuple[str, ComponentPrimitive, str, list[str]]] = []
+    for cid, comp in sorted(doc.components.items(), key=lambda kv: kv[1].designator or kv[0]):
+        role = roles.get(cid, "")
+        if role not in ("resistor", "capacitor", "inductor") or is_component_dnp(comp):
+            continue
+        has_val = (cid in r_values) or (cid in c_values) or (cid in l_values)
+        if has_val:
+            continue
+        cnets = [n for n in comp_pins.get(cid, {}).values() if n]
+        if not cnets:
+            continue
+        missing_passives.append((cid, comp, role, cnets))
+
+    role_cn = {"resistor": "电阻", "capacitor": "电容", "inductor": "电感"}
+    if 0 < len(missing_passives) <= 5:
+        for cid, comp, role, cnets in missing_passives:
+            des = comp.designator or cid
+            non_gnd = next((n for n in cnets if not _is_gnd_net(n)), cnets[0])
+            findings.append(
+                RlcFinding(
+                    code="PASSIVE_VALUE_MISSING",
+                    severity="WARNING",
+                    confidence="CONFIRMED",
+                    category="rlc_bom",
+                    message=(
+                        f"BOM 参数缺失防呆：{role_cn[role]} {des} (连接网络 {cnets}) 未填写可读物理参数 Value 且未绑定可识别的立创商城料号，"
+                        f"无法核验电气合理性，且在 SMT 贴片生产中极易漏贴或贴错！"
+                    ),
+                    designators=[des],
+                    net_name=non_gnd,
+                    location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                    metrics={"role": role, "nets": cnets},
+                )
+            )
+    elif len(missing_passives) > 5:
+        sample_des = [c.designator or cid for cid, c, _, _ in missing_passives[:10]]
+        c0 = missing_passives[0][1]
+        findings.append(
+            RlcFinding(
+                code="PASSIVE_VALUE_MISSING",
+                severity="WARNING",
+                confidence="CONFIRMED",
+                category="rlc_bom",
+                message=(
+                    f"BOM 批量参数缺失防呆：全板共有 {len(missing_passives)} 颗阻容感器件（如 {sample_des} 等）未填写 Value 参数且未绑定立创料号，"
+                    f"请在原理图中补齐阻容感数值后再投板 SMT 贴片！"
+                ),
+                designators=sample_des,
+                location_mil=(round(c0.x, 1), round(c0.y, 1)),
+                metrics={"missing_count": len(missing_passives), "sample_designators": sample_des},
+            )
+        )
 
     return findings
