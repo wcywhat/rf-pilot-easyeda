@@ -155,18 +155,19 @@ class RfChain:
 
 
 def _extract_device_name(comp: ComponentPrimitive) -> str:
-    raw = comp.attrs.get("DeviceName")
-    if isinstance(raw, str) and raw.strip():
-        s = raw.strip()
-        if s.startswith("{"):
-            try:
-                obj = json.loads(s)
-                if isinstance(obj, dict) and obj.get("name"):
-                    return str(obj["name"])
-            except json.JSONDecodeError:
-                pass
-        return s
-    return str(comp.attrs.get("Name") or comp.designator or comp.id)
+    for key in ("DeviceName", "DeviceTitle", "Manufacturer Part", "LCSC Part Name", "Name"):
+        raw = comp.attrs.get(key)
+        if isinstance(raw, str) and raw.strip() and not raw.strip().startswith("={"):
+            s = raw.strip()
+            if s.startswith("{"):
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict) and obj.get("name"):
+                        return str(obj["name"])
+                except json.JSONDecodeError:
+                    pass
+            return s
+    return str(comp.designator or comp.id)
 
 
 def _is_ground_or_power(net_name: str) -> bool:
@@ -344,7 +345,26 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
         ep_upper = " ".join(ep_names).upper()
         has_rf_ep = any(kw in ep_upper for kw in RF_TRANSCEIVER_KEYWORDS)
         has_lf_ep = any(kw in ep_upper for kw in LOW_FREQ_ANALOG_KEYWORDS)
-        if (has_lf_ep and not has_rf_ep) or len(series_comps) >= 6:
+
+        # Check schematic SYMBOL pin names on endpoint ICs: e.g. MAX2750 pin #2 'TUNE' connected to SMA is a DC tuning voltage input, NOT a 50Ω RF carrier port!
+        dc_tune_pin_only = False
+        chain_net_set = set(chain_nets_order)
+        ep_pin_names: list[str] = []
+        for ep_cid in endpoint_comps:
+            pmeta = doc.component_pin_meta.get(ep_cid, {})
+            for pinfo in pmeta.values():
+                if pinfo.get("net") in chain_net_set and pinfo.get("name"):
+                    ep_pin_names.append(str(pinfo["name"]).strip().upper())
+        if ep_pin_names and all(
+            pn in {"TUNE", "VTUNE", "VCTRL", "VCONT", "BYP", "SHDN", "EN", "CE", "LE", "CLK", "DATA", "SCLK", "SDATA", "MUXOUT", "LD", "VREF"}
+            for pn in ep_pin_names
+        ):
+            dc_tune_pin_only = True
+
+        if dc_tune_pin_only:
+            category = "low_freq_analog"
+            cat_tag = f"[直流调谐/控制端口 ({','.join(ep_pin_names)})：非 50Ω 射频载波链路] "
+        elif (has_lf_ep and not has_rf_ep) or len(series_comps) >= 6:
             category = "low_freq_analog"
             cat_tag = "[低频模拟/混合链路：无需强套 GHz 50Ω 规则] "
         else:

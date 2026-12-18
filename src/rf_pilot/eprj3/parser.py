@@ -338,18 +338,79 @@ def _read_pcb_source_lines(path: Path) -> list[str]:
     return path.read_text(encoding="utf-8").splitlines()
 
 
+def _discover_companion_lines(path: Path) -> list[str]:
+    """Load external .elib2/.efoo2/.edev2/.esym2/.esch2 lines from a multi-file .eprj3 project."""
+    extra_lines: list[str] = []
+    if path.suffix.lower() == ".epro2" or (path.is_file() and zipfile.is_zipfile(path)):
+        with zipfile.ZipFile(path, "r") as zf:
+            for name in sorted(zf.namelist()):
+                low = name.lower()
+                if low.endswith((".elib2", ".efoo2", ".edev2", ".esym2", ".esch2")):
+                    extra_lines.extend(zf.read(name).decode("utf-8", errors="replace").splitlines())
+        return extra_lines
+
+    if not path.is_file():
+        return extra_lines
+
+    parent = path.parent
+    proj_root: Path | None = None
+    if parent.name.lower() == "pcb" and parent.parent.is_dir():
+        proj_root = parent.parent
+    elif (
+        any(parent.glob("*.eprj3"))
+        or any(parent.glob("*.elib2"))
+        or any(parent.glob("*.esch2"))
+        or (parent / "library").is_dir()
+        or (parent / "sch").is_dir()
+    ):
+        proj_root = parent
+
+    if proj_root is None:
+        return extra_lines
+
+    companion_exts = (".elib2", ".efoo2", ".edev2", ".esym2", ".esch2")
+    resolved_self = path.resolve()
+    for ext in companion_exts:
+        for cand in sorted(proj_root.rglob(f"*{ext}")):
+            try:
+                if cand.resolve() == resolved_self:
+                    continue
+                extra_lines.extend(cand.read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                continue
+    return extra_lines
+
+
+_USEFUL_DEVICE_ATTR_KEYS = (
+    "Value",
+    "Resistance",
+    "Capacitance",
+    "Inductance",
+    "LCSC Part Name",
+    "Supplier Part",
+    "Manufacturer",
+    "Manufacturer Part",
+    "Supplier Footprint",
+    "Voltage Rating",
+    "Voltage - Supply",
+    "Voltage-Supply(Max)",
+    "Output Voltage",
+    "Output Current",
+    "Voltage Dropout",
+    "Power(Watts)",
+    "Tolerance",
+    "Temperature Coefficient",
+    "Type",
+    "Description",
+)
+
+
 def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
-    """Parse an EasyEDA V3 .epcb2 / .epru / .epro2 file and compact its PCB document log."""
+    """Parse an EasyEDA V3 .epcb2 / .epru / .epro2 file (plus companion .elib2/.esch2 files) into PcbDocument."""
     path = Path(epcb2_path)
     raw_lines = _read_pcb_source_lines(path)
+    companion_lines = _discover_companion_lines(path)
 
-    current_doc_type = ""
-    current_doc_uuid = ""
-    current_client = ""
-
-    pcb_uuid = ""
-    pcb_client = ""
-    pcb_records: dict[tuple[str, str], RawRecord] = {}
     footprint_pad_records: dict[str, dict[str, RawRecord]] = {}
     footprint_body_pts: dict[str, list[tuple[float, float]]] = {}
     footprint_titles: dict[str, str] = {}
@@ -357,6 +418,130 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     device_to_footprint: dict[str, str] = {}
     device_to_symbol: dict[str, str] = {}
     device_titles: dict[str, str] = {}
+    device_tags: dict[str, list[str]] = {}
+    device_meta_attrs: dict[str, dict[str, Any]] = {}
+    # SCH_PAGE component child attributes: (doc_uuid, attr_id) -> (ticket, parent_id, key, val)
+    sch_attr_records: dict[tuple[str, str], tuple[int, str, str, Any]] = {}
+
+    def _ingest_meta_record(
+        doc_type: str,
+        doc_uuid: str,
+        doc_client: str,
+        rec_type: str,
+        outer: dict[str, Any],
+        inner: dict[str, Any] | None,
+        line_idx: int,
+    ) -> None:
+        if doc_type == "FOOTPRINT" and rec_type == "META" and isinstance(inner, dict):
+            title = str(inner.get("title") or "")
+            if title:
+                footprint_titles[doc_uuid] = title
+            return
+
+        if doc_type == "FOOTPRINT" and rec_type == "PAD":
+            ticket = int(outer.get("ticket", 0))
+            rec_id = str(outer.get("id", ""))
+            fp_bucket = footprint_pad_records.setdefault(doc_uuid, {})
+            prev = fp_bucket.get(rec_id)
+            cand = RawRecord(doc_type, doc_uuid, doc_client, rec_type, rec_id, ticket, inner, line_idx)
+            if prev is None or cand.ticket >= prev.ticket:
+                fp_bucket[rec_id] = cand
+            return
+
+        if doc_type == "FOOTPRINT" and rec_type in ("POLY", "LINE", "FILL") and isinstance(inner, dict):
+            lid = int(inner.get("layerId", 0))
+            if lid in (3, 13, 14, 49):
+                pts = footprint_body_pts.setdefault(doc_uuid, [])
+                if rec_type == "LINE":
+                    pts.append((float(inner.get("startX", 0.0)), float(inner.get("startY", 0.0))))
+                    pts.append((float(inner.get("endX", 0.0)), float(inner.get("endY", 0.0))))
+                else:
+                    raw_path = inner.get("path") or []
+                    flat = raw_path[0] if (raw_path and isinstance(raw_path[0], list)) else raw_path
+                    if flat and flat[0] == "CIRCLE" and len(flat) >= 4:
+                        cx, cy, r = float(flat[1]), float(flat[2]), abs(float(flat[3]))
+                        pts.extend([(cx - r, cy - r), (cx + r, cy + r)])
+                    else:
+                        k = 0
+                        while k + 1 < len(flat):
+                            if isinstance(flat[k], (int, float)) and isinstance(flat[k + 1], (int, float)):
+                                pts.append((float(flat[k]), float(flat[k + 1])))
+                                k += 2
+                            else:
+                                k += 1
+            return
+
+        if doc_type == "SYMBOL" and rec_type == "ATTR" and isinstance(inner, dict):
+            pid = str(inner.get("parentId") or "")
+            kname = str(inner.get("key") or "")
+            if pid and kname in ("Pin Number", "Pin Name", "Pin Type"):
+                symbol_pin_attrs.setdefault(doc_uuid, {}).setdefault(pid, {})[kname] = str(inner.get("value") or "")
+            return
+
+        if doc_type == "DEVICE" and rec_type == "META" and isinstance(inner, dict):
+            attrs = inner.get("attributes") or {}
+            if isinstance(attrs, dict) and attrs:
+                merged_da = device_meta_attrs.setdefault(doc_uuid, {})
+                for ak, av in attrs.items():
+                    if av is not None and str(av).strip() != "":
+                        merged_da[ak] = av
+            tags = inner.get("tags")
+            if isinstance(tags, list) and tags:
+                device_tags[doc_uuid] = [str(t) for t in tags if t]
+            fp_uuid = attrs.get("Footprint") if isinstance(attrs, dict) else None
+            if fp_uuid:
+                device_to_footprint[doc_uuid] = str(fp_uuid)
+            sym_uuid = attrs.get("Symbol") if isinstance(attrs, dict) else None
+            if sym_uuid:
+                device_to_symbol[doc_uuid] = str(sym_uuid)
+            dtitle = str(
+                inner.get("title")
+                or (attrs.get("Manufacturer Part") if isinstance(attrs, dict) else "")
+                or (attrs.get("Name") if isinstance(attrs, dict) else "")
+                or ""
+            )
+            if dtitle and not dtitle.startswith("={"):
+                device_titles[doc_uuid] = dtitle
+            return
+
+        if doc_type in ("SCH_PAGE", "SCHEMATIC") and rec_type == "ATTR":
+            ticket = int(outer.get("ticket", 0))
+            rec_id = str(outer.get("id", ""))
+            akey = (doc_uuid, rec_id)
+            prev_a = sch_attr_records.get(akey)
+            if prev_a is None or ticket >= prev_a[0]:
+                if inner is None:
+                    sch_attr_records[akey] = (ticket, "", "", None)
+                elif isinstance(inner, dict):
+                    pid = str(inner.get("parentId") or "")
+                    kname = str(inner.get("key") or "")
+                    if pid and kname:
+                        sch_attr_records[akey] = (ticket, pid, kname, inner.get("value"))
+            return
+
+    # 1. Pre-load external companion .elib2 / .esch2 files if present in project directory
+    c_doc_type, c_doc_uuid, c_client = "", "", ""
+    for c_idx, c_line in enumerate(companion_lines):
+        parsed = parse_epcb2_line(c_line)
+        if parsed is None:
+            continue
+        outer, inner = parsed
+        rtype = str(outer.get("type", ""))
+        if rtype == "DOCHEAD":
+            if isinstance(inner, dict):
+                c_doc_type = str(inner.get("docType", ""))
+                c_doc_uuid = str(inner.get("uuid", ""))
+                c_client = str(inner.get("client", ""))
+            continue
+        _ingest_meta_record(c_doc_type, c_doc_uuid, c_client, rtype, outer, inner, c_idx)
+
+    # 2. Scan primary PCB / .epru source lines
+    current_doc_type = ""
+    current_doc_uuid = ""
+    current_client = ""
+    pcb_uuid = ""
+    pcb_client = ""
+    pcb_records: dict[tuple[str, str], RawRecord] = {}
     max_ticket = 0
     pcb_block_end_line = len(raw_lines)
     in_pcb = False
@@ -382,72 +567,8 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                     pcb_client = current_client
             continue
 
-        # Capture embedded FOOTPRINT pads/titles and DEVICE -> FOOTPRINT/title mappings
-        if current_doc_type == "FOOTPRINT" and rec_type == "META" and isinstance(inner, dict):
-            title = str(inner.get("title") or "")
-            if title:
-                footprint_titles[current_doc_uuid] = title
-            continue
-
-        if current_doc_type == "FOOTPRINT" and rec_type == "PAD":
-            ticket = int(outer.get("ticket", 0))
-            rec_id = str(outer.get("id", ""))
-            fp_bucket = footprint_pad_records.setdefault(current_doc_uuid, {})
-            prev = fp_bucket.get(rec_id)
-            cand = RawRecord(current_doc_type, current_doc_uuid, current_client, rec_type, rec_id, ticket, inner, idx)
-            if prev is None or cand.ticket >= prev.ticket:
-                fp_bucket[rec_id] = cand
-            continue
-
-        if current_doc_type == "FOOTPRINT" and rec_type in ("POLY", "LINE", "FILL") and isinstance(inner, dict):
-            lid = int(inner.get("layerId", 0))
-            if lid in (3, 13, 14, 49):
-                pts = footprint_body_pts.setdefault(current_doc_uuid, [])
-                if rec_type == "LINE":
-                    pts.append((float(inner.get("startX", 0.0)), float(inner.get("startY", 0.0))))
-                    pts.append((float(inner.get("endX", 0.0)), float(inner.get("endY", 0.0))))
-                else:
-                    raw_path = inner.get("path") or []
-                    flat = raw_path[0] if (raw_path and isinstance(raw_path[0], list)) else raw_path
-                    if flat and flat[0] == "CIRCLE" and len(flat) >= 4:
-                        cx, cy, r = float(flat[1]), float(flat[2]), abs(float(flat[3]))
-                        pts.extend([(cx - r, cy - r), (cx + r, cy + r)])
-                    else:
-                        k = 0
-                        while k + 1 < len(flat):
-                            if isinstance(flat[k], (int, float)) and isinstance(flat[k + 1], (int, float)):
-                                pts.append((float(flat[k]), float(flat[k + 1])))
-                                k += 2
-                            else:
-                                k += 1
-            continue
-
-        if current_doc_type == "SYMBOL" and rec_type == "ATTR" and isinstance(inner, dict):
-            pid = str(inner.get("parentId") or "")
-            kname = str(inner.get("key") or "")
-            if pid and kname in ("Pin Number", "Pin Name", "Pin Type"):
-                symbol_pin_attrs.setdefault(current_doc_uuid, {}).setdefault(pid, {})[kname] = str(inner.get("value") or "")
-            continue
-
-        if current_doc_type == "DEVICE" and rec_type == "META" and isinstance(inner, dict):
-            attrs = inner.get("attributes") or {}
-            fp_uuid = attrs.get("Footprint")
-            if fp_uuid:
-                device_to_footprint[current_doc_uuid] = str(fp_uuid)
-            sym_uuid = attrs.get("Symbol")
-            if sym_uuid:
-                device_to_symbol[current_doc_uuid] = str(sym_uuid)
-            dtitle = str(
-                inner.get("title")
-                or attrs.get("Manufacturer Part")
-                or attrs.get("Name")
-                or ""
-            )
-            if dtitle:
-                device_titles[current_doc_uuid] = dtitle
-            continue
-
         if not in_pcb:
+            _ingest_meta_record(current_doc_type, current_doc_uuid, current_client, rec_type, outer, inner, idx)
             continue
 
         ticket = int(outer.get("ticket", 0))
@@ -697,7 +818,8 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
 
         elif t == "COMPONENT":
             attrs = d.get("attrs") or {}
-            designator = str(attrs.get("Designator") or attrs.get("Name") or "")
+            raw_des = str(attrs.get("Designator") or attrs.get("Name") or "").strip()
+            designator = "" if raw_des.startswith("={") else raw_des
             cp = ComponentPrimitive(
                 id=rec.rec_id,
                 ticket=rec.ticket,
@@ -711,23 +833,78 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             )
             doc.components[cp.id] = cp
 
-    # Merge child ATTR records (Designator, Footprint, Device, Value) into COMPONENTs
+    # Group compacted SCH_PAGE component attributes by Unique ID and Designator
+    sch_parent_groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for (s_doc, _), (_, s_pid, s_key, s_val) in sch_attr_records.items():
+        if s_pid and s_key and s_val is not None:
+            sch_parent_groups.setdefault((s_doc, s_pid), {})[s_key] = s_val
+
+    sch_by_uid: dict[str, dict[str, Any]] = {}
+    sch_by_des: dict[str, dict[str, Any]] = {}
+    for grp in sch_parent_groups.values():
+        uid = str(grp.get("Unique ID") or "").strip()
+        des = str(grp.get("Designator") or "").strip()
+        if uid:
+            sch_by_uid[uid] = grp
+        if des and "?" not in des:
+            sch_by_des[des] = grp
+
+    # Merge child ATTR records + SCH_PAGE attributes + DEVICE META tags/specs into COMPONENTs
     for comp in doc.components.values():
         child = comp_child_attrs.get(comp.id) or {}
         if child:
             for k, v in child.items():
-                if v is not None and k not in comp.attrs:
+                if v is not None and (k not in comp.attrs or comp.attrs[k] in ("", None)):
                     comp.attrs[k] = v
-            if not comp.designator and child.get("Designator"):
-                comp.designator = str(child["Designator"])
-            dev_uuid = str(child.get("Device") or "")
-            fp_uuid_attr = str(child.get("Footprint") or "")
-            if "DeviceName" not in comp.attrs:
-                resolved_title = device_titles.get(dev_uuid) or footprint_titles.get(fp_uuid_attr) or ""
-                if resolved_title:
-                    comp.attrs["DeviceName"] = resolved_title
-            if fp_uuid_attr and fp_uuid_attr in footprint_titles and "FootprintName" not in comp.attrs:
-                comp.attrs["FootprintName"] = footprint_titles[fp_uuid_attr]
+            cdes = str(child.get("Designator") or "").strip()
+            if cdes and not cdes.startswith("={") and (not comp.designator or comp.designator.startswith("={")):
+                comp.designator = cdes
+
+        uid_val = str(comp.attrs.get("Unique ID") or "").strip()
+        sch_grp = (sch_by_uid.get(uid_val) if uid_val else None) or (
+            sch_by_des.get(comp.designator) if comp.designator else None
+        )
+        if sch_grp:
+            for k, v in sch_grp.items():
+                if v is None:
+                    continue
+                sv = str(v).strip()
+                if not sv or sv.startswith("={"):
+                    continue
+                cur_v = comp.attrs.get(k)
+                if cur_v is None or str(cur_v).strip() == "" or str(cur_v).strip().startswith("={"):
+                    comp.attrs[k] = v
+
+        dev_uuid = str(comp.attrs.get("Device") or "")
+        if not dev_uuid:
+            dev_raw = comp.attrs.get("DeviceName")
+            if isinstance(dev_raw, str) and dev_raw.strip().startswith("{"):
+                try:
+                    dev_uuid = str(json.loads(dev_raw).get("uuid") or "")
+                except json.JSONDecodeError:
+                    pass
+        fp_uuid_attr = str(comp.attrs.get("Footprint") or "")
+        if "DeviceName" not in comp.attrs or not comp.attrs.get("DeviceName"):
+            resolved_title = device_titles.get(dev_uuid) or footprint_titles.get(fp_uuid_attr) or ""
+            if resolved_title:
+                comp.attrs["DeviceName"] = resolved_title
+        if fp_uuid_attr and fp_uuid_attr in footprint_titles and "FootprintName" not in comp.attrs:
+            comp.attrs["FootprintName"] = footprint_titles[fp_uuid_attr]
+
+        if dev_uuid in device_tags and "DeviceTags" not in comp.attrs:
+            comp.attrs["DeviceTags"] = list(device_tags[dev_uuid])
+        if dev_uuid in device_meta_attrs:
+            dmeta = device_meta_attrs[dev_uuid]
+            for dk in _USEFUL_DEVICE_ATTR_KEYS:
+                dv = dmeta.get(dk)
+                if dv is None:
+                    continue
+                sdv = str(dv).strip()
+                if not sdv or sdv.startswith("={"):
+                    continue
+                cur_v = comp.attrs.get(dk)
+                if cur_v is None or str(cur_v).strip() == "" or str(cur_v).strip().startswith("={"):
+                    comp.attrs[dk] = dv
 
     # Store footprint pad & silkscreen/body bounding boxes (used for module PCB antenna overhang audit)
     for fp_uuid, pad_map in footprint_pad_records.items():
@@ -767,7 +944,7 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                     dev_uuid = str(json.loads(dev_raw).get("uuid") or "")
                 except json.JSONDecodeError:
                     pass
-        sym_uuid = device_to_symbol.get(dev_uuid, "")
+        sym_uuid = device_to_symbol.get(dev_uuid, "") or str(comp.attrs.get("Symbol") or "")
         pin_table = sym_num_to_meta.get(sym_uuid, {})
         pmap = doc.component_pin_nets.get(comp.id, {})
         all_nums = set(pin_table.keys()) | set(pmap.keys())

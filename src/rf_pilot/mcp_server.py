@@ -20,6 +20,7 @@ except ImportError:
 
 from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
+from rf_pilot.engine.circuit_digest import extract_circuit_digest
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
 from rf_pilot.engine.preflight import run_preflight_audit
@@ -499,6 +500,19 @@ def trace_rf_chain_json(project_path: str, max_hops: int = 6) -> dict[str, Any]:
 def mcp_trace_rf_chain(project_path: str, max_hops: int = 6) -> str:
     """Auto-discover RF signal chains (connectors -> matching passives -> RF IC), even when RF nets have anonymous names like $23N14149."""
     return json.dumps(trace_rf_chain_json(project_path, max_hops=max_hops), ensure_ascii=False, indent=2)
+
+
+def extract_circuit_digest_json(project_path: str) -> dict[str, Any]:
+    """Extract compact whole-board circuit netlist, power tree, IC pin wiring, RF ABCD matching, and R/L/C BOM values."""
+    files = find_epcb2_files(project_path)
+    doc = parse_epcb2(files[0])
+    return extract_circuit_digest(doc)
+
+
+@mcp.tool(name="extract_circuit_digest")
+def mcp_extract_circuit_digest(project_path: str) -> str:
+    """Extract a compact, zero-coordinate-noise whole-board circuit topology & R/L/C value digest (power tree, IC pin wiring, RF ABCD matching, interfaces) for AI Agent schematic-level reasoning."""
+    return json.dumps(extract_circuit_digest_json(project_path), ensure_ascii=False, indent=2)
 
 
 def preflight_check_json(project_path: str, output_dir: str | None = None) -> dict[str, Any]:

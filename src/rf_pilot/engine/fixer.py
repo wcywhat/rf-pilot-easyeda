@@ -10,7 +10,13 @@ from typing import Any
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import nearest_points, unary_union
 
-from rf_pilot.eprj3.geometry import arc_to_linestring, line_to_geometry, pad_to_geometry, via_to_geometry
+from rf_pilot.eprj3.geometry import (
+    arc_to_geometry,
+    arc_to_linestring,
+    line_to_geometry,
+    pad_to_geometry,
+    via_to_geometry,
+)
 from rf_pilot.eprj3.parser import LinePrimitive, PcbDocument, SafeEpcb2Patcher, parse_epcb2
 from rf_pilot.physics.impedance import max_stitching_via_pitch_mil, solve_width_for_impedance_mil
 from rf_pilot.physics.stackups import resolve_stackup
@@ -52,6 +58,9 @@ def _build_foreign_obstacles(doc: PcbDocument, ignore_nets: set[str], layer_id: 
     for ln in doc.lines.values():
         if ln.layer_id == layer_id and ln.net_name not in ignore_nets:
             geoms.append(line_to_geometry(ln))
+    for arc in doc.arcs.values():
+        if arc.layer_id == layer_id and arc.net_name not in ignore_nets:
+            geoms.append(arc_to_geometry(arc))
     for pad in doc.pads.values():
         if (pad.layer_id == layer_id or pad.layer_id == 12) and pad.net_name not in ignore_nets:
             geoms.append(pad_to_geometry(pad))
@@ -81,10 +90,11 @@ def run_offline_geometric_drc(
     """Verify zero shorts / clearance violations for RF traces and all stitching vias."""
     violations: list[str] = []
     rf_lines = doc.net_lines(rf_net)
-    if not rf_lines:
+    rf_arcs = doc.net_arcs(rf_net)
+    if not rf_lines and not rf_arcs:
         return OfflineDrcResult(passed=False, violation_count=1, violations=[f"Missing RF net {rf_net}"])
 
-    primary_layer = rf_lines[0].layer_id
+    primary_layer = rf_lines[0].layer_id if rf_lines else rf_arcs[0].layer_id
     foreign_rf = _build_foreign_obstacles(doc, ignore_nets={rf_net}, layer_id=primary_layer)
     for ln in rf_lines:
         g = line_to_geometry(ln)
@@ -93,6 +103,14 @@ def run_offline_geometric_drc(
             if dist < min_clearance_mil:
                 violations.append(
                     f"RF LINE {ln.id} clearance {dist:.2f} mil < {min_clearance_mil} mil to foreign net"
+                )
+    for arc in rf_arcs:
+        ga = arc_to_geometry(arc)
+        if not foreign_rf.is_empty:
+            dist = ga.distance(foreign_rf)
+            if dist < min_clearance_mil:
+                violations.append(
+                    f"RF ARC {arc.id} clearance {dist:.2f} mil < {min_clearance_mil} mil to foreign net"
                 )
 
     # Check stitching vias against non-GND nets across top & bottom layers
@@ -162,7 +180,7 @@ def apply_rf_optimization(
 
     rf_lines = doc.net_lines(net_name)
     rf_arcs = doc.net_arcs(net_name)
-    primary_layer = rf_lines[0].layer_id
+    primary_layer = rf_lines[0].layer_id if rf_lines else rf_arcs[0].layer_id
 
     # 0. Safely prune open-circuited dangling RF stubs branching off T-junctions BEFORE corner/width tuning
     pruned_line_set: set[str] = set()
@@ -247,7 +265,9 @@ def apply_rf_optimization(
             )
 
     # 1b. Collision-safe width tuning for curved ARC segments on the RF net
+    tuned_arc_widths: dict[str, float] = {}
     for arc in rf_arcs:
+        tuned_arc_widths[arc.id] = arc.width
         if arc.locked:
             continue
         arc_ls = arc_to_linestring(arc)
@@ -256,6 +276,7 @@ def apply_rf_optimization(
             max_allow_w = 2.0 * (arc_ls.distance(foreign_top) - min_clearance_mil)
             if max_allow_w < target_w:
                 safe_w = max(arc.width, round(max(4.0, max_allow_w), 2))
+        tuned_arc_widths[arc.id] = safe_w
         if abs(safe_w - arc.width) > 0.2:
             patcher.update_arc(arc, width=round(safe_w, 4))
             actions.append(
@@ -266,14 +287,14 @@ def apply_rf_optimization(
                 )
             )
 
-    # 2. Chamfer 90-degree corners into 45-degree miters
+    # 2. Chamfer 90-degree corners into 45-degree miters (with progressive inner-obstacle collision check!)
     corners = detect_sharp_corners(rf_lines)
     for c in corners:
         a = mutable_lines[c.line_a_id]
         b = mutable_lines[c.line_b_id]
         vx, vy = c.vertex
 
-        def _pull_back(item: dict[str, Any], chamfer_len: float) -> tuple[float, float] | None:
+        def _preview_pull_back(item: dict[str, Any], chamfer_len: float) -> tuple[str, tuple[float, float]] | None:
             sx, sy = item["start"]
             ex, ey = item["end"]
             if math.hypot(sx - vx, sy - vy) <= 0.6:
@@ -281,36 +302,57 @@ def apply_rf_optimization(
                 L = math.hypot(dx, dy)
                 if L < 2.5 * chamfer_len:
                     return None
-                nx, ny = sx + dx / L * chamfer_len, sy + dy / L * chamfer_len
-                item["start"] = [nx, ny]
-                return (nx, ny)
+                return ("start", (sx + dx / L * chamfer_len, sy + dy / L * chamfer_len))
             if math.hypot(ex - vx, ey - vy) <= 0.6:
                 dx, dy = sx - ex, sy - ey
                 L = math.hypot(dx, dy)
                 if L < 2.5 * chamfer_len:
                     return None
-                nx, ny = ex + dx / L * chamfer_len, ey + dy / L * chamfer_len
-                item["end"] = [nx, ny]
-                return (nx, ny)
+                return ("end", (ex + dx / L * chamfer_len, ey + dy / L * chamfer_len))
             return None
 
-        chamfer = min(max(1.4 * target_w, 18.0), 40.0)
-        p1 = _pull_back(a, chamfer)
-        p2 = _pull_back(b, chamfer)
-        if p1 and p2:
-            added_chamfer_segs.append((p1, p2, target_w))
+        base_chamfer = min(max(1.4 * target_w, 18.0), 40.0)
+        chamfer_w = min(float(a["width"]), float(b["width"]), target_w)
+        applied_chamfer = False
+        blocked_by_obstacle = False
+        for scale_f in (1.0, 0.65, 0.45):
+            cand_len = base_chamfer * scale_f
+            res_a = _preview_pull_back(a, cand_len)
+            res_b = _preview_pull_back(b, cand_len)
+            if not (res_a and res_b):
+                continue
+            end_a, p1 = res_a
+            end_b, p2 = res_b
+            diag_geom = LineString([p1, p2]).buffer(chamfer_w / 2.0, cap_style="round")
+            if not foreign_top.is_empty and diag_geom.distance(foreign_top) < min_clearance_mil:
+                blocked_by_obstacle = True
+                continue
+            a[end_a] = [p1[0], p1[1]]
+            b[end_b] = [p2[0], p2[1]]
+            added_chamfer_segs.append((p1, p2, chamfer_w))
             chamfered_vertices.append(c.vertex)
+            applied_chamfer = True
             actions.append(
                 FixActionLog(
                     action="CHAMFER_CORNER_45",
-                    detail=f"将 ({vx:.1f}, {vy:.1f}) mil 处 {c.interior_angle_deg}° 拐角替换为 45° 倒角",
-                    metrics={"vertex": list(c.vertex), "chamfer_mil": round(chamfer, 2)},
+                    detail=f"将 ({vx:.1f}, {vy:.1f}) mil 处 {c.interior_angle_deg}° 拐角安全替换为 45° 倒角 (斜边长 {cand_len:.1f} mil)",
+                    metrics={"vertex": list(c.vertex), "chamfer_mil": round(cand_len, 2)},
+                )
+            )
+            break
+
+        if not applied_chamfer and blocked_by_obstacle:
+            actions.append(
+                FixActionLog(
+                    action="SKIP_CHAMFER_OBSTACLE",
+                    detail=f"跳过 ({vx:.1f}, {vy:.1f}) mil 处拐角内切倒角：拐角内侧紧贴异网障碍物 (< {min_clearance_mil} mil 安全净距)",
+                    metrics={"vertex": list(c.vertex)},
                 )
             )
 
-    # Commit updated & chamfered RF line records
+    # Commit updated & chamfered RF line records and collect all active RF polylines (straight LINE + curved ARC!)
     active_rf_geoms = []
-    final_rf_segments: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+    final_rf_paths: list[tuple[LineString, float]] = []
     for ln_id, item in mutable_lines.items():
         ln = item["line"]
         sx, sy = item["start"]
@@ -331,13 +373,21 @@ def apply_rf_optimization(
                 endY=round(ey, 4),
                 width=round(w, 4),
             )
-        final_rf_segments.append(((sx, sy), (ex, ey), w))
-        active_rf_geoms.append(LineString([(sx, sy), (ex, ey)]).buffer(w / 2.0, cap_style="round"))
+        seg_ls = LineString([(sx, sy), (ex, ey)])
+        final_rf_paths.append((seg_ls, w))
+        active_rf_geoms.append(seg_ls.buffer(w / 2.0, cap_style="round"))
 
     for p1, p2, w in added_chamfer_segs:
         patcher.add_line(net_name, primary_layer, p1[0], p1[1], p2[0], p2[1], w)
-        final_rf_segments.append((p1, p2, w))
-        active_rf_geoms.append(LineString([p1, p2]).buffer(w / 2.0, cap_style="round"))
+        seg_ls = LineString([p1, p2])
+        final_rf_paths.append((seg_ls, w))
+        active_rf_geoms.append(seg_ls.buffer(w / 2.0, cap_style="round"))
+
+    for arc in rf_arcs:
+        aw = tuned_arc_widths.get(arc.id, arc.width)
+        arc_ls = arc_to_linestring(arc, segments=max(16, int(arc.length_mil / 20.0)))
+        final_rf_paths.append((arc_ls, aw))
+        active_rf_geoms.append(arc_ls.buffer(aw / 2.0, cap_style="round"))
 
     rf_union = unary_union(active_rf_geoms)
 
@@ -451,13 +501,9 @@ def apply_rf_optimization(
                 break
 
     pitch = min(max_pitch_mil * 0.72, 85.0)  # conservative <= 0.72 * lambda_g / 20
-    for p0, p1, w in final_rf_segments:
-        ls = LineString([p0, p1])
+    for ls, w in final_rf_paths:
         if ls.length < 30.0:
             continue
-        dx = (p1[0] - p0[0]) / ls.length
-        dy = (p1[1] - p0[1]) / ls.length
-        nx, ny = -dy, dx
         offset = w / 2.0 + rf_clearance + via_r + 2.0
         n_vias = max(1, int(ls.length / pitch))
         for k in range(n_vias + 1):
@@ -465,6 +511,14 @@ def apply_rf_optimization(
             if d <= 0 or d >= ls.length:
                 continue
             base_pt = ls.interpolate(d)
+            p_prev = ls.interpolate(max(0.0, d - 2.0))
+            p_next = ls.interpolate(min(ls.length, d + 2.0))
+            seg_d = math.hypot(p_next.x - p_prev.x, p_next.y - p_prev.y)
+            if seg_d < 1e-6:
+                continue
+            dx = (p_next.x - p_prev.x) / seg_d
+            dy = (p_next.y - p_prev.y) / seg_d
+            nx, ny = -dy, dx
             for side in (-1.0, 1.0):
                 cx = base_pt.x + side * offset * nx
                 cy = base_pt.y + side * offset * ny
@@ -546,8 +600,7 @@ def apply_rf_optimization(
             fence_r = fence_dia / 2.0
             fence_pitch = min(pitch, 60.0)
             edge_vias_added = 0
-            for p0, p1, w in final_rf_segments:
-                ls = LineString([p0, p1])
+            for ls, w in final_rf_paths:
                 if ls.length < 25.0:
                     continue
                 n_pts = max(1, int(ls.length / fence_pitch))

@@ -41,6 +41,7 @@ from .pi_emc import (
     check_esd_tvs_routing_order,
     check_power_trunk_capacity,
 )
+from .rlc_audit import classify_component_role, parse_capacitance_farad, run_rlc_parameter_audit
 from .rf_chain import GROUND_NET_EXACT, POWER_PREFIXES, _build_comp_net_maps, _extract_device_name
 
 
@@ -95,6 +96,7 @@ class PreflightReport:
     boot_interface_issue_count: int
     module_keepout_issue_count: int
     pi_emc_issue_count: int = 0
+    rlc_value_issue_count: int = 0
     confirmed_critical_count: int = 0
     needs_manual_check_count: int = 0
     bringup_ready: bool = True
@@ -280,15 +282,20 @@ def _check_power_and_decoupling(
     findings: list[PreflightFinding] = []
     comp_pins, _ = _build_comp_net_maps(doc)
 
-    # Collect all capacitor pads by net_name: net -> list[(cap_designator, x, y)]
+    # Collect valid decoupling capacitor pads (>= 1nF if capacitance is known; exclude pF crystal/RF caps!)
+    roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
     cap_pads_by_net: dict[str, list[tuple[str, float, float]]] = {}
+    any_cap_pads_by_net: dict[str, list[tuple[str, float, float]]] = {}
     for pad in doc.pads.values():
         cid = pad_to_comp.get(pad.id)
         if not cid or cid not in doc.components or not pad.net_name:
             continue
-        des = doc.components[cid].designator.upper()
-        if des.startswith("C"):
-            cap_pads_by_net.setdefault(pad.net_name, []).append((doc.components[cid].designator, pad.center_x, pad.center_y))
+        if roles.get(cid) == "capacitor" or doc.components[cid].designator.upper().startswith("C"):
+            c_obj = doc.components[cid]
+            any_cap_pads_by_net.setdefault(pad.net_name, []).append((c_obj.designator, pad.center_x, pad.center_y))
+            cv = parse_capacitance_farad(c_obj)
+            if cv is None or cv >= 1.0e-9:
+                cap_pads_by_net.setdefault(pad.net_name, []).append((c_obj.designator, pad.center_x, pad.center_y))
 
     # Map (comp_id, pad_num) -> PadPrimitive
     comp_pad_objs: dict[tuple[str, str], PadPrimitive] = {}
@@ -305,8 +312,10 @@ def _check_power_and_decoupling(
         pmap = comp_pins.get(cid, {})
         pmeta = doc.component_pin_meta.get(cid, {})
 
+        role = roles.get(cid, "other")
+
         # 1. LDO regulator sanity check
-        if any(kw in u_dev for kw in LDO_KEYWORDS):
+        if role == "ldo" or any(kw in u_dev for kw in LDO_KEYWORDS):
             non_gnd_nets = sorted({n for n in pmap.values() if n and not _is_gnd(n)})
             if len(non_gnd_nets) < 2:
                 findings.append(
@@ -322,7 +331,7 @@ def _check_power_and_decoupling(
                 )
             else:
                 for rail in non_gnd_nets:
-                    if _is_power_rail(rail) and rail not in cap_pads_by_net and doc.pads:
+                    if _is_power_rail(rail) and rail not in any_cap_pads_by_net and doc.pads:
                         findings.append(
                             PreflightFinding(
                                 code="LDO_MISSING_CAP",
@@ -336,8 +345,8 @@ def _check_power_and_decoupling(
                             )
                         )
 
-        # 2. Active multi-pin IC decoupling proximity (>= 5 pins, not a header/switch/passive)
-        if len(pmap) < 5 or u_des.startswith(CONNECTOR_OR_PASSIVE_PREFIXES):
+        # 2. Active multi-pin IC decoupling proximity (>= 5 pins, classified as true IC/DCDC — never U5 connector/switch!)
+        if len(pmap) < 5 or role not in ("ic", "dcdc"):
             continue
 
         checked_rails_for_ic: set[str] = set()
@@ -395,6 +404,9 @@ def _check_power_and_decoupling(
             px, py = (pad_obj.center_x, pad_obj.center_y) if pad_obj else (comp.x, comp.y)
             cand_caps = cap_pads_by_net.get(net_val, [])
             if not cand_caps:
+                # If pF-only caps exist on this rail, rlc_audit emits DECOUPLING_CAP_VALUE_TOO_SMALL instead of duplicating
+                if net_val in any_cap_pads_by_net:
+                    continue
                 findings.append(
                     PreflightFinding(
                         code="MISSING_DECOUPLING_CAP",
@@ -439,13 +451,10 @@ def _check_crystal_layout(doc: PcbDocument) -> list[PreflightFinding]:
     comp_pins, _ = _build_comp_net_maps(doc)
 
     for cid, comp in doc.components.items():
-        des = (comp.designator or cid).strip()
-        u_des = des.upper()
-        dev_name = _extract_device_name(comp)
-        u_dev = dev_name.upper()
-        is_xtal = u_des.startswith(("X", "Y")) or any(kw in u_dev for kw in CRYSTAL_KEYWORDS)
-        if not is_xtal:
+        if classify_component_role(doc, cid, comp_pins) != "crystal":
             continue
+        des = (comp.designator or cid).strip()
+        dev_name = _extract_device_name(comp)
 
         xtal_nets = sorted({n for n in comp_pins.get(cid, {}).values() if n and not _is_gnd(n) and not _is_power_rail(n)})
         for xnet in xtal_nets:
@@ -517,7 +526,8 @@ def _check_boot_and_interfaces(doc: PcbDocument) -> list[PreflightFinding]:
         if not pmeta:
             continue
 
-        is_active_ic = len(pmeta) >= 6 and not u_des.startswith(("H", "P", "SW", "TEST"))
+        role_b = classify_component_role(doc, cid, comp_pins)
+        is_active_ic = len(pmeta) >= 6 and role_b in ("ic", "dcdc", "ldo")
         is_usb_conn = "TYPE-C" in u_dev or "USB" in u_des or "USB" in u_dev
 
         for pnum, info in pmeta.items():
@@ -731,7 +741,25 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         for it in raw_pi_emc
     ]
 
-    all_findings = conn_findings + pwr_findings + xtal_findings + boot_findings + mod_findings + pi_emc_findings
+    raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp)
+    rlc_findings = [
+        PreflightFinding(
+            code=rf.code,
+            severity=rf.severity,
+            confidence=rf.confidence,
+            category=rf.category,
+            message=rf.message,
+            designators=rf.designators,
+            net_name=rf.net_name,
+            location_mil=rf.location_mil,
+            metrics=rf.metrics,
+        )
+        for rf in raw_rlc
+    ]
+
+    all_findings = (
+        conn_findings + pwr_findings + xtal_findings + boot_findings + mod_findings + pi_emc_findings + rlc_findings
+    )
     confirmed_crit = sum(1 for f in all_findings if f.severity == "CRITICAL" and f.confidence == "CONFIRMED")
     manual_cnt = sum(1 for f in all_findings if f.confidence == "NEEDS_MANUAL_CHECK")
 
@@ -748,6 +776,7 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         boot_interface_issue_count=len(boot_findings),
         module_keepout_issue_count=len(mod_findings),
         pi_emc_issue_count=len(pi_emc_findings),
+        rlc_value_issue_count=len(rlc_findings),
         confirmed_critical_count=confirmed_crit,
         needs_manual_check_count=manual_cnt,
         bringup_ready=(confirmed_crit == 0),

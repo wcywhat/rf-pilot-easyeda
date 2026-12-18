@@ -70,8 +70,11 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("--out", default="output/verify_all")
 
     p_trace = sub.add_parser("trace-rf", help="Auto-discover RF signal chains (including anonymous nets) from connectors/ICs")
-    p_trace.add_argument("project", help="Path to .eprj3 directory or .epcb2/.epru file")
+    p_trace.add_argument("project", help="Path to .eprj3 directory or .epcb2/.epru/.epro2 file")
     p_trace.add_argument("--max-hops", type=int, default=6)
+
+    p_dig = sub.add_parser("digest", help="Extract compact whole-board circuit connectivity & R/L/C value digest")
+    p_dig.add_argument("project", help="Path to .eprj3 directory or .epcb2/.epru/.epro2 file")
 
     p_pre = sub.add_parser("preflight", help="Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit")
     p_pre.add_argument("project", help="Path to .eprj3 directory or .epcb2/.epru/.epro2 file")
@@ -292,6 +295,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("available") else 1
+
+    if args.cmd == "digest":
+        from rf_pilot.engine.circuit_digest import extract_circuit_digest
+
+        doc = _load_primary_pcb(args.project)
+        print(json.dumps(extract_circuit_digest(doc), indent=2, ensure_ascii=False))
+        return 0
 
     if args.cmd == "trace-rf":
         from rf_pilot.engine.rf_chain import discover_rf_chains

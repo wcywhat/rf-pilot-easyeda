@@ -125,6 +125,25 @@ def _is_power_net(net: str) -> bool:
     u = net.strip().upper()
     if not u or _is_gnd_net(u):
         return False
+    # Exclude power-control / sense / ADC / button GPIO signals (e.g. PWRON_KEY, USB_OTG0_VBUSDET, SARADC_VIN0)
+    if any(
+        bad in u
+        for bad in (
+            "PWRON",
+            "PWR_ON",
+            "PWRKEY",
+            "PWR_KEY",
+            "PWR_EN",
+            "PWREN",
+            "PGOOD",
+            "PWRGOOD",
+            "VBUSDET",
+            "SARADC",
+            "ADC_VIN",
+            "ADC_IN",
+        )
+    ) or u.endswith(("_DET", "_KEY", "_BTN", "_EN", "_RST", "_INT", "_SENSE", "_MON", "_FAULT")):
+        return False
     if u.startswith(POWER_PREFIXES):
         return True
     return any(tok in u for tok in ("3V3", "3.3V", "5V", "1V8", "1.8V", "2.5V", "12V", "VCC", "VDD", "VBAT", "VBUS", "VIN", "VSYS"))
@@ -198,6 +217,8 @@ def check_power_trunk_capacity(
 
         # Multi-stage power tree hierarchy:
         # Connector (USB/DC/BAT) -> Power Bridge (Switch/Fuse/Shunt) -> Regulator (LDO/DC-DC) -> Major Load (IC / Motor)
+        from .rlc_audit import classify_component_role
+
         conn_pads: list[int] = []
         bridge_pads: list[int] = []
         reg_pads: list[int] = []
@@ -211,12 +232,13 @@ def check_power_trunk_capacity(
             u_des = des.upper()
             u_dev = _extract_device_name(comp).upper()
             pin_cnt = len(comp_pins.get(cid, {}))
+            role_c = classify_component_role(doc, cid, comp_pins)
 
-            is_Dedicated_pwr_conn = u_des.startswith(("USB", "DC", "BAT", "PWR")) or any(
-                k in u_dev for k in ("TYPE-C", "USB", "JACK", "BATTERY")
-            )
-            is_motor_terminal = ("MOTOR" in unet) and u_des.startswith(("M", "H", "J", "P", "CON"))
-            is_reg = any(k in u_dev for k in LDO_OR_PMIC_KEYWORDS) or _is_inductor_des(u_des) or u_des.startswith("FB")
+            is_Dedicated_pwr_conn = (
+                role_c == "connector" and u_des.startswith(("USB", "DC", "BAT", "PWR"))
+            ) or any(k in u_dev for k in ("TYPE-C", "USB", "JACK", "BATTERY"))
+            is_motor_terminal = ("MOTOR" in unet) and (role_c == "connector" or u_des.startswith(("M", "H", "J", "P", "CON")))
+            is_reg = role_c in ("ldo", "dcdc", "inductor", "ferrite_bead") or any(k in u_dev for k in LDO_OR_PMIC_KEYWORDS)
 
             if is_Dedicated_pwr_conn:
                 conn_pads.append(idx)
@@ -224,7 +246,7 @@ def check_power_trunk_capacity(
                 bridge_pads.append(idx)
             elif is_reg:
                 reg_pads.append(idx)
-            elif is_motor_terminal or (pin_cnt >= 8 and u_des.startswith(("U", "IC", "MOD", "RF", "WIFI", "BT"))):
+            elif is_motor_terminal or (pin_cnt >= 8 and role_c == "ic"):
                 ic_or_motor_pads.append(idx)
 
         if conn_pads:

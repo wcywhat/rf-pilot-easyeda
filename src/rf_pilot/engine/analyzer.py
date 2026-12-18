@@ -922,18 +922,25 @@ def analyze_rf_pcb(
     sample_covered = 0
     search_radius = max_pitch_mil * 1.05
     step = max(max_pitch_mil * 0.5, 40.0)
-    for ln in rf_lines:
-        ls = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+    for ln in rf_prims:
+        ls = arc_to_linestring(ln) if isinstance(ln, ArcPrimitive) else LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
         if ls.length < 30.0:
             continue
-        dx = (ln.end_x - ln.start_x) / ls.length
-        dy = (ln.end_y - ln.start_y) / ls.length
-        nx, ny = -dy, dx
         offset = ln.width / 2.0 + (dominant_gap or 8.0) + 15.0
         n_steps = max(1, int(ls.length / step))
         for k in range(n_steps + 1):
             d = min(k * step, ls.length)
             pt = ls.interpolate(d)
+            d_prev = max(0.0, d - 2.0)
+            d_next = min(ls.length, d + 2.0)
+            p_prev = ls.interpolate(d_prev)
+            p_next = ls.interpolate(d_next)
+            seg_d = math.hypot(p_next.x - p_prev.x, p_next.y - p_prev.y)
+            if seg_d < 1e-6:
+                continue
+            dx = (p_next.x - p_prev.x) / seg_d
+            dy = (p_next.y - p_prev.y) / seg_d
+            nx, ny = -dy, dx
             for side in (-1.0, 1.0):
                 probe = Point(pt.x + side * offset * nx, pt.y + side * offset * ny)
                 sample_total += 1
@@ -1007,6 +1014,7 @@ def analyze_rf_pcb(
 
     # 11. Board-edge RF radiation & edge GND shielding via fence audit
     from .pi_emc import check_board_edge_radiation
+    from .rlc_audit import audit_rf_net_rlc
 
     edge_issues = check_board_edge_radiation(doc, target_nets={net_name})
     edge_defects = [
@@ -1020,6 +1028,20 @@ def analyze_rf_pcb(
         for ei in edge_issues
     ]
     defects.extend(edge_defects)
+
+    # 12. RF matching & DC-block R/L/C value reactance & ABCD matrix audit
+    rlc_rf_issues, _ = audit_rf_net_rlc(doc, {net_name}, freq_ghz=freq_ghz)
+    rlc_rf_defects = [
+        DefectItem(
+            code=ri.code,
+            severity=ri.severity,
+            message=ri.message,
+            location_mil=ri.location_mil,
+            metrics=ri.metrics,
+        )
+        for ri in rlc_rf_issues
+    ]
+    defects.extend(rlc_rf_defects)
 
     avg_z0 = weighted_z0 / total_len if total_len > 0 else 0.0
     ref_cov_pct = (covered_len / total_len * 100.0) if total_len > 0 else 0.0
@@ -1038,6 +1060,7 @@ def analyze_rf_pcb(
     shunt_ind_count = sum(1 for d in pad_defects if d.code == "HIGH_GND_RETURN_INDUCTANCE")
     score -= min(10.0, shunt_ind_count * 6.0)
     score -= min(10.0, len(edge_defects) * 5.0)
+    score -= min(15.0, len(rlc_rf_defects) * 8.0)
     health_score = max(0, min(100, int(round(score))))
 
     return DiagnosisReport(

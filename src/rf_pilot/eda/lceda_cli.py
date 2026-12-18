@@ -81,7 +81,7 @@ def _merge_epru_libs_with_live_pcb(epru_text: str, live_pcb_source: str) -> str:
                     doc_type = str(json.loads(inner_s).get("docType", ""))
                 except json.JSONDecodeError:
                     doc_type = ""
-            keep_block = doc_type in ("SYMBOL", "FOOTPRINT", "DEVICE")
+            keep_block = doc_type in ("SYMBOL", "FOOTPRINT", "DEVICE", "SCH_PAGE", "SCHEMATIC")
         if keep_block:
             kept.append(raw_line)
     kept.append(live_pcb_source.rstrip("\n"))
@@ -338,6 +338,23 @@ class LcedaCli:
           drcDetail = await eda.pcb_Drc.check(true, false, true);
           drcRan = true;
         } catch (e) {}
+        let fallbackPads = [];
+        if (!projectArchiveB64) {
+          try {
+            const rawPads = await eda.pcb_PrimitivePad.getAll();
+            if (Array.isArray(rawPads)) {
+              fallbackPads = rawPads.slice(0, 4000).map(p => ({
+                id: p.getState_PrimitiveId ? p.getState_PrimitiveId() : '',
+                net: p.getState_Net ? p.getState_Net() : '',
+                layer: p.getState_Layer ? p.getState_Layer() : 1,
+                num: p.getState_PadNumber ? String(p.getState_PadNumber()) : '',
+                x: p.getState_X ? Number(p.getState_X()) : 0,
+                y: p.getState_Y ? Number(p.getState_Y()) : 0,
+                rot: p.getState_Rotation ? Number(p.getState_Rotation()) : 0
+              }));
+            }
+          } catch (e) {}
+        }
         return {
           ok: true,
           projectInfo: projInfo,
@@ -345,6 +362,7 @@ class LcedaCli:
           livePcbSource: livePcbSource,
           projectArchiveName: projectArchiveName,
           projectArchiveB64: projectArchiveB64,
+          fallbackPads: fallbackPads,
           drcRan: drcRan,
           drcOk: drcOk,
           drcDetail: drcDetail
@@ -392,7 +410,29 @@ class LcedaCli:
         if not has_libs:
             if not live_src.strip():
                 raise RuntimeError("嘉立创EDA 返回了空的活跃 PCB 文档内容。")
-            snapshot_file.write_text(live_src, encoding="utf-8", newline="\n")
+            extra_pad_lines: list[str] = []
+            if '"docType":"FOOTPRINT"' not in live_src and isinstance(val.get("fallbackPads"), list):
+                base_t = 900000
+                for idx_p, fp in enumerate(val["fallbackPads"]):
+                    if not isinstance(fp, dict):
+                        continue
+                    pid = str(fp.get("id") or f"live_pad_{idx_p}")
+                    outer = json.dumps({"type": "PAD", "ticket": base_t + idx_p, "id": pid}, separators=(",", ":"))
+                    inner = json.dumps(
+                        {
+                            "netName": str(fp.get("net") or ""),
+                            "layerId": int(fp.get("layer") or 1),
+                            "num": str(fp.get("num") or ""),
+                            "centerX": float(fp.get("x") or 0.0),
+                            "centerY": float(fp.get("y") or 0.0),
+                            "padAngle": float(fp.get("rot") or 0.0),
+                            "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0},
+                        },
+                        separators=(",", ":"),
+                    )
+                    extra_pad_lines.append(f"{outer}||{inner}|")
+            full_text = live_src.rstrip("\n") + ("\n" + "\n".join(extra_pad_lines) if extra_pad_lines else "") + "\n"
+            snapshot_file.write_text(full_text, encoding="utf-8", newline="\n")
 
         by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
         clearance_errs = by_cat.get("Clearance Error", 0)

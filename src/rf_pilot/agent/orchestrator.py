@@ -15,6 +15,7 @@ from rf_pilot.mcp_server import (
     calculate_transmission_line,
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
+    extract_circuit_digest_json,
     inspect_active_easyeda_json,
     inspect_project_overview,
     list_stackups_and_materials,
@@ -59,6 +60,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "inspect_project",
             "description": "查看 .eprj3/.epcb2 工程的网络列表、器件、铜层以及 LAYER_PHYS 物理叠层是否填写。",
+            "parameters": {
+                "type": "object",
+                "properties": {"project_path": {"type": "string"}},
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_circuit_digest",
+            "description": "提取整板浓缩电路拓扑摘要（电源树与稳压芯片耐压/压差规格、主控每个引脚连接与外围阻容感真实数值、射频匹配网络 ABCD 矩阵阻抗、接口/晶振/LED 清单），供原理级审查使用。",
             "parameters": {
                 "type": "object",
                 "properties": {"project_path": {"type": "string"}},
@@ -231,6 +244,7 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
     return {
         "inspect_active_easyeda": inspect_active_easyeda_json,
         "inspect_project": inspect_project_overview,
+        "extract_circuit_digest": extract_circuit_digest_json,
         "preflight_check": preflight_check_json,
         "trace_rf_chain": trace_rf_chain_json,
         "list_stackups": list_stackups_and_materials,

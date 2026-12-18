@@ -32,13 +32,14 @@ This skill equips any MCP-capable Agent host (Google Antigravity, Claude Code, C
 ## MCP Tools Provided (`rf-pilot-easyeda`)
 
 - `inspect_active_easyeda`: Directly capture the active PCB (read-only, including unsaved canvas edits and embedded symbol/footprint libraries) from an open EasyEDA client window, run preflight, RF chain discovery, RF/differential diagnosis, live native DRC, and generate SVG `report.html`.
-- `inspect_project`: Inspect nets, components, copper layers, and stackup status of an `.eprj3`/`.epcb2`/`.epru`/`.epro2` project.
-- `preflight_check`: Deterministic Pre-Flight Board Bring-Up, PI & EMC Sign-Off Audit (unrouted copper nets, LDO & IC decoupling cap proximity, crystal protection, EN/USB polarity/Type-C CC/UART TX-RX sanity, wireless module onboard PCB-antenna keepout, IPC-2152 power trunk/via current bottlenecks, DC-DC `SW` node & hot-loop area in mm², interface ESD/TVS inline routing order & T-stub length, and board-edge radiation GND fence) with SVG `report.html`.
+- `inspect_project`: Inspect nets, components, copper layers, and stackup status of an `.eprj3`/`.epcb2`/`.epru`/`.epro2` project (auto-loads companion `.elib2`/`.esch2` libraries & schematic values).
+- `extract_circuit_digest`: Distill the entire board's power tree, regulator specs, IC pin-by-pin wiring, 2-port complex ABCD RF matching response, interfaces, and R/L/C physical SI values into a compact, zero-coordinate-noise JSON digest for schematic-level AI reasoning.
+- `preflight_check`: Deterministic Pre-Flight Board Bring-Up, `R / L / C` Physical Parameter, PI & EMC Sign-Off Audit (unrouted copper nets, LDO & IC decoupling cap proximity/values, crystal load caps & trace protection, EN/NRST `RC` delay `τ = R*C`, USB polarity, Type-C `5.1kΩ` CC resistors, I2C pull-up range, LED Ohm's law current, regulator `FB/ADJ` divider ratio, RF DC-block reactance / `nH->uH` inductor typo / ABCD matching, wireless module antenna keepout, IPC-2152 power trunk bottlenecks, DC-DC `SW` & hot-loop area in mm², ESD/TVS routing order, and board-edge GND fence) with SVG `report.html`.
 - `trace_rf_chain`: Auto-discover RF signal chains (connectors -> matching passives -> RF IC) and distinguish high-freq RF from low-freq analog chains.
 - `list_stackups`: List verified JLCPCB (1.0/1.2/1.6mm 2/4/6/8-layer) & Rogers stackup presets and dielectric constants.
 - `calculate_impedance`: Compute 6 PCB transmission line topologies (microstrip, CPWG, CPW, stripline, coupled microstrip, coupled stripline) with frequency dispersion and attenuation (dB/cm).
 - `diagnose_rf_pcb`: Run all 10 deterministic RF electromagnetic & geometric PCB health checks.
-- `apply_rf_fix`: Execute collision-safe RF stub pruning, 50Ω width tuning, 45° chamfering, shunt matching GND vias, `SUTURE` stitching & return vias, `PROHIBIT` antenna keepout `REGION`, and generate interactive SVG `report.html`.
+- `apply_rf_fix`: Execute collision-safe RF stub pruning, 50Ω width tuning, obstacle-guarded progressive 45° chamfering, shunt matching GND vias, `SUTURE` stitching (along both straight `LINE` and curved `ARC` traces) & return vias, `PROHIBIT` antenna keepout `REGION`, and generate interactive SVG `report.html`.
 - `diagnose_diff_pair` / `apply_diff_pair_fix`: Diagnose and optimize high-speed 90Ω/100Ω differential pairs, add symmetric return-path vias, and generate interactive SVG `report.html`.
 - `validate_with_lceda`: Invoke official EasyEDA (`lceda-pro v4.1+`) `format validate`, headless `rebuildAllCopperRegions()`, save, and native `eda.pcb_Drc.check`.
 

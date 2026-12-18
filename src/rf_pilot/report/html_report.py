@@ -886,7 +886,7 @@ def generate_preflight_html_report(
   .container {{ max-width: 1220px; margin: 0 auto; }}
   h1 {{ margin: 0 0 8px 0; font-size: 24px; color: #38bdf8; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }}
   .meta {{ color: #94a3b8; font-size: 13px; margin-bottom: 18px; }}
-  .kpi-grid {{ display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; margin-bottom: 18px; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; margin-bottom: 18px; }}
   .kpi {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; }}
   .kpi-label {{ color: #94a3b8; font-size: 12px; }}
   .kpi-val {{ font-size: 22px; font-weight: 700; margin-top: 4px; color: #f8fafc; }}
@@ -922,6 +922,7 @@ def generate_preflight_html_report(
     <div class="kpi"><div class="kpi-label">启动 / USB / 串口</div><div class="kpi-val {'kpi-bad' if report.boot_interface_issue_count else 'kpi-ok'}">{report.boot_interface_issue_count}</div></div>
     <div class="kpi"><div class="kpi-label">模组板载天线净空</div><div class="kpi-val {'kpi-bad' if report.module_keepout_issue_count else 'kpi-ok'}">{report.module_keepout_issue_count}</div></div>
     <div class="kpi"><div class="kpi-label">PI 载流 / EMC 审计</div><div class="kpi-val {'kpi-bad' if report.pi_emc_issue_count else 'kpi-ok'}">{report.pi_emc_issue_count}</div></div>
+    <div class="kpi"><div class="kpi-label">阻容感参数 R/L/C</div><div class="kpi-val {'kpi-bad' if report.rlc_value_issue_count else 'kpi-ok'}">{report.rlc_value_issue_count}</div></div>
     <div class="kpi"><div class="kpi-label">确定铁证 CRITICAL</div><div class="kpi-val {'kpi-bad' if report.confirmed_critical_count else 'kpi-ok'}">{report.confirmed_critical_count}</div></div>
   </div>
 
