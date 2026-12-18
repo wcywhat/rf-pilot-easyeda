@@ -42,9 +42,13 @@ def test_case2_lora_split_gnd_catches_all_defects_and_fixes_safely(tmp_path: Pat
     )
     assert summary.after.max_z0_error_pct <= 5.0
     assert summary.after.sharp_corner_count == 0
+    assert summary.after.stub_count == 0
+    assert "lora_tp_stub" in summary.pruned_stub_ids
+    assert "HIGH_GND_RETURN_INDUCTANCE" not in {d.code for d in summary.after.defects}
     assert summary.after.stitching_coverage_pct >= 90.0
     assert summary.after.has_antenna_keepout is True
     assert summary.offline_drc.passed is True
+    assert summary.after.health_score >= 90
 
     after_doc = parse_epcb2(summary.output_epcb2)
     html_out = generate_html_report(doc, after_doc, summary, tmp_path / "case2_report.html")

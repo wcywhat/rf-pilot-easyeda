@@ -40,6 +40,7 @@ class FixSummary:
     actions: list[FixActionLog] = field(default_factory=list)
     added_via_coords: list[tuple[float, float]] = field(default_factory=list)
     chamfered_vertices: list[tuple[float, float]] = field(default_factory=list)
+    pruned_stub_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -157,9 +158,59 @@ def apply_rf_optimization(
     patcher = SafeEpcb2Patcher(doc)
     actions: list[FixActionLog] = []
     chamfered_vertices: list[tuple[float, float]] = []
+    pruned_stub_ids: list[str] = []
 
     rf_lines = doc.net_lines(net_name)
+    rf_arcs = doc.net_arcs(net_name)
     primary_layer = rf_lines[0].layer_id
+
+    # 0. Safely prune open-circuited dangling RF stubs branching off T-junctions BEFORE corner/width tuning
+    pruned_line_set: set[str] = set()
+    pruned_arc_set: set[str] = set()
+    total_rf_prims = len(rf_lines) + len(rf_arcs)
+    for defect in before.defects:
+        if defect.code != "RF_STUB_DETECTED":
+            continue
+        seg_ids = [str(s) for s in (defect.metrics.get("line_ids") or []) if s]
+        if not seg_ids:
+            continue
+        # Never prune locked primitives or delete the entire RF net
+        if any(
+            (sid in doc.lines and doc.lines[sid].locked) or (sid in doc.arcs and doc.arcs[sid].locked)
+            for sid in seg_ids
+        ):
+            continue
+        new_pruned_count = len(pruned_line_set | pruned_arc_set | set(seg_ids))
+        if new_pruned_count >= total_rf_prims:
+            continue
+        removed_now: list[str] = []
+        for sid in seg_ids:
+            if sid in doc.lines and sid not in pruned_line_set:
+                patcher.delete_line(sid)
+                pruned_line_set.add(sid)
+                removed_now.append(sid)
+            elif sid in doc.arcs and sid not in pruned_arc_set:
+                patcher.delete_arc(sid)
+                pruned_arc_set.add(sid)
+                removed_now.append(sid)
+        if removed_now:
+            pruned_stub_ids.extend(removed_now)
+            actions.append(
+                FixActionLog(
+                    action="PRUNE_RF_STUB",
+                    detail=(
+                        f"安全剪除悬空射频枝节 {removed_now} "
+                        f"(长 {defect.metrics.get('length_mil', 0)} mil, 消除 {defect.metrics.get('notch_freq_ghz', 0)} GHz 陷波)"
+                    ),
+                    metrics={"pruned_ids": removed_now, **defect.metrics},
+                )
+            )
+
+    if pruned_line_set:
+        rf_lines = [ln for ln in rf_lines if ln.id not in pruned_line_set]
+    if pruned_arc_set:
+        rf_arcs = [a for a in rf_arcs if a.id not in pruned_arc_set]
+
     foreign_top = _build_foreign_obstacles(doc, ignore_nets={net_name}, layer_id=primary_layer)
 
     # Track updated endpoints for chamfering before writing lines
@@ -196,7 +247,7 @@ def apply_rf_optimization(
             )
 
     # 1b. Collision-safe width tuning for curved ARC segments on the RF net
-    for arc in doc.net_arcs(net_name):
+    for arc in rf_arcs:
         if arc.locked:
             continue
         arc_ls = arc_to_linestring(arc)
@@ -318,6 +369,87 @@ def apply_rf_optimization(
     existing_gnd_via_pts = [Point(v.center_x, v.center_y) for v in doc.net_vias("GND")]
     added_via_coords: list[tuple[float, float]] = []
 
+    # 3a. Place low-inductance GND vias right beside shunt RF matching component GND pads (with short GND strap)
+    shunt_vias_added = 0
+    gnd_pads = [p for p in doc.pads.values() if p.net_name == "GND"]
+    for defect in before.defects:
+        if defect.code != "HIGH_GND_RETURN_INDUCTANCE" or defect.location_mil is None:
+            continue
+        gx, gy = defect.location_mil
+        g_pt = Point(gx, gy)
+        if any(g_pt.distance(ep) <= 38.0 for ep in existing_gnd_via_pts):
+            continue
+        matched_pad = min(
+            gnd_pads,
+            key=lambda p: math.hypot(p.center_x - gx, p.center_y - gy),
+            default=None,
+        )
+        if matched_pad is not None and math.hypot(matched_pad.center_x - gx, matched_pad.center_y - gy) <= 3.0:
+            pad_geom = pad_to_geometry(matched_pad)
+            pad_layer = matched_pad.layer_id if matched_pad.layer_id in (1, 2) else primary_layer
+        else:
+            pad_geom = g_pt.buffer(8.0)
+            pad_layer = primary_layer
+
+        # Prefer angles pointing away from the active RF trace to maximize clearance
+        cand_angles = sorted(
+            range(0, 360, 30),
+            key=lambda deg: Point(
+                gx + 32.0 * math.cos(math.radians(deg)),
+                gy + 32.0 * math.sin(math.radians(deg)),
+            ).distance(rf_union),
+            reverse=True,
+        )
+        strap_w = 12.0
+        placed_shunt = False
+        for r_cand in (28.0, 31.0, 34.0, 37.0, 39.0, 25.0):
+            if placed_shunt:
+                break
+            for deg in cand_angles:
+                rad = math.radians(deg)
+                cx = gx + r_cand * math.cos(rad)
+                cy = gy + r_cand * math.sin(rad)
+                cand = Point(cx, cy)
+                cand_circle = cand.buffer(via_r)
+                if board_poly is not None and not board_poly.buffer(-15.0).contains(cand_circle):
+                    continue
+                if ant_keepout_poly is not None and ant_keepout_poly.buffer(8.0).intersects(cand_circle):
+                    continue
+                # Prevent via-in-pad solder wicking / native DRC SMD-to-Via error
+                if cand_circle.distance(pad_geom) < 5.0:
+                    continue
+                strap_geom = LineString([(gx, gy), (cx, cy)]).buffer(strap_w / 2.0, cap_style="round")
+                if not non_gnd_obstacles.is_empty:
+                    if cand_circle.distance(non_gnd_obstacles) < min_clearance_mil:
+                        continue
+                    if strap_geom.distance(non_gnd_obstacles) < min_clearance_mil:
+                        continue
+                if any(cand.distance(ep) < (via_dia + 8.0) for ep in existing_gnd_via_pts):
+                    continue
+                patcher.add_stitching_via(cx, cy, net_name="GND", hole_diameter=hole_dia, via_diameter=via_dia)
+                patcher.add_line("GND", pad_layer, gx, gy, cx, cy, strap_w)
+                existing_gnd_via_pts.append(cand)
+                added_via_coords.append((round(cx, 2), round(cy, 2)))
+                shunt_vias_added += 1
+                placed_shunt = True
+                comp_name = defect.metrics.get("component") or "匹配器件"
+                actions.append(
+                    FixActionLog(
+                        action="ADD_SHUNT_GND_VIA",
+                        detail=(
+                            f"在并联匹配器件 {comp_name} 的 GND 焊盘 ({gx:.1f}, {gy:.1f}) 旁 {r_cand:.0f} mil 处"
+                            f"就近补打防撞回流地过孔并短接铜带"
+                        ),
+                        metrics={
+                            "component": comp_name,
+                            "pad_xy_mil": [round(gx, 2), round(gy, 2)],
+                            "via_xy_mil": [round(cx, 2), round(cy, 2)],
+                            "distance_mil": round(r_cand, 2),
+                        },
+                    )
+                )
+                break
+
     pitch = min(max_pitch_mil * 0.72, 85.0)  # conservative <= 0.72 * lambda_g / 20
     for p0, p1, w in final_rf_segments:
         ls = LineString([p0, p1])
@@ -431,4 +563,5 @@ def apply_rf_optimization(
         actions=actions,
         added_via_coords=added_via_coords,
         chamfered_vertices=chamfered_vertices,
+        pruned_stub_ids=pruned_stub_ids,
     )

@@ -9,10 +9,12 @@ Verified against official easyeda/easyeda-eprj3-format example PCB1.epcb2:
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import shutil
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -299,9 +301,9 @@ def parse_epcb2_line(raw_line: str) -> tuple[dict[str, Any], dict[str, Any] | No
 
 
 def find_epcb2_files(project_path: str | Path) -> list[Path]:
-    """Locate .epcb2 or .epru files from either a .eprj3 directory or a direct file path."""
+    """Locate .epcb2, .epru, or .epro2 files from either a .eprj3 directory or a direct file path."""
     p = Path(project_path)
-    if p.is_file() and p.suffix.lower() in (".epcb2", ".epru"):
+    if p.is_file() and p.suffix.lower() in (".epcb2", ".epru", ".epro2"):
         return [p]
     if p.is_dir():
         pcb_dir = p / "pcb"
@@ -315,13 +317,31 @@ def find_epcb2_files(project_path: str | Path) -> list[Path]:
         eprus = sorted(p.rglob("*.epru"))
         if eprus:
             return eprus
-    raise FileNotFoundError(f"Could not locate .epcb2/.epru under: {p}")
+        epro2s = sorted(p.rglob("*.epro2"))
+        if epro2s:
+            return epro2s
+    raise FileNotFoundError(f"Could not locate .epcb2/.epru/.epro2 under: {p}")
+
+
+def _read_pcb_source_lines(path: Path) -> list[str]:
+    """Read V3 log lines from .epcb2, .epru, or zipped .epro2 archive."""
+    if path.suffix.lower() == ".epro2" or zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path, "r") as zf:
+            names = zf.namelist()
+            target = next(
+                (n for n in names if n.lower().endswith(".epru")),
+                next((n for n in names if n.lower().endswith(".epcb2")), None),
+            )
+            if not target:
+                raise ValueError(f"Archive {path} does not contain any .epru or .epcb2 entry")
+            return zf.read(target).decode("utf-8", errors="replace").splitlines()
+    return path.read_text(encoding="utf-8").splitlines()
 
 
 def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
-    """Parse an EasyEDA Pro V3 .epcb2 file and compact its PCB document log."""
+    """Parse an EasyEDA V3 .epcb2 / .epru / .epro2 file and compact its PCB document log."""
     path = Path(epcb2_path)
-    raw_lines = path.read_text(encoding="utf-8").splitlines()
+    raw_lines = _read_pcb_source_lines(path)
 
     current_doc_type = ""
     current_doc_uuid = ""
@@ -892,6 +912,9 @@ class SafeEpcb2Patcher:
 
     def delete_line(self, line_id: str) -> None:
         self._pending_lines.append(self._format_record("LINE", line_id, self._alloc_ticket(), None))
+
+    def delete_arc(self, arc_id: str) -> None:
+        self._pending_lines.append(self._format_record("ARC", arc_id, self._alloc_ticket(), None))
 
     def add_stitching_via(
         self,

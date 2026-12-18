@@ -9,13 +9,17 @@ Provides:
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+import zipfile
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +44,48 @@ class NativeDrcResult:
     total_leaf_errors: int = 0
     by_category: dict[str, int] = field(default_factory=dict)
     raw: Any = None
+
+
+@dataclass
+class ActiveSnapshotResult:
+    session_id: str
+    window_title: str
+    project_name: str
+    pcb_name: str
+    pcb_uuid: str
+    snapshot_path: str
+    has_embedded_libraries: bool
+    native_drc: NativeDrcResult
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        if isinstance(d.get("native_drc"), dict):
+            d["native_drc"].pop("raw", None)
+        return d
+
+
+def _merge_epru_libs_with_live_pcb(epru_text: str, live_pcb_source: str) -> str:
+    """Keep SYMBOL/FOOTPRINT/DEVICE blocks from .epru and replace PCB block with live in-memory buffer."""
+    if not live_pcb_source.strip():
+        return epru_text
+    kept: list[str] = []
+    keep_block = True
+    for raw_line in epru_text.splitlines():
+        s = raw_line.strip()
+        if s.startswith('{"type":"DOCHEAD"}') or '"type":"DOCHEAD"' in s[:40]:
+            sep = s.find("||")
+            doc_type = ""
+            if sep != -1:
+                inner_s = s[sep + 2 :].rstrip("|").strip()
+                try:
+                    doc_type = str(json.loads(inner_s).get("docType", ""))
+                except json.JSONDecodeError:
+                    doc_type = ""
+            keep_block = doc_type in ("SYMBOL", "FOOTPRINT", "DEVICE")
+        if keep_block:
+            kept.append(raw_line)
+    kept.append(live_pcb_source.rstrip("\n"))
+    return "\n".join(kept) + "\n"
 
 
 def _flatten_drc_categories(drc_detail: Any) -> tuple[dict[str, int], int]:
@@ -218,6 +264,157 @@ class LcedaCli:
         if destroy:
             args.extend(["--destroy", "true"])
         return self._run_json(args, timeout=20)
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        """List currently running EasyEDA sessions (`lceda-pro session list`)."""
+        env = self._run_json(["session", "list"], timeout=15)
+        val = env.get("value")
+        return list(val) if isinstance(val, list) else []
+
+    def export_active_pcb_snapshot(
+        self,
+        output_dir: str | Path,
+        session_id: str | None = None,
+    ) -> ActiveSnapshotResult:
+        """Read-only export of the active PCB + embedded library metadata + live DRC from an open EasyEDA window."""
+        sessions = [s for s in self.list_sessions() if s.get("status") == "alive"]
+        chosen: dict[str, Any] | None = None
+        if session_id:
+            chosen = next((s for s in sessions if str(s.get("sessionId")) == str(session_id)), None)
+            if chosen is None:
+                raise RuntimeError(f"Requested EasyEDA session '{session_id}' is not alive. Active: {sessions}")
+        else:
+            # Prefer user's interactive GUI window over background headless sessions
+            gui_user = [s for s in sessions if not s.get("headless", False) and s.get("origin") == "user"]
+            gui_any = [s for s in sessions if not s.get("headless", False)]
+            chosen = (gui_user or gui_any or sessions or [None])[0]
+
+        if chosen is None:
+            raise RuntimeError(
+                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA (V4.1.70+) 中打开目标工程窗口。"
+            )
+
+        sid = str(chosen["sessionId"])
+        title = str(chosen.get("title") or "")
+        js = """
+        const projInfo = (eda.dmt_Project && eda.dmt_Project.getCurrentProjectInfo)
+          ? await eda.dmt_Project.getCurrentProjectInfo()
+          : null;
+        const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+        if (!Array.isArray(pcbs) || pcbs.length === 0) {
+          return { ok: false, error: '当前打开的嘉立创EDA工程中没有 PCB 文档。' };
+        }
+        let curDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
+          ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
+          : null;
+        const targetPcb = (curDoc && curDoc.documentType === 3)
+          ? (pcbs.find(p => p.uuid === curDoc.uuid) || pcbs[0])
+          : pcbs[0];
+        if (!curDoc || curDoc.documentType !== 3 || curDoc.uuid !== targetPcb.uuid) {
+          await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
+          await new Promise(r => setTimeout(r, 800));
+        }
+        const livePcbSource = await eda.sys_FileManager.getDocumentSource();
+        let projectArchiveB64 = null;
+        let projectArchiveName = null;
+        try {
+          const pf = await eda.sys_FileManager.getProjectFile();
+          if (pf && pf.arrayBuffer) {
+            projectArchiveName = pf.name || null;
+            const ab = await pf.arrayBuffer();
+            const bytes = new Uint8Array(ab);
+            const chunks = [];
+            for (let i = 0; i < bytes.length; i += 8192) {
+              chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
+            }
+            projectArchiveB64 = btoa(chunks.join(''));
+          }
+        } catch (e) {}
+        let drcOk = false;
+        let drcDetail = [];
+        let drcRan = false;
+        try {
+          drcOk = Boolean(await eda.pcb_Drc.check(true, false, false));
+          drcDetail = await eda.pcb_Drc.check(true, false, true);
+          drcRan = true;
+        } catch (e) {}
+        return {
+          ok: true,
+          projectInfo: projInfo,
+          pcbInfo: targetPcb,
+          livePcbSource: livePcbSource,
+          projectArchiveName: projectArchiveName,
+          projectArchiveB64: projectArchiveB64,
+          drcRan: drcRan,
+          drcOk: drcOk,
+          drcDetail: drcDetail
+        };
+        """
+        res = self.invoke(sid, js, timeout=55)
+        val = res.get("value") or {}
+        if not res.get("ok") or not val.get("ok"):
+            err = val.get("error") or res
+            raise RuntimeError(f"只读抓取活跃嘉立创EDA PCB 失败: {err}")
+
+        proj_info = val.get("projectInfo") or {}
+        pcb_info = val.get("pcbInfo") or {}
+        raw_proj_name = (
+            proj_info.get("friendlyName")
+            or proj_info.get("name")
+            or (title.split("|")[0].strip() if "|" in title else "")
+            or "active_project"
+        )
+        safe_slug = re.sub(r"[^\w\-.]+", "_", str(raw_proj_name)).strip("_") or "active_project"
+        pcb_name = str(pcb_info.get("name") or "PCB1")
+        pcb_uuid = str(pcb_info.get("uuid") or "")
+        live_src = str(val.get("livePcbSource") or "")
+
+        out_path = Path(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+
+        has_libs = False
+        snapshot_file = out_path / f"{safe_slug}.epcb2"
+        b64_data = val.get("projectArchiveB64")
+        if isinstance(b64_data, str) and b64_data:
+            try:
+                raw_zip = base64.b64decode(b64_data)
+                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                    epru_entry = next((n for n in zf.namelist() if n.lower().endswith(".epru")), None)
+                    if epru_entry:
+                        epru_text = zf.read(epru_entry).decode("utf-8", errors="replace")
+                        merged = _merge_epru_libs_with_live_pcb(epru_text, live_src)
+                        snapshot_file = out_path / f"{safe_slug}.epru"
+                        snapshot_file.write_text(merged, encoding="utf-8", newline="\n")
+                        has_libs = True
+            except Exception:
+                has_libs = False
+
+        if not has_libs:
+            if not live_src.strip():
+                raise RuntimeError("嘉立创EDA 返回了空的活跃 PCB 文档内容。")
+            snapshot_file.write_text(live_src, encoding="utf-8", newline="\n")
+
+        by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
+        clearance_errs = by_cat.get("Clearance Error", 0)
+        drc_ran = bool(val.get("drcRan"))
+        drc_res = NativeDrcResult(
+            ran=drc_ran,
+            passed=drc_ran and bool(val.get("drcOk")),
+            summary=f"totalErrors={total_leaf}, clearanceErrors={clearance_errs}, byCategory={by_cat}",
+            clearance_error_count=clearance_errs,
+            total_leaf_errors=total_leaf,
+            by_category=by_cat,
+        )
+        return ActiveSnapshotResult(
+            session_id=sid,
+            window_title=title,
+            project_name=str(raw_proj_name),
+            pcb_name=pcb_name,
+            pcb_uuid=pcb_uuid,
+            snapshot_path=str(snapshot_file),
+            has_embedded_libraries=has_libs,
+            native_drc=drc_res,
+        )
 
     def run_native_drc(
         self,

@@ -117,6 +117,21 @@ def test_all_3_benchmark_cases_pass_format_validate_and_live_native_drc(tmp_path
     c1_drc = cli.run_native_drc(c1_out / "esp32_2g4_4layer.eprj3", rf_net="RF_ANT", headless=True, rebuild_copper=True)
     assert c1_drc.ran is True and c1_drc.passed is True and c1_drc.clearance_error_count == 0
 
+    # 2b. Patched Case 2 (LoRa 868MHz Split-GND + Stub Pruning + Shunt GND Via) -> 0 format errors, 0 native DRC errors!
+    c2_out = tmp_path / "c2_fixed"
+    c2_fix = apply_rf_optimization(
+        parse_epcb2(cases_dir / "lora_subg_split_gnd" / "pcb" / "PCB1.epcb2"),
+        output_project_dir=c2_out,
+        net_name="LORA_RF",
+        freq_ghz=0.868,
+        stackup_name="JLC04161H-7628",
+    )
+    assert c2_fix.after.stub_count == 0
+    assert c2_fix.after.health_score >= 90
+    assert cli.format_validate(c2_fix.output_epcb2).error_count == 0
+    c2_drc = cli.run_native_drc(c2_out / "lora_subg_split_gnd.eprj3", rf_net="LORA_RF", headless=True, rebuild_copper=True)
+    assert c2_drc.ran is True and c2_drc.passed is True and c2_drc.clearance_error_count == 0
+
     # 3. Patched Case 3 (USB 90R Diff Pair) -> 0 format errors, 0 native DRC errors total!
     c3_out = tmp_path / "c3_fixed"
     c3_fix = apply_diff_pair_optimization(

@@ -8,6 +8,7 @@ so even lightweight models across 10+ vendors can orchestrate reliably with zero
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,11 @@ from rf_pilot.physics.stackups import (
     JLCPCB_STACKUPS,
     resolve_stackup_with_source,
 )
-from rf_pilot.report.html_report import generate_html_report
+from rf_pilot.report.html_report import (
+    generate_diff_pair_html_report,
+    generate_html_report,
+    generate_preflight_html_report,
+)
 
 
 mcp = _MCPServerClass(
@@ -191,6 +196,7 @@ def apply_rf_fix_json(
         and summary.after.stitching_coverage_pct >= 90.0
         and summary.after.has_antenna_keepout
         and summary.after.missing_return_via_count == 0
+        and summary.after.stub_count == 0
         and summary.offline_drc.passed
     )
     return {
@@ -204,6 +210,8 @@ def apply_rf_fix_json(
         "after_avg_z0": summary.after.avg_z0_ohm,
         "after_max_z0_error_pct": summary.after.max_z0_error_pct,
         "corners_before_after": [summary.before.sharp_corner_count, summary.after.sharp_corner_count],
+        "stubs_before_after": [summary.before.stub_count, summary.after.stub_count],
+        "pruned_stub_ids": list(summary.pruned_stub_ids),
         "stitching_cov_before_after": [
             summary.before.stitching_coverage_pct,
             summary.after.stitching_coverage_pct,
@@ -415,6 +423,8 @@ def apply_diff_pair_fix_json(
         target_zdiff_ohm=target_zdiff_ohm,
         stackup_name=stackup_name,
     )
+    after_doc = parse_epcb2(summary.output_epcb2)
+    report_path = generate_diff_pair_html_report(doc, after_doc, summary, out / "report.html")
     (out / "summary.json").write_text(
         json.dumps(summary.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -425,7 +435,9 @@ def apply_diff_pair_fix_json(
     )
     return {
         "acceptance_passed": acceptance_pass,
+        "patched_project_dir": str(out / "patched_project"),
         "patched_epcb2": summary.output_epcb2,
+        "report_html": str(report_path),
         "before_zdiff_ohm": summary.before.z_diff_ohm,
         "after_zdiff_ohm": summary.after.z_diff_ohm,
         "after_zdiff_error_pct": summary.after.z_diff_error_pct,
@@ -489,17 +501,167 @@ def mcp_trace_rf_chain(project_path: str, max_hops: int = 6) -> str:
     return json.dumps(trace_rf_chain_json(project_path, max_hops=max_hops), ensure_ascii=False, indent=2)
 
 
-def preflight_check_json(project_path: str) -> dict[str, Any]:
-    """Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit (unrouted nets, decoupling, crystal, boot/USB/UART pins, module antenna keepout)."""
+def preflight_check_json(project_path: str, output_dir: str | None = None) -> dict[str, Any]:
+    """Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit and optionally write SVG report.html."""
     files = find_epcb2_files(project_path)
     doc = parse_epcb2(files[0])
-    return run_preflight_audit(doc).to_dict()
+    rep = run_preflight_audit(doc)
+    data = rep.to_dict()
+    if output_dir:
+        out_p = Path(output_dir)
+        html_target = out_p if out_p.suffix.lower() == ".html" else (out_p / "report.html")
+        report_path = generate_preflight_html_report(doc, rep, html_target)
+        data["report_html"] = str(report_path)
+    return data
 
 
 @mcp.tool(name="preflight_check")
-def mcp_preflight_check(project_path: str) -> str:
-    """Run Pre-Flight Board Bring-Up Audit: unrouted copper nets, power/LDO/decoupling cap distance, crystal layout, boot/EN/USB/UART pin wiring, and module PCB antenna keepout."""
-    return json.dumps(preflight_check_json(project_path), ensure_ascii=False, indent=2)
+def mcp_preflight_check(project_path: str, output_dir: str | None = None) -> str:
+    """Run Pre-Flight Board Bring-Up Audit (unrouted nets, decoupling cap distance, crystal layout, boot/USB/UART pins, module PCB antenna keepout) and optionally generate SVG report.html."""
+    return json.dumps(preflight_check_json(project_path, output_dir=output_dir), ensure_ascii=False, indent=2)
+
+
+def _discover_differential_pairs(doc: Any) -> list[tuple[str, str]]:
+    """Auto-discover routed differential pair net names (e.g. USB_DP/USB_DM, D+/D-, DP1/DN1, TX0_P/TX0_N)."""
+    routed: set[str] = set()
+    for ln in doc.lines.values():
+        if ln.net_name:
+            routed.add(ln.net_name)
+    for arc in doc.arcs.values():
+        if arc.net_name:
+            routed.add(arc.net_name)
+
+    by_upper = {n.upper(): n for n in routed}
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    suffix_pairs = [
+        ("_DP", "_DM"),
+        ("_DP", "_DN"),
+        ("DP", "DM"),
+        ("DP", "DN"),
+        ("D+", "D-"),
+        ("_P", "_N"),
+        ("P", "N"),
+        ("+", "-"),
+    ]
+    diff_hints = ("USB", "DP", "HDMI", "MIPI", "CSI", "DSI", "LVDS", "ETH", "MDI", "PCIE", "SATA", "TX", "RX", "CLK", "DIFF")
+    for u_pos in sorted(by_upper):
+        if u_pos.startswith(("+", "-")) or any(k in u_pos for k in ("VCC", "VDD", "PWR", "VBAT", "VBUS")):
+            continue
+        for s_pos, s_neg in suffix_pairs:
+            if not u_pos.endswith(s_pos):
+                continue
+            prefix = u_pos[: -len(s_pos)]
+            if s_pos in ("P", "+", "_P") and not any(kw in prefix for kw in diff_hints):
+                continue
+            u_neg = prefix + s_neg
+            if u_neg in by_upper and u_neg != u_pos:
+                pair = (by_upper[u_pos], by_upper[u_neg])
+                if pair not in seen:
+                    seen.add(pair)
+                    pairs.append(pair)
+                break
+
+    for u_pos in sorted(by_upper):
+        m = re.match(r"^(.*?)(DP|D\+)(\d+)$", u_pos)
+        if m:
+            pref, kind, idx = m.groups()
+            for neg_kind in (("DM", "DN") if kind == "DP" else ("D-",)):
+                u_neg = f"{pref}{neg_kind}{idx}"
+                if u_neg in by_upper:
+                    pair = (by_upper[u_pos], by_upper[u_neg])
+                    if pair not in seen:
+                        seen.add(pair)
+                        pairs.append(pair)
+    return pairs
+
+
+def inspect_active_easyeda_json(
+    output_dir: str = "output/active_easyeda",
+    session_id: str | None = None,
+    freq_ghz: float = 2.45,
+) -> dict[str, Any]:
+    """Read-only capture of active PCB from open EasyEDA window + preflight + RF chain/diff-pair diagnosis + live DRC."""
+    from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable
+
+    if detect_lceda_executable() is None:
+        return {
+            "available": False,
+            "error": "未检测到本机 lceda-pro / easyeda-pro (v4.1.70+) 客户端。",
+        }
+
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    cli = LcedaCli()
+    snap = cli.export_active_pcb_snapshot(output_dir=out, session_id=session_id)
+    doc = parse_epcb2(snap.snapshot_path)
+
+    overview = inspect_project_overview(snap.snapshot_path)
+    preflight_rep = run_preflight_audit(doc)
+    preflight_dict = preflight_rep.to_dict()
+    try:
+        from rf_pilot.report.html_report import generate_preflight_html_report
+
+        pf_html = generate_preflight_html_report(doc, preflight_rep, out / "report.html")
+        preflight_dict["report_html"] = str(pf_html)
+    except ImportError:
+        pass
+
+    rf_chains = discover_rf_chains(doc, max_hops=6)
+    diff_pairs = _discover_differential_pairs(doc)
+    diff_nets = {n for pair in diff_pairs for n in pair}
+
+    rf_target_nets: list[str] = []
+    for ch in rf_chains.get("chains") or []:
+        if ch.get("chain_category") != "rf_high_freq":
+            continue
+        for n in ch.get("nets") or []:
+            if n not in rf_target_nets and n not in diff_nets and (doc.net_lines(n) or doc.net_arcs(n)):
+                rf_target_nets.append(n)
+    for n in overview.get("likely_rf_or_hs_nets") or []:
+        u = n.upper()
+        if n in rf_target_nets or n in diff_nets or any(k in u for k in ("USB", "DP", "DM", "CLK")):
+            continue
+        if doc.net_lines(n) or doc.net_arcs(n):
+            rf_target_nets.append(n)
+
+    rf_diagnoses = [
+        analyze_rf_pcb(doc, net_name=net, freq_ghz=freq_ghz).to_dict()
+        for net in rf_target_nets[:4]
+    ]
+    diff_diagnoses = [
+        analyze_diff_pair(doc, pos_net=pos, neg_net=neg).to_dict()
+        for pos, neg in diff_pairs[:4]
+    ]
+
+    payload = {
+        "available": True,
+        "session": snap.to_dict(),
+        "project_overview": overview,
+        "preflight": preflight_dict,
+        "rf_chains": rf_chains,
+        "rf_diagnoses": rf_diagnoses,
+        "diff_pair_diagnoses": diff_diagnoses,
+        "native_drc": snap.to_dict()["native_drc"],
+    }
+    (out / "live_inspection.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return payload
+
+
+@mcp.tool(name="inspect_active_easyeda")
+def mcp_inspect_active_easyeda(
+    output_dir: str = "output/active_easyeda",
+    session_id: str | None = None,
+    freq_ghz: float = 2.45,
+) -> str:
+    """Directly capture the active PCB (read-only) from the currently open EasyEDA client window and run preflight, RF chain discovery, RF/differential diagnosis, and live native DRC."""
+    return json.dumps(
+        inspect_active_easyeda_json(output_dir=output_dir, session_id=session_id, freq_ghz=freq_ghz),
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

@@ -17,6 +17,7 @@ Implements 10 physical & geometric RF checks:
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -241,6 +242,18 @@ def detect_antenna_zone(doc: PcbDocument) -> tuple[float, float, float, float] |
     return None
 
 
+def _clean_dev_label(raw_val: Any) -> str:
+    s = str(raw_val or "").strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict) and obj.get("name"):
+                return str(obj["name"])
+        except json.JSONDecodeError:
+            pass
+    return s
+
+
 def audit_module_antenna_keepouts(doc: PcbDocument) -> list[DefectItem]:
     """Audit onboard PCB-antenna wireless modules (e.g., ESP32-S3-WROOM-1) for copper/trace intrusion across ALL layers."""
     defects: list[DefectItem] = []
@@ -343,7 +356,7 @@ def audit_module_antenna_keepouts(doc: PcbDocument) -> list[DefectItem]:
                 continue
             if Point(other_c.x, other_c.y).within(world_ant):
                 odes = other_c.designator or other_c.id
-                odev = str(other_c.attrs.get("DeviceName") or "")
+                odev = _clean_dev_label(other_c.attrs.get("DeviceName"))
                 side = "背面L2" if other_c.layer_id != comp.layer_id else f"同面L{other_c.layer_id}"
                 invaded_comps.append(f"{odes}({odev},{side})" if odev else f"{odes}({side})")
 
@@ -365,7 +378,7 @@ def audit_module_antenna_keepouts(doc: PcbDocument) -> list[DefectItem]:
                     code="MODULE_ANTENNA_KEEPOUT_VIOLATION",
                     severity="CRITICAL",
                     message=(
-                        f"无线模组 {comp.designator} ({comp.attrs.get('DeviceName', '')}) 板载 PCB 天线辐射区 "
+                        f"无线模组 {comp.designator} ({_clean_dev_label(comp.attrs.get('DeviceName', ''))}) 板载 PCB 天线辐射区 "
                         f"({ant_c.x:.1f}, {ant_c.y:.1f}) mil 违规: {'; '.join(details)}（金属外壳/走线会屏蔽天线并导致 Wi-Fi/BLE 严重失谐）"
                     ),
                     location_mil=(round(ant_c.x, 1), round(ant_c.y, 1)),
@@ -437,6 +450,7 @@ def _detect_rf_stubs(
         stub_len_mil = 0.0
         stub_lines: list[str] = []
         reached_junction = False
+        is_orphan_island = False
         while True:
             next_edges = [(nxt, ln) for nxt, ln in adj[curr] if nxt != prev]
             if not next_edges:
@@ -448,11 +462,15 @@ def _detect_rf_stubs(
             if len(adj[nxt]) >= 3:
                 reached_junction = True
                 break
+            if len(adj[nxt]) == 1:
+                if not _is_anchored(nodes[nxt]) and leaf_idx < nxt:
+                    is_orphan_island = True
+                break
             if len(adj[nxt]) != 2:
                 break
             prev, curr = curr, nxt
 
-        if reached_junction and stub_len_mil > 10.0:
+        if (reached_junction or is_orphan_island) and stub_len_mil > 10.0:
             stub_mm = stub_len_mil * MIL_TO_MM
             elec_deg = electrical_length_deg(stub_mm, freq_ghz, er_eff)
             # Quarter-wave open-stub notch frequency: f_notch = c / (4 * L * sqrt(er_eff))
@@ -1000,7 +1018,8 @@ def analyze_rf_pcb(
     score -= min(10.0, len(crosstalk_defects) * 5.0)
     score -= min(10.0, len(stub_defects) * 8.0)
     score -= min(10.0, len(return_via_defects) * 8.0)
-    score -= min(6.0, len(pad_defects) * 3.0)
+    shunt_ind_count = sum(1 for d in pad_defects if d.code == "HIGH_GND_RETURN_INDUCTANCE")
+    score -= min(10.0, shunt_ind_count * 6.0)
     health_score = max(0, min(100, int(round(score))))
 
     return DiagnosisReport(
