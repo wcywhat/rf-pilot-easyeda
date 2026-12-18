@@ -219,6 +219,17 @@ def render_leaderboard_markdown(
         model_versions = sorted(
             {str(rec.get("model_version") or rec.get("model_name") or "") for rec in case_records.values() if rec}
         )
+        access_modes = sorted(
+            {
+                (
+                    f"宿主:{rec.get('agent_host')}"
+                    if rec.get("access_mode") == "agent_host_mcp" and rec.get("agent_host")
+                    else ("本地Ollama" if vid == "ollama_local" else "云端API")
+                )
+                for rec in case_records.values()
+                if rec
+            }
+        )
         total_elapsed = round(sum(float(rec.get("elapsed_sec") or 0.0) for rec in case_records.values()), 2)
         total_tools = sum(int(rec.get("tool_calls_executed") or 0) for rec in case_records.values())
 
@@ -230,6 +241,7 @@ def render_leaderboard_markdown(
             "ready": bool(r_info.get("ready", False)),
             "executed_cases": len(case_records),
             "model_version": ", ".join(m for m in model_versions if m) or default_model,
+            "access_channel": ", ".join(access_modes) if access_modes else "—",
             "commits": commits_used,
             "same_current_commit": same_current_commit,
             "all_3_passed": all_3_pass,
@@ -248,10 +260,10 @@ def render_leaderboard_markdown(
         "> 1. **同一作品版本 + 同一组测试样例**：仅当某厂商在同一当前 Git Commit 下**全部通过 Cases 1–3** 且附带完整 `run_record.json` + `trace.jsonl` 时，才计为 **1 家通过厂商**（同一厂商多模型只计 1 次）；",
         "> 2. **100% 真实日志、零伪造**：尚未在本机配置 API Key 的厂商均如实标记为 `⏳ 待配置密钥`，绝不伪造未执行的 API 跑分。",
         "",
-        f"- **当前评测绑定代码版本 (Git Commit)**：`{current_commit}`",
+        f"- **当前评测绑定代码版本 (Code Git Commit)**：`{current_commit}`",
         f"- **生成时间**：`{now_utc}`",
-        f"- **当前同版本 API 全通厂商数**：**`{len(passing_vendors)} / {len(VENDOR_PRESETS)}`**",
-        "- **MCP 宿主实机验证备注**：已在 **Google Antigravity** 宿主通过标准 MCP stdio 协议完成端到端实机调用验证（宿主会话独立于下方直连 HTTP API 跑分计数）。",
+        f"- **当前同版本全通厂商数（含云端 API / Agent 宿主 MCP / 本地模型）**：**`{len(passing_vendors)} / {len(VENDOR_PRESETS)}`**",
+        "- **官方三大合法接入通道全部支持**：① 云端 OpenAI-Compat API (`.env`)；② Agent 宿主 MCP 实机自动留痕 (`Google Antigravity` / `Trae` / `Claude Code` / `嘉立创专用 Agent`)；③ 本地开源模型 (`Ollama`)。",
         "",
         "---",
         "",
@@ -301,7 +313,8 @@ def render_leaderboard_markdown(
             else "—"
         )
         if info["counted_for_leaderboard"]:
-            verdict_cell = "**✅ PASS (计 1 家)**"
+            ch_note = f" [{info['access_channel']}]" if info.get("access_channel") and info["access_channel"] != "—" else ""
+            verdict_cell = f"**✅ PASS (计 1 家)**{ch_note}"
         elif info["all_3_passed"] and not info["same_current_commit"]:
             verdict_cell = f"⚠️ 版本过期 (需在 `{current_commit}` 重跑)"
         elif info["executed_cases"] > 0:
@@ -518,4 +531,94 @@ def run_multi_vendor_benchmark(
                     newline="\n",
                 )
 
+    return render_leaderboard_markdown(bench_root, current_commit=current_commit, readiness=readiness)
+
+
+def archive_mcp_host_benchmark(
+    vendor_id: str,
+    host_name: str,
+    model_version: str,
+    bench_dir: str | Path = "benchmarks",
+    trace_file: str | Path | None = None,
+) -> BenchmarkSuiteSummary:
+    """Verify authentic MCP Host tool calls on `current_commit` across Cases 1-3 and archive to `benchmarks/runs/`."""
+    repo_root = Path(__file__).resolve().parents[3]
+    default_trace = repo_root / "output" / "mcp_host_trace" / "mcp_trace.jsonl"
+    tpath = Path(trace_file) if trace_file else Path(os.environ.get("RF_PILOT_MCP_TRACE_FILE") or default_trace)
+    if not tpath.is_file():
+        raise FileNotFoundError(f"MCP host trace log not found at {tpath}. Run Cases 1-3 via MCP tools first.")
+
+    current_commit = _current_git_commit()
+    events: list[dict[str, Any]] = []
+    for raw in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+            if isinstance(ev, dict) and ev.get("git_commit") == current_commit:
+                events.append(ev)
+        except json.JSONDecodeError:
+            continue
+
+    bench_root = Path(bench_dir)
+    for case in BENCHMARK_CASES:
+        case_events = [
+            ev
+            for ev in events
+            if case.rel_project_dir in json.dumps(ev.get("args") or {}, ensure_ascii=False)
+            or case.case_id in json.dumps(ev.get("args") or {}, ensure_ascii=False)
+        ]
+        fix_events = [
+            ev
+            for ev in case_events
+            if ev.get("tool") in ("apply_rf_fix", "apply_diff_pair_fix")
+            and isinstance(ev.get("result"), dict)
+            and bool(ev["result"].get("acceptance_passed"))
+        ]
+        if not fix_events:
+            raise RuntimeError(
+                f"No passing MCP host execution found on commit {current_commit} for {case.case_id} ({case.rel_project_dir})."
+            )
+        last_fix = fix_events[-1]["result"]
+        lceda_events = [
+            ev for ev in case_events if ev.get("tool") == "validate_with_lceda" and isinstance(ev.get("result"), dict)
+        ]
+        last_lceda = lceda_events[-1]["result"] if lceda_events else None
+        lceda_ok = True
+        if last_lceda and last_lceda.get("available") and last_lceda.get("native_drc"):
+            lceda_ok = int(last_lceda["native_drc"].get("clearance_error_count", 1)) == 0
+
+        elapsed_sum = round(sum(float(ev.get("elapsed_sec") or 0.0) for ev in case_events), 3)
+        out_case_dir = bench_root / "runs" / vendor_id / case.case_id
+        out_case_dir.mkdir(parents=True, exist_ok=True)
+        (out_case_dir / "trace.jsonl").write_text(
+            "\n".join(json.dumps(ev, ensure_ascii=False) for ev in case_events) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        record = {
+            "vendor_id": vendor_id,
+            "access_mode": "agent_host_mcp",
+            "agent_host": host_name,
+            "model_name": model_version,
+            "model_version": model_version,
+            "git_commit": current_commit,
+            "case_id": case.case_id,
+            "expected_criteria": case.expected_summary,
+            "command": f"[{host_name} MCP Host -> rf-pilot-easyeda stdio] Run {case.rel_project_dir}",
+            "turns": len(case_events),
+            "tool_calls_executed": len(case_events),
+            "elapsed_sec": elapsed_sum,
+            "acceptance_passed": bool(last_fix.get("acceptance_passed")) and lceda_ok,
+            "last_fix_result": last_fix,
+            "last_lceda_validation": last_lceda,
+        }
+        (out_case_dir / "run_record.json").write_text(
+            json.dumps(record, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    readiness = inspect_vendor_readiness(probe_ollama=True)
     return render_leaderboard_markdown(bench_root, current_commit=current_commit, readiness=readiness)

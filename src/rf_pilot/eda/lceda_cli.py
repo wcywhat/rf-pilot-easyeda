@@ -909,3 +909,448 @@ class LcedaCli:
             )
         finally:
             self.close_session(sid, destroy=True)
+
+    def _pick_alive_session(self, session_id: str | None = None) -> dict[str, Any] | None:
+        sessions = [s for s in self.list_sessions() if s.get("status") == "alive"]
+        if session_id:
+            return next((s for s in sessions if str(s.get("sessionId")) == str(session_id)), None)
+        gui_user = [s for s in sessions if not s.get("headless", False) and s.get("origin") == "user"]
+        gui_any = [s for s in sessions if not s.get("headless", False)]
+        return (gui_user or gui_any or sessions or [None])[0]
+
+    def search_lcsc_devices(
+        self,
+        keyword: str = "",
+        value: str = "",
+        package: str = "",
+        min_voltage_v: float | None = None,
+        prefer_basic: bool = True,
+        limit: int = 8,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Query official EasyEDA LCSC System Library for real C-number parts (Basic Part prioritized)."""
+        chosen = self._pick_alive_session(session_id)
+        if chosen is None:
+            raise RuntimeError("No alive EasyEDA session available for live LCSC library search")
+
+        sid = str(chosen["sessionId"])
+        req_obj = {
+            "keyword": keyword.strip(),
+            "value": value.strip(),
+            "package": package.strip(),
+            "pageSize": max(25, limit * 5),
+        }
+        js = f"""
+        const req = {json.dumps(req_obj, ensure_ascii=False)};
+        const sysId = await eda.lib_LibrariesList.getSystemLibraryUuid();
+        let rawItems = [];
+        if (req.package || req.value) {{
+          const props = {{}};
+          if (req.package) props.supplierFootprint = req.package;
+          if (req.value) props.value = req.value;
+          try {{
+            const byProp = await eda.lib_Device.searchByProperties(props, sysId, undefined, undefined, req.pageSize, 1);
+            if (Array.isArray(byProp)) rawItems.push(...byProp);
+          }} catch (e) {{}}
+        }}
+        if (rawItems.length < 6 || req.keyword) {{
+          const kw = [req.keyword, req.value, req.package].filter(Boolean).join(' ').trim();
+          if (kw) {{
+            try {{
+              const byKw = await eda.lib_Device.search(kw, sysId, undefined, undefined, req.pageSize, 1);
+              if (Array.isArray(byKw)) rawItems.push(...byKw);
+            }} catch (e) {{}}
+          }}
+        }}
+        return {{ ok: true, sysId, items: rawItems }};
+        """
+        res = self.invoke(sid, js, timeout=30)
+        val = res.get("value") or {}
+        raw_items = val.get("items") or []
+
+        seen_c: set[str] = set()
+        candidates: list[dict[str, Any]] = []
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            op = it.get("otherProperty") if isinstance(it.get("otherProperty"), dict) else {}
+            c_id = str(it.get("supplierId") or op.get("Supplier Part") or "").strip()
+            # Filter out empty IDs and C99* community pseudo-numbers
+            if not re.match(r"^C[1-8]\d{1,8}$", c_id):
+                continue
+            if c_id in seen_c:
+                continue
+            seen_c.add(c_id)
+
+            v_str = str(op.get("Voltage Rating") or op.get("Voltage - Supply") or "").strip()
+            parsed_v: float | None = None
+            vm = re.search(r"(\d+(?:\.\d+)?)\s*V\b", v_str, re.IGNORECASE)
+            if vm:
+                parsed_v = float(vm.group(1))
+            elif min_voltage_v is not None:
+                # Also try extracting voltage from description/Supplier Footprint like "10uF/25V"
+                alt_s = f"{it.get('name', '')} {op.get('Supplier Footprint', '')} {op.get('Description', '')}"
+                vm2 = re.search(r"(\d+(?:\.\d+)?)\s*V\b", alt_s, re.IGNORECASE)
+                if vm2:
+                    parsed_v = float(vm2.group(1))
+
+            if min_voltage_v is not None:
+                if parsed_v is None or parsed_v + 1e-6 < min_voltage_v:
+                    continue
+
+            fp_label = str(
+                op.get("Supplier Footprint") or it.get("footprintName") or (it.get("footprint") or {}).get("name") or ""
+            ).strip()
+            if package and package.upper() not in fp_label.upper() and package.upper() not in str(it.get("name", "")).upper():
+                continue
+
+            part_cls = str(op.get("JLCPCB Part Class") or "Extended Part").strip()
+            val_label = str(
+                op.get("Value")
+                or op.get("Capacitance")
+                or op.get("Resistance")
+                or op.get("Inductance")
+                or value
+            ).strip()
+            candidates.append(
+                {
+                    "lcsc_id": c_id,
+                    "mpn": str(op.get("Manufacturer Part") or it.get("name") or "").strip(),
+                    "manufacturer": str(op.get("Manufacturer") or it.get("manufacturer") or "").strip(),
+                    "package": fp_label,
+                    "value": val_label,
+                    "voltage_rating": v_str or (f"{parsed_v:g}V" if parsed_v else ""),
+                    "voltage_v": parsed_v,
+                    "jlcpcb_part_class": part_cls,
+                    "is_basic_part": part_cls.lower().startswith("basic"),
+                    "description": str(op.get("Description") or it.get("description") or "").strip(),
+                }
+            )
+
+        if prefer_basic:
+            candidates.sort(key=lambda x: (0 if x["is_basic_part"] else 1, len(x["lcsc_id"])))
+        return {
+            "ok": True,
+            "source": "live_easyeda_lcsc_library",
+            "session_id": sid,
+            "query": {"keyword": keyword, "value": value, "package": package, "min_voltage_v": min_voltage_v},
+            "total_matched": len(candidates),
+            "candidates": candidates[: max(1, limit)],
+        }
+
+    def apply_live_canvas_operations(
+        self,
+        operations: dict[str, Any],
+        session_id: str | None = None,
+        backup_dir: str | Path = "output/live_backups",
+        rebuild_copper: bool = True,
+        run_drc: bool = True,
+        highlight_after: bool = True,
+    ) -> dict[str, Any]:
+        """Execute collision-checked PCB surgeries directly on the active EasyEDA canvas (with backup & Ctrl+Z support)."""
+        chosen = self._pick_alive_session(session_id)
+        if chosen is None:
+            raise RuntimeError(
+                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
+            )
+        sid = str(chosen["sessionId"])
+        title = str(chosen.get("windowTitle") or "")
+
+        # 1. Always export a safety backup snapshot BEFORE modifying live canvas
+        bdir = Path(backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
+
+        payload = {
+            "lineWidthUpdates": operations.get("line_width_updates") or [],
+            "deleteLineIds": operations.get("delete_line_ids") or [],
+            "createLines": operations.get("create_lines") or [],
+            "createVias": operations.get("create_vias") or [],
+            "createKeepoutRegions": operations.get("create_keepout_regions") or [],
+            "rebuildCopper": bool(rebuild_copper),
+            "runDrc": bool(run_drc),
+            "highlightAfter": bool(highlight_after),
+            "toastMessage": str(operations.get("toast_message") or ""),
+        }
+        js = f"""
+        const ops = {json.dumps(payload, ensure_ascii=False)};
+        const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
+        if (!pcbs.length) return {{ ok: false, error: '当前工程中未找到 PCB 文档' }};
+        const curPage = await eda.dmt_Pages.getCurrentPageInfo();
+        const targetPcb = pcbs.find(p => curPage && p.uuid === curPage.uuid) || pcbs[0];
+        const tabId = await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
+
+        let modifiedLines = 0;
+        let deletedLines = 0;
+        let createdLines = 0;
+        let createdVias = 0;
+        let createdRegions = 0;
+        const focusXs = [];
+        const focusYs = [];
+        const touchedIds = [];
+
+        // A. Modify line widths
+        for (const item of ops.lineWidthUpdates) {{
+          try {{
+            const obj = await eda.pcb_PrimitiveLine.modify(String(item.id), {{ lineWidth: Number(item.width_mil) }});
+            if (obj) {{
+              modifiedLines += 1;
+              touchedIds.push(String(item.id));
+              if (obj.getState_StartX) focusXs.push(Number(obj.getState_StartX()));
+              if (obj.getState_StartY) focusYs.push(Number(obj.getState_StartY()));
+            }}
+          }} catch (e) {{}}
+        }}
+
+        // B. Delete stub/replaced lines
+        if (ops.deleteLineIds.length > 0) {{
+          try {{
+            const delOk = await eda.pcb_PrimitiveLine.delete(ops.deleteLineIds.map(String));
+            if (delOk) deletedLines += ops.deleteLineIds.length;
+          }} catch (e) {{}}
+        }}
+
+        // C. Create new chamfer / strap lines
+        for (const ln of ops.createLines) {{
+          try {{
+            const obj = await eda.pcb_PrimitiveLine.create(
+              String(ln.net || ''),
+              Number(ln.layer || 1),
+              Number(ln.start_x),
+              Number(ln.start_y),
+              Number(ln.end_x),
+              Number(ln.end_y),
+              Number(ln.width_mil || 10),
+              false
+            );
+            if (obj) {{
+              createdLines += 1;
+              if (obj.getState_PrimitiveId) touchedIds.push(String(obj.getState_PrimitiveId()));
+              focusXs.push(Number(ln.start_x), Number(ln.end_x));
+              focusYs.push(Number(ln.start_y), Number(ln.end_y));
+            }}
+          }} catch (e) {{}}
+        }}
+
+        // D. Create SUTURE (viaType=2) or normal (viaType=0) vias
+        for (const v of ops.createVias) {{
+          try {{
+            const vType = (v.suture === false) ? 0 : 2;
+            const obj = await eda.pcb_PrimitiveVia.create(
+              String(v.net || 'GND'),
+              Number(v.x),
+              Number(v.y),
+              Number(v.hole_mil || 11.811),
+              Number(v.diameter_mil || 23.622),
+              vType,
+              null,
+              null,
+              false
+            );
+            if (obj) {{
+              createdVias += 1;
+              if (obj.getState_PrimitiveId) touchedIds.push(String(obj.getState_PrimitiveId()));
+              focusXs.push(Number(v.x));
+              focusYs.push(Number(v.y));
+            }}
+          }} catch (e) {{}}
+        }}
+
+        // E. Create PROHIBIT keepout regions (ruleType=[5,6,7,8]: NO_WIRES, NO_FILLS, NO_POURS, NO_INNER_PLANE)
+        for (const rg of ops.createKeepoutRegions) {{
+          try {{
+            const pts = rg.coords || [];
+            if (pts.length >= 3) {{
+              const polyArr = [Number(pts[0][0]), Number(pts[0][1]), 'L'];
+              for (let i = 1; i < pts.length; i++) {{
+                polyArr.push(Number(pts[i][0]), Number(pts[i][1]));
+                focusXs.push(Number(pts[i][0]));
+                focusYs.push(Number(pts[i][1]));
+              }}
+              polyArr.push(Number(pts[0][0]), Number(pts[0][1]));
+              const mathPoly = eda.pcb_MathPolygon.createPolygon(polyArr);
+              const layers = Array.isArray(rg.layers) ? rg.layers : [Number(rg.layer || 1)];
+              for (const lid of layers) {{
+                const robj = await eda.pcb_PrimitiveRegion.create(
+                  Number(lid),
+                  mathPoly,
+                  [5, 6, 7, 8],
+                  String(rg.name || 'RF_PILOT_KEEPOUT'),
+                  2,
+                  false
+                );
+                if (robj) {{
+                  createdRegions += 1;
+                  if (robj.getState_PrimitiveId) touchedIds.push(String(robj.getState_PrimitiveId()));
+                }}
+              }}
+            }}
+          }} catch (e) {{}}
+        }}
+
+        // F. Live copper repour & native DRC check
+        let repourOk = null;
+        if (ops.rebuildCopper) {{
+          try {{
+            repourOk = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+            await new Promise(r => setTimeout(r, 600));
+          }} catch (e) {{}}
+        }}
+
+        let drcOk = null;
+        let drcDetail = null;
+        if (ops.runDrc) {{
+          try {{
+            drcOk = await eda.pcb_Drc.check(true, false, false);
+            drcDetail = await eda.pcb_Drc.check(true, false, true);
+          }} catch (e) {{}}
+        }}
+
+        // G. Highlight & fly camera to modified zone
+        if (ops.highlightAfter) {{
+          if (touchedIds.length > 0) {{
+            try {{ await eda.pcb_SelectControl.doSelectPrimitives(touchedIds.slice(0, 60)); }} catch (e) {{}}
+          }}
+          if (focusXs.length > 0 && focusYs.length > 0) {{
+            const cx = 0.5 * (Math.min(...focusXs) + Math.max(...focusXs));
+            const cy = 0.5 * (Math.min(...focusYs) + Math.max(...focusYs));
+            const span = Math.max(Math.max(...focusXs) - Math.min(...focusXs), Math.max(...focusYs) - Math.min(...focusYs), 280);
+            const r = Math.max(80, Math.min(240, span * 0.55));
+            try {{
+              if (eda.dmt_EditorControl.generateIndicatorMarkers) {{
+                await eda.dmt_EditorControl.generateIndicatorMarkers(
+                  [
+                    {{ type: 'circle', x: cx, y: cy, r: r }},
+                    {{ type: 'circle', x: cx, y: cy, r: Math.max(20, r * 0.25) }}
+                  ],
+                  {{ r: 56, g: 189, b: 248, alpha: 1 }},
+                  6,
+                  false,
+                  tabId
+                );
+              }}
+              const scaleRatio = Math.max(8, Math.min(55, Math.round(13500 / Math.max(span, 220))));
+              await eda.dmt_EditorControl.zoomTo(cx, cy, scaleRatio, tabId);
+            }} catch (e) {{}}
+          }}
+          const msg = ops.toastMessage || (
+            `RF-Pilot 已实时修补画布: 调宽=${{modifiedLines}}, 新线=${{createdLines}}, 过孔=${{createdVias}}, 挖空区=${{createdRegions}} (可 Ctrl+Z 撤销)`
+          );
+          try {{
+            if (eda.sys_Message && eda.sys_Message.showToastMessage) eda.sys_Message.showToastMessage(msg, 'info', 7);
+            else if (eda.sys_ToastMessage && eda.sys_ToastMessage.showMessage) eda.sys_ToastMessage.showMessage(msg, 'info', 7);
+          }} catch (e) {{}}
+        }}
+
+        return {{
+          ok: true,
+          pcbName: targetPcb.name || 'PCB',
+          modifiedLines,
+          deletedLines,
+          createdLines,
+          createdVias,
+          createdRegions,
+          repourOk,
+          drcOk,
+          drcDetail
+        }};
+        """
+        res = self.invoke(sid, js, timeout=60)
+        val = res.get("value") or {}
+        if not res.get("ok") or not val.get("ok"):
+            raise RuntimeError(f"嘉立创EDA 画布实时修改失败: {val.get('error') or res}")
+
+        by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
+        return {
+            "ok": True,
+            "session_id": sid,
+            "window_title": title,
+            "pcb_name": val.get("pcbName"),
+            "backup_snapshot_path": backup_snap.snapshot_path,
+            "undo_hint": "修改前快照已自动备份，且可在嘉立创EDA窗口中直接按 Ctrl+Z 逐步撤销。",
+            "applied_counts": {
+                "modified_lines": int(val.get("modifiedLines") or 0),
+                "deleted_lines": int(val.get("deletedLines") or 0),
+                "created_lines": int(val.get("createdLines") or 0),
+                "created_vias": int(val.get("createdVias") or 0),
+                "created_keepout_regions": int(val.get("createdRegions") or 0),
+            },
+            "repour_executed": bool(val.get("repourOk")),
+            "native_drc": {
+                "ran": bool(run_drc),
+                "passed": bool(val.get("drcOk")),
+                "clearance_error_count": by_cat.get("Clearance Error", 0),
+                "total_leaf_errors": total_leaf,
+                "by_category": by_cat,
+            },
+        }
+
+
+_OFFLINE_VERIFIED_JLCPCB_CATALOG: tuple[dict[str, Any], ...] = (
+    {"lcsc_id": "C96446", "mpn": "CL21A106KAYNNNE", "manufacturer": "Samsung", "package": "0805", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0805 10uF 25V X5R ±10% MLCC (嘉立创SMT基础库)"},
+    {"lcsc_id": "C3038124", "mpn": "CM105X5R106M25AT", "manufacturer": "KYOCERA AVX", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "jlcpcb_part_class": "Extended Part", "is_basic_part": False, "description": "0603 10uF 25V X5R ±20% MLCC (原位替换0603低压10uF)"},
+    {"lcsc_id": "C5360828", "mpn": "TCC0603X5R106M250CT", "manufacturer": "CCTC", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "jlcpcb_part_class": "Extended Part", "is_basic_part": False, "description": "0603 10uF 25V X5R ±20% MLCC"},
+    {"lcsc_id": "C14663", "mpn": "CC0603KRX7R9BB104", "manufacturer": "YAGEO", "package": "0603", "value": "100nF", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0603 100nF 50V X7R ±10% 高频退耦/缝合电容 (SMT基础库)"},
+    {"lcsc_id": "C1525", "mpn": "CL05B104KO5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "100nF", "voltage_rating": "16V", "voltage_v": 16.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 100nF 16V X7R ±10% 高频退耦电容 (SMT基础库)"},
+    {"lcsc_id": "C307331", "mpn": "CL05B104KP5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "100nF", "voltage_rating": "10V", "voltage_v": 10.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 100nF 10V X7R ±10% (SMT基础库)"},
+    {"lcsc_id": "C1554", "mpn": "CL05C180JB5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "18pF", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 18pF 50V C0G 晶振负载/射频匹配电容 (SMT基础库)"},
+    {"lcsc_id": "C1547", "mpn": "CL05C120JB5NNNC", "manufacturer": "Samsung", "package": "0402", "value": "12pF", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 12pF 50V C0G 晶振负载/射频隔直电容 (SMT基础库)"},
+    {"lcsc_id": "C25905", "mpn": "0603WAF5101T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "5.1kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0603 5.1kΩ ±1% Type-C CC1/CC2 标准独立下拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C25794", "mpn": "0402WGF5101TCE", "manufacturer": "UNI-ROYAL", "package": "0402", "value": "5.1kΩ", "voltage_rating": "50V", "voltage_v": 50.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 5.1kΩ ±1% Type-C CC1/CC2 标准独立下拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C25890", "mpn": "0603WAF4701T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "4.7kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0603 4.7kΩ ±1% I2C 总线标准上拉电阻 (SMT基础库)"},
+    {"lcsc_id": "C21189", "mpn": "0603WAF0000T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "0Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0603 0Ω 单点分地跨接/射频直通电阻 (SMT基础库)"},
+    {"lcsc_id": "C76548", "mpn": "SDFL1005Q3N9STFM", "manufacturer": "Sunlord", "package": "0402", "value": "3.9nH", "voltage_rating": "", "voltage_v": None, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 3.9nH 高Q射频高频叠层电感 (SMT基础库)"},
+    {"lcsc_id": "C76550", "mpn": "SDFL1005Q6N8STFM", "manufacturer": "Sunlord", "package": "0402", "value": "6.8nH", "voltage_rating": "", "voltage_v": None, "jlcpcb_part_class": "Basic Part", "is_basic_part": True, "description": "0402 6.8nH 高Q射频高频叠层电感 (SMT基础库)"},
+    {"lcsc_id": "C8598", "mpn": "TPS54302DDCR", "manufacturer": "TI", "package": "SOT-23-6", "value": "4.5V~28V 3A", "voltage_rating": "28V", "voltage_v": 28.0, "jlcpcb_part_class": "Extended Part", "is_basic_part": False, "description": "SOT-23-6 28V 3A 同步降压 DC-DC (替代高压差发热 LDO)"},
+)
+
+
+def search_lcsc_components(
+    keyword: str = "",
+    value: str = "",
+    package: str = "",
+    min_voltage_v: float | None = None,
+    prefer_basic: bool = True,
+    limit: int = 8,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Search real LCSC Mall parts via live EasyEDA System Library, with verified offline catalog fallback."""
+    try:
+        cli = LcedaCli()
+        live_res = cli.search_lcsc_devices(
+            keyword=keyword,
+            value=value,
+            package=package,
+            min_voltage_v=min_voltage_v,
+            prefer_basic=prefer_basic,
+            limit=limit,
+            session_id=session_id,
+        )
+        if live_res.get("candidates"):
+            return live_res
+    except Exception:
+        pass
+
+    # Deterministic offline fallback against verified JLCPCB SMT reference catalog
+    kw_tokens = [t.upper() for t in f"{keyword} {value} {package}".split() if t.strip()]
+    matched: list[dict[str, Any]] = []
+    for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG:
+        if package and package.upper() not in item["package"].upper():
+            continue
+        if min_voltage_v is not None:
+            vv = item.get("voltage_v")
+            if vv is None or vv + 1e-6 < min_voltage_v:
+                continue
+        blob = f"{item['lcsc_id']} {item['mpn']} {item['package']} {item['value']} {item['voltage_rating']} {item['description']}".upper()
+        if kw_tokens and not all(tok.replace("Ω", "").replace("OHM", "") in blob.replace("Ω", "") for tok in kw_tokens if len(tok) >= 2):
+            continue
+        matched.append(dict(item))
+    if prefer_basic:
+        matched.sort(key=lambda x: (0 if x["is_basic_part"] else 1, x["lcsc_id"]))
+    return {
+        "ok": True,
+        "source": "offline_jlcpcb_reference_catalog",
+        "query": {"keyword": keyword, "value": value, "package": package, "min_voltage_v": min_voltage_v},
+        "total_matched": len(matched),
+        "candidates": matched[: max(1, limit)],
+    }

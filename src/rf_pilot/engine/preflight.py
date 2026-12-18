@@ -742,8 +742,10 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
     nets_checked, inner_conn_findings = _check_copper_connectivity(doc, pad_to_comp, out_of_outline_cids=out_cids)
     conn_findings = outline_findings + inner_conn_findings
     pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
+    from .board_surgery import audit_mcu_pinmux_traps
+
     xtal_findings = _check_crystal_layout(doc)
-    boot_findings = _check_boot_and_interfaces(doc)
+    boot_findings = _check_boot_and_interfaces(doc) + audit_mcu_pinmux_traps(doc)
 
     mod_defects = audit_module_antenna_keepouts(doc)
     mod_findings = [

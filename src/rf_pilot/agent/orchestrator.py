@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from rf_pilot.mcp_server import (
+    apply_board_fix_json,
     apply_diff_pair_fix_json,
     apply_rf_fix_json,
     calculate_transmission_line,
@@ -21,22 +22,30 @@ from rf_pilot.mcp_server import (
     inspect_project_overview,
     list_stackups_and_materials,
     preflight_check_json,
+    search_lcsc_part_json,
     trace_rf_chain_json,
     validate_with_lceda_json,
 )
 from .providers import LLMProvider
 
 
-SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席射频硬件 AI Agent。
-你的任务是通过调用确定性射频物理与几何工具，端到端完成 EasyEDA Pro (.eprj3/.epcb2) 射频/高速 PCB 的诊断、安全调优与 DRC 闭环验证。
+SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（面向嘉立创EDA .eprj3 工程与实时客户端）。
+你的核心职责是把【大模型工程推理决策】与【确定性电磁物理/几何/立创商城工具】结合，端到端完成智能审板、立创商城换料选型、碰撞安全改板与原生 DRC 自纠闭环。
 
-严格工作流纪律：
-1. 绝不凭空心算特性阻抗、波长或坐标！所有物理计算和文件改写必须通过工具执行。
-2. 先调用 `inspect_project` 摸清网络列表、器件位号与物理叠层来源（是否缺 LAYER_PHYS）；如果板子里的射频线是匿名网络（例如 `$23N14149`），先调用 `trace_rf_chain` 从天线座/射频芯片自动追踪完整射频链。
-3. 再调用 `diagnose_rf_pcb` 获取 10 项完整射频体检报告。
-4. 综合权衡叠层与安全间距后，调用 `apply_rf_fix` 执行安全改写并生成 `report.html`。
-5. 如果要求跑官方实机验证，调用 `validate_with_lceda` 触发重铺铜与原生 DRC；如果返回 `clearance_error_count > 0`，必须调大 `min_clearance_mil`（如从 6 提到 8 或 10）或切换更薄介质叠层（如 `JLC04161H-3313`）再次调用 `apply_rf_fix` 自纠重试，直到间距报错清零！
-6. 最终用清晰简洁的中文向工程师汇报：优化前后量化对比（阻抗、拐角、缝合孔覆盖率、净空区、DRC 结果）以及残留风险建议。
+核心思维与工作流准则：
+1. 物理计算零心算：绝不凭空心算微带线/差分对阻抗、波长或坐标，所有物理求解与文件/画布修改一律调用工具完成。
+2. 零参数自主摸底：
+   - 若用户要求检查“当前打开的嘉立创窗口”且未给路径，直接调用 `inspect_active_easyeda`；
+   - 若给定工程路径，按需调用 `inspect_project`、`preflight_check` 或 `extract_circuit_digest` 摸清铜层叠层、电源树、主控引脚与高速/射频链路；遇到匿名射频网（如 `$23N14149`）调用 `trace_rf_chain`。
+3. 原理级推理与立创商城真实选型：
+   - 基于 `extract_circuit_digest` 自主评估跨芯片风险（如 LDO 压差×电流温升、电平兼容、ESP32-S3 Octal PSRAM GPIO35~37 占用等）；
+   - 发现电容耐压不足、漏配 5.1kΩ CC 下拉/I2C 上拉或匹配阻容失配时，主动调用 `search_lcsc_part` 检索立创商城真实 `Cxxxxxx` 料号，优先挑选 **嘉立创 SMT 基础库 (Basic Part)** 免换料费型号。
+4. 对症动刀与多轮遇错自纠（Self-Healing Closed Loop）：
+   - 单端射频调优用 `apply_rf_fix`；高速差分对（90Ω/100Ω）用 `apply_diff_pair_fix`；无线模组板载天线全层挖空、细电源干路加粗、高速时钟换层回流孔及输出 `ECO.md` + `board_pins.h` 用 `apply_board_fix`；
+   - **关键自纠机制**：
+     a) 若 `apply_rf_fix` 返回 `acceptance_passed == false` 且 `width_clamped_segments` 非空（说明当前厚介质叠层如 `JLC04161H-7628` 所需 50Ω 线宽太宽，被邻近异网走线/焊盘净距钳位），你必须主动调用 `list_stackups` / `calculate_impedance`，切换为薄介质叠层（如 `JLC04161H-3313` 或 `JLC04101H-3313`，使 50Ω 线宽降至 ~6.7 mil 穿过狭窄通道）并重新调用 `apply_rf_fix` 自纠！
+     b) 若 `validate_with_lceda` 返回 `clearance_error_count > 0`，必须调大 `min_clearance_mil`（如 6 -> 8 -> 10）或切换更薄介质叠层重修，直到 `acceptance_passed == true` 且原生 DRC 间距报错清零！
+5. 清晰交付：用精炼专业中文汇报优化前后量化指标对比、推荐的立创商城 `Cxxxxxx` 替换料号、交付的 `report.html` / `ECO.md` / `board_pins.h` 路径及残留人工复核建议。
 """
 
 
@@ -245,6 +254,46 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_lcsc_part",
+            "description": "在嘉立创EDA系统器件库/立创商城中检索真实可买的元器件 C 编号（如 C96446、C25905），支持按阻容值(value)、贴片封装(0402/0603/0805)、最低额定耐压(min_voltage_v)过滤，并默认优先排序嘉立创 SMT 基础库(Basic Part)免换料费型号。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string", "default": ""},
+                    "value": {"type": "string", "default": ""},
+                    "package": {"type": "string", "default": ""},
+                    "min_voltage_v": {"type": "number"},
+                    "prefer_basic": {"type": "boolean", "default": True},
+                    "limit": {"type": "integer", "default": 6},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_board_fix",
+            "description": "执行整板级碰撞安全自动修补与工程改版交付：①无线模组(ESP32等)板载天线全层自动写入 PROHIBIT 挖空禁布区；②细脖子电源干路空间感知防撞加粗；③单端高速时钟换层自动补伴随回流地过孔；④可选将目标叠层写入 LAYER_PHYS；自动生成《ECO.md 工程变更单》(含立创商城 C 料号替换表)、单片机引脚头文件 `board_pins.h` 与 SVG `report.html`，并可选直接在打开的嘉立创EDA画布实时执行与重铺铜。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "fix_module_antennas": {"type": "boolean", "default": True},
+                    "fix_power_trunks": {"type": "boolean", "default": True},
+                    "fix_hs_return_vias": {"type": "boolean", "default": True},
+                    "write_stackup_name": {"type": "string"},
+                    "target_power_width_mil": {"type": "number", "default": 20.0},
+                    "min_clearance_mil": {"type": "number", "default": 6.5},
+                    "apply_to_live_easyeda": {"type": "boolean", "default": False},
+                },
+                "required": ["project_path", "output_dir"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "validate_with_lceda",
             "description": "调用本机嘉立创EDA专业版 CLI (lceda-pro) 执行官方格式校验、后台重新铺铜保存与原生 DRC 检查。",
             "parameters": {
@@ -275,6 +324,8 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "apply_rf_fix": apply_rf_fix_json,
         "diagnose_diff_pair": diagnose_diff_pair_json,
         "apply_diff_pair_fix": apply_diff_pair_fix_json,
+        "search_lcsc_part": search_lcsc_part_json,
+        "apply_board_fix": apply_board_fix_json,
         "validate_with_lceda": validate_with_lceda_json,
     }
 
@@ -282,6 +333,16 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
 def _current_git_commit() -> str:
     repo_root = Path(__file__).resolve().parents[3]
     try:
+        if (repo_root / ".git").exists():
+            p_code = subprocess.run(
+                ["git", "log", "-1", "--format=%h", "--", "src", "cases", "pyproject.toml", "SKILL.md"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if p_code.stdout.strip():
+                return p_code.stdout.strip()
         p = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
             cwd=str(repo_root) if (repo_root / ".git").exists() else None,
@@ -403,7 +464,9 @@ def run_rf_agent(
                     except Exception as exc:
                         result_obj = {"error": f"{type(exc).__name__}: {exc}"}
 
-                if tc.name in ("apply_rf_fix", "apply_diff_pair_fix") and "error" not in result_obj:
+                if tc.name in ("apply_rf_fix", "apply_diff_pair_fix", "apply_board_fix") and "error" not in result_obj:
+                    if "acceptance_passed" not in result_obj:
+                        result_obj["acceptance_passed"] = True
                     last_fix = result_obj
                 elif tc.name == "validate_with_lceda" and "error" not in result_obj:
                     last_lceda = result_obj

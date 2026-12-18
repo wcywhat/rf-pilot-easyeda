@@ -811,7 +811,15 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
         elif t == "NET":
             ntype = d.get("netType")
             if ntype and rec.rec_id:
-                doc.net_types[str(rec.rec_id)] = str(ntype)
+                net_key = str(rec.rec_id)
+                if net_key.startswith("["):
+                    try:
+                        arr = json.loads(net_key)
+                        if isinstance(arr, list) and len(arr) >= 2:
+                            net_key = str(arr[1])
+                    except json.JSONDecodeError:
+                        pass
+                doc.net_types[net_key] = str(ntype)
 
         elif t == "POLY":
             lid_poly = int(d.get("layerId", 0))
@@ -1226,6 +1234,140 @@ class SafeEpcb2Patcher:
         }
         self._pending_lines.append(self._format_record("REGION", rec_id, self._alloc_ticket(), payload))
         return rec_id
+
+    def add_keepout_polygon(
+        self,
+        layer_id: int,
+        coords: list[tuple[float, float]],
+        name: str = "MODULE_ANT_KEEPOUT",
+        prohibit_types: list[str] | None = None,
+    ) -> str:
+        """Append a polygonal PROHIBIT keepout REGION (supports rotated module antenna zones)."""
+        rec_id = self._new_id()
+        pts = list(coords)
+        if len(pts) >= 2 and (abs(pts[0][0] - pts[-1][0]) > 1e-4 or abs(pts[0][1] - pts[-1][1]) > 1e-4):
+            pts.append(pts[0])
+        poly: list[Any] = [round(pts[0][0], 4), round(pts[0][1], 4), "L"]
+        for px, py in pts[1:]:
+            poly.extend([round(px, 4), round(py, 4)])
+        payload = {
+            "partitionId": "",
+            "groupId": 0,
+            "locked": False,
+            "layerId": layer_id,
+            "width": 1,
+            "regionType": "PROHIBIT",
+            "prohibitType": prohibit_types or ["TRACK", "COPPER", "PLANE"],
+            "path": [poly],
+            "name": name,
+        }
+        self._pending_lines.append(self._format_record("REGION", rec_id, self._alloc_ticket(), payload))
+        return rec_id
+
+    def write_stackup_layer_phys(
+        self,
+        prepreg_h_mil: float,
+        er: float,
+        loss_tangent: float,
+        material_label: str,
+        outer_cu_mil: float = 1.378,
+        inner_cu_mil: float = 0.598,
+        total_board_mil: float = 62.99,
+    ) -> list[str]:
+        """Persist physical dielectric stackup (SUBSTRATE LAYER + LAYER_PHYS) into .epcb2."""
+        copper_ids = self.doc.copper_layer_ids() or [1, 2]
+        written_ids: list[str] = []
+        n_cu = len(copper_ids)
+        if n_cu < 2:
+            return written_ids
+
+        # Allocate or reuse substrate layer IDs (50, 51, ...) between consecutive copper layers
+        existing_subs = sorted(
+            lid for lid, info in self.doc.layers.items() if info.layer_type == "SUBSTRATE"
+        )
+        sub_ids: list[int] = []
+        next_cand = 50
+        for idx in range(n_cu - 1):
+            if idx < len(existing_subs):
+                sub_ids.append(existing_subs[idx])
+            else:
+                while next_cand in self.doc.layers or next_cand in sub_ids:
+                    next_cand += 1
+                sub_lid = next_cand
+                sub_ids.append(sub_lid)
+                lid_json = json.dumps(["LAYER", sub_lid], separators=(",", ":"))
+                self._pending_lines.append(
+                    self._format_record(
+                        "LAYER",
+                        lid_json,
+                        self._alloc_ticket(),
+                        {
+                            "layerId": sub_lid,
+                            "layerType": "SUBSTRATE",
+                            "layerName": f"Dielectric_{idx + 1}_{material_label}",
+                            "use": True,
+                            "show": True,
+                            "locked": False,
+                            "activeColor": "#808080",
+                            "activateTransparency": 1,
+                            "inactiveColor": "#404040",
+                            "inactiveTransparency": 1,
+                        },
+                    )
+                )
+
+        cu_sum = 2 * outer_cu_mil + max(0, n_cu - 2) * inner_cu_mil
+        if n_cu == 2:
+            d_heights = [round(max(total_board_mil - cu_sum, prepreg_h_mil), 4)]
+        else:
+            rem = max(total_board_mil - cu_sum - 2 * prepreg_h_mil, 4.0 * max(1, n_cu - 3))
+            mid_each = round(rem / max(1, n_cu - 3), 4)
+            d_heights = [round(prepreg_h_mil, 4)] + [mid_each] * (n_cu - 3) + [round(prepreg_h_mil, 4)]
+
+        z_idx = 1
+        for i, cu_lid in enumerate(copper_ids):
+            cu_th = outer_cu_mil if i in (0, n_cu - 1) else inner_cu_mil
+            cu_rec_id = json.dumps(["LAYER_PHYS", cu_lid], separators=(",", ":"))
+            self._pending_lines.append(
+                self._format_record(
+                    "LAYER_PHYS",
+                    cu_rec_id,
+                    self._alloc_ticket(),
+                    {
+                        "material": "COPPER",
+                        "thickness": round(cu_th, 4),
+                        "permittivity": None,
+                        "lossTangent": None,
+                        "isKeepIsland": True,
+                        "zIndex": z_idx,
+                    },
+                )
+            )
+            written_ids.append(cu_rec_id)
+            z_idx += 1
+
+            if i < len(sub_ids):
+                sub_lid = sub_ids[i]
+                is_outer_pp = i in (0, len(sub_ids) - 1)
+                sub_rec_id = json.dumps(["LAYER_PHYS", sub_lid], separators=(",", ":"))
+                self._pending_lines.append(
+                    self._format_record(
+                        "LAYER_PHYS",
+                        sub_rec_id,
+                        self._alloc_ticket(),
+                        {
+                            "material": material_label if is_outer_pp else "FR4_CORE",
+                            "thickness": d_heights[i],
+                            "permittivity": round(er, 3),
+                            "lossTangent": round(loss_tangent, 4),
+                            "isKeepIsland": True,
+                            "zIndex": z_idx,
+                        },
+                    )
+                )
+                written_ids.append(sub_rec_id)
+                z_idx += 1
+        return written_ids
 
     @property
     def pending_count(self) -> int:

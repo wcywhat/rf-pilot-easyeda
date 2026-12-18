@@ -126,6 +126,32 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--dotenv", default=".env", help="Path to local .env file with vendor API keys")
     p_bench.add_argument("--status", action="store_true", help="Only display API key readiness for all 12 vendors")
 
+    p_lcsc = sub.add_parser("search-lcsc", help="Search real LCSC Mall C-number parts via EasyEDA System Library")
+    p_lcsc.add_argument("--keyword", default="", help="Free-text keyword (e.g. 'AMS1117', 'X5R')")
+    p_lcsc.add_argument("--value", default="", help="Target value (e.g. '10uF', '5.1kΩ', '100nF')")
+    p_lcsc.add_argument("--package", default="", help="SMD package filter (e.g. '0402', '0603', '0805')")
+    p_lcsc.add_argument("--min-voltage", type=float, default=None, help="Minimum voltage rating in Volts")
+    p_lcsc.add_argument("--limit", type=int, default=6)
+
+    p_bfix = sub.add_parser(
+        "fix-board",
+        help="Run board-wide collision-safe surgery (module antenna keepouts, power widening, HS return vias, ECO.md & board_pins.h)",
+    )
+    p_bfix.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2")
+    p_bfix.add_argument("--out", required=True, help="Output directory for patched PCB, ECO.md, board_pins.h & report.html")
+    p_bfix.add_argument("--stackup", default=None, help="Optional stackup preset to persist into LAYER_PHYS")
+    p_bfix.add_argument("--power-width", type=float, default=20.0, help="Target widened power trunk width in mil")
+    p_bfix.add_argument("--live", action="store_true", help="Also execute repairs directly on the open EasyEDA window")
+
+    p_ahost = sub.add_parser(
+        "archive-host-bench",
+        help="Verify & archive authentic MCP Host (e.g. Google Antigravity / Trae / JLC Agent) runs across Cases 1-3 into LEADERBOARD.md",
+    )
+    p_ahost.add_argument("--vendor", required=True, help="Vendor ID (e.g. google, anthropic, openai, bytedance_doubao)")
+    p_ahost.add_argument("--host", required=True, help="Agent Host name (e.g. 'Google Antigravity')")
+    p_ahost.add_argument("--model", required=True, help="Model name & version active in the host")
+    p_ahost.add_argument("--out", default="benchmarks")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "diagnose":
@@ -418,6 +444,49 @@ def main(argv: list[str] | None = None) -> int:
             f"Git Commit  : {summary.git_commit} | "
             f"Executed Vendors: {len(summary.executed_vendors)} | "
             f"Unique Passing Vendors (3/3): {summary.unique_passing_vendors}/{summary.total_registered_vendors}"
+        )
+        return 0
+
+    if args.cmd == "search-lcsc":
+        from rf_pilot.mcp_server import search_lcsc_part_json
+
+        res_s = search_lcsc_part_json(
+            keyword=args.keyword,
+            value=args.value,
+            package=args.package,
+            min_voltage_v=args.min_voltage,
+            limit=args.limit,
+        )
+        print(json.dumps(res_s, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "fix-board":
+        from rf_pilot.mcp_server import apply_board_fix_json
+
+        res_b = apply_board_fix_json(
+            project_path=args.project,
+            output_dir=args.out,
+            write_stackup_name=args.stackup,
+            target_power_width_mil=args.power_width,
+            apply_to_live_easyeda=args.live,
+        )
+        print(json.dumps(res_b, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "archive-host-bench":
+        from rf_pilot.agent.benchmark import archive_mcp_host_benchmark
+
+        summary = archive_mcp_host_benchmark(
+            vendor_id=args.vendor,
+            host_name=args.host,
+            model_version=args.model,
+            bench_dir=args.out,
+        )
+        print(f"Leaderboard : {summary.leaderboard_path}")
+        print(
+            f"Code Commit : {summary.git_commit} | "
+            f"Unique Passing Vendors (3/3): {summary.unique_passing_vendors}/{summary.total_registered_vendors} "
+            f"({summary.passing_vendors})"
         )
         return 0
 

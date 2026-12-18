@@ -18,9 +18,9 @@ from rf_pilot.eprj3.geometry import (
     pad_to_geometry,
     via_to_geometry,
 )
-from rf_pilot.eprj3.parser import LinePrimitive, PcbDocument, SafeEpcb2Patcher, parse_epcb2
+from rf_pilot.eprj3.parser import MIL_TO_MM, LinePrimitive, PcbDocument, SafeEpcb2Patcher, parse_epcb2
 from rf_pilot.physics.impedance import max_stitching_via_pitch_mil, solve_width_for_impedance_mil
-from rf_pilot.physics.stackups import resolve_stackup
+from rf_pilot.physics.stackups import JLCPCB_STACKUPS, resolve_stackup
 from .analyzer import DiagnosisReport, analyze_rf_pcb, detect_antenna_zone, detect_sharp_corners
 
 
@@ -256,10 +256,13 @@ def apply_rf_optimization(
             continue
         seg = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
         safe_w = target_w
+        clamped_by_obs = False
         if not foreign_top.is_empty:
             max_allow_w = 2.0 * (seg.distance(foreign_top) - min_clearance_mil)
             if max_allow_w < target_w:
                 safe_w = max(ln.width, round(max(4.0, max_allow_w), 2))
+                if safe_w < target_w - 0.35:
+                    clamped_by_obs = True
         if abs(safe_w - ln.width) > 0.2:
             item["width"] = safe_w
             actions.append(
@@ -267,6 +270,22 @@ def apply_rf_optimization(
                     action="TUNE_TRACE_WIDTH",
                     detail=f"调整线段 {ln_id} 宽度 {ln.width:.2f} -> {safe_w:.2f} mil (目标 {target_z0_ohm}Ω)",
                     metrics={"line_id": ln_id, "old_width_mil": ln.width, "new_width_mil": safe_w},
+                )
+            )
+        if clamped_by_obs:
+            actions.append(
+                FixActionLog(
+                    action="WIDTH_CLAMPED_BY_OBSTACLE",
+                    detail=(
+                        f"线段 {ln_id} 在当前叠层下达 {target_z0_ohm}Ω 需线宽 {target_w:.2f} mil，"
+                        f"但受邻近异网障碍物净距 (≥{min_clearance_mil} mil) 限制，最大安全线宽被钳位在 {safe_w:.2f} mil"
+                    ),
+                    metrics={
+                        "line_id": ln_id,
+                        "target_width_mil": round(target_w, 2),
+                        "max_safe_width_mil": round(safe_w, 2),
+                        "min_clearance_mil": min_clearance_mil,
+                    },
                 )
             )
 
@@ -668,6 +687,18 @@ def apply_rf_optimization(
                 detail=f"在天线辐射区添加原生禁铺铜/禁内电层 REGION (prohibitType=[5,7,8])",
                 metrics={"rect_mil": list(ant_rect)},
             )
+        )
+
+    # 5. Persist explicit physical stackup LAYER_PHYS into patched .epcb2 when specified
+    if stackup_name and stackup_name in JLCPCB_STACKUPS:
+        st_obj = JLCPCB_STACKUPS[stackup_name]
+        tot_mil = (1.0 if "0410" in stackup_name else (1.2 if "12" in stackup_name else 1.6)) / MIL_TO_MM
+        patcher.write_stackup_layer_phys(
+            prepreg_h_mil=st_obj.prepreg_h_mm / MIL_TO_MM,
+            er=st_obj.er,
+            loss_tangent=st_obj.loss_tangent,
+            material_label=stackup_name,
+            total_board_mil=tot_mil,
         )
 
     out_epcb2 = patcher.write_to_project(output_project_dir)

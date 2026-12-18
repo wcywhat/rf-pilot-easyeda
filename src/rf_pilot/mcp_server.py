@@ -8,8 +8,12 @@ so even lightweight models across 10+ vendors can orchestrate reliably with zero
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import time
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -45,10 +49,58 @@ from rf_pilot.report.html_report import (
 mcp = _MCPServerClass(
     "rf-pilot-easyeda",
     instructions=(
-        "RF-Pilot for EasyEDA: Deterministic RF/High-Speed PCB electromagnetic diagnosis, "
-        "collision-safe .eprj3/.epcb2 optimization, and native lceda-pro DRC verification."
+        "RF-Pilot for EasyEDA: Autonomous RF/High-Speed/Power PCB hardware diagnosis, "
+        "LCSC Mall real C-number part selection, collision-safe .eprj3 & live EasyEDA canvas optimization, "
+        "multi-turn DRC self-healing, ECO & firmware board_pins.h generation."
     ),
 )
+
+
+def _code_git_commit() -> str:
+    repo_root = Path(__file__).resolve().parents[2]
+    if not (repo_root / ".git").exists():
+        return "unknown"
+    try:
+        p = subprocess.run(
+            ["git", "log", "-1", "--format=%h", "--", "src", "cases", "pyproject.toml", "SKILL.md"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        h = p.stdout.strip()
+        if h:
+            return h
+        p2 = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(repo_root), capture_output=True, text=True, timeout=5)
+        return p2.stdout.strip() or "uncommitted"
+    except Exception:
+        return "unknown"
+
+
+def _mcp_json_with_trace(tool_name: str, args: dict[str, Any], fn) -> str:
+    """Execute an MCP tool function and automatically append an authentic JSONL trace record for Agent Host verification."""
+    t0 = time.perf_counter()
+    res_obj = fn()
+    elapsed = round(time.perf_counter() - t0, 3)
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        default_trace = repo_root / "output" / "mcp_host_trace" / "mcp_trace.jsonl"
+        trace_file = Path(os.environ.get("RF_PILOT_MCP_TRACE_FILE") or default_trace)
+        trace_file.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "event": "mcp_host_tool_call",
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "git_commit": _code_git_commit(),
+            "tool": tool_name,
+            "args": args,
+            "elapsed_sec": elapsed,
+            "result": res_obj,
+        }
+        with trace_file.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    return json.dumps(res_obj, ensure_ascii=False, indent=2)
 
 
 def inspect_project_overview(project_path: str) -> dict[str, Any]:
@@ -219,6 +271,9 @@ def apply_rf_fix_json(
         ],
         "added_stitching_vias": len(summary.added_via_coords),
         "has_antenna_keepout": summary.after.has_antenna_keepout,
+        "width_clamped_segments": [
+            a.metrics for a in summary.actions if a.action == "WIDTH_CLAMPED_BY_OBSTACLE"
+        ],
         "offline_drc": asdict(summary.offline_drc),
         "actions": [asdict(a) for a in summary.actions],
     }
@@ -278,13 +333,13 @@ def validate_with_lceda_json(
 @mcp.tool(name="inspect_project")
 def mcp_inspect_project(project_path: str) -> str:
     """Inspect nets, components, copper layers, and stackup status of an EasyEDA .eprj3/.epcb2 project."""
-    return json.dumps(inspect_project_overview(project_path), ensure_ascii=False, indent=2)
+    return _mcp_json_with_trace("inspect_project", {"project_path": project_path}, lambda: inspect_project_overview(project_path))
 
 
 @mcp.tool(name="list_stackups")
 def mcp_list_stackups() -> str:
     """List verified JLCPCB and Rogers stackups and dielectric material constants."""
-    return json.dumps(list_stackups_and_materials(), ensure_ascii=False, indent=2)
+    return _mcp_json_with_trace("list_stackups", {}, list_stackups_and_materials)
 
 
 @mcp.tool(name="calculate_impedance")
@@ -298,19 +353,16 @@ def mcp_calculate_impedance(
     spacing_mil: float = 6.0,
 ) -> str:
     """Calculate PCB transmission-line width/impedance/loss for microstrip, cpwg, cpw, stripline, coupled_microstrip, or coupled_stripline."""
-    return json.dumps(
-        calculate_transmission_line(
-            mode=mode,
-            target_z0_ohm=target_z0_ohm,
-            stackup_name=stackup_name,
-            freq_ghz=freq_ghz,
-            coplanar_gap_mil=coplanar_gap_mil,
-            width_mil=width_mil,
-            spacing_mil=spacing_mil,
-        ),
-        ensure_ascii=False,
-        indent=2,
+    kw = dict(
+        mode=mode,
+        target_z0_ohm=target_z0_ohm,
+        stackup_name=stackup_name,
+        freq_ghz=freq_ghz,
+        coplanar_gap_mil=coplanar_gap_mil,
+        width_mil=width_mil,
+        spacing_mil=spacing_mil,
     )
+    return _mcp_json_with_trace("calculate_impedance", kw, lambda: calculate_transmission_line(**kw))
 
 
 @mcp.tool(name="diagnose_rf_pcb")
@@ -323,18 +375,15 @@ def mcp_diagnose_rf_pcb(
     z0_tolerance_pct: float = 5.0,
 ) -> str:
     """Run all 10 deterministic RF electromagnetic & geometric PCB health checks."""
-    return json.dumps(
-        diagnose_rf_pcb_json(
-            project_path=project_path,
-            net_name=net_name,
-            freq_ghz=freq_ghz,
-            target_z0_ohm=target_z0_ohm,
-            stackup_name=stackup_name,
-            z0_tolerance_pct=z0_tolerance_pct,
-        ),
-        ensure_ascii=False,
-        indent=2,
+    kw = dict(
+        project_path=project_path,
+        net_name=net_name,
+        freq_ghz=freq_ghz,
+        target_z0_ohm=target_z0_ohm,
+        stackup_name=stackup_name,
+        z0_tolerance_pct=z0_tolerance_pct,
     )
+    return _mcp_json_with_trace("diagnose_rf_pcb", kw, lambda: diagnose_rf_pcb_json(**kw))
 
 
 @mcp.tool(name="apply_rf_fix")
@@ -348,19 +397,16 @@ def mcp_apply_rf_fix(
     min_clearance_mil: float = 6.0,
 ) -> str:
     """Apply collision-safe RF width tuning, 45° chamfering, SUTURE stitching/return vias, keepout REGION, and HTML report."""
-    return json.dumps(
-        apply_rf_fix_json(
-            project_path=project_path,
-            output_dir=output_dir,
-            net_name=net_name,
-            freq_ghz=freq_ghz,
-            target_z0_ohm=target_z0_ohm,
-            stackup_name=stackup_name,
-            min_clearance_mil=min_clearance_mil,
-        ),
-        ensure_ascii=False,
-        indent=2,
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        net_name=net_name,
+        freq_ghz=freq_ghz,
+        target_z0_ohm=target_z0_ohm,
+        stackup_name=stackup_name,
+        min_clearance_mil=min_clearance_mil,
     )
+    return _mcp_json_with_trace("apply_rf_fix", kw, lambda: apply_rf_fix_json(**kw))
 
 
 @mcp.tool(name="validate_with_lceda")
@@ -370,15 +416,8 @@ def mcp_validate_with_lceda(
     rebuild_copper: bool = True,
 ) -> str:
     """Run official EasyEDA Pro (lceda-pro) format validate, headless copper repour, and native DRC check."""
-    return json.dumps(
-        validate_with_lceda_json(
-            project_path=project_path,
-            net_name=net_name,
-            rebuild_copper=rebuild_copper,
-        ),
-        ensure_ascii=False,
-        indent=2,
-    )
+    kw = dict(project_path=project_path, net_name=net_name, rebuild_copper=rebuild_copper)
+    return _mcp_json_with_trace("validate_with_lceda", kw, lambda: validate_with_lceda_json(**kw))
 
 
 def diagnose_diff_pair_json(
@@ -464,11 +503,15 @@ def mcp_diagnose_diff_pair(
     stackup_name: str | None = None,
 ) -> str:
     """Diagnose high-speed differential pair (USB 90Ω / HDMI 100Ω) impedance, length skew, splits, and return vias."""
-    return json.dumps(
-        diagnose_diff_pair_json(project_path, pos_net, neg_net, freq_ghz, target_zdiff_ohm, stackup_name),
-        ensure_ascii=False,
-        indent=2,
+    kw = dict(
+        project_path=project_path,
+        pos_net=pos_net,
+        neg_net=neg_net,
+        freq_ghz=freq_ghz,
+        target_zdiff_ohm=target_zdiff_ohm,
+        stackup_name=stackup_name,
     )
+    return _mcp_json_with_trace("diagnose_diff_pair", kw, lambda: diagnose_diff_pair_json(**kw))
 
 
 @mcp.tool(name="apply_diff_pair_fix")
@@ -482,11 +525,16 @@ def mcp_apply_diff_pair_fix(
     stackup_name: str | None = None,
 ) -> str:
     """Tune differential pair trace widths to target Zdiff and auto-place missing GND return-path vias."""
-    return json.dumps(
-        apply_diff_pair_fix_json(project_path, output_dir, pos_net, neg_net, freq_ghz, target_zdiff_ohm, stackup_name),
-        ensure_ascii=False,
-        indent=2,
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        pos_net=pos_net,
+        neg_net=neg_net,
+        freq_ghz=freq_ghz,
+        target_zdiff_ohm=target_zdiff_ohm,
+        stackup_name=stackup_name,
     )
+    return _mcp_json_with_trace("apply_diff_pair_fix", kw, lambda: apply_diff_pair_fix_json(**kw))
 
 
 def trace_rf_chain_json(project_path: str, max_hops: int = 6) -> dict[str, Any]:
@@ -499,7 +547,8 @@ def trace_rf_chain_json(project_path: str, max_hops: int = 6) -> dict[str, Any]:
 @mcp.tool(name="trace_rf_chain")
 def mcp_trace_rf_chain(project_path: str, max_hops: int = 6) -> str:
     """Auto-discover RF signal chains (connectors -> matching passives -> RF IC), even when RF nets have anonymous names like $23N14149."""
-    return json.dumps(trace_rf_chain_json(project_path, max_hops=max_hops), ensure_ascii=False, indent=2)
+    kw = {"project_path": project_path, "max_hops": max_hops}
+    return _mcp_json_with_trace("trace_rf_chain", kw, lambda: trace_rf_chain_json(**kw))
 
 
 def extract_circuit_digest_json(project_path: str) -> dict[str, Any]:
@@ -512,7 +561,7 @@ def extract_circuit_digest_json(project_path: str) -> dict[str, Any]:
 @mcp.tool(name="extract_circuit_digest")
 def mcp_extract_circuit_digest(project_path: str) -> str:
     """Extract a compact, zero-coordinate-noise whole-board circuit topology & R/L/C value digest (power tree, IC pin wiring, RF ABCD matching, interfaces) for AI Agent schematic-level reasoning."""
-    return json.dumps(extract_circuit_digest_json(project_path), ensure_ascii=False, indent=2)
+    return _mcp_json_with_trace("extract_circuit_digest", {"project_path": project_path}, lambda: extract_circuit_digest_json(project_path))
 
 
 def preflight_check_json(project_path: str, output_dir: str | None = None) -> dict[str, Any]:
@@ -532,7 +581,8 @@ def preflight_check_json(project_path: str, output_dir: str | None = None) -> di
 @mcp.tool(name="preflight_check")
 def mcp_preflight_check(project_path: str, output_dir: str | None = None) -> str:
     """Run Pre-Flight Board Bring-Up Audit (unrouted nets, decoupling cap distance, crystal layout, boot/USB/UART pins, module PCB antenna keepout) and optionally generate SVG report.html."""
-    return json.dumps(preflight_check_json(project_path, output_dir=output_dir), ensure_ascii=False, indent=2)
+    kw = {"project_path": project_path, "output_dir": output_dir}
+    return _mcp_json_with_trace("preflight_check", kw, lambda: preflight_check_json(**kw))
 
 
 def _discover_differential_pairs(doc: Any) -> list[tuple[str, str]]:
@@ -672,11 +722,8 @@ def mcp_inspect_active_easyeda(
     freq_ghz: float = 2.45,
 ) -> str:
     """Directly capture the active PCB (read-only) from the currently open EasyEDA client window and run preflight, RF chain discovery, RF/differential diagnosis, and live native DRC."""
-    return json.dumps(
-        inspect_active_easyeda_json(output_dir=output_dir, session_id=session_id, freq_ghz=freq_ghz),
-        ensure_ascii=False,
-        indent=2,
-    )
+    kw = {"output_dir": output_dir, "session_id": session_id, "freq_ghz": freq_ghz}
+    return _mcp_json_with_trace("inspect_active_easyeda", kw, lambda: inspect_active_easyeda_json(**kw))
 
 
 def highlight_in_easyeda_json(
@@ -736,20 +783,124 @@ def mcp_highlight_in_easyeda(
     session_id: str | None = None,
 ) -> str:
     """Fly the camera of the currently open EasyEDA PCB window directly to target component designators (e.g. ['U3','C4']), nets (e.g. ['VCC+3.3V']), primitive IDs, or (x, y) mil coordinates, highlight/select them, draw a non-destructive radar target marker, and display an in-app toast alert."""
-    return json.dumps(
-        highlight_in_easyeda_json(
-            designators=designators,
-            nets=nets,
-            primitive_ids=primitive_ids,
-            location_mil=location_mil,
-            radius_mil=radius_mil,
-            message=message,
-            clear_only=clear_only,
-            session_id=session_id,
-        ),
-        ensure_ascii=False,
-        indent=2,
+    kw = dict(
+        designators=designators,
+        nets=nets,
+        primitive_ids=primitive_ids,
+        location_mil=location_mil,
+        radius_mil=radius_mil,
+        message=message,
+        clear_only=clear_only,
+        session_id=session_id,
     )
+    return _mcp_json_with_trace("highlight_in_easyeda", kw, lambda: highlight_in_easyeda_json(**kw))
+
+
+def search_lcsc_part_json(
+    keyword: str = "",
+    value: str = "",
+    package: str = "",
+    min_voltage_v: float | None = None,
+    prefer_basic: bool = True,
+    limit: int = 8,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Search real LCSC Mall C-number parts via live EasyEDA System Library (prioritizing JLCPCB SMT Basic Parts)."""
+    from rf_pilot.eda.lceda_cli import search_lcsc_components
+
+    return search_lcsc_components(
+        keyword=keyword,
+        value=value,
+        package=package,
+        min_voltage_v=min_voltage_v,
+        prefer_basic=prefer_basic,
+        limit=limit,
+        session_id=session_id,
+    )
+
+
+@mcp.tool(name="search_lcsc_part")
+def mcp_search_lcsc_part(
+    keyword: str = "",
+    value: str = "",
+    package: str = "",
+    min_voltage_v: float | None = None,
+    prefer_basic: bool = True,
+    limit: int = 8,
+    session_id: str | None = None,
+) -> str:
+    """Search real LCSC Mall components (`Cxxxxxx`) in EasyEDA's System Library by value, SMD package (0402/0603/0805), minimum voltage rating, and keyword, prioritizing JLCPCB SMT Basic Parts."""
+    kw = dict(
+        keyword=keyword,
+        value=value,
+        package=package,
+        min_voltage_v=min_voltage_v,
+        prefer_basic=prefer_basic,
+        limit=limit,
+        session_id=session_id,
+    )
+    return _mcp_json_with_trace("search_lcsc_part", kw, lambda: search_lcsc_part_json(**kw))
+
+
+def apply_board_fix_json(
+    project_path: str,
+    output_dir: str,
+    fix_module_antennas: bool = True,
+    fix_power_trunks: bool = True,
+    fix_hs_return_vias: bool = True,
+    write_stackup_name: str | None = None,
+    target_power_width_mil: float = 20.0,
+    min_clearance_mil: float = 6.5,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+) -> dict[str, Any]:
+    """Execute board-wide collision-safe surgery (module antenna keepout cutouts, skinny power trunk widening, HS clock return vias, stackup write-back), LCSC BOM matching, `board_pins.h`, and `ECO.md`."""
+    from rf_pilot.engine.board_surgery import apply_board_level_surgery
+
+    files = find_epcb2_files(project_path)
+    doc = parse_epcb2(files[0])
+    res = apply_board_level_surgery(
+        doc,
+        output_dir=output_dir,
+        fix_module_antennas=fix_module_antennas,
+        fix_power_trunks=fix_power_trunks,
+        fix_hs_return_vias=fix_hs_return_vias,
+        write_stackup_name=write_stackup_name,
+        target_power_width_mil=target_power_width_mil,
+        min_clearance_mil=min_clearance_mil,
+        apply_to_live_easyeda=apply_to_live_easyeda,
+        live_session_id=live_session_id,
+    )
+    return res.to_dict()
+
+
+@mcp.tool(name="apply_board_fix")
+def mcp_apply_board_fix(
+    project_path: str,
+    output_dir: str,
+    fix_module_antennas: bool = True,
+    fix_power_trunks: bool = True,
+    fix_hs_return_vias: bool = True,
+    write_stackup_name: str | None = None,
+    target_power_width_mil: float = 20.0,
+    min_clearance_mil: float = 6.5,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+) -> str:
+    """Execute board-level collision-safe repairs (all-layer PROHIBIT cutout for onboard PCB antennas like ESP32, power trunk widening, high-speed clock return vias, LAYER_PHYS stackup write-back), generate `ECO.md` (with LCSC Mall C-numbers) & `board_pins.h`, and optionally apply directly to the open EasyEDA window."""
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        fix_module_antennas=fix_module_antennas,
+        fix_power_trunks=fix_power_trunks,
+        fix_hs_return_vias=fix_hs_return_vias,
+        write_stackup_name=write_stackup_name,
+        target_power_width_mil=target_power_width_mil,
+        min_clearance_mil=min_clearance_mil,
+        apply_to_live_easyeda=apply_to_live_easyeda,
+        live_session_id=live_session_id,
+    )
+    return _mcp_json_with_trace("apply_board_fix", kw, lambda: apply_board_fix_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:
