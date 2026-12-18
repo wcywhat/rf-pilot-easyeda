@@ -337,28 +337,43 @@ def audit_module_antenna_keepouts(doc: PcbDocument) -> list[DefectItem]:
             if Point(v.center_x, v.center_y).within(world_ant):
                 invaded_trace_count += 1
 
-        if invaded_pour_layers or invaded_trace_count > 0 or missing_keepout_layers:
-            sev = "CRITICAL" if (invaded_pour_layers or invaded_trace_count > 0) else "WARNING"
+        invaded_comps: list[str] = []
+        for other_c in doc.components.values():
+            if other_c.id == comp.id:
+                continue
+            if Point(other_c.x, other_c.y).within(world_ant):
+                odes = other_c.designator or other_c.id
+                odev = str(other_c.attrs.get("DeviceName") or "")
+                side = "背面L2" if other_c.layer_id != comp.layer_id else f"同面L{other_c.layer_id}"
+                invaded_comps.append(f"{odes}({odev},{side})" if odev else f"{odes}({side})")
+
+        # Only flag if actual copper pours, components, or traces/vias physically invade the antenna zone!
+        # (If the engineer already manually carved out all copper pours around the antenna without using a
+        # PROHIBIT REGION, do NOT raise a false alarm about missing PROHIBIT regions!)
+        if invaded_pour_layers or invaded_comps or invaded_trace_count > 0:
             details: list[str] = []
             if invaded_pour_layers:
-                details.append(f"天线下方存在违禁铺铜入侵 [{', '.join(invaded_pour_layers)}]")
+                details.append(f"存在违禁铺铜入侵 [{', '.join(invaded_pour_layers)}]")
+            else:
+                details.append("各层大面积铺铜已挖空")
+            if invaded_comps:
+                details.append(f"天线区正下方放置了器件 [{', '.join(invaded_comps[:5])}]")
             if invaded_trace_count > 0:
-                details.append(f"天线区下方穿过了 {invaded_trace_count} 个走线/过孔")
-            if missing_keepout_layers and not invaded_pour_layers:
-                details.append(f"层 {missing_keepout_layers} 缺少 PROHIBIT 禁铺铜净空区")
+                details.append(f"天线区正下方穿过了 {invaded_trace_count} 个走线/过孔")
             defects.append(
                 DefectItem(
                     code="MODULE_ANTENNA_KEEPOUT_VIOLATION",
-                    severity=sev,
+                    severity="CRITICAL",
                     message=(
                         f"无线模组 {comp.designator} ({comp.attrs.get('DeviceName', '')}) 板载 PCB 天线辐射区 "
-                        f"({ant_c.x:.1f}, {ant_c.y:.1f}) mil 违规: {'; '.join(details)}（会导致 Wi-Fi/BLE 严重失谐、距离骤减）"
+                        f"({ant_c.x:.1f}, {ant_c.y:.1f}) mil 违规: {'; '.join(details)}（金属外壳/走线会屏蔽天线并导致 Wi-Fi/BLE 严重失谐）"
                     ),
                     location_mil=(round(ant_c.x, 1), round(ant_c.y, 1)),
                     metrics={
                         "designator": comp.designator,
                         "antenna_bbox_mil": [round(x, 1) for x in world_ant.bounds],
                         "invaded_pour_layers": invaded_pour_layers,
+                        "invaded_components": invaded_comps,
                         "invaded_trace_or_via_count": invaded_trace_count,
                         "missing_keepout_layers": missing_keepout_layers,
                     },
