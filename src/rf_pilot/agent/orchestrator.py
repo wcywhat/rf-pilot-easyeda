@@ -15,6 +15,7 @@ from rf_pilot.mcp_server import (
     calculate_transmission_line,
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
+    inspect_active_easyeda_json,
     inspect_project_overview,
     list_stackups_and_materials,
     preflight_check_json,
@@ -38,6 +39,21 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席射频硬件 AI Agent。
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_active_easyeda",
+            "description": "直接从用户当前打开的嘉立创EDA客户端窗口只读抓取活跃 PCB（含未保存画布与内嵌器件库），一键执行上电防呆前置体检、射频链追踪、射频/差分诊断与实时原生 DRC。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "output_dir": {"type": "string", "default": "output/active_easyeda"},
+                    "session_id": {"type": "string"},
+                    "freq_ghz": {"type": "number", "default": 2.45},
+                },
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -213,6 +229,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
     return {
+        "inspect_active_easyeda": inspect_active_easyeda_json,
         "inspect_project": inspect_project_overview,
         "preflight_check": preflight_check_json,
         "trace_rf_chain": trace_rf_chain_json,
@@ -227,9 +244,11 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
 
 
 def _current_git_commit() -> str:
+    repo_root = Path(__file__).resolve().parents[3]
     try:
         p = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root) if (repo_root / ".git").exists() else None,
             capture_output=True,
             text=True,
             timeout=5,

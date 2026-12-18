@@ -10,7 +10,11 @@ from pathlib import Path
 from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
 from rf_pilot.engine.fixer import apply_rf_optimization
-from rf_pilot.report.html_report import generate_html_report
+from rf_pilot.report.html_report import (
+    generate_diff_pair_html_report,
+    generate_html_report,
+    generate_preflight_html_report,
+)
 
 
 def _load_primary_pcb(project_path: str):
@@ -70,9 +74,41 @@ def main(argv: list[str] | None = None) -> int:
     p_trace.add_argument("--max-hops", type=int, default=6)
 
     p_pre = sub.add_parser("preflight", help="Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit")
-    p_pre.add_argument("project", help="Path to .eprj3 directory or .epcb2/.epru file")
+    p_pre.add_argument("project", help="Path to .eprj3 directory or .epcb2/.epru/.epro2 file")
+    p_pre.add_argument(
+        "--out",
+        default="output/preflight",
+        help="Output directory (or .html path) for single-file SVG report.html (pass '' to skip HTML)",
+    )
+
+    p_live = sub.add_parser(
+        "inspect-live",
+        help="Read-only capture & full audit of the active PCB in an open EasyEDA client window",
+    )
+    p_live.add_argument("--out", default="output/active_easyeda", help="Output directory for snapshot & report.html")
+    p_live.add_argument("--session", default=None, help="Optional specific EasyEDA session ID")
+    p_live.add_argument("--freq-ghz", type=float, default=2.45)
 
     sub.add_parser("vendors", help="List all built-in supported global LLM vendors")
+
+    p_bench = sub.add_parser(
+        "bench",
+        help="Run batch multi-vendor LLM benchmark across Cases 1-3 and generate benchmarks/LEADERBOARD.md",
+    )
+    p_bench.add_argument(
+        "--vendors",
+        default="configured",
+        help="Comma-separated vendor IDs, 'configured' (default: run all ready keys), or 'none' (render leaderboard only)",
+    )
+    p_bench.add_argument("--cases-dir", default="cases")
+    p_bench.add_argument("--out", default="benchmarks", help="Benchmark output directory (default: benchmarks)")
+    p_bench.add_argument("--work-dir", default="output/bench_work", help="Scratch directory for patched PCBs")
+    p_bench.add_argument("--model", default=None, help="Optional explicit model override")
+    p_bench.add_argument("--base-url", default=None, help="Optional custom OpenAI-compatible base URL")
+    p_bench.add_argument("--native-drc", action="store_true", help="Require live lceda-pro native DRC verification")
+    p_bench.add_argument("--max-turns", type=int, default=10)
+    p_bench.add_argument("--dotenv", default=".env", help="Path to local .env file with vendor API keys")
+    p_bench.add_argument("--status", action="store_true", help="Only display API key readiness for all 12 vendors")
 
     args = parser.parse_args(argv)
 
@@ -153,9 +189,13 @@ def main(argv: list[str] | None = None) -> int:
             target_zdiff_ohm=args.zdiff,
             stackup_name=args.stackup,
         )
+        after_doc = parse_epcb2(summary.output_epcb2)
+        report_html = generate_diff_pair_html_report(doc, after_doc, summary, out_dir / "report.html")
         (out_dir / "summary.json").write_text(
             json.dumps(summary.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
         )
+        print(f"Patched .epcb2 : {summary.output_epcb2}")
+        print(f"Visual report  : {report_html}")
         print(
             f"DiffPair ({args.pos}/{args.neg}): Zdiff={summary.before.z_diff_ohm:.1f}Ω -> {summary.after.z_diff_ohm:.1f}Ω | "
             f"RetViaMissing={summary.before.missing_return_via_count} -> {summary.after.missing_return_via_count} | "
@@ -226,8 +266,32 @@ def main(argv: list[str] | None = None) -> int:
         from rf_pilot.engine.preflight import run_preflight_audit
 
         doc = _load_primary_pcb(args.project)
-        print(json.dumps(run_preflight_audit(doc).to_dict(), indent=2, ensure_ascii=False))
+        rep = run_preflight_audit(doc)
+        payload = rep.to_dict()
+        if args.out:
+            out_p = Path(args.out)
+            if out_p.suffix.lower() == ".html":
+                html_path = generate_preflight_html_report(doc, rep, out_p)
+            else:
+                out_p.mkdir(parents=True, exist_ok=True)
+                html_path = generate_preflight_html_report(doc, rep, out_p / "report.html")
+                (out_p / "preflight.json").write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+            payload["report_html"] = str(html_path)
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
+
+    if args.cmd == "inspect-live":
+        from rf_pilot.mcp_server import inspect_active_easyeda_json
+
+        res = inspect_active_easyeda_json(
+            output_dir=args.out,
+            session_id=args.session,
+            freq_ghz=args.freq_ghz,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("available") else 1
 
     if args.cmd == "trace-rf":
         from rf_pilot.engine.rf_chain import discover_rf_chains
@@ -244,9 +308,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "agent":
+        from rf_pilot.agent.benchmark import load_local_dotenv
         from rf_pilot.agent.orchestrator import run_rf_agent
         from rf_pilot.agent.providers import OpenAICompatProvider
 
+        load_local_dotenv(".env")
         provider = OpenAICompatProvider(
             vendor_id=args.vendor,
             model_name=args.model,
@@ -269,6 +335,47 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Trace : {res.trace_path}")
         print(f"Record: {res.record_path}")
         return 0 if res.acceptance_passed else 1
+
+    if args.cmd == "bench":
+        from rf_pilot.agent.benchmark import (
+            inspect_vendor_readiness,
+            load_local_dotenv,
+            run_multi_vendor_benchmark,
+        )
+
+        load_local_dotenv(args.dotenv)
+        if args.status:
+            rows = inspect_vendor_readiness(probe_ollama=True)
+            ready_cnt = sum(1 for r in rows if r["ready"])
+            print(f"Vendor Readiness ({ready_cnt}/{len(rows)} ready):")
+            for r in rows:
+                flag = "READY  " if r["ready"] else "PENDING"
+                print(
+                    f"  [{flag}] {r['vendor_id']:<18} | {r['display_name']:<38} | "
+                    f"model={r['default_model']:<24} | {r['status_note']}"
+                )
+            return 0
+
+        v_list = [x.strip() for x in args.vendors.split(",") if x.strip()]
+        summary = run_multi_vendor_benchmark(
+            cases_dir=args.cases_dir,
+            bench_dir=args.out,
+            work_root=args.work_dir,
+            vendors=v_list,
+            model_override=args.model,
+            base_url_override=args.base_url,
+            native_drc=args.native_drc,
+            max_turns=args.max_turns,
+            dotenv_path=args.dotenv,
+        )
+        print(f"Leaderboard : {summary.leaderboard_path}")
+        print(f"Summary JSON: {summary.summary_json_path}")
+        print(
+            f"Git Commit  : {summary.git_commit} | "
+            f"Executed Vendors: {len(summary.executed_vendors)} | "
+            f"Unique Passing Vendors (3/3): {summary.unique_passing_vendors}/{summary.total_registered_vendors}"
+        )
+        return 0
 
     return 0
 

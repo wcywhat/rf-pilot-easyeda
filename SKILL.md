@@ -29,9 +29,22 @@ This skill equips any MCP-capable Agent host (Google Antigravity, Claude Code, C
 }
 ```
 
+## MCP Tools Provided (`rf-pilot-easyeda`)
+
+- `inspect_active_easyeda`: Directly capture the active PCB (read-only, including unsaved canvas edits and embedded symbol/footprint libraries) from an open EasyEDA client window, run preflight, RF chain discovery, RF/differential diagnosis, live native DRC, and generate SVG `report.html`.
+- `inspect_project`: Inspect nets, components, copper layers, and stackup status of an `.eprj3`/`.epcb2`/`.epru`/`.epro2` project.
+- `preflight_check`: Deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit (unrouted copper nets, LDO & IC decoupling cap proximity, crystal protection, EN/USB polarity/Type-C CC/UART TX-RX sanity, and wireless module onboard PCB-antenna keepout) with optional SVG `report.html`.
+- `trace_rf_chain`: Auto-discover RF signal chains (connectors -> matching passives -> RF IC) and distinguish high-freq RF from low-freq analog chains.
+- `list_stackups`: List verified JLCPCB (1.0/1.2/1.6mm 2/4/6/8-layer) & Rogers stackup presets and dielectric constants.
+- `calculate_impedance`: Compute 6 PCB transmission line topologies (microstrip, CPWG, CPW, stripline, coupled microstrip, coupled stripline) with frequency dispersion and attenuation (dB/cm).
+- `diagnose_rf_pcb`: Run all 10 deterministic RF electromagnetic & geometric PCB health checks.
+- `apply_rf_fix`: Execute collision-safe RF stub pruning, 50Ω width tuning, 45° chamfering, shunt matching GND vias, `SUTURE` stitching & return vias, `PROHIBIT` antenna keepout `REGION`, and generate interactive SVG `report.html`.
+- `diagnose_diff_pair` / `apply_diff_pair_fix`: Diagnose and optimize high-speed 90Ω/100Ω differential pairs, add symmetric return-path vias, and generate interactive SVG `report.html`.
+- `validate_with_lceda`: Invoke official EasyEDA (`lceda-pro v4.1+`) `format validate`, headless `rebuildAllCopperRegions()`, save, and native `eda.pcb_Drc.check`.
+
 ## Mandatory Workflow
 
-1. **Inspect & Pre-Flight First**: Always call `inspect_project(project_path)` and `preflight_check(project_path)` to check bring-up hazards (unrouted copper nets, IC decoupling cap distance, crystal layout, EN/USB polarity/Type-C CC/UART TX-RX sanity, wireless module onboard PCB-antenna keepout), discover candidate RF/high-speed nets, and verify whether `LAYER_PHYS` defines dielectric stackup parameters. If RF traces use anonymous auto-generated net names (e.g., `$23N14149`), call `trace_rf_chain(project_path)`.
+1. **Inspect & Pre-Flight First**: If the user asks to check the board currently open in EasyEDA without specifying a file path, call `inspect_active_easyeda()`. Otherwise, call `inspect_project(project_path)` and `preflight_check(project_path)` to check bring-up hazards, discover candidate RF/high-speed nets, and verify whether `LAYER_PHYS` defines dielectric stackup parameters. If RF traces use anonymous auto-generated net names (e.g., `$23N14149`), call `trace_rf_chain(project_path)`.
 2. **Never Guess Stackup**: If `stackup_resolution.source == "inferred_fallback"`, explicitly confirm the board stackup (e.g., `JLC04161H-7628`, `JLC04161H-3313`, `ROGERS_RO4350B_20MIL`) or call `list_stackups()`.
 3. **Run 10-Rule RF Diagnosis**: Call `diagnose_rf_pcb(...)` to obtain quantified defects (impedance error, L2 GND splits, 90° corners, stitching coverage, keepout, 3W/3H crosstalk, stubs, missing return vias, pad parasitics).
 4. **Apply Collision-Safe Fix**: Call `apply_rf_fix(...)` to append V3 log patches (50Ω width tuning, 45° chamfering, `SUTURE` GND stitching & return vias, `PROHIBIT` keepout `REGION`) and generate `report.html`.
