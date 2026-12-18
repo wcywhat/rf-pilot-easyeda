@@ -16,6 +16,7 @@ from typing import Any
 
 from rf_pilot.eprj3.parser import PcbDocument
 from rf_pilot.physics.stackups import resolve_stackup_with_source
+from .grounding_si import classify_grounding_topology
 from .pi_emc import _is_gnd_net, _is_power_net
 from .rf_chain import _build_comp_net_maps, _extract_device_name, discover_rf_chains
 from .rlc_audit import (
@@ -282,6 +283,7 @@ def extract_circuit_digest(doc: PcbDocument) -> dict[str, Any]:
                 "prepreg_h_mm": stackup_res.stackup.prepreg_h_mm,
             },
         },
+        "grounding_architecture": classify_grounding_topology(doc),
         "power_tree": power_tree,
         "active_components": active_components,
         "rf_chains": rf_chains_enriched,

@@ -21,7 +21,9 @@ from shapely.ops import unary_union
 
 from rf_pilot.eprj3.geometry import (
     arc_to_linestring,
+    build_layer_any_ground_geometry,
     build_layer_copper_geometry,
+    is_ground_net_name,
     line_to_geometry,
     via_to_geometry,
 )
@@ -221,7 +223,7 @@ def analyze_diff_pair(
 
     def _get_ref_gnd(lid: int) -> Any:
         if lid not in ref_gnd_cache:
-            ref_gnd_cache[lid] = build_layer_copper_geometry(doc, lid, "GND")
+            ref_gnd_cache[lid] = build_layer_any_ground_geometry(doc, lid)
         return ref_gnd_cache[lid]
 
     all_pair_prims: list[LinePrimitive | ArcPrimitive] = list(pos_lines) + list(neg_lines) + list(pos_arcs) + list(neg_arcs)
@@ -334,7 +336,7 @@ def analyze_diff_pair(
 
     # Check accompanying GND return-path vias next to every P/N layer-transition via
     pair_vias = doc.net_vias(pos_net) + doc.net_vias(neg_net)
-    gnd_via_pts = [Point(v.center_x, v.center_y) for v in doc.net_vias("GND")]
+    gnd_via_pts = [Point(v.center_x, v.center_y) for v in doc.vias.values() if is_ground_net_name(v.net_name)]
     missing_ret = 0
     for pv in pair_vias:
         rp = Point(pv.center_x, pv.center_y)

@@ -171,6 +171,19 @@ class RegionPrimitive:
 
 
 @dataclass
+class FillPrimitive:
+    id: str
+    ticket: int
+    layer_id: int
+    net_name: str
+    path: list[Any]
+    width: float = 0.0
+    fill_style: int = 0  # 0=solid, 1=grid, 2=internal plane
+    locked: bool = False
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ComponentPrimitive:
     id: str
     ticket: int
@@ -198,7 +211,9 @@ class PcbDocument:
     pads: dict[str, PadPrimitive] = field(default_factory=dict)
     pours: dict[str, PourPrimitive] = field(default_factory=dict)
     poured: dict[str, PouredPrimitive] = field(default_factory=dict)
+    fills: dict[str, FillPrimitive] = field(default_factory=dict)
     regions: dict[str, RegionPrimitive] = field(default_factory=dict)
+    net_types: dict[str, str] = field(default_factory=dict)
     components: dict[str, ComponentPrimitive] = field(default_factory=dict)
     component_pin_nets: dict[str, dict[str, str]] = field(default_factory=dict)
     component_pin_meta: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
@@ -776,6 +791,27 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 raw=d,
             )
             doc.regions[rg.id] = rg
+
+        elif t == "FILL":
+            f_style_raw = d.get("fillStyle", 0)
+            f_style = int(f_style_raw) if isinstance(f_style_raw, (int, float)) else 0
+            fl = FillPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                layer_id=int(d.get("layerId", 1)),
+                net_name=str(d.get("netName") or d.get("net") or ""),
+                path=list(d.get("path") or []),
+                width=float(d.get("width", 0.0) or 0.0),
+                fill_style=f_style,
+                locked=bool(d.get("locked", False)),
+                raw=d,
+            )
+            doc.fills[fl.id] = fl
+
+        elif t == "NET":
+            ntype = d.get("netType")
+            if ntype and rec.rec_id:
+                doc.net_types[str(rec.rec_id)] = str(ntype)
 
         elif t == "POLY":
             lid_poly = int(d.get("layerId", 0))

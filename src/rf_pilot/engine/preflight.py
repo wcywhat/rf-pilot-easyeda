@@ -29,12 +29,18 @@ from rf_pilot.eprj3.geometry import (
     arc_to_geometry,
     arc_to_linestring,
     build_layer_copper_geometry,
+    fill_to_geometry,
     line_to_geometry,
     pad_to_geometry,
     via_to_geometry,
 )
 from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument
 from .analyzer import audit_module_antenna_keepouts
+from .grounding_si import (
+    audit_high_speed_return_paths,
+    audit_multi_domain_grounding,
+    check_out_of_outline_components,
+)
 from .pi_emc import (
     check_board_edge_radiation,
     check_dcdc_sw_and_hot_loop,
@@ -147,15 +153,19 @@ def _match_pad_to_comp(doc: PcbDocument) -> dict[str, str]:
 def _check_copper_connectivity(
     doc: PcbDocument,
     pad_to_comp: dict[str, str],
+    out_of_outline_cids: set[str] | None = None,
 ) -> tuple[int, list[PreflightFinding]]:
     """Verify 2D + multi-layer physical copper connectivity across all nets with >= 2 pads."""
     findings: list[PreflightFinding] = []
     copper_layers = set(doc.copper_layer_ids() or [1, 2])
+    skip_cids = out_of_outline_cids or set()
 
     pads_by_net: dict[str, list[PadPrimitive]] = {}
     display_net_name: dict[str, str] = {}
     for pad in doc.pads.values():
         if pad.net_name:
+            if pad_to_comp.get(pad.id) in skip_cids:
+                continue
             ukey = pad.net_name.upper()
             display_net_name.setdefault(ukey, pad.net_name)
             pads_by_net.setdefault(ukey, []).append(pad)
@@ -169,6 +179,11 @@ def _check_copper_connectivity(
             pours_by_net_layer[(ukey, lid)] = pours_by_net_layer[(ukey, lid)].union(geom)
         else:
             pours_by_net_layer[(ukey, lid)] = geom
+
+    fills_by_unet: dict[str, list[Any]] = {}
+    for fl in doc.fills.values():
+        if fl.net_name and fl.layer_id in copper_layers and fl.fill_style in (0, 1, 2):
+            fills_by_unet.setdefault(fl.net_name.upper(), []).append(fl)
 
     lines_by_unet: dict[str, list[Any]] = {}
     for ln in doc.lines.values():
@@ -202,6 +217,10 @@ def _check_copper_connectivity(
             items.append((arc_to_geometry(arc).buffer(1.5), {arc.layer_id}, None))
         for via in vias_by_unet.get(unet, []):
             items.append((via_to_geometry(via).buffer(2.0), copper_layers, None))
+        for fl in fills_by_unet.get(unet, []):
+            fgeom = fill_to_geometry(fl)
+            if not fgeom.is_empty:
+                items.append((fgeom.buffer(2.0), {fl.layer_id}, None))
         for (pn_u, plid), pgeom in pours_by_net_layer.items():
             if pn_u == unet and not pgeom.is_empty:
                 # Bridge standard 10-20 mil thermal-relief spoke moat for same-net copper pours
@@ -262,8 +281,8 @@ def _check_copper_connectivity(
                     confidence="CONFIRMED",
                     category="connectivity",
                     message=(
-                        f"网络 '{net_name}' 存在未连通断路/飞线！共 {len(net_pads)} 个焊盘分裂为 {len(islands)} 个孤立铜岛 "
-                        f"(例如器件 {des} 焊盘#{isolated_sample.num} @ ({isolated_sample.center_x:.1f}, {isolated_sample.center_y:.1f}) mil 未连通)"
+                        f"网络 '{net_name}' 存在未连通断路/飞线！板内共 {len(net_pads)} 个焊盘分裂为 {len(islands)} 个互不导通的飞线子网 "
+                        f"(例如器件 {des} 焊盘#{isolated_sample.num} @ ({isolated_sample.center_x:.1f}, {isolated_sample.center_y:.1f}) mil 未打过孔或走线连通)"
                     ),
                     designators=involved_des[:8],
                     net_name=net_name,
@@ -700,7 +719,28 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         for info in cmeta.values()
     )
 
-    nets_checked, conn_findings = _check_copper_connectivity(doc, pad_to_comp)
+    raw_outline = check_out_of_outline_components(doc, pad_to_comp)
+    out_des_set = {d for it in raw_outline for d in it.designators}
+    out_cids = {
+        cid for cid, comp in doc.components.items() if (comp.designator or cid) in out_des_set
+    }
+    outline_findings = [
+        PreflightFinding(
+            code=it.code,
+            severity=it.severity,
+            confidence=it.confidence,
+            category=it.category,
+            message=it.message,
+            designators=it.designators,
+            net_name=it.net_name,
+            location_mil=it.location_mil,
+            metrics=it.metrics,
+        )
+        for it in raw_outline
+    ]
+
+    nets_checked, inner_conn_findings = _check_copper_connectivity(doc, pad_to_comp, out_of_outline_cids=out_cids)
+    conn_findings = outline_findings + inner_conn_findings
     pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
     xtal_findings = _check_crystal_layout(doc)
     boot_findings = _check_boot_and_interfaces(doc)
@@ -725,6 +765,8 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         + check_dcdc_sw_and_hot_loop(doc, pad_to_comp)
         + check_esd_tvs_routing_order(doc, pad_to_comp)
         + check_board_edge_radiation(doc)
+        + audit_multi_domain_grounding(doc)
+        + audit_high_speed_return_paths(doc)
     )
     pi_emc_findings = [
         PreflightFinding(

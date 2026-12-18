@@ -28,7 +28,9 @@ from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
 from rf_pilot.eprj3.geometry import (
     arc_to_geometry,
     arc_to_linestring,
+    build_layer_any_ground_geometry,
     build_layer_copper_geometry,
+    is_ground_net_name,
     line_to_geometry,
     pad_to_geometry,
     parse_complex_polygon,
@@ -594,7 +596,7 @@ def _detect_missing_return_vias(
     rf_vias = doc.net_vias(net_name)
     if not rf_vias:
         return []
-    gnd_vias = doc.net_vias("GND")
+    gnd_vias = [v for v in doc.vias.values() if is_ground_net_name(v.net_name)]
     gnd_pts = [Point(v.center_x, v.center_y) for v in gnd_vias]
     defects: list[DefectItem] = []
     for rv in rf_vias:
@@ -635,7 +637,7 @@ def _detect_pad_parasitics_and_antipad(
 ) -> list[DefectItem]:
     """Check shunt matching pad GND via inductance and oversized RF pad L2 anti-pad compensation."""
     defects: list[DefectItem] = []
-    gnd_vias = doc.net_vias("GND")
+    gnd_vias = [v for v in doc.vias.values() if is_ground_net_name(v.net_name)]
     gnd_via_pts = [Point(v.center_x, v.center_y) for v in gnd_vias]
 
     # Group expanded component pads by component prefix (world_id = f"{comp_id}{pad_elem_id}")
@@ -645,10 +647,10 @@ def _detect_pad_parasitics_and_antipad(
         if matched:
             comp_pads[comp_id] = matched
 
-    # 1) Shunt RF matching components (one pad on RF net, another on GND)
+    # 1) Shunt RF matching components (one pad on RF net, another on GND/AGND/DGND/RF_GND)
     for comp_id, pads in comp_pads.items():
         has_rf = any(p.net_name == net_name for p in pads)
-        gnd_pads = [p for p in pads if p.net_name == "GND"]
+        gnd_pads = [p for p in pads if is_ground_net_name(p.net_name)]
         if has_rf and gnd_pads:
             des = doc.components[comp_id].designator or comp_id[:8]
             for gp in gnd_pads:
@@ -733,7 +735,7 @@ def analyze_rf_pcb(
 
     def _get_gnd_copper(layer_id: int) -> Any:
         if layer_id not in gnd_copper_cache:
-            gnd_copper_cache[layer_id] = build_layer_copper_geometry(doc, layer_id, net_name="GND")
+            gnd_copper_cache[layer_id] = build_layer_any_ground_geometry(doc, layer_id)
         return gnd_copper_cache[layer_id]
 
     ref_gnd_poly = _get_gnd_copper(ref_layer)
@@ -914,7 +916,7 @@ def analyze_rf_pcb(
         )
 
     # 4. GND stitching via coverage audit (lambda_g / 20)
-    gnd_vias = doc.net_vias("GND")
+    gnd_vias = [v for v in doc.vias.values() if is_ground_net_name(v.net_name)]
     gnd_via_pts = [Point(v.center_x, v.center_y) for v in gnd_vias]
     stitching_count = sum(1 for v in gnd_vias if v.is_stitching)
 

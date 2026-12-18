@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING
 
 from shapely.geometry import Polygon
 
-from rf_pilot.eprj3.geometry import arc_to_linestring, build_layer_copper_geometry, parse_complex_polygon
+from rf_pilot.eprj3.geometry import (
+    arc_to_linestring,
+    build_layer_any_ground_geometry,
+    build_layer_copper_geometry,
+    parse_complex_polygon,
+)
 from rf_pilot.eprj3.parser import PcbDocument
 from rf_pilot.engine.analyzer import DiagnosisReport, _reference_layer_for
 from rf_pilot.engine.fixer import FixSummary
@@ -76,7 +81,7 @@ def _render_pcb_svg(
     # L2 reference GND plane
     rf_lines = doc.net_lines(report.net_name)
     ref_layer = _reference_layer_for(doc, rf_lines[0].layer_id) if rf_lines else 15
-    gnd_poly = build_layer_copper_geometry(doc, ref_layer, "GND")
+    gnd_poly = build_layer_any_ground_geometry(doc, ref_layer)
     for d in _poly_to_svg_paths(gnd_poly, tx):
         els.append(
             f'<path d="{d}" fill="#0f3d2e" fill-opacity="0.55" fill-rule="evenodd" '
@@ -407,7 +412,7 @@ def _render_diff_pair_svg(
 
     pair_lines = doc.net_lines(diag.pos_net) + doc.net_lines(diag.neg_net)
     ref_layer = _reference_layer_for(doc, pair_lines[0].layer_id) if pair_lines else 15
-    gnd_poly = build_layer_copper_geometry(doc, ref_layer, "GND")
+    gnd_poly = build_layer_any_ground_geometry(doc, ref_layer)
     for d in _poly_to_svg_paths(gnd_poly, tx):
         els.append(
             f'<path d="{d}" fill="#0f3d2e" fill-opacity="0.55" fill-rule="evenodd" '
@@ -728,7 +733,7 @@ def _render_preflight_svg(doc: PcbDocument, report: PreflightReport) -> str:
 
     # Render copper pours on top/inner/bottom layers with subtle transparency
     for lid in doc.copper_layer_ids()[:4]:
-        gnd_poly = build_layer_copper_geometry(doc, lid, "GND")
+        gnd_poly = build_layer_any_ground_geometry(doc, lid)
         fill_c = "#0f3d2e" if lid in (1, 15) else "#172554"
         for d in _poly_to_svg_paths(gnd_poly, tx):
             els.append(

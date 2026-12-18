@@ -10,7 +10,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from .parser import ArcPrimitive, LinePrimitive, PadPrimitive, PcbDocument, ViaPrimitive
+from .parser import ArcPrimitive, FillPrimitive, LinePrimitive, PadPrimitive, PcbDocument, ViaPrimitive
 
 
 def _sample_arc(
@@ -164,11 +164,33 @@ def pad_to_geometry(pad: PadPrimitive) -> BaseGeometry:
     return Point(pad.center_x, pad.center_y).buffer(12.0)
 
 
+_GROUND_EXACT_NAMES = {"GND", "AGND", "DGND", "PGND", "RF_GND", "GND_RF", "VSS", "CHASSIS_GND", "SGND", "EGND", "MGND"}
+
+
+def is_ground_net_name(net_name: str) -> bool:
+    """Return True if net_name represents any ground domain (GND, AGND, DGND, PGND, RF_GND, etc.)."""
+    u = (net_name or "").strip().upper()
+    if not u:
+        return False
+    return u in _GROUND_EXACT_NAMES or u.endswith("_GND") or u.startswith("GND")
+
+
+def fill_to_geometry(fill: FillPrimitive) -> BaseGeometry:
+    """Convert a copper-layer solid/grid FILL primitive into a 2D Shapely polygon."""
+    g = parse_complex_polygon(fill.path)
+    if g is None or g.is_empty:
+        return Polygon()
+    if fill.width > 0.0:
+        g = g.buffer(fill.width / 2.0, cap_style="round", join_style="round")
+    return g
+
+
 def build_layer_copper_geometry(doc: PcbDocument, layer_id: int, net_name: str = "GND") -> BaseGeometry:
-    """Build unioned actual poured copper geometry on a given layer for a given net."""
+    """Build unioned actual poured + solid FILL copper geometry on a given layer for a given net (case-insensitive)."""
     geoms: list[BaseGeometry] = []
+    target_u = (net_name or "").strip().upper()
     matching_pour_ids = {
-        pid for pid, pr in doc.pours.items() if pr.layer_id == layer_id and pr.net_name == net_name
+        pid for pid, pr in doc.pours.items() if pr.layer_id == layer_id and pr.net_name.strip().upper() == target_u
     }
 
     used_poured_targets: set[str] = set()
@@ -200,6 +222,43 @@ def build_layer_copper_geometry(doc: PcbDocument, layer_id: int, net_name: str =
         if g is not None and not g.is_empty:
             geoms.append(g)
 
+    # Also union conductive solid/grid FILL regions (e.g. LDO/DC-DC thermal heatsink copper fills)
+    for fl in doc.fills.values():
+        if fl.layer_id == layer_id and fl.net_name.strip().upper() == target_u and fl.fill_style in (0, 1, 2):
+            fg = fill_to_geometry(fl)
+            if not fg.is_empty:
+                geoms.append(fg)
+
     if not geoms:
         return Polygon()
     return unary_union(geoms)
+
+
+def build_layer_ground_domains(doc: PcbDocument, layer_id: int) -> dict[str, BaseGeometry]:
+    """Return {net_name: copper_polygon} for every ground domain (GND/AGND/DGND/PGND/...) poured/filled on layer_id."""
+    gnd_nets: dict[str, str] = {}
+    for pr in doc.pours.values():
+        if pr.layer_id == layer_id and is_ground_net_name(pr.net_name):
+            gnd_nets.setdefault(pr.net_name.strip().upper(), pr.net_name.strip())
+    for fl in doc.fills.values():
+        if fl.layer_id == layer_id and is_ground_net_name(fl.net_name):
+            gnd_nets.setdefault(fl.net_name.strip().upper(), fl.net_name.strip())
+    domains: dict[str, BaseGeometry] = {}
+    for _, disp_name in sorted(gnd_nets.items()):
+        g = build_layer_copper_geometry(doc, layer_id, disp_name)
+        if not g.is_empty:
+            domains[disp_name] = g
+    return domains
+
+
+def build_layer_any_ground_geometry(doc: PcbDocument, layer_id: int) -> BaseGeometry:
+    """Union copper pours & solid fills across ALL ground domains (GND, AGND, DGND, PGND, RF_GND) on layer_id.
+
+    Note: Physical split moats between separate AGND and DGND polygons remain open air gaps in the union,
+    so traces crossing an AGND<->DGND moat are still caught while boards naming their plane 'DGND' or 'AGND'
+    never suffer false 'missing GND plane' alarms!
+    """
+    domains = build_layer_ground_domains(doc, layer_id)
+    if not domains:
+        return Polygon()
+    return unary_union(list(domains.values()))

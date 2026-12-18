@@ -13,6 +13,7 @@ from shapely.ops import nearest_points, unary_union
 from rf_pilot.eprj3.geometry import (
     arc_to_geometry,
     arc_to_linestring,
+    fill_to_geometry,
     line_to_geometry,
     pad_to_geometry,
     via_to_geometry,
@@ -67,6 +68,11 @@ def _build_foreign_obstacles(doc: PcbDocument, ignore_nets: set[str], layer_id: 
     for via in doc.vias.values():
         if via.net_name not in ignore_nets:
             geoms.append(via_to_geometry(via))
+    for fl in doc.fills.values():
+        if fl.layer_id == layer_id and fl.net_name and fl.net_name not in ignore_nets and fl.fill_style in (0, 1, 2):
+            fg = fill_to_geometry(fl)
+            if not fg.is_empty:
+                geoms.append(fg)
     return unary_union(geoms) if geoms else Polygon()
 
 
