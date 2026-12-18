@@ -538,6 +538,9 @@ class LcedaCli:
         if (tabId && eda.dmt_EditorControl.activateDocument) {{
           await eda.dmt_EditorControl.activateDocument(tabId);
         }}
+        if (!curDoc || curDoc.documentType !== 3 || curDoc.uuid !== targetPcb.uuid) {{
+          await new Promise(r => setTimeout(r, 450));
+        }}
 
         try {{ await eda.pcb_SelectControl.clearSelected(); }} catch (e) {{}}
         try {{ await eda.dmt_EditorControl.removeIndicatorMarkers(tabId); }} catch (e) {{}}
@@ -678,15 +681,37 @@ class LcedaCli:
           if (hitNet) matchedNets.push(netName);
         }}
 
-        // 3. Explicit radar bullseye at location_mil
+        // 3. Explicit 3-ring sniper crosshair bullseye at location_mil (or auto-centered on matched primitives)
+        let focusX = NaN;
+        let focusY = NaN;
+        let focusSpan = 320;
         if (Array.isArray(req.locationMil) && req.locationMil.length === 2) {{
           const lx = Number(req.locationMil[0]);
           const ly = Number(req.locationMil[1]);
-          const r = Number(req.radiusMil || 90);
-          xs.push(lx - r, lx + r);
-          ys.push(ly - r, ly + r);
+          const r = Number(req.radiusMil || 120);
+          focusX = lx;
+          focusY = ly;
+          focusSpan = Math.max(r * 3.4, 340);
+          const arm = r * 1.38;
           markers.push({{ type: 'circle', x: lx, y: ly, r: r }});
-          markers.push({{ type: 'circle', x: lx, y: ly, r: Math.max(20, r * 0.3) }});
+          markers.push({{ type: 'circle', x: lx, y: ly, r: Math.max(36, r * 0.55) }});
+          markers.push({{ type: 'circle', x: lx, y: ly, r: Math.max(16, r * 0.2) }});
+          markers.push({{ type: 'line', startX: lx - arm, startY: ly, endX: lx + arm, endY: ly }});
+          markers.push({{ type: 'line', startX: lx, startY: ly - arm, endX: lx, endY: ly + arm }});
+        }} else if (xs.length > 0 && ys.length > 0) {{
+          const minX = Math.min(...xs);
+          const maxX = Math.max(...xs);
+          const minY = Math.min(...ys);
+          const maxY = Math.max(...ys);
+          focusX = 0.5 * (minX + maxX);
+          focusY = 0.5 * (minY + maxY);
+          focusSpan = Math.max(maxX - minX, maxY - minY, 260);
+          const r = Math.max(70, Math.min(220, focusSpan * 0.55));
+          const arm = r * 1.35;
+          markers.push({{ type: 'circle', x: focusX, y: focusY, r: r }});
+          markers.push({{ type: 'circle', x: focusX, y: focusY, r: Math.max(18, r * 0.25) }});
+          markers.push({{ type: 'line', startX: focusX - arm, startY: focusY, endX: focusX + arm, endY: focusY }});
+          markers.push({{ type: 'line', startX: focusX, startY: focusY - arm, endX: focusX, endY: focusY + arm }});
         }}
 
         // 4. Select primitives (with cross-probe fallback if IDs were not matched directly)
@@ -711,13 +736,14 @@ class LcedaCli:
         }} catch (e) {{}}
         const selectedCount = Array.isArray(actualSel) && actualSel.length > 0 ? actualSel.length : idArr.length;
 
-        // 5. Render non-destructive red radar indicator markers & zoom camera smoothly
+        // 5. Render thick non-destructive sniper bullseye markers & zoom camera closely via zoomTo()
+        // Note: EasyEDA v4.1 PCB WebGL canvas renders indicator markers in high-contrast translucent white/silver.
         if (markers.length > 0 && eda.dmt_EditorControl.generateIndicatorMarkers) {{
           try {{
             await eda.dmt_EditorControl.generateIndicatorMarkers(
               markers,
               {{ r: 255, g: 59, b: 48, alpha: 1 }},
-              3,
+              6,
               false,
               tabId
             );
@@ -725,29 +751,22 @@ class LcedaCli:
         }}
 
         let viewport = null;
-        if (xs.length > 0 && ys.length > 0) {{
-          const minX = Math.min(...xs);
-          const maxX = Math.max(...xs);
-          const minY = Math.min(...ys);
-          const maxY = Math.max(...ys);
-          const span = Math.max(maxX - minX, maxY - minY, 160);
-          const margin = Math.max(120, span * 0.45);
-          const left = minX - margin;
-          const right = maxX + margin;
-          const top = maxY + margin;
-          const bottom = minY - margin;
-          viewport = {{
-            left: Math.round(left * 10) / 10,
-            right: Math.round(right * 10) / 10,
-            top: Math.round(top * 10) / 10,
-            bottom: Math.round(bottom * 10) / 10
-          }};
-          let zoomed = false;
+        if (!Number.isNaN(focusX) && !Number.isNaN(focusY)) {{
+          const scaleRatio = Math.max(9, Math.min(65, Math.round(13500 / Math.max(focusSpan, 200))));
           try {{
-            zoomed = Boolean(await eda.dmt_EditorControl.zoomToRegion(left, right, top, bottom, tabId));
+            const zb = await eda.dmt_EditorControl.zoomTo(focusX, focusY, scaleRatio, tabId);
+            if (zb && typeof zb === 'object') {{
+              viewport = zb;
+            }}
           }} catch (e) {{}}
-          if (!zoomed && selectedCount > 0) {{
-            try {{ await eda.dmt_EditorControl.zoomToSelectedPrimitives(tabId); }} catch (e) {{}}
+          if (!viewport) {{
+            const half = focusSpan * 0.7;
+            viewport = {{
+              left: Math.round((focusX - half) * 10) / 10,
+              right: Math.round((focusX + half) * 10) / 10,
+              top: Math.round((focusY + half) * 10) / 10,
+              bottom: Math.round((focusY - half) * 10) / 10
+            }};
           }}
         }} else if (selectedCount > 0) {{
           try {{
