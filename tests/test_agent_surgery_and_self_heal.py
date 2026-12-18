@@ -16,6 +16,7 @@ from rf_pilot.mcp_server import (
     mcp_apply_diff_pair_fix,
     mcp_apply_rf_fix,
     search_lcsc_part_json,
+    sync_bom_and_run_erc_json,
 )
 
 
@@ -279,3 +280,119 @@ def test_mcp_host_trace_recording_and_leaderboard_archiving(tmp_path: Path, monk
     assert summary.passing_vendors == ["google"]
     lb = (bench_dir / "LEADERBOARD.md").read_text(encoding="utf-8")
     assert "**✅ PASS (计 1 家)** [宿主:Google Antigravity]" in lb
+
+
+def test_three_way_sch_pcb_bom_sync_auto_upgrades_overstressed_cap_and_skips_dnp(tmp_path: Path) -> None:
+    """Verify 3-way sync patches .esch2 + .epcb2, clears CAP_VOLTAGE_OVERSTRESS, and exports JLCPCB SMT BOM CSV."""
+    proj_dir = tmp_path / "rev_proj"
+    (proj_dir / "pcb").mkdir(parents=True)
+    (proj_dir / "sch").mkdir(parents=True)
+
+    # Schematic page with C1 (10uF / 10V on +12V_IN), R1 (missing Value -> explicit upgrade), and C_DNP (DNP)
+    sch_lines = [
+        '{"type":"DOCHEAD","version":"3.0"}||{"docType":"SCH_PAGE","uuid":"sch_p1","client":"test"}|',
+        _rec("COMPONENT", "sc_c1", 1, {"x": 100, "y": 100}),
+        _rec("ATTR", "sa_c1_des", 2, {"parentId": "sc_c1", "key": "Designator", "value": "C1", "valueVisible": True}),
+        _rec("ATTR", "sa_c1_val", 3, {"parentId": "sc_c1", "key": "Value", "value": "10uF", "valueVisible": True}),
+        _rec("ATTR", "sa_c1_vr", 4, {"parentId": "sc_c1", "key": "Voltage Rating", "value": "10V", "valueVisible": False}),
+        _rec("ATTR", "sa_c1_sp", 5, {"parentId": "sc_c1", "key": "Supplier Part", "value": "C19702", "valueVisible": False}),
+        _rec("COMPONENT", "sc_r1", 6, {"x": 200, "y": 100}),
+        _rec("ATTR", "sa_r1_des", 7, {"parentId": "sc_r1", "key": "Designator", "value": "R1", "valueVisible": True}),
+        _rec("COMPONENT", "sc_dnp", 8, {"x": 300, "y": 100}),
+        _rec("ATTR", "sa_dnp_des", 9, {"parentId": "sc_dnp", "key": "Designator", "value": "C99", "valueVisible": True}),
+        _rec("ATTR", "sa_dnp_val", 10, {"parentId": "sc_dnp", "key": "Value", "value": "DNP", "valueVisible": True}),
+    ]
+    (proj_dir / "sch" / "P1.esch2").write_text("\n".join(sch_lines) + "\n", encoding="utf-8")
+
+    # PCB with C1 across +12V_IN and GND, R1 across 3V3 and I2C_SDA, C99 as DNP
+    pcb_lines = [
+        '{"type":"DOCHEAD","version":"3.0"}||{"docType":"FOOTPRINT","uuid":"fp0603","client":"test"}|',
+        _rec("PAD", "fp1", 1, _pad_dict("", 1, "1", -28.0, 0.0)),
+        _rec("PAD", "fp2", 2, _pad_dict("", 1, "2", 28.0, 0.0)),
+        '{"type":"DOCHEAD","version":"3.0"}||{"docType":"PCB","uuid":"pcb_u1","client":"test"}|',
+        _rec("LAYER", '["LAYER",1]', 10, {"layerId": 1, "layerType": "SIGNAL", "layerName": "Top", "use": True}),
+        _rec("LAYER", '["LAYER",2]', 11, {"layerId": 2, "layerType": "SIGNAL", "layerName": "Bottom", "use": True}),
+        _rec("LINE", "bo1", 12, {"netName": "", "layerId": 11, "startX": 0, "startY": 0, "endX": 1200, "endY": 0, "width": 6}),
+        _rec("LINE", "bo2", 13, {"netName": "", "layerId": 11, "startX": 1200, "startY": 0, "endX": 1200, "endY": 900, "width": 6}),
+        _rec("LINE", "bo3", 14, {"netName": "", "layerId": 11, "startX": 1200, "startY": 900, "endX": 0, "endY": 900, "width": 6}),
+        _rec("LINE", "bo4", 15, {"netName": "", "layerId": 11, "startX": 0, "startY": 900, "endX": 0, "endY": 0, "width": 6}),
+        _rec(
+            "COMPONENT",
+            "pc_c1",
+            20,
+            {
+                "layerId": 1,
+                "x": 300,
+                "y": 300,
+                "angle": 0,
+                "attrs": {"Designator": "C1", "Footprint": "fp0603", "FootprintName": "C0603", "Value": "10uF", "Voltage Rating": "10V"},
+            },
+        ),
+        _rec("PAD_NET", '["PAD_NET","pc_c1","1","fp1"]', 21, {"padNet": "+12V_IN"}),
+        _rec("PAD_NET", '["PAD_NET","pc_c1","2","fp2"]', 22, {"padNet": "GND"}),
+        _rec(
+            "COMPONENT",
+            "pc_r1",
+            23,
+            {
+                "layerId": 1,
+                "x": 500,
+                "y": 300,
+                "angle": 0,
+                "attrs": {"Designator": "R1", "Footprint": "fp0603", "FootprintName": "R0603"},
+            },
+        ),
+        _rec("PAD_NET", '["PAD_NET","pc_r1","1","fp1"]', 24, {"padNet": "+3V3"}),
+        _rec("PAD_NET", '["PAD_NET","pc_r1","2","fp2"]', 25, {"padNet": "I2C_SDA"}),
+        _rec(
+            "COMPONENT",
+            "pc_dnp",
+            26,
+            {
+                "layerId": 1,
+                "x": 700,
+                "y": 300,
+                "angle": 0,
+                "attrs": {"Designator": "C99", "Footprint": "fp0603", "FootprintName": "C0603", "Value": "DNP"},
+            },
+        ),
+    ]
+    (proj_dir / "pcb" / "PCB1.epcb2").write_text("\n".join(pcb_lines) + "\n", encoding="utf-8")
+
+    # Before sync: C1 triggers CAP_VOLTAGE_OVERSTRESS (10V < 12V) and R1 triggers PASSIVE_VALUE_MISSING
+    before_doc = parse_epcb2(proj_dir / "pcb" / "PCB1.epcb2")
+    before_codes = {f.code for f in run_preflight_audit(before_doc).findings}
+    assert "CAP_VOLTAGE_OVERSTRESS" in before_codes
+    assert "PASSIVE_VALUE_MISSING" in before_codes
+
+    # Execute 3-way sync: C1 auto-upgraded from findings (>=25V MLCC), R1 explicitly populated with 4.7kΩ Basic Part C25890
+    sync_out = tmp_path / "sync_out"
+    res = sync_bom_and_run_erc_json(
+        project_path=str(proj_dir),
+        output_dir=str(sync_out),
+        replacements=[{"designator": "R1", "lcsc_id": "C25890", "value": "4.7kΩ", "reason": "补齐 I2C_SDA 上拉电阻参数"}],
+        auto_from_findings=True,
+        validate_erc_drc=False,
+    )
+    assert res["synced_components_count"] == 2
+    assert set(res["pcb_updated_designators"]) == {"C1", "R1"}
+
+    # Re-parse patched project: both CAP_VOLTAGE_OVERSTRESS and PASSIVE_VALUE_MISSING must be 100% eliminated!
+    after_doc = parse_epcb2(res["patched_epcb2"])
+    after_codes = {f.code for f in run_preflight_audit(after_doc).findings}
+    assert "CAP_VOLTAGE_OVERSTRESS" not in after_codes
+    assert "PASSIVE_VALUE_MISSING" not in after_codes
+
+    # Patched schematic P1.esch2 must contain the updated 25V rating and C25890 Supplier Part via monotonic ticket
+    patched_sch_txt = Path(res["patched_schematic_files"][0]).read_text(encoding="utf-8")
+    assert '"value":"25V"' in patched_sch_txt
+    assert '"value":"C25890"' in patched_sch_txt
+    assert '"value":"4.7kΩ"' in patched_sch_txt
+
+    # Production JLCPCB SMT BOM CSV must include C1 (25V) and R1 (C25890), and MUST exclude DNP part C99!
+    bom_csv_txt = Path(res["bom_jlcpcb_smt"]["bom_csv_path"]).read_text(encoding="utf-8-sig")
+    assert "Comment,Designator,Footprint,LCSC Part #" in bom_csv_txt
+    assert "C25890" in bom_csv_txt
+    assert "25V" in bom_csv_txt
+    assert "C99" not in bom_csv_txt
+    assert res["bom_jlcpcb_smt"]["skipped_dnp_designators"] == ["C99"]

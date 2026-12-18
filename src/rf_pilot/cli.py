@@ -143,6 +143,22 @@ def main(argv: list[str] | None = None) -> int:
     p_bfix.add_argument("--power-width", type=float, default=20.0, help="Target widened power trunk width in mil")
     p_bfix.add_argument("--live", action="store_true", help="Also execute repairs directly on the open EasyEDA window")
 
+    p_sbom = sub.add_parser(
+        "sync-bom",
+        help="3-Way Schematic + PCB + JLCPCB SMT BOM component sync & native EasyEDA ERC + DRC dual sign-off",
+    )
+    p_sbom.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2")
+    p_sbom.add_argument("--out", required=True, help="Output directory for patched project, bom_jlcpcb_smt.csv & ECO.md")
+    p_sbom.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        help="Explicit replacement item 'DESIGNATOR=LCSC_ID[:VALUE[:VOLTAGE]]', e.g. 'C1=C3038124:10uF:25V' (repeatable)",
+    )
+    p_sbom.add_argument("--no-auto", action="store_true", help="Disable auto-upgrading parts from preflight findings")
+    p_sbom.add_argument("--erc-drc", action="store_true", help="Run official lceda-pro format validate + native ERC + native DRC")
+    p_sbom.add_argument("--live", action="store_true", help="Also synchronize Schematic + PCB live in the open EasyEDA window")
+
     p_ahost = sub.add_parser(
         "archive-host-bench",
         help="Verify & archive authentic MCP Host (e.g. Google Antigravity / Trae / JLC Agent) runs across Cases 1-3 into LEADERBOARD.md",
@@ -471,6 +487,39 @@ def main(argv: list[str] | None = None) -> int:
             apply_to_live_easyeda=args.live,
         )
         print(json.dumps(res_b, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "sync-bom":
+        from rf_pilot.mcp_server import sync_bom_and_run_erc_json
+
+        explicit_reps: list[dict[str, Any]] = []
+        for spec_s in args.set or []:
+            if "=" not in spec_s:
+                continue
+            des_part, rhs = spec_s.split("=", 1)
+            toks = rhs.split(":")
+            item: dict[str, Any] = {"designator": des_part.strip()}
+            if toks and toks[0].strip():
+                t0 = toks[0].strip()
+                if t0.upper().startswith("C") and t0[1:].isdigit():
+                    item["lcsc_id"] = t0.upper()
+                else:
+                    item["value"] = t0
+            if len(toks) >= 2 and toks[1].strip():
+                item["value"] = toks[1].strip()
+            if len(toks) >= 3 and toks[2].strip():
+                item["voltage_rating"] = toks[2].strip()
+            explicit_reps.append(item)
+
+        res_s = sync_bom_and_run_erc_json(
+            project_path=args.project,
+            output_dir=args.out,
+            replacements=explicit_reps or None,
+            auto_from_findings=not args.no_auto,
+            validate_erc_drc=args.erc_drc,
+            apply_to_live_easyeda=args.live,
+        )
+        print(json.dumps(res_s, indent=2, ensure_ascii=False))
         return 0
 
     if args.cmd == "archive-host-bench":

@@ -146,3 +146,43 @@ def test_all_3_benchmark_cases_pass_format_validate_and_live_native_drc(tmp_path
     c3_drc = cli.run_native_drc(c3_out / "usb_hs_diff_4layer.eprj3", rf_net="USB_DP", headless=True, rebuild_copper=True)
     assert c3_drc.ran is True and c3_drc.passed is True and c3_drc.clearance_error_count == 0
 
+
+def test_three_way_sch_pcb_bom_sync_passes_live_erc_drc_and_format_validate(tmp_path: Path):
+    """Verify 3-way SCH+PCB+BOM sync adds 0 format errors/warnings and passes live EasyEDA Schematic ERC (0 errors)."""
+    official_proj = Path(__file__).resolve().parents[1] / "output" / "official_eprj3_full"
+    if not (official_proj / "eprj3-example.eprj3").is_file():
+        pytest.skip("Official multi-sheet .eprj3 project not cached locally")
+
+    from rf_pilot.mcp_server import sync_bom_and_run_erc_json
+
+    cli = LcedaCli()
+    b_pcb = cli.format_validate(official_proj / "pcb" / "PCB1.epcb2")
+    b_sch = cli.format_validate(official_proj / "sch" / "Schematic1" / "P1.esch2")
+
+    out_dir = tmp_path / "three_way_live"
+    res = sync_bom_and_run_erc_json(
+        project_path=str(official_proj),
+        output_dir=str(out_dir),
+        replacements=[{"designator": "C1", "lcsc_id": "C3038124", "value": "10uF", "voltage_rating": "25V"}],
+        auto_from_findings=False,
+        validate_erc_drc=True,
+    )
+    assert res["synced_components_count"] == 1
+    assert res["native_erc"] is not None
+    assert res["native_erc"]["ran"] is True
+    assert res["native_erc"]["passed"] is True
+    assert res["native_erc"]["error_count"] == 0
+    assert res["native_erc"]["sheet_count"] >= 3
+    assert res["native_drc"] is not None and res["native_drc"]["ran"] is True
+
+    a_pcb = cli.format_validate(out_dir / "patched_project" / "pcb" / "PCB1.epcb2")
+    a_sch = cli.format_validate(out_dir / "patched_project" / "sch" / "Schematic1" / "P1.esch2")
+    assert a_pcb.error_count == b_pcb.error_count and a_pcb.warning_count == b_pcb.warning_count
+    assert a_sch.error_count == b_sch.error_count and a_sch.warning_count == b_sch.warning_count
+    assert "RAW_NEWLINE_OR_GLUED" not in a_sch.by_code
+    assert "CRLF_DETECTED" not in a_sch.by_code
+
+    bom_txt = Path(res["bom_jlcpcb_smt"]["bom_csv_path"]).read_text(encoding="utf-8-sig")
+    assert "C3038124" in bom_txt
+
+

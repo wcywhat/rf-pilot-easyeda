@@ -47,6 +47,22 @@ class NativeDrcResult:
 
 
 @dataclass
+class NativeErcResult:
+    ran: bool
+    passed: bool
+    summary: str
+    error_count: int = 0
+    warning_count: int = 0
+    sheet_count: int = 0
+    strict_zero_warnings: bool = False
+    by_rule: dict[str, int] = field(default_factory=dict)
+    violations: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class ActiveSnapshotResult:
     session_id: str
     window_title: str
@@ -125,6 +141,38 @@ def _flatten_drc_categories(drc_detail: Any) -> tuple[dict[str, int], int]:
         by_cat[cat_name] = by_cat.get(cat_name, 0) + cat_count
         total += cat_count
     return by_cat, total
+
+
+def _summarize_erc_detail(erc_detail: Any) -> tuple[int, int, dict[str, int], list[dict[str, Any]]]:
+    """Summarize EasyEDA Pro native `eda.sch_Drc.check(true, false, true)` ERC violation array."""
+    err_cnt = 0
+    warn_cnt = 0
+    by_rule: dict[str, int] = {}
+    violations: list[dict[str, Any]] = []
+    if not isinstance(erc_detail, list):
+        return err_cnt, warn_cnt, by_rule, violations
+    for item in erc_detail:
+        if not isinstance(item, dict):
+            continue
+        vtype = str(item.get("type") or "warn").lower()
+        rule = str(item.get("rule") or "UNKNOWN_RULE")
+        prims = item.get("primitives") if isinstance(item.get("primitives"), list) else []
+        count = max(1, len(prims))
+        if "err" in vtype:
+            err_cnt += count
+        else:
+            warn_cnt += count
+        by_rule[rule] = by_rule.get(rule, 0) + count
+        names = [str(p.get("name") or p.get("primitiveId") or "") for p in prims if isinstance(p, dict)]
+        violations.append(
+            {
+                "type": vtype,
+                "rule": rule,
+                "count": count,
+                "primitives": [n for n in names if n][:12],
+            }
+        )
+    return err_cnt, warn_cnt, by_rule, violations
 
 
 def detect_lceda_executable() -> Path | None:
@@ -910,6 +958,74 @@ class LcedaCli:
         finally:
             self.close_session(sid, destroy=True)
 
+    def run_native_erc(
+        self,
+        eprj3_file: str | Path,
+        headless: bool = True,
+        load_retries: int = 8,
+    ) -> NativeErcResult:
+        """Open project (.eprj3 / .epru / .epro2) in EasyEDA Pro and run official native Schematic ERC (`eda.sch_Drc.check`)."""
+        import time
+
+        sid = self.open_project(eprj3_file, headless=headless)
+        try:
+            pages: list[dict[str, Any]] = []
+            probe: dict[str, Any] = {}
+            for _ in range(load_retries):
+                probe = self.invoke(
+                    sid,
+                    """
+                    const pages = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
+                      ? (await eda.dmt_Schematic.getAllSchematicPagesInfo())
+                      : [];
+                    return { pages: pages || [] };
+                    """,
+                    timeout=30,
+                )
+                pages = (probe.get("value") or {}).get("pages") or []
+                if pages:
+                    break
+                time.sleep(0.8)
+
+            if not pages:
+                return NativeErcResult(
+                    ran=False,
+                    passed=True,
+                    sheet_count=0,
+                    strict_zero_warnings=True,
+                    summary="No schematic pages present in project (PCB-only project)",
+                )
+
+            first_uuid = str(pages[0]["uuid"])
+            js = f"""
+            const tabId = await eda.dmt_EditorControl.openDocument({json.dumps(first_uuid)});
+            await new Promise(r => setTimeout(r, 600));
+            const strictOk = Boolean(await eda.sch_Drc.check(true, false, false));
+            const detail = await eda.sch_Drc.check(true, false, true);
+            return {{ tabId, strictOk, detail }};
+            """
+            res = self.invoke(sid, js, timeout=45)
+            val = res.get("value") or {}
+            ok_exec = bool(res.get("ok"))
+            strict_ok = bool(val.get("strictOk"))
+            err_cnt, warn_cnt, by_rule, violations = _summarize_erc_detail(val.get("detail"))
+            return NativeErcResult(
+                ran=ok_exec,
+                passed=ok_exec and (err_cnt == 0),
+                sheet_count=len(pages),
+                error_count=err_cnt,
+                warning_count=warn_cnt,
+                strict_zero_warnings=ok_exec and strict_ok and err_cnt == 0 and warn_cnt == 0,
+                by_rule=by_rule,
+                violations=violations,
+                summary=(
+                    f"sheets={len(pages)}, errors={err_cnt}, warnings={warn_cnt}, "
+                    f"strictClean={strict_ok}, byRule={by_rule}"
+                ),
+            )
+        finally:
+            self.close_session(sid, destroy=True)
+
     def _pick_alive_session(self, session_id: str | None = None) -> dict[str, Any] | None:
         sessions = [s for s in self.list_sessions() if s.get("status") == "alive"]
         if session_id:
@@ -1076,7 +1192,9 @@ class LcedaCli:
         const ops = {json.dumps(payload, ensure_ascii=False)};
         const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
         if (!pcbs.length) return {{ ok: false, error: '当前工程中未找到 PCB 文档' }};
-        const curPage = await eda.dmt_Pages.getCurrentPageInfo();
+        const curPage = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
+          ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
+          : null;
         const targetPcb = pcbs.find(p => curPage && p.uuid === curPage.uuid) || pcbs[0];
         const tabId = await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
 
@@ -1282,6 +1400,193 @@ class LcedaCli:
                 "clearance_error_count": by_cat.get("Clearance Error", 0),
                 "total_leaf_errors": total_leaf,
                 "by_category": by_cat,
+            },
+        }
+
+    def sync_live_components_and_verify(
+        self,
+        replacements: list[dict[str, Any]],
+        session_id: str | None = None,
+        backup_dir: str | Path = "output/live_backups",
+        run_erc: bool = True,
+        run_drc: bool = True,
+    ) -> dict[str, Any]:
+        """Synchronize component attributes across BOTH Schematic & PCB in an open EasyEDA window + run native ERC & DRC."""
+        chosen = self._pick_alive_session(session_id)
+        if chosen is None:
+            raise RuntimeError(
+                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
+            )
+        sid = str(chosen["sessionId"])
+        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
+
+        bdir = Path(backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
+
+        req_payload = {
+            "replacements": replacements,
+            "runErc": bool(run_erc),
+            "runDrc": bool(run_drc),
+        }
+        js = f"""
+        const req = {json.dumps(req_payload, ensure_ascii=False)};
+        const wantMap = new Map();
+        for (const r of (req.replacements || [])) {{
+          if (r && r.designator) wantMap.set(String(r.designator).trim().toUpperCase(), r);
+        }}
+
+        const initDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
+          ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
+          : null;
+
+        const buildModifyPayload = (compObj, rep) => {{
+          const oldOther = (compObj.getState_OtherProperty && compObj.getState_OtherProperty()) || {{}};
+          const nextOther = Object.assign({{}}, oldOther);
+          if (rep.value) nextOther['Value'] = String(rep.value);
+          if (rep.voltage_rating) nextOther['Voltage Rating'] = String(rep.voltage_rating);
+          if (rep.lcsc_id) {{
+            nextOther['Supplier Part'] = String(rep.lcsc_id);
+            nextOther['Supplier'] = 'LCSC';
+          }}
+          if (rep.mpn) nextOther['Manufacturer Part'] = String(rep.mpn);
+          if (rep.manufacturer) nextOther['Manufacturer'] = String(rep.manufacturer);
+          if (rep.jlcpcb_part_class) nextOther['JLCPCB Part Class'] = String(rep.jlcpcb_part_class);
+          if (rep.extra_attrs && typeof rep.extra_attrs === 'object') {{
+            for (const [ek, ev] of Object.entries(rep.extra_attrs)) {{
+              if (ev !== null && ev !== undefined && String(ev) !== '') nextOther[String(ek)] = String(ev);
+            }}
+          }}
+          const patch = {{ otherProperty: nextOther }};
+          if (rep.lcsc_id) {{
+            patch.supplier = 'LCSC';
+            patch.supplierId = String(rep.lcsc_id);
+          }}
+          if (rep.manufacturer) patch.manufacturer = String(rep.manufacturer);
+          if (rep.mpn) patch.manufacturerId = String(rep.mpn);
+          return patch;
+        }};
+
+        let schUpdated = 0;
+        const schTouched = [];
+        let ercStrictOk = null;
+        let ercDetail = null;
+        const schPages = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
+          ? ((await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [])
+          : [];
+
+        for (const pg of schPages) {{
+          await eda.dmt_EditorControl.openDocument(pg.uuid);
+          await new Promise(r => setTimeout(r, 380));
+          const scomps = (await eda.sch_PrimitiveComponent.getAll()) || [];
+          for (const sc of scomps) {{
+            const des = sc.getState_Designator ? String(sc.getState_Designator() || '').trim() : '';
+            const rep = wantMap.get(des.toUpperCase());
+            if (!rep) continue;
+            const pid = sc.getState_PrimitiveId ? sc.getState_PrimitiveId() : null;
+            if (!pid) continue;
+            try {{
+              const m = await eda.sch_PrimitiveComponent.modify(pid, buildModifyPayload(sc, rep));
+              if (m) {{
+                schUpdated += 1;
+                if (!schTouched.includes(des)) schTouched.push(des);
+              }}
+            }} catch (e) {{}}
+          }}
+        }}
+        if (req.runErc && schPages.length > 0 && eda.sch_Drc && eda.sch_Drc.check) {{
+          try {{
+            ercStrictOk = Boolean(await eda.sch_Drc.check(true, false, false));
+            ercDetail = await eda.sch_Drc.check(true, false, true);
+          }} catch (e) {{}}
+        }}
+
+        let pcbUpdated = 0;
+        const pcbTouched = [];
+        let drcOk = null;
+        let drcDetail = null;
+        const pcbs = (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo)
+          ? ((await eda.dmt_Pcb.getAllPcbsInfo()) || [])
+          : [];
+        if (pcbs.length > 0) {{
+          await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
+          await new Promise(r => setTimeout(r, 450));
+          const pcomps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+          for (const pc of pcomps) {{
+            const des = pc.getState_Designator ? String(pc.getState_Designator() || '').trim() : '';
+            const rep = wantMap.get(des.toUpperCase());
+            if (!rep) continue;
+            const pid = pc.getState_PrimitiveId ? pc.getState_PrimitiveId() : null;
+            if (!pid) continue;
+            try {{
+              const m = await eda.pcb_PrimitiveComponent.modify(pid, buildModifyPayload(pc, rep));
+              if (m) {{
+                pcbUpdated += 1;
+                if (!pcbTouched.includes(des)) pcbTouched.push(des);
+              }}
+            }} catch (e) {{}}
+          }}
+          if (req.runDrc && eda.pcb_Drc && eda.pcb_Drc.check) {{
+            try {{
+              drcOk = Boolean(await eda.pcb_Drc.check(true, false, false));
+              drcDetail = await eda.pcb_Drc.check(true, false, true);
+            }} catch (e) {{}}
+          }}
+        }}
+
+        if (initDoc && initDoc.uuid) {{
+          try {{ await eda.dmt_EditorControl.openDocument(initDoc.uuid); }} catch (e) {{}}
+        }}
+        const msg = `RF-Pilot 三端联动完成: 原理图同步=${{schUpdated}}颗, PCB同步=${{pcbUpdated}}颗 (可 Ctrl+Z 撤销)`;
+        try {{
+          if (eda.sys_Message && eda.sys_Message.showToastMessage) eda.sys_Message.showToastMessage(msg, 'info', 7);
+          else if (eda.sys_ToastMessage && eda.sys_ToastMessage.showMessage) eda.sys_ToastMessage.showMessage(msg, 'info', 7);
+        }} catch (e) {{}}
+
+        return {{
+          ok: true,
+          schPagesCount: schPages.length,
+          schUpdated,
+          schTouched,
+          pcbUpdated,
+          pcbTouched,
+          ercStrictOk,
+          ercDetail,
+          drcOk,
+          drcDetail
+        }};
+        """
+        res = self.invoke(sid, js, timeout=60)
+        val = res.get("value") or {}
+        if not res.get("ok") or not val.get("ok"):
+            raise RuntimeError(f"嘉立创EDA 原理图+PCB 实时器件属性同步失败: {val.get('error') or res}")
+
+        erc_err, erc_warn, erc_rules, erc_viols = _summarize_erc_detail(val.get("ercDetail"))
+        drc_cat, drc_leaf = _flatten_drc_categories(val.get("drcDetail"))
+        return {
+            "ok": True,
+            "session_id": sid,
+            "window_title": title,
+            "backup_snapshot_path": backup_snap.snapshot_path,
+            "schematic_updated_count": int(val.get("schUpdated") or 0),
+            "schematic_touched_designators": list(val.get("schTouched") or []),
+            "pcb_updated_count": int(val.get("pcbUpdated") or 0),
+            "pcb_touched_designators": list(val.get("pcbTouched") or []),
+            "native_erc": {
+                "ran": bool(run_erc) and int(val.get("schPagesCount") or 0) > 0,
+                "passed": erc_err == 0,
+                "error_count": erc_err,
+                "warning_count": erc_warn,
+                "strict_zero_warnings": bool(val.get("ercStrictOk")) and erc_err == 0 and erc_warn == 0,
+                "by_rule": erc_rules,
+                "violations": erc_viols,
+            },
+            "native_drc": {
+                "ran": bool(run_drc),
+                "passed": bool(val.get("drcOk")),
+                "clearance_error_count": drc_cat.get("Clearance Error", 0),
+                "total_leaf_errors": drc_leaf,
+                "by_category": drc_cat,
             },
         }
 

@@ -861,7 +861,7 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 comp_child_attrs.setdefault(parent_id, {})[key_name] = d.get("value")
 
         elif t == "COMPONENT":
-            attrs = d.get("attrs") or {}
+            attrs = dict(d.get("attrs") or {})
             raw_des = str(attrs.get("Designator") or attrs.get("Name") or "").strip()
             designator = "" if raw_des.startswith("={") else raw_des
             cp = ComponentPrimitive(
@@ -1264,6 +1264,44 @@ class SafeEpcb2Patcher:
         self._pending_lines.append(self._format_record("REGION", rec_id, self._alloc_ticket(), payload))
         return rec_id
 
+    def update_component_attrs(self, comp: ComponentPrimitive, attr_updates: dict[str, Any]) -> str:
+        """Append a monotonic-ticket PCB COMPONENT record updating component BOM/electrical attributes."""
+        payload = dict(comp.raw)
+        raw_attrs = payload.get("attrs") if isinstance(payload.get("attrs"), dict) else {}
+        merged_attrs: dict[str, str] = {
+            str(k): str(v)
+            for k, v in raw_attrs.items()
+            if v is not None and isinstance(v, (str, int, float))
+        }
+        for k, v in attr_updates.items():
+            if v is not None and str(v) != "":
+                merged_attrs[str(k)] = str(v)
+        payload["attrs"] = merged_attrs
+        payload.setdefault("partitionId", "")
+        payload.setdefault("groupId", 0)
+        payload.setdefault("layerId", comp.layer_id)
+        payload.setdefault("x", comp.x)
+        payload.setdefault("y", comp.y)
+        payload.setdefault("angle", comp.angle)
+        payload.setdefault("locked", False)
+        payload.setdefault("zIndex", -1)
+        rec = self._format_record("COMPONENT", comp.id, self._alloc_ticket(), payload)
+        self._pending_lines.append(rec)
+        # Also update any existing PCB child ATTR records (e.g. Value / Supplier Part silkscreen labels)
+        for arec in self.doc.compacted_records.values():
+            if arec.rec_type != "ATTR" or not isinstance(arec.data, dict):
+                continue
+            if str(arec.data.get("parentId") or "") != comp.id:
+                continue
+            akey = str(arec.data.get("key") or "")
+            if akey in attr_updates and attr_updates[akey] is not None and str(attr_updates[akey]) != "":
+                new_adata = dict(arec.data)
+                new_adata["value"] = str(attr_updates[akey])
+                self._pending_lines.append(
+                    self._format_record("ATTR", arec.rec_id, self._alloc_ticket(), new_adata)
+                )
+        return comp.id
+
     def write_stackup_layer_phys(
         self,
         prepreg_h_mil: float,
@@ -1373,8 +1411,12 @@ class SafeEpcb2Patcher:
     def pending_count(self) -> int:
         return len(self._pending_lines)
 
-    def write_to_project(self, output_project_dir: str | Path) -> Path:
-        """Clone the source .eprj3 project to output_project_dir and append patches cleanly (LF)."""
+    def write_to_project(
+        self,
+        output_project_dir: str | Path,
+        sch_replacements_by_des: dict[str, dict[str, str]] | None = None,
+    ) -> Path:
+        """Clone the source .eprj3 project to output_project_dir and append PCB (+ optional SCH) patches cleanly (LF)."""
         src_epcb2 = self.doc.source_path
         out_dir = Path(output_project_dir)
 
@@ -1392,10 +1434,150 @@ class SafeEpcb2Patcher:
 
         raw_lines = src_epcb2.read_text(encoding="utf-8").splitlines()
         insert_at = self.doc.pcb_block_end_line
-        # Guard against source files whose final deletion line ends with `||` missing closing `|`
-        if insert_at > 0 and raw_lines[insert_at - 1].rstrip().endswith("||"):
-            raw_lines[insert_at - 1] = raw_lines[insert_at - 1].rstrip() + "|"
+        # Guard against source files whose final record before insertion omits closing `|` (or deletion `||` missing 3rd `|`)
+        if insert_at > 0:
+            prev_ln = raw_lines[insert_at - 1].rstrip()
+            if prev_ln.endswith("||") or (prev_ln and not prev_ln.endswith("|")):
+                raw_lines[insert_at - 1] = prev_ln + "|"
         patched_lines = raw_lines[:insert_at] + self._pending_lines + raw_lines[insert_at:]
+
+        if sch_replacements_by_des:
+            # 1) Patch embedded SCH_PAGE blocks if present inside .epru / combined source
+            patched_lines, _ = patch_schematic_v3_lines(patched_lines, sch_replacements_by_des)
+            # 2) Patch standalone companion *.esch2 schematic files inside cloned project folder
+            for esch_path in sorted(out_dir.rglob("*.esch2")):
+                sch_raw = esch_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                new_sch_lines, touched = patch_schematic_v3_lines(sch_raw, sch_replacements_by_des)
+                if touched:
+                    with esch_path.open("w", encoding="utf-8", newline="\n") as sf:
+                        sf.write("\n".join(new_sch_lines) + "\n")
+
         with target_epcb2.open("w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(patched_lines) + "\n")
         return target_epcb2
+
+
+def patch_schematic_v3_lines(
+    raw_lines: list[str],
+    replacements_by_des: dict[str, dict[str, str]],
+) -> tuple[list[str], list[str]]:
+    """Append monotonic-ticket V3 ATTR records to SCH_PAGE/SCHEMATIC blocks for matching Designators."""
+    if not replacements_by_des:
+        return raw_lines, []
+
+    want_upper = {k.strip().upper(): v for k, v in replacements_by_des.items() if k.strip()}
+    # Identify all SCH_PAGE / SCHEMATIC block ranges [start_idx, end_idx)
+    blocks: list[tuple[int, int]] = []
+    cur_start: int | None = None
+    for idx, line in enumerate(raw_lines):
+        parsed = parse_epcb2_line(line)
+        if parsed is None:
+            continue
+        outer, inner = parsed
+        if str(outer.get("type", "")) == "DOCHEAD":
+            if cur_start is not None:
+                blocks.append((cur_start, idx))
+                cur_start = None
+            if isinstance(inner, dict) and str(inner.get("docType", "")) in ("SCH_PAGE", "SCHEMATIC"):
+                cur_start = idx
+    if cur_start is not None:
+        blocks.append((cur_start, len(raw_lines)))
+
+    if not blocks:
+        return raw_lines, []
+
+    touched_designators: list[str] = []
+    out_lines: list[str] = []
+    prev_end = 0
+
+    for b_start, b_end in blocks:
+        out_lines.extend(raw_lines[prev_end:b_end])
+        prev_end = b_end
+
+        max_ticket = 1
+        # attr_id -> (ticket, inner_dict)
+        live_attrs: dict[str, tuple[int, dict[str, Any]]] = {}
+        for j in range(b_start + 1, b_end):
+            p = parse_epcb2_line(raw_lines[j])
+            if p is None:
+                continue
+            outer, inner = p
+            t_val = int(outer.get("ticket", 0) or 0)
+            if t_val > max_ticket:
+                max_ticket = t_val
+            if str(outer.get("type", "")) == "ATTR":
+                aid = str(outer.get("id", ""))
+                prev = live_attrs.get(aid)
+                if prev is None or t_val >= prev[0]:
+                    if isinstance(inner, dict):
+                        live_attrs[aid] = (t_val, inner)
+                    elif aid in live_attrs:
+                        del live_attrs[aid]
+
+        # Group live attributes by parentId -> {key: (attr_id, inner_dict)}
+        by_parent: dict[str, dict[str, tuple[str, dict[str, Any]]]] = {}
+        for aid, (_, adict) in live_attrs.items():
+            pid = str(adict.get("parentId") or "")
+            kname = str(adict.get("key") or "")
+            if pid and kname:
+                by_parent.setdefault(pid, {})[kname] = (aid, adict)
+
+        appended_here: list[str] = []
+        for pid, kmap in by_parent.items():
+            des_entry = kmap.get("Designator")
+            if not des_entry:
+                continue
+            des_str = str(des_entry[1].get("value") or "").strip()
+            upd = want_upper.get(des_str.upper())
+            if not upd:
+                continue
+            if des_str not in touched_designators:
+                touched_designators.append(des_str)
+
+            for k_upd, v_upd in upd.items():
+                if v_upd is None or str(v_upd) == "":
+                    continue
+                max_ticket += 1
+                if k_upd in kmap:
+                    exist_aid, exist_inner = kmap[k_upd]
+                    new_inner = dict(exist_inner)
+                    new_inner["value"] = str(v_upd)
+                    appended_here.append(
+                        SafeEpcb2Patcher._format_record("ATTR", exist_aid, max_ticket, new_inner)
+                    )
+                else:
+                    new_aid = uuid.uuid4().hex[:16]
+                    new_inner = {
+                        "x": None,
+                        "y": None,
+                        "rotation": None,
+                        "color": None,
+                        "fontFamily": None,
+                        "fontSize": None,
+                        "fontWeight": None,
+                        "italic": None,
+                        "underline": None,
+                        "align": None,
+                        "value": str(v_upd),
+                        "keyVisible": False,
+                        "valueVisible": False,
+                        "key": k_upd,
+                        "fillColor": None,
+                        "parentId": pid,
+                        "zIndex": 80,
+                    }
+                    appended_here.append(
+                        SafeEpcb2Patcher._format_record("ATTR", new_aid, max_ticket, new_inner)
+                    )
+
+        if appended_here:
+            while out_lines and not out_lines[-1].strip():
+                out_lines.pop()
+            if out_lines:
+                prev_ln = out_lines[-1].rstrip()
+                if prev_ln.endswith("||") or (prev_ln and not prev_ln.endswith("|")):
+                    out_lines[-1] = prev_ln + "|"
+            out_lines.extend(appended_here)
+
+    out_lines.extend(raw_lines[prev_end:])
+    return out_lines, touched_designators

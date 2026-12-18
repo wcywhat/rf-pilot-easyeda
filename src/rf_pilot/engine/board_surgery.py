@@ -15,6 +15,7 @@ Bridges the gap between whole-board diagnosis and actionable engineering revisio
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import re
@@ -26,9 +27,9 @@ from typing import Any
 from shapely import affinity
 from shapely.geometry import LineString, Point, Polygon, box
 
-from rf_pilot.eda.lceda_cli import LcedaCli, search_lcsc_components
+from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable, search_lcsc_components
 from rf_pilot.eprj3.geometry import build_layer_copper_geometry, is_ground_net_name, parse_complex_polygon
-from rf_pilot.eprj3.parser import MIL_TO_MM, PcbDocument, SafeEpcb2Patcher, parse_epcb2
+from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PcbDocument, SafeEpcb2Patcher, find_epcb2_files, parse_epcb2
 from rf_pilot.physics.stackups import JLCPCB_STACKUPS
 from rf_pilot.report.html_report import generate_preflight_html_report
 from .analyzer import PCB_ANTENNA_MODULE_KEYWORDS
@@ -252,6 +253,7 @@ class BoardSurgeryResult:
     after_findings_count: int
     before_critical_count: int
     after_critical_count: int
+    bom_csv_path: str = ""
     antenna_keepouts_added: int = 0
     power_segments_widened: int = 0
     hs_return_vias_added: int = 0
@@ -586,6 +588,7 @@ def apply_board_level_surgery(
     fw_header_path = out_root / "board_pins.h"
     fw_header_path.write_text(fw_header_text, encoding="utf-8", newline="\n")
 
+    bom_csv_info = export_jlcpcb_smt_bom_csv(after_doc, out_root / "bom_jlcpcb_smt.csv")
     bom_recs = _recommend_lcsc_bom_for_findings(after_doc, before_rep.findings)
 
     # Optional live canvas execution in user's open EasyEDA Pro window!
@@ -612,6 +615,7 @@ def apply_board_level_surgery(
         bom_recs=bom_recs,
         out_epcb2=out_epcb2,
         fw_header_path=fw_header_path,
+        bom_csv_path=Path(bom_csv_info["bom_csv_path"]),
         live_res=live_res,
     )
     eco_path.write_text(eco_md, encoding="utf-8", newline="\n")
@@ -622,6 +626,7 @@ def apply_board_level_surgery(
         report_html=str(report_html),
         eco_markdown_path=str(eco_path),
         firmware_header_path=str(fw_header_path),
+        bom_csv_path=str(bom_csv_info["bom_csv_path"]),
         before_findings_count=len(before_rep.findings),
         after_findings_count=len(after_rep.findings),
         before_critical_count=before_rep.confirmed_critical_count,
@@ -645,8 +650,11 @@ def _render_eco_markdown(
     actions: list[dict[str, Any]],
     bom_recs: list[dict[str, Any]],
     out_epcb2: Path,
-    fw_header_path: Path,
-    live_res: dict[str, Any] | None,
+    fw_header_path: Path | None = None,
+    bom_csv_path: Path | None = None,
+    live_res: dict[str, Any] | None = None,
+    native_erc: dict[str, Any] | None = None,
+    native_drc: dict[str, Any] | None = None,
 ) -> str:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     lines = [
@@ -654,12 +662,26 @@ def _render_eco_markdown(
         "",
         f"- **生成时间**：`{ts}`",
         f"- **交付新版工程文件**：`{out_epcb2}`",
-        f"- **配套嵌入式引脚头文件**：`{fw_header_path}`",
-        f"- **全板风险项收敛**：`{len(before_rep.findings)} 项` → **`{len(after_rep.findings)} 项`**（致命 CRITICAL：`{before_rep.confirmed_critical_count}` → **`{after_rep.confirmed_critical_count}`**）",
     ]
-    if live_res:
+    if fw_header_path is not None:
+        lines.append(f"- **配套嵌入式引脚头文件**：`{fw_header_path}`")
+    if bom_csv_path is not None:
+        lines.append(f"- **嘉立创 SMT 生产 BOM 表**：`{bom_csv_path}`")
+    lines.append(
+        f"- **全板风险项收敛**：`{len(before_rep.findings)} 项` → **`{len(after_rep.findings)} 项`**（致命 CRITICAL：`{before_rep.confirmed_critical_count}` → **`{after_rep.confirmed_critical_count}`**）"
+    )
+    if native_erc and native_erc.get("ran"):
         lines.append(
-            f"- **嘉立创EDA 活跃窗口实时同步**：✅ 已实时写入画布并完成重铺铜（原生 DRC 通过=`{live_res['native_drc']['passed']}`, 备份快照=`{live_res['backup_snapshot_path']}`）"
+            f"- **嘉立创EDA 原生原理图 ERC 验签**：`passed={native_erc.get('passed')}`（errors=`{native_erc.get('error_count', 0)}`, warnings=`{native_erc.get('warning_count', 0)}`）"
+        )
+    if native_drc and native_drc.get("ran"):
+        lines.append(
+            f"- **嘉立创EDA 原生 PCB DRC 验签**：`passed={native_drc.get('passed')}`（间距冲突=`{native_drc.get('clearance_error_count', 0)}`）"
+        )
+    if live_res:
+        drc_info = live_res.get("native_drc") or {}
+        lines.append(
+            f"- **嘉立创EDA 活跃窗口实时同步**：✅ 已实时写入画布（原生 DRC 通过=`{drc_info.get('passed')}`, 备份快照=`{live_res.get('backup_snapshot_path')}`）"
         )
     lines.extend(["", "## 一、已自动执行的版图与叠层变更 (PCB Layout & Stackup Changes)", ""])
     if actions:
@@ -692,3 +714,394 @@ def _render_eco_markdown(
         lines.append("- ✅ 全板确定性防呆与电磁检查全部清零通过！")
 
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# 3. 3-Way Schematic + PCB + JLCPCB SMT BOM Sync & Native ERC/DRC Sign-Off
+# ---------------------------------------------------------------------------
+_DNP_TOKENS = frozenset({"DNP", "NC", "DNS", "NM", "DO NOT POPULATE", "NOT MOUNTED", "不贴", "空贴"})
+
+
+def _natural_des_key(des: str) -> tuple[str, int, str]:
+    m = re.match(r"^([A-Za-z_]+)(\d+)(.*)$", des.strip())
+    if m:
+        return (m.group(1).upper(), int(m.group(2)), m.group(3))
+    return (des.strip().upper(), 0, "")
+
+
+def _is_dnp_component(comp: ComponentPrimitive) -> bool:
+    add_bom = str(comp.attrs.get("Add into BOM") or comp.attrs.get("BOM") or "yes").strip().lower()
+    if add_bom in ("no", "false", "0"):
+        return True
+    mounted = str(comp.attrs.get("Mounted") or "yes").strip().lower()
+    if mounted in ("no", "false", "0", "dnp", "nc"):
+        return True
+    val_u = str(comp.attrs.get("Value") or "").strip().upper()
+    if val_u in _DNP_TOKENS:
+        return True
+    return False
+
+
+def export_jlcpcb_smt_bom_csv(doc: PcbDocument, out_csv: str | Path) -> dict[str, Any]:
+    """Export production-ready JLCPCB SMT BOM CSV (`Comment,Designator,Footprint,LCSC Part #`), excluding DNP parts."""
+    csv_path = Path(out_csv)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    comp_pins, _ = _build_comp_net_maps(doc)
+    grouped: dict[tuple[str, str, str], list[str]] = {}
+    skipped_dnp: list[str] = []
+    missing_lcsc: list[str] = []
+    populated_cnt = 0
+    lcsc_cnt = 0
+
+    for cid, comp in sorted(doc.components.items(), key=lambda kv: _natural_des_key(kv[1].designator or kv[0])):
+        des = (comp.designator or "").strip()
+        if not des or des.startswith("={"):
+            continue
+        role = classify_component_role(doc, cid, comp_pins)
+        if role == "testpoint_or_jumper":
+            fp_u = str(comp.attrs.get("FootprintName") or "").upper()
+            if any(k in fp_u for k in ("TESTPOINT", "TP-", "FIDUCIAL", "HOLE", "MOUNT")):
+                continue
+        if _is_dnp_component(comp):
+            skipped_dnp.append(des)
+            continue
+
+        val_s = str(comp.attrs.get("Value") or "").strip()
+        if val_s.startswith("={"):
+            val_s = ""
+        v_rat = str(comp.attrs.get("Voltage Rating") or "").strip()
+        if v_rat.startswith("={"):
+            v_rat = ""
+        mpn_s = str(comp.attrs.get("Manufacturer Part") or "").strip()
+        if mpn_s.startswith("={"):
+            mpn_s = ""
+        comment = val_s or mpn_s or _extract_device_name(comp) or des
+        if role == "capacitor" and v_rat and v_rat.upper() not in comment.upper():
+            comment = f"{comment} {v_rat}".strip()
+
+        fp_s = str(
+            comp.attrs.get("Supplier Footprint")
+            or comp.attrs.get("Package")
+            or comp.attrs.get("FootprintName")
+            or ""
+        ).strip()
+        if fp_s.startswith("={"):
+            fp_s = str(comp.attrs.get("FootprintName") or "").strip()
+
+        raw_lcsc = str(comp.attrs.get("Supplier Part") or comp.attrs.get("LCSC Part") or "").strip().upper()
+        lcsc_id = raw_lcsc if re.match(r"^C[1-9]\d{1,8}$", raw_lcsc) else ""
+
+        populated_cnt += 1
+        if lcsc_id:
+            lcsc_cnt += 1
+        else:
+            missing_lcsc.append(des)
+
+        grouped.setdefault((comment, fp_s, lcsc_id), []).append(des)
+
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Comment", "Designator", "Footprint", "LCSC Part #"])
+        for (comment, fp_s, lcsc_id), des_list in sorted(
+            grouped.items(), key=lambda kv: _natural_des_key(kv[1][0])
+        ):
+            des_sorted = sorted(des_list, key=_natural_des_key)
+            writer.writerow([comment, ",".join(des_sorted), fp_s, lcsc_id])
+
+    return {
+        "bom_csv_path": str(csv_path),
+        "total_populated_parts": populated_cnt,
+        "grouped_bom_rows": len(grouped),
+        "lcsc_matched_parts": lcsc_cnt,
+        "missing_lcsc_designators": missing_lcsc,
+        "skipped_dnp_designators": skipped_dnp,
+    }
+
+
+def _enrich_replacement_item(item: dict[str, Any], comp: ComponentPrimitive | None) -> dict[str, Any]:
+    """Normalize and enrich a component replacement specification from LCSC catalog if needed."""
+    des = str(item.get("designator") or "").strip()
+    lcsc_id = str(item.get("lcsc_id") or item.get("supplier_part") or "").strip().upper()
+    val = str(item.get("value") or "").strip()
+    v_rat = str(item.get("voltage_rating") or "").strip()
+    mpn = str(item.get("mpn") or item.get("manufacturer_part") or "").strip()
+    mfg = str(item.get("manufacturer") or "").strip()
+    pclass = str(item.get("jlcpcb_part_class") or "").strip()
+    reason = str(item.get("reason") or "工程改版三端联动器件参数升级").strip()
+    min_v = item.get("min_voltage_v")
+    min_v_f = float(min_v) if min_v is not None else None
+
+    fp_raw = str((comp.attrs.get("Supplier Footprint") or comp.attrs.get("FootprintName") or "") if comp else "")
+    pkg = str(item.get("package") or next((p for p in ("0201", "0402", "0603", "0805", "1206") if p in fp_raw), "")).strip()
+
+    # Enrich missing fields from live/verified LCSC library when lcsc_id or value/min_voltage_v is given
+    if (lcsc_id and not mpn) or (not lcsc_id and (val or min_v_f is not None)):
+        srch = search_lcsc_components(
+            keyword=lcsc_id,
+            value=val if not lcsc_id else "",
+            package=pkg if not lcsc_id else "",
+            min_voltage_v=min_v_f if not lcsc_id else None,
+            prefer_basic=True,
+            limit=4,
+        )
+        cands = srch.get("candidates") or []
+        chosen = next((c for c in cands if lcsc_id and str(c.get("lcsc_id", "")).upper() == lcsc_id), None) or (
+            cands[0] if cands else None
+        )
+        if chosen:
+            lcsc_id = lcsc_id or str(chosen.get("lcsc_id") or "")
+            val = val or str(chosen.get("value") or "")
+            v_rat = v_rat or str(chosen.get("voltage_rating") or "")
+            mpn = mpn or str(chosen.get("mpn") or "")
+            mfg = mfg or str(chosen.get("manufacturer") or "")
+            pclass = pclass or str(chosen.get("jlcpcb_part_class") or "")
+
+    attr_map: dict[str, str] = {}
+    if val:
+        attr_map["Value"] = val
+    if v_rat:
+        attr_map["Voltage Rating"] = v_rat
+    if lcsc_id:
+        attr_map["Supplier Part"] = lcsc_id
+        attr_map["Supplier"] = "LCSC"
+    if mpn:
+        attr_map["Manufacturer Part"] = mpn
+    if mfg:
+        attr_map["Manufacturer"] = mfg
+    if pclass:
+        attr_map["JLCPCB Part Class"] = pclass
+    extra = item.get("extra_attrs")
+    if isinstance(extra, dict):
+        for ek, ev in extra.items():
+            if ev is not None and str(ev) != "":
+                attr_map[str(ek)] = str(ev)
+
+    return {
+        "designator": des,
+        "lcsc_id": lcsc_id,
+        "value": val,
+        "voltage_rating": v_rat,
+        "mpn": mpn,
+        "manufacturer": mfg,
+        "jlcpcb_part_class": pclass,
+        "reason": reason,
+        "attr_updates": attr_map,
+    }
+
+
+def sync_bom_sch_pcb_and_verify(
+    project_path: str | Path,
+    output_dir: str | Path,
+    *,
+    replacements: list[dict[str, Any]] | None = None,
+    auto_from_findings: bool = True,
+    validate_erc_drc: bool = False,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+) -> dict[str, Any]:
+    """3-Way Schematic + PCB + JLCPCB SMT BOM component upgrade write-back with native EasyEDA ERC + DRC sign-off."""
+    epcb2_list = find_epcb2_files(project_path)
+    src_epcb2 = epcb2_list[0]
+    doc = parse_epcb2(src_epcb2)
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    patched_proj_dir = out_root / "patched_project"
+
+    before_rep = run_preflight_audit(doc)
+    des_to_comp = {(c.designator or "").strip().upper(): c for c in doc.components.values() if c.designator}
+
+    merged_specs: list[dict[str, Any]] = []
+    explicit_des: set[str] = set()
+    for raw_item in replacements or []:
+        des_u = str(raw_item.get("designator") or "").strip().upper()
+        if not des_u:
+            continue
+        explicit_des.add(des_u)
+        merged_specs.append(_enrich_replacement_item(raw_item, des_to_comp.get(des_u)))
+
+    if auto_from_findings:
+        auto_recs = _recommend_lcsc_bom_for_findings(doc, before_rep.findings)
+        for rec in auto_recs:
+            if rec["finding_code"] not in (
+                "CAP_VOLTAGE_OVERSTRESS",
+                "CAP_VOLTAGE_DERATING_INSUFFICIENT",
+                "TYPEC_CC_RESISTOR_WRONG_VALUE",
+                "I2C_PULLUP_OUT_OF_RANGE",
+            ):
+                continue
+            des_u = str(rec.get("designator") or "").strip().upper()
+            if not des_u or des_u in explicit_des or des_u not in des_to_comp:
+                continue
+            cands = rec.get("candidates") or []
+            if not cands:
+                continue
+            top = cands[0]
+            explicit_des.add(des_u)
+            merged_specs.append(
+                _enrich_replacement_item(
+                    {
+                        "designator": des_to_comp[des_u].designator,
+                        "lcsc_id": top.get("lcsc_id", ""),
+                        "value": top.get("value", ""),
+                        "voltage_rating": top.get("voltage_rating", ""),
+                        "mpn": top.get("mpn", ""),
+                        "manufacturer": top.get("manufacturer", ""),
+                        "jlcpcb_part_class": top.get("jlcpcb_part_class", ""),
+                        "reason": rec.get("reason", ""),
+                    },
+                    des_to_comp[des_u],
+                )
+            )
+
+    patcher = SafeEpcb2Patcher(doc)
+    sch_replacements_by_des: dict[str, dict[str, str]] = {}
+    pcb_updated_designators: list[str] = []
+    actions: list[dict[str, Any]] = []
+    eco_bom_recs: list[dict[str, Any]] = []
+
+    for spec in merged_specs:
+        des = spec["designator"]
+        des_u = des.upper()
+        attr_updates = spec["attr_updates"]
+        if not attr_updates:
+            continue
+        sch_replacements_by_des[des] = attr_updates
+        comp = des_to_comp.get(des_u)
+        if comp is not None:
+            patcher.update_component_attrs(comp, attr_updates)
+            pcb_updated_designators.append(comp.designator or des)
+        summary_kv = ", ".join(f"{k}={v}" for k, v in attr_updates.items() if k != "Supplier")
+        actions.append(
+            {
+                "action": "SYNC_SCH_PCB_BOM_COMPONENT",
+                "designator": des,
+                "detail": f"器件 `{des}` 已完成原理图 + PCB + BOM 三端属性无损同步（{summary_kv}；原因：{spec['reason']}）",
+            }
+        )
+        if spec["lcsc_id"]:
+            eco_bom_recs.append(
+                {
+                    "finding_code": "THREE_WAY_BOM_SYNC",
+                    "designator": des,
+                    "net_name": "",
+                    "reason": spec["reason"],
+                    "candidates": [
+                        {
+                            "lcsc_id": spec["lcsc_id"],
+                            "mpn": spec["mpn"] or "-",
+                            "package": str(
+                                (comp.attrs.get("Supplier Footprint") or comp.attrs.get("FootprintName") or "")
+                                if comp
+                                else ""
+                            ),
+                            "value": spec["value"],
+                            "voltage_rating": spec["voltage_rating"],
+                            "is_basic_part": "BASIC" in spec["jlcpcb_part_class"].upper(),
+                        }
+                    ],
+                }
+            )
+
+    out_epcb2 = patcher.write_to_project(patched_proj_dir, sch_replacements_by_des=sch_replacements_by_des)
+    patched_esch_files = sorted(patched_proj_dir.rglob("*.esch2"))
+    after_doc = parse_epcb2(out_epcb2)
+    after_rep = run_preflight_audit(after_doc)
+
+    bom_info = export_jlcpcb_smt_bom_csv(after_doc, out_root / "bom_jlcpcb_smt.csv")
+    report_html = generate_preflight_html_report(after_doc, after_rep, out_root / "report.html")
+
+    format_validation: dict[str, Any] = {"available": False}
+    native_erc_dict: dict[str, Any] | None = None
+    native_drc_dict: dict[str, Any] | None = None
+
+    if validate_erc_drc:
+        if detect_lceda_executable() is not None:
+            cli = LcedaCli()
+            pcb_fv = cli.format_validate(out_epcb2)
+            sch_fvs: dict[str, Any] = {}
+            for esch in patched_esch_files:
+                sfv = cli.format_validate(esch)
+                sch_fvs[esch.name] = {
+                    "ok": sfv.ok,
+                    "error_count": sfv.error_count,
+                    "warning_count": sfv.warning_count,
+                }
+            format_validation = {
+                "available": True,
+                "pcb_ok": pcb_fv.ok,
+                "pcb_error_count": pcb_fv.error_count,
+                "schematic_files": sch_fvs,
+                "all_ok": pcb_fv.ok and all(v["ok"] for v in sch_fvs.values()),
+            }
+
+            open_candidates = (
+                sorted(patched_proj_dir.glob("*.eprj3"))
+                or sorted(patched_proj_dir.glob("*.epru"))
+                or sorted(patched_proj_dir.glob("*.epro2"))
+            )
+            if open_candidates:
+                erc_res = cli.run_native_erc(open_candidates[0], headless=True)
+                native_erc_dict = erc_res.to_dict()
+                drc_res = cli.run_native_drc(
+                    open_candidates[0],
+                    headless=True,
+                    rebuild_copper=False,
+                    save_after_rebuild=False,
+                )
+                native_drc_dict = {
+                    "ran": drc_res.ran,
+                    "passed": drc_res.passed,
+                    "clearance_error_count": drc_res.clearance_error_count,
+                    "total_leaf_errors": drc_res.total_leaf_errors,
+                    "by_category": drc_res.by_category,
+                    "summary": drc_res.summary,
+                }
+
+    live_res: dict[str, Any] | None = None
+    if apply_to_live_easyeda and merged_specs:
+        cli = LcedaCli()
+        live_res = cli.sync_live_components_and_verify(
+            merged_specs,
+            session_id=live_session_id,
+            backup_dir=out_root / "live_backup",
+            run_erc=True,
+            run_drc=True,
+        )
+
+    eco_path = out_root / "ECO.md"
+    eco_md = _render_eco_markdown(
+        project_name=before_rep.project_name,
+        before_rep=before_rep,
+        after_rep=after_rep,
+        actions=actions,
+        bom_recs=eco_bom_recs,
+        out_epcb2=out_epcb2,
+        bom_csv_path=Path(bom_info["bom_csv_path"]),
+        live_res=live_res,
+        native_erc=native_erc_dict,
+        native_drc=native_drc_dict,
+    )
+    eco_path.write_text(eco_md, encoding="utf-8", newline="\n")
+
+    return {
+        "project_name": before_rep.project_name,
+        "patched_project_dir": str(patched_proj_dir),
+        "patched_epcb2": str(out_epcb2),
+        "patched_schematic_files": [str(p) for p in patched_esch_files],
+        "bom_jlcpcb_smt": bom_info,
+        "eco_markdown_path": str(eco_path),
+        "report_html": str(report_html),
+        "synced_components_count": len(actions),
+        "pcb_updated_designators": pcb_updated_designators,
+        "schematic_requested_designators": list(sch_replacements_by_des.keys()),
+        "replacements_applied": merged_specs,
+        "before_findings_count": len(before_rep.findings),
+        "after_findings_count": len(after_rep.findings),
+        "before_critical_count": before_rep.confirmed_critical_count,
+        "after_critical_count": after_rep.confirmed_critical_count,
+        "format_validation": format_validation,
+        "native_erc": native_erc_dict,
+        "native_drc": native_drc_dict,
+        "live_easyeda_sync": live_res,
+    }

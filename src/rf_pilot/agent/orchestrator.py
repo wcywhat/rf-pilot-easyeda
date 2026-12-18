@@ -23,6 +23,7 @@ from rf_pilot.mcp_server import (
     list_stackups_and_materials,
     preflight_check_json,
     search_lcsc_part_json,
+    sync_bom_and_run_erc_json,
     trace_rf_chain_json,
     validate_with_lceda_json,
 )
@@ -41,7 +42,7 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
    - 基于 `extract_circuit_digest` 自主评估跨芯片风险（如 LDO 压差×电流温升、电平兼容、ESP32-S3 Octal PSRAM GPIO35~37 占用等）；
    - 发现电容耐压不足、漏配 5.1kΩ CC 下拉/I2C 上拉或匹配阻容失配时，主动调用 `search_lcsc_part` 检索立创商城真实 `Cxxxxxx` 料号，优先挑选 **嘉立创 SMT 基础库 (Basic Part)** 免换料费型号。
 4. 对症动刀与多轮遇错自纠（Self-Healing Closed Loop）：
-   - 单端射频调优用 `apply_rf_fix`；高速差分对（90Ω/100Ω）用 `apply_diff_pair_fix`；无线模组板载天线全层挖空、细电源干路加粗、高速时钟换层回流孔及输出 `ECO.md` + `board_pins.h` 用 `apply_board_fix`；
+   - 单端射频调优用 `apply_rf_fix`；高速差分对（90Ω/100Ω）用 `apply_diff_pair_fix`；无线模组板载天线全层挖空、细电源干路加粗、高速时钟换层回流孔及输出 `ECO.md` + `board_pins.h` 用 `apply_board_fix`；原理图 + PCB + 嘉立创 SMT 生产 BOM 表 (`bom_jlcpcb_smt.csv`) 三端器件换料联动回写及原生 `ERC + DRC` 双重验签用 `sync_bom_and_run_erc`；
    - **关键自纠机制**：
      a) 若 `apply_rf_fix` 返回 `acceptance_passed == false` 且 `width_clamped_segments` 非空（说明当前厚介质叠层如 `JLC04161H-7628` 所需 50Ω 线宽太宽，被邻近异网走线/焊盘净距钳位），你必须主动调用 `list_stackups` / `calculate_impedance`，切换为薄介质叠层（如 `JLC04161H-3313` 或 `JLC04101H-3313`，使 50Ω 线宽降至 ~6.7 mil 穿过狭窄通道）并重新调用 `apply_rf_fix` 自纠！
      b) 若 `validate_with_lceda` 返回 `clearance_error_count > 0`，必须调大 `min_clearance_mil`（如 6 -> 8 -> 10）或切换更薄介质叠层重修，直到 `acceptance_passed == true` 且原生 DRC 间距报错清零！
@@ -294,14 +295,38 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "sync_bom_and_run_erc",
+            "description": "执行【原理图 + PCB + 嘉立创 SMT 生产 BOM 表】三端无损器件换料联动回写与官方原生原理图 ERC + PCB DRC 双重验签：将立创商城 Cxxxxxx 替换型号（Value、耐压 Voltage Rating、Supplier Part、Manufacturer Part）同时写回 .esch2 原理图与 .epcb2 PCB（或实时同步打开的嘉立创窗口），导出可直接上传嘉立创 SMT 贴片的 `bom_jlcpcb_smt.csv` 与 `ECO.md`，并调用 `eda.sch_Drc.check` + `eda.pcb_Drc.check` 完成双端合规验签。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "replacements": {
+                        "type": "array",
+                        "description": "可选显式换料清单，如 [{'designator':'C1','lcsc_id':'C3038124','value':'10uF','voltage_rating':'25V','reason':'12V电源轨升级25V耐压'}]",
+                        "items": {"type": "object"},
+                    },
+                    "auto_from_findings": {"type": "boolean", "default": True},
+                    "validate_erc_drc": {"type": "boolean", "default": False},
+                    "apply_to_live_easyeda": {"type": "boolean", "default": False},
+                },
+                "required": ["project_path", "output_dir"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "validate_with_lceda",
-            "description": "调用本机嘉立创EDA专业版 CLI (lceda-pro) 执行官方格式校验、后台重新铺铜保存与原生 DRC 检查。",
+            "description": "调用本机嘉立创EDA专业版 CLI (lceda-pro) 执行官方格式校验、后台重新铺铜保存与原生 DRC（及可选原理图 ERC）检查。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "project_path": {"type": "string"},
                     "net_name": {"type": "string", "default": "RF_ANT"},
                     "rebuild_copper": {"type": "boolean", "default": True},
+                    "include_erc": {"type": "boolean", "default": False},
                 },
                 "required": ["project_path"],
             },
@@ -326,6 +351,7 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "apply_diff_pair_fix": apply_diff_pair_fix_json,
         "search_lcsc_part": search_lcsc_part_json,
         "apply_board_fix": apply_board_fix_json,
+        "sync_bom_and_run_erc": sync_bom_and_run_erc_json,
         "validate_with_lceda": validate_with_lceda_json,
     }
 

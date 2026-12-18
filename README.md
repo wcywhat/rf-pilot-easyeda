@@ -48,11 +48,12 @@
 - **活跃窗口一键只读巡检（`inspect_active_easyeda` / `rf-pilot inspect-live`）**：无需手工导出文件，直接连上用户当前打开的嘉立创EDA 客户端窗口，只读抓取实时画布与内嵌器件库，一键输出前置防呆 SVG 报告、射频链/差分对诊断及实时原生 DRC 结果；
 - **立创商城真实 `Cxxxxxx` 器件库搜索（`search_lcsc_part` / `rf-pilot search-lcsc`）**：调用嘉立创系统库 `eda.lib_Device.searchByProperties / search` 按数值、封装（0402/0603/0805）与最低额定耐压检索真实可采购料号（自动过滤 `C99*` 社区伪料号，优先推荐 **嘉立创 SMT 基础库 Basic Part** 免换料费型号）；
 - **整板级综合手术、实时画布改板与《ECO 工程变更单》/ 单片机引脚头文件生成（`apply_board_fix` / `rf-pilot fix-board`）**：支持无线模组（如 ESP32）板载天线**全层自动写入 `PROHIBIT` 挖空区**、**细脖子电源干路空间感知防撞加粗**、**单端高速时钟换层自动补伴随回流地孔**、**物理叠层 `LAYER_PHYS` 写回工程**，自动输出包含立创商城替换料号的标准 **`ECO.md`** 与零抄写错误的单片机 C 头文件 **`board_pins.h`**，并支持 `--live` **直接在打开的嘉立创EDA 画布上实时改线/打孔/挖空+重铺铜**（修改前自动备份 `.epru` 快照，且支持画布 `Ctrl+Z` 撤销）；
+- **原理图 + PCB + 嘉立创 SMT 生产 BOM 三端无损联动回写与原生 `ERC + DRC` 双重验签（`sync_bom_and_run_erc` / `rf-pilot sync-bom`）**：在不破坏原理图连线拓扑的前提下，将立创商城 `Cxxxxxx` 替换料号、阻容数值、额定耐压（`Voltage Rating`）及制造商型号（MPN）通过单调递增 `ticket` 同步无损写回原理图（`.esch2` / `SCH_PAGE`）与 PCB（`.epcb2`），一键导出可直接上传嘉立创 SMT 贴片下单的 **`bom_jlcpcb_smt.csv`**（自动剔除 `DNP/NC` 空贴件）与 `ECO.md`，并同时调用官方原生原理图 **`eda.sch_Drc.check`（ERC）** 与 PCB **`eda.pcb_Drc.check`（DRC）** 完成双端验签（同样支持 `--live` 实时同步打开的嘉立创窗口）；
 - **画布镜头自动跳转与雷达高亮（`highlight_in_easyeda` / `rf-pilot highlight`）**：查出问题器件、网络或违规坐标后，AI 可直接遥控当前打开的嘉立创EDA 窗口自动缩放飞到目标位置、高亮选中问题器件/走线、绘制无损三环十字准星雷达定位标记并弹出客户端内提示条；
-- **无头重铺铜与原生 DRC 终审闭环**：自动定位本机 `lceda-pro`（v4.1.70+），依次执行官方 `format validate` → 无头模式调用 `eda.pcb_PrimitivePour.rebuildAllCopperRegions()` 重新铺铜 + `save()` → 执行原生 `eda.pcb_Drc.check(true, false, true)` 并将嵌套报错树归类统计。
+- **无头重铺铜与原生 ERC/DRC 终审闭环**：自动定位本机 `lceda-pro`（v4.1.70+），依次执行官方 `format validate`（同时校验 `.esch2` 与 `.epcb2`）→ 无头模式调用 `eda.pcb_PrimitivePour.rebuildAllCopperRegions()` 重新铺铜 + `save()` → 执行原生 `eda.sch_Drc.check`（ERC）与 `eda.pcb_Drc.check`（DRC）并将报错树归类统计。
 
-### 5. 标准 MCP Server（15 个工具）+ 三通道多厂商模型评测套件（`rf-pilot bench` / `archive-host-bench`）
-- 暴露 15 个标准 MCP 工具：`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
+### 5. 标准 MCP Server（16 个工具）+ 三通道多厂商模型评测套件（`rf-pilot bench` / `archive-host-bench`）
+- 暴露 16 个标准 MCP 工具：`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
 - 全面支持官方规则三大模型接入通道：**① 云端 API（12 家主流厂商适配）**、**② Agent 宿主 MCP 自动留痕（Google Antigravity / Trae / Claude Code / 嘉立创专用 Agent）**、**③ 本地模型（Ollama）**，自动归档同一版本下的 `trace.jsonl` / `run_record.json` 并生成 [benchmarks/LEADERBOARD.md](benchmarks/LEADERBOARD.md)。
 
 ---
@@ -65,7 +66,7 @@
 | **Case 2：4层 868MHz LoRa 跨分割板** | `cases/lora_subg_split_gnd` | 检出跨分割/3W串扰/Stub/并联电感/叠层缺失；剪除 Stub、补匹配地孔、调优至 50Ω±5%、拐角=0、覆盖≥90%、原生 DRC=0 | `Z0: 73.96 → 50.0Ω`、Stub `1 → 0`、拐角 `3 → 0`、过孔覆盖 `20% → 100%`、格式校验 `0` 错、真机原生 DRC **`0` 报错（全绿）**、评分 `14 → 90` | ✅ PASS |
 | **Case 3：4层 USB 90Ω 差分板** | `cases/usb_hs_diff_4layer` | 差分阻抗 90Ω±10%、补齐全部漏回流地过孔（=0）、格式校验 = 0 错、原生 DRC = 0 错 | `Zdiff: 151.9 → 89.99Ω`、漏回流孔 `2 → 0`、格式校验 `0` 错、真机原生 DRC **`0` 报错（全绿）**、评分 `45 → 100` | ✅ PASS |
 | **Case 4：高密度拥挤板多轮自纠** | `cases/crowded_rf_self_heal_4layer` | 首轮 7628 叠层被邻线钳位在 7.2mil (`~67Ω` 未过) → Agent 自主查叠层切换 3313 薄介质重修达 50Ω±5% 且原生 DRC=0 | 首轮钳位拦截 → 二轮自主切换 `JLC04161H-3313` 写回 `LAYER_PHYS`，`Z0 → 50.0Ω`、拐角 `2 → 0`、真机原生 DRC **`0` 间距报错** | ✅ PASS |
-| **官方客户端实机闭环** | 全部 4 个基准工程 + 活跃窗口直连/实时改板/商城选型 + `lceda-pro v4.1.128` | `format validate` 0 错误 0 警告、无头重铺铜保存成功、真机原生 DRC = 0 间距报错 | 全部通过（58 项测试全绿，含 `lceda-pro` 实机、R/L/C 物理参数、整板手术/ECO/引脚导出与多轮自纠测试） | ✅ PASS |
+| **官方客户端实机闭环** | 全部 4 个基准工程 + 活跃窗口直连/实时改板/三端换料同步 + `lceda-pro v4.1.128` | `.esch2`+`.epcb2` `format validate` 0 错、无头重铺铜保存成功、真机原生 `ERC + DRC` 验签通过 | 全部通过（60 项测试全绿，含 `lceda-pro` 实机 ERC/DRC、R/L/C 物理参数、三端 BOM 联动、整板手术/ECO/引脚导出与多轮自纠测试） | ✅ PASS |
 | **8 层真实商业大板压测** | 立创·泰山派 RK3566（6.7MB, 8层, 497器件, 5339条弧线） | 1 秒内完成扫描；100% 解析全板 R/L/C 与耐压；分布 ABCD 射频核算与 8 层异网参考面回流审计准确 | `414/414 (100%)` 阻容感解析；揪出 `VCC12V_DCIN` 上 `C258` 误用 `10V` 耐压电容及 `SDMMC0_CLK`/`EMMC_CLKOUT` 在 `L20(VCC7)` 上的跨分割与异网换层缺缝合电容；分布 ABCD $S_{11}=-28.0\text{ dB}$；USB `88.84Ω` | ✅ PASS |
 | **多厂商模型兼容性评测** | 同一代码版本 + Cases 1–3 | 接入并实测通过多家全球主流模型厂商，附完整可复现日志 | Google Antigravity 宿主实测通过；多厂商批量评测持续推进中 | 🚧 进行中 |
 | **物理仪器实测闭环** | 4 层 2.45GHz 对比打样板（VNA + SA） | 嘉立创打样前后对比板，实测 S11/S21 与频谱杂散对比验证 | 规划中（2027-01 打样实测） | 📋 计划中 |
@@ -144,8 +145,11 @@ python -m venv .venv
 .venv\Scripts\python.exe -m rf_pilot.cli fix cases/crowded_rf_self_heal_4layer --net RF_ANT --freq-ghz 2.45 --stackup JLC04161H-7628 --out output/case4_clamped
 .venv\Scripts\python.exe -m rf_pilot.cli fix cases/crowded_rf_self_heal_4layer --net RF_ANT --freq-ghz 2.45 --stackup JLC04161H-3313 --out output/case4_healed --native-drc
 
-# 整板级综合修补 + 立创商城换料推荐 + 输出《ECO.md 工程变更单》与单片机 `board_pins.h`（加 --live 可直接实时修改打开的嘉立创窗口）
+# 整板级综合修补 + 立创商城换料推荐 + 输出《ECO.md 工程变更单》、`bom_jlcpcb_smt.csv` 与单片机 `board_pins.h`（加 --live 可直接实时修改打开的嘉立创窗口）
 .venv\Scripts\python.exe -m rf_pilot.cli fix-board cases/esp32_2g4_4layer --out output/board_eco
+
+# 原理图 + PCB + 嘉立创 SMT 生产 BOM 表三端无损换料同步 + 官方原生 ERC & DRC 双重验签
+.venv\Scripts\python.exe -m rf_pilot.cli sync-bom cases/esp32_2g4_4layer --set C1=C3038124:10uF:25V --erc-drc --out output/bom_sync
 
 # 检索立创商城真实元器件 C 料号（优先嘉立创 SMT 基础库免换料费型号）
 .venv\Scripts\python.exe -m rf_pilot.cli search-lcsc --value 10uF --package 0603 --min-voltage 25
@@ -218,9 +222,9 @@ rf-pilot-easyeda/
 │   ├── eda/                     # 嘉立创EDA 官方 lceda-pro 活跃窗口抓取、无头重铺铜与原生 DRC 闭环
 │   ├── report/                  # 单端射频 / 高速差分 / 上电防呆零依赖 SVG HTML 报告生成器
 │   ├── agent/                   # 12 厂商 OpenAI 兼容适配层、ReAct 自纠编排与批量跑分套件
-│   ├── mcp_server.py            # 标准 MCP Server（15 个确定性工具 + 宿主调用自动留痕）
+│   ├── mcp_server.py            # 标准 MCP Server（16 个确定性工具 + 宿主调用自动留痕）
 │   └── cli.py                   # rf-pilot 命令行入口
-├── tests/                       # 58 项单元、R/L/C、多域接地、整板手术/ECO、多轮自纠与 lceda-pro 实机测试
+├── tests/                       # 60 项单元、R/L/C、多域接地、三端换料同步、整板手术/ECO、多轮自纠与 lceda-pro 实机 ERC/DRC 测试
 ├── SKILL.md                     # Agent Skill 标准操作手册
 └── vendors.example.yaml         # 多厂商模型配置模板（不含密钥）
 ```
@@ -233,7 +237,7 @@ rf-pilot-easyeda/
 
 1. **离线“裸单文件 `.epcb2`”的外部封装焊盘依赖**：当输入完整 `.eprj3` 工程目录、`.epru`/`.epro2` 工程包或使用 `inspect_active_easyeda` 在线直连时，引擎可 100% 展开焊盘几何与原理图属性；若仅单独拷贝了脱离 `library/*.elib2` 外部库的单个 `.epcb2` 文件，离线模式下无法获取外部封装焊盘多边形（但仍可通过走线、过孔、`PAD_NET` 及标准 MPN 料号完成阻抗、射频链与阻容耐压核验）。
 2. **准静态电磁模型与分布 ABCD 矩阵的频段边界**：内置 6 拓扑传输线色散公式与级联微带 ABCD 矩阵面向常见板级射频与高速数字频段（`DC ~ 12 GHz` 准 TEM 主模），不能替代毫米波（`> 24 GHz`）、腔体谐振或 3D 天线远场辐射方向图的全波三维电磁仿真（如 HFSS / CST）。
-3. **自动改板的动作范围边界**：当前确定性修补器专注于单端射频与耦合差分走线的碰撞安全调宽、防撞 45° 倒角、悬空 Stub 剪除、缝合地孔/换层回流地孔/并联匹配地孔/板边屏蔽地孔补打及天线禁布区生成；对于需要大范围推挤邻近异网总线、跨层重布内电层割槽或反改原理图的场景，当前以输出精确定位报告与改版建议为主，不越权盲改整板拓扑。
+3. **自动改板的动作范围边界**：当前确定性修补器支持单端射频与耦合差分走线的碰撞安全调宽、防撞 45° 倒角、悬空 Stub 剪除、缝合地孔/换层回流地孔/并联匹配地孔/板边屏蔽地孔补打、无线模组板载天线全层禁布区挖空、细电源干路防撞加粗，以及**同封装元器件的【原理图 `.esch2` + PCB `.epcb2` + 嘉立创 SMT 生产 BOM 表】三端属性无损联动回写与原生 `ERC + DRC` 验签**；对于需要更换异形封装重连芯片引脚网络、大范围推挤邻近异网总线或跨层重布内电层割槽的场景，当前以输出精确定位报告与 `ECO.md` 改版建议为主，不越权拆毁原理图连线拓扑。
 4. **桌面客户端实机闭环的环境要求**：`validate_with_lceda`（无头重铺铜与官方原生 DRC）、`inspect_active_easyeda` 与 `highlight_in_easyeda` 需本机已安装 **嘉立创EDA 专业版客户端（v4.1.70+）**；在无图形桌面的纯服务器 CI 环境中，引擎自动切换至内置 Shapely 离线几何安全 DRC 与 54 项离线测试套件运行。
 
 ---

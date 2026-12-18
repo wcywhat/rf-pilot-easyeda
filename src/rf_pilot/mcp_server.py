@@ -283,8 +283,9 @@ def validate_with_lceda_json(
     project_path: str,
     net_name: str = "RF_ANT",
     rebuild_copper: bool = True,
+    include_erc: bool = False,
 ) -> dict[str, Any]:
-    """Run official lceda-pro format validate + headless copper repour + native DRC."""
+    """Run official lceda-pro format validate + headless copper repour + native DRC (+ optional Schematic ERC)."""
     from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable
 
     if detect_lceda_executable() is None:
@@ -299,10 +300,18 @@ def validate_with_lceda_json(
     proj_dir = Path(project_path)
     if proj_dir.is_file():
         proj_dir = proj_dir.parent.parent if proj_dir.parent.name.lower() == "pcb" else proj_dir.parent
-    eprj3_files = sorted(proj_dir.glob("*.eprj3"))
+    eprj3_files = (
+        sorted(proj_dir.glob("*.eprj3"))
+        or sorted(proj_dir.glob("*.epru"))
+        or sorted(proj_dir.glob("*.epro2"))
+    )
 
     native_drc = None
+    native_erc = None
     if eprj3_files:
+        if include_erc:
+            erc = cli.run_native_erc(eprj3_files[0], headless=True)
+            native_erc = erc.to_dict()
         drc = cli.run_native_drc(
             eprj3_files[0],
             rf_net=net_name,
@@ -317,7 +326,7 @@ def validate_with_lceda_json(
             "by_category": drc.by_category,
             "summary": drc.summary,
         }
-    return {
+    res_dict: dict[str, Any] = {
         "available": True,
         "format_validate": {
             "ok": fv.ok,
@@ -327,6 +336,9 @@ def validate_with_lceda_json(
         },
         "native_drc": native_drc,
     }
+    if native_erc is not None:
+        res_dict["native_erc"] = native_erc
+    return res_dict
 
 
 # Register MCP tools cleanly
@@ -414,9 +426,10 @@ def mcp_validate_with_lceda(
     project_path: str,
     net_name: str = "RF_ANT",
     rebuild_copper: bool = True,
+    include_erc: bool = False,
 ) -> str:
-    """Run official EasyEDA Pro (lceda-pro) format validate, headless copper repour, and native DRC check."""
-    kw = dict(project_path=project_path, net_name=net_name, rebuild_copper=rebuild_copper)
+    """Run official EasyEDA Pro (lceda-pro) format validate, headless copper repour, native PCB DRC, and optional native Schematic ERC check."""
+    kw = dict(project_path=project_path, net_name=net_name, rebuild_copper=rebuild_copper, include_erc=include_erc)
     return _mcp_json_with_trace("validate_with_lceda", kw, lambda: validate_with_lceda_json(**kw))
 
 
@@ -901,6 +914,52 @@ def mcp_apply_board_fix(
         live_session_id=live_session_id,
     )
     return _mcp_json_with_trace("apply_board_fix", kw, lambda: apply_board_fix_json(**kw))
+
+
+def sync_bom_and_run_erc_json(
+    project_path: str,
+    output_dir: str,
+    replacements: list[dict[str, Any]] | None = None,
+    auto_from_findings: bool = True,
+    validate_erc_drc: bool = False,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+) -> dict[str, Any]:
+    """3-Way Schematic + PCB + JLCPCB SMT BOM component upgrade write-back with native EasyEDA ERC + DRC dual sign-off."""
+    from rf_pilot.engine.board_surgery import sync_bom_sch_pcb_and_verify
+
+    return sync_bom_sch_pcb_and_verify(
+        project_path=project_path,
+        output_dir=output_dir,
+        replacements=replacements,
+        auto_from_findings=auto_from_findings,
+        validate_erc_drc=validate_erc_drc,
+        apply_to_live_easyeda=apply_to_live_easyeda,
+        live_session_id=live_session_id,
+    )
+
+
+@mcp.tool(name="sync_bom_and_run_erc")
+def mcp_sync_bom_and_run_erc(
+    project_path: str,
+    output_dir: str,
+    replacements: list[dict[str, Any]] | None = None,
+    auto_from_findings: bool = True,
+    validate_erc_drc: bool = False,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+) -> str:
+    """Synchronize LCSC Mall component replacements (`Cxxxxxx`, Value, Voltage Rating, MPN, Manufacturer) across 3 endpoints — Schematic (`.esch2`/`SCH_PAGE`), PCB (`.epcb2`), and JLCPCB SMT production BOM (`bom_jlcpcb_smt.csv`) + `ECO.md` — and optionally run official EasyEDA native Schematic ERC (`eda.sch_Drc.check`) + PCB DRC (`eda.pcb_Drc.check`) dual sign-off."""
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        replacements=replacements,
+        auto_from_findings=auto_from_findings,
+        validate_erc_drc=validate_erc_drc,
+        apply_to_live_easyeda=apply_to_live_easyeda,
+        live_session_id=live_session_id,
+    )
+    return _mcp_json_with_trace("sync_bom_and_run_erc", kw, lambda: sync_bom_and_run_erc_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:
