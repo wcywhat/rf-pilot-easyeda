@@ -29,6 +29,7 @@ from rf_pilot.engine.circuit_digest import extract_circuit_digest
 from rf_pilot.engine.datasheet_ingest import ingest_mcu_datasheet, list_builtin_mcu_profiles
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
+from rf_pilot.engine.layout_router import relocate_and_route_pcb as engine_relocate_and_route_pcb
 from rf_pilot.engine.mcu_swap import evaluate_mcu_swap as engine_evaluate_mcu_swap
 from rf_pilot.engine.preflight import run_preflight_audit
 from rf_pilot.engine.rf_chain import discover_rf_chains
@@ -1218,6 +1219,97 @@ def mcp_evaluate_mcu_swap(
         min_clearance_mil=min_clearance_mil,
     )
     return _mcp_json_with_trace("evaluate_mcu_swap", kw, lambda: evaluate_mcu_swap_json(**kw))
+
+
+def relocate_and_route_pcb_json(
+    project_path: str,
+    component_moves: list[dict[str, Any]] | None = None,
+    reroute_nets: list[str] | None = None,
+    net_rules: dict[str, dict[str, Any]] | None = None,
+    locked_designators: list[str] | None = None,
+    grid_mil: float | None = None,
+    routing_layers: list[int] | None = None,
+    ref_gnd_layer: int | None = None,
+    min_clearance_mil: float = 7.0,
+    enable_ripup_and_reroute: bool = True,
+    enable_congestion_push: bool = True,
+    add_hs_return_gnd_vias: bool = True,
+    output_dir: str | None = None,
+    confirmed: bool = False,
+    validate_erc_drc: bool = False,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+    save_live_after: bool = False,
+) -> dict[str, Any]:
+    """Relocate/rotate PCB components with collision & neighbor-push guards, then re-route affected nets using our custom physics-aware 45° multi-layer A* Steiner router (NOT EasyEDA's built-in Beta autorouter)."""
+    try:
+        return engine_relocate_and_route_pcb(
+            project_path,
+            component_moves=component_moves,
+            reroute_nets=reroute_nets,
+            net_rules=net_rules,
+            locked_designators=locked_designators,
+            grid_mil=grid_mil,
+            routing_layers=tuple(routing_layers) if routing_layers else (1, 2),
+            ref_gnd_layer=ref_gnd_layer,
+            min_clearance_mil=min_clearance_mil,
+            enable_ripup_and_reroute=enable_ripup_and_reroute,
+            enable_congestion_push=enable_congestion_push,
+            add_hs_return_gnd_vias=add_hs_return_gnd_vias,
+            output_dir=output_dir,
+            confirmed=confirmed,
+            validate_erc_drc=validate_erc_drc,
+            apply_to_live_easyeda=apply_to_live_easyeda,
+            live_session_id=live_session_id,
+            save_live_after=save_live_after,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="relocate_and_route_pcb")
+def mcp_relocate_and_route_pcb(
+    project_path: str,
+    component_moves: list[dict[str, Any]] | None = None,
+    reroute_nets: list[str] | None = None,
+    net_rules: dict[str, dict[str, Any]] | None = None,
+    locked_designators: list[str] | None = None,
+    grid_mil: float | None = None,
+    routing_layers: list[int] | None = None,
+    ref_gnd_layer: int | None = None,
+    min_clearance_mil: float = 7.0,
+    enable_ripup_and_reroute: bool = True,
+    enable_congestion_push: bool = True,
+    add_hs_return_gnd_vias: bool = True,
+    output_dir: str | None = None,
+    confirmed: bool = False,
+    validate_erc_drc: bool = False,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
+    save_live_after: bool = False,
+) -> str:
+    """Constraint-aware PCB component relocation + custom physics-aware 45° multi-layer A* Steiner router (GND split avoidance, 3W crosstalk repulsion, automatic L1<->L2 crossing vias + HS return GND vias, Rip-up & Reroute, neighbor congestion push, orphan GND reconnection). Runs read-only in-memory preview (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
+    kw = dict(
+        project_path=project_path,
+        component_moves=component_moves,
+        reroute_nets=reroute_nets,
+        net_rules=net_rules,
+        locked_designators=locked_designators,
+        grid_mil=grid_mil,
+        routing_layers=routing_layers,
+        ref_gnd_layer=ref_gnd_layer,
+        min_clearance_mil=min_clearance_mil,
+        enable_ripup_and_reroute=enable_ripup_and_reroute,
+        enable_congestion_push=enable_congestion_push,
+        add_hs_return_gnd_vias=add_hs_return_gnd_vias,
+        output_dir=output_dir,
+        confirmed=confirmed,
+        validate_erc_drc=validate_erc_drc,
+        apply_to_live_easyeda=apply_to_live_easyeda,
+        live_session_id=live_session_id,
+        save_live_after=save_live_after,
+    )
+    return _mcp_json_with_trace("relocate_and_route_pcb", kw, lambda: relocate_and_route_pcb_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

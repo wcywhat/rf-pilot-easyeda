@@ -19,10 +19,10 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（155 / 155 测试全绿）
+## 二、当前已完成的核心架构与功能（163 / 163 测试全绿）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
-   - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、新增贴片阻容封装与 `PAD_NET`。
+   - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
    - `sch_parser.py`：解析 `.esch2` / `SCH_PAGE`；`SafeEschPatcher` 支持原理图新增阻容元件、多分支 `WIRE`/`LINE`/`ATTR(NET)` 断线重连、引脚重映射与属性同步。
 2. **TXLINE 级 6 拓扑电磁物理与分布 ABCD 匹配引擎（`src/rf_pilot/physics/` & `rlc_audit.py`）**
    - 微带线、带状线、CPW、CPWG、耦合微带差分、耦合带状线差分的色散阻抗与导体/介质损耗（dB/cm）正逆向求解；嘉立创 2/4/6/8 层及 Rogers 叠层库（缺 `LAYER_PHYS` 显式告警绝不盲猜）；串入微带线真实电长度相位的二端口复数 ABCD 矩阵 $Z_{\text{in}}$ 与 $S_{11}/S_{21}$ 核算。
@@ -37,7 +37,9 @@
 5. **芯片数据手册（PDF/MD/JSON）解析驱动的主控换型与二次迭代（`datasheet_ingest.py`、`mcu_swap.py`）**
    - `ingest_mcu_datasheet`：纯 Python 确定性提取 PDF/MD 数据手册引脚表、`FT` 5V 耐受、`VCAP` 内核电容、最快上升沿 $t_r$、最大插损预算（dB）（带页码出处）；
    - `evaluate_mcu_swap`：计算换芯后临界传输线长 $L_{\text{crit}} = (t_r \cdot v_p)/6$ 缩短导致的新晋高速敏感线、高频衰减（dB）、`5V` 非 FT 烧毁风险与 `VCAP` 需求；**同封装换芯**全自动闭环并触发第二轮 `post_swap_verification` 收敛复验；**跨异形封装换芯**自动输出一对一引脚迁移表与 `board_pins_draft.h` 并诚实归入 `MANUAL_REVIEW`。
-6. **20 个标准 MCP 工具 + 5 个开源复现案例 + 实机 `ERC=0 & DRC=0` 闭环**
+6. **物理约束 PCB 器件挪位 + 自研 45° 多层 A\* Steiner 布线引擎（`layout_router.py`）**
+   - `relocate_and_route_pcb`（MCP 工具 #21 / CLI `rf-pilot layout-route`）：**不调用嘉立创自带 Beta 自动布线**，自研向量化 8 方向（45°）多层 A\* Steiner 路由器；支持指定坐标或按引脚贴近自动布局、板框/禁布区/锁定件保护与小阻容邻居推挤、参考地跨分割自动绕行（`100%` 完整地覆盖）、3W 串扰排斥、自动 `L1↔L2` `NORMAL` 过孔换层 + 高速伴随回流地孔、Rip-up & Reroute 拆线重布、拥塞小阻容自愈推挤、共享地线拆除后的孤立 `GND` 焊盘全板检测与接地闭环、前后对比 `report_layout_route.html`、`confirmed=True` 安全门禁、`--live` 实机画布移位/画线同步及 `lceda-pro` 原生 `DRC = 0` 验签。
+7. **21 个标准 MCP 工具 + 5 个开源复现案例 + 实机 `ERC=0 & DRC=0` 闭环**
    - `cases/` 内置 5 个完整案例：`esp32_2g4_4layer`、`lora_subg_split_gnd`、`usb_hs_diff_4layer`、`crowded_rf_self_heal_4layer`（7628 钳位 -> 自主切 3313 叠层多轮自纠）、**`full_board_reshape_4layer`（含完整 `.esch2` 原理图 + `.epcb2` 4层板的多域三端重塑与 0 飞线全绿样板）**，外加 `cases/datasheets/` 数据手册样本。
 
 ---
@@ -45,7 +47,7 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 155 项自动化与实机测试
+# 1. 跑全套 163 项自动化与实机测试
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）

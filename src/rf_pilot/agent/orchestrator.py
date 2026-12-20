@@ -26,6 +26,7 @@ from rf_pilot.mcp_server import (
     list_stackups_and_materials,
     plan_board_reshape_json,
     preflight_check_json,
+    relocate_and_route_pcb_json,
     search_lcsc_part_json,
     sync_bom_and_run_erc_json,
     trace_rf_chain_json,
@@ -59,6 +60,8 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
    - 当用户提出整板重塑、工程改版、换芯联动改板、60+项体检联动改板、全板降本换料、供电升规或 GPIO 重映射需求时（注意：常规单网络射频/差分线专项调优如 `apply_rf_fix` / `apply_diff_pair_fix` 仍按第4条自主闭环执行），你**必须**先调用只读工具 `plan_board_reshape` 生成分级重塑方案（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`）；
    - 随后用通俗直白的“大白话”向工程师汇报分级建议、`plan_hash`、条目编号（如 `RSH-001`）、可调参数（如 `lcsc_id`、`to_pin`、`target_width_mil`）及人工边界提醒，并**立刻停下来等待工程师确认勾选或调整参数**；
    - 在工程师明确回复确认之前，**严禁擅自调用 `execute_board_reshape(confirmed=True)`**，绝不越权改板！仅当工程师明确确认后，才按其勾选的 `approved_item_ids` / `rejected_item_ids` / `item_overrides` 调用 `execute_board_reshape(confirmed=True, ...)` 执行；若方案包含 `mcu_swap` 域，需检查返回的 `post_swap_verification` 是否已收敛（`converged=true`）并如实汇报残留边界项。
+8. 物理约束 PCB 布局调整与自研 45° 多层 A* 布线工作流（`relocate_and_route_pcb`）：
+   - 当用户要求挪动器件位置（如把退耦电容拉近主控电源脚、给新元件腾位置）并对受影响网络执行 45° 物理感知重布线（避开参考地跨分割槽、3W 串扰排斥、自动换层过孔+高速回流地孔、拆线重布 Rip-up & Reroute、自动补全孤立 GND 焊盘接地）时，先调用 `relocate_and_route_pcb(..., confirmed=False)` 做纯内存零落盘预演，汇报移位坐标、布通率、换层孔与参考地覆盖率；待工程师确认后再调用 `confirmed=True` 写回 `.eprj3` 工程或实时同步至嘉立创EDA画布并触发原生 DRC 验签。
 """
 
 
@@ -449,6 +452,41 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "relocate_and_route_pcb",
+            "description": "物理约束 PCB 器件挪位 + 自研 45° 多层 A* Steiner 布线引擎（不依赖嘉立创自带 Beta 自动布线）：支持指定坐标或按引脚贴近自动布局、避让小阻容邻居、参考地跨分割自动绕行、3W 串扰排斥、自动 L1<->L2 换层过孔+伴随高速回流地孔、Rip-up & Reroute 与孤立 GND 焊盘自动接地。默认 confirmed=false 仅内存预演不改文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "component_moves": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "器件移位列表：支持 {designator, x, y, angle?} 或 {designator, near_designator, target_net?, preferred_distance_mil?}",
+                    },
+                    "reroute_nets": {"type": "array", "items": {"type": "string"}},
+                    "net_rules": {"type": "object"},
+                    "locked_designators": {"type": "array", "items": {"type": "string"}},
+                    "grid_mil": {"type": "number"},
+                    "routing_layers": {"type": "array", "items": {"type": "integer"}},
+                    "ref_gnd_layer": {"type": "integer"},
+                    "min_clearance_mil": {"type": "number", "default": 7.0},
+                    "enable_ripup_and_reroute": {"type": "boolean", "default": True},
+                    "enable_congestion_push": {"type": "boolean", "default": True},
+                    "add_hs_return_gnd_vias": {"type": "boolean", "default": True},
+                    "output_dir": {"type": "string"},
+                    "confirmed": {"type": "boolean", "default": False},
+                    "validate_erc_drc": {"type": "boolean", "default": False},
+                    "apply_to_live_easyeda": {"type": "boolean", "default": False},
+                    "live_session_id": {"type": "string"},
+                    "save_live_after": {"type": "boolean", "default": False},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
 ]
 
 
@@ -474,6 +512,7 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "execute_board_reshape": execute_board_reshape_json,
         "ingest_mcu_datasheet": ingest_mcu_datasheet_json,
         "evaluate_mcu_swap": evaluate_mcu_swap_json,
+        "relocate_and_route_pcb": relocate_and_route_pcb_json,
     }
 
 

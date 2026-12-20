@@ -232,6 +232,27 @@ def main(argv: list[str] | None = None) -> int:
     p_rapply.add_argument("--allow-session-mismatch", action="store_true", help="Allow applying even if live session differs from plan")
     p_rapply.add_argument("--out", default="output/reshape_applied", help="Output directory for patched_project, ECO.md, bom_jlcpcb_smt.csv & report")
 
+    p_lroute = sub.add_parser(
+        "layout-route",
+        help="Constraint-aware PCB component relocation + custom physics-aware 45° multi-layer A* Steiner router",
+    )
+    p_lroute.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru project")
+    p_lroute.add_argument("--move", action="append", default=[], help="Explicit component move 'DES:X:Y[:ANGLE]' (repeatable)")
+    p_lroute.add_argument("--pull-near", action="append", default=[], help="Constraint-guided move 'DES:ANCHOR[:NET][:DIST_MIL]' (repeatable)")
+    p_lroute.add_argument("--nets", default="", help="Comma-separated extra nets to strip and re-route (e.g. SPI_CS,+12V,3V3)")
+    p_lroute.add_argument("--lock", default="", help="Comma-separated locked component designators")
+    p_lroute.add_argument("--grid", type=float, default=None, help="Optional A* grid resolution in mil (default: adaptive)")
+    p_lroute.add_argument("--min-clearance", type=float, default=7.0, help="Minimum copper clearance in mil (default: 7.0)")
+    p_lroute.add_argument("--no-ripup", action="store_true", help="Disable Rip-up & Reroute")
+    p_lroute.add_argument("--no-congestion-push", action="store_true", help="Disable automatic passive congestion push")
+    p_lroute.add_argument("--no-return-vias", action="store_true", help="Disable companion GND return-path vias on HS layer transitions")
+    p_lroute.add_argument("--confirm", action="store_true", help="Confirm and write patched project/report (without --confirm runs pure dry-run preview)")
+    p_lroute.add_argument("--native-drc", action="store_true", help="Run official lceda-pro format validate + headless repour + native DRC")
+    p_lroute.add_argument("--live", action="store_true", help="Also apply moves & routed tracks/vias live to the active EasyEDA window")
+    p_lroute.add_argument("--session-id", default=None, help="Explicit EasyEDA live session ID")
+    p_lroute.add_argument("--save-live", action="store_true", help="Save the active EasyEDA document after live update")
+    p_lroute.add_argument("--out", default="output/layout_route", help="Output directory for routed_project, report_layout_route.html & ECO.md")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "diagnose":
@@ -864,6 +885,55 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res_exec, indent=2, ensure_ascii=False))
         return 0 if res_exec.get("executed") is True else 1
+
+    if args.cmd == "layout-route":
+        from rf_pilot.mcp_server import relocate_and_route_pcb_json
+
+        moves: list[dict[str, Any]] = []
+        for raw in args.move or []:
+            parts = [p.strip() for p in str(raw).split(":")]
+            if len(parts) < 3:
+                print(f"错误：无效的 --move 格式 '{raw}'，应为 DES:X:Y[:ANGLE]", file=sys.stderr)
+                return 2
+            mv_d: dict[str, Any] = {"designator": parts[0], "x": float(parts[1]), "y": float(parts[2])}
+            if len(parts) >= 4 and parts[3] != "":
+                mv_d["angle"] = float(parts[3])
+            moves.append(mv_d)
+        for raw in args.pull_near or []:
+            parts = [p.strip() for p in str(raw).split(":")]
+            if len(parts) < 2:
+                print(f"错误：无效的 --pull-near 格式 '{raw}'，应为 DES:ANCHOR[:NET][:DIST_MIL]", file=sys.stderr)
+                return 2
+            pn_d: dict[str, Any] = {"designator": parts[0], "near_designator": parts[1]}
+            if len(parts) >= 3 and parts[2]:
+                pn_d["target_net"] = parts[2]
+            if len(parts) >= 4 and parts[3]:
+                pn_d["preferred_distance_mil"] = float(parts[3])
+            moves.append(pn_d)
+
+        extra_nets = [n.strip() for n in str(args.nets or "").split(",") if n.strip()]
+        locked = [d.strip() for d in str(args.lock or "").split(",") if d.strip()]
+        res_lr = relocate_and_route_pcb_json(
+            project_path=args.project,
+            component_moves=moves or None,
+            reroute_nets=extra_nets or None,
+            locked_designators=locked or None,
+            grid_mil=args.grid,
+            min_clearance_mil=args.min_clearance,
+            enable_ripup_and_reroute=not args.no_ripup,
+            enable_congestion_push=not args.no_congestion_push,
+            add_hs_return_gnd_vias=not args.no_return_vias,
+            output_dir=args.out,
+            confirmed=bool(args.confirm),
+            validate_erc_drc=bool(args.native_drc),
+            apply_to_live_easyeda=bool(args.live),
+            live_session_id=args.session_id,
+            save_live_after=bool(args.save_live),
+        )
+        print(json.dumps(res_lr, indent=2, ensure_ascii=False))
+        if not res_lr.get("ok"):
+            return 1
+        return 0
 
     return 0
 

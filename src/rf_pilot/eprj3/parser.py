@@ -1229,6 +1229,79 @@ class SafeEpcb2Patcher:
     def delete_arc(self, arc_id: str) -> None:
         self._pending_lines.append(self._format_record("ARC", arc_id, self._alloc_ticket(), None))
 
+    def delete_via(self, via_id: str) -> None:
+        self._pending_lines.append(self._format_record("VIA", via_id, self._alloc_ticket(), None))
+
+    def move_component(
+        self,
+        comp: ComponentPrimitive,
+        new_x: float,
+        new_y: float,
+        new_angle: float | None = None,
+    ) -> dict[str, Any]:
+        """Relocate/rotate an existing PCB COMPONENT, shift child ATTRs, and update in-memory pad coordinates."""
+        old_x, old_y, old_angle = float(comp.x), float(comp.y), float(comp.angle)
+        nx = round(float(new_x), 4)
+        ny = round(float(new_y), 4)
+        target_angle = round(old_angle if new_angle is None else float(new_angle) % 360.0, 4)
+        dx = nx - old_x
+        dy = ny - old_y
+
+        payload = dict(comp.raw)
+        payload["x"] = nx
+        payload["y"] = ny
+        payload["angle"] = target_angle
+        payload.setdefault("partitionId", "")
+        payload.setdefault("groupId", 0)
+        payload.setdefault("layerId", comp.layer_id)
+        payload.setdefault("locked", False)
+        payload.setdefault("zIndex", -1)
+        self._pending_lines.append(self._format_record("COMPONENT", comp.id, self._alloc_ticket(), payload))
+
+        # Keep component silkscreen/designator child ATTR coordinates aligned with the moved body
+        for arec in self.doc.compacted_records.values():
+            if (
+                arec.rec_type == "ATTR"
+                and isinstance(arec.data, dict)
+                and str(arec.data.get("parentId") or "") == comp.id
+                and arec.data.get("x") is not None
+                and arec.data.get("y") is not None
+            ):
+                na = dict(arec.data)
+                na["x"] = round(float(na["x"]) + dx, 4)
+                na["y"] = round(float(na["y"]) + dy, 4)
+                arec.data = na
+                self._pending_lines.append(self._format_record("ATTR", arec.rec_id, self._alloc_ticket(), na))
+
+        # Update in-memory component & expanded world pad coordinates/rotations
+        rad_delta = math.radians(target_angle - old_angle)
+        ca, sa = math.cos(rad_delta), math.sin(rad_delta)
+        comp.x = nx
+        comp.y = ny
+        comp.angle = target_angle
+        comp.raw = payload
+        moved_pads = 0
+        for pad in self.doc.pads.values():
+            if pad.id.startswith(comp.id):
+                rx = pad.center_x - old_x
+                ry = pad.center_y - old_y
+                pad.center_x = round(nx + rx * ca - ry * sa, 4)
+                pad.center_y = round(ny + rx * sa + ry * ca, 4)
+                pad.pad_angle = round((pad.pad_angle + (target_angle - old_angle)) % 360.0, 4)
+                moved_pads += 1
+
+        return {
+            "component_id": comp.id,
+            "designator": comp.designator,
+            "old_x": round(old_x, 4),
+            "old_y": round(old_y, 4),
+            "old_angle": round(old_angle, 4),
+            "new_x": nx,
+            "new_y": ny,
+            "new_angle": target_angle,
+            "moved_pads": moved_pads,
+        }
+
     @staticmethod
     def _format_dochead(doc_type: str, doc_uuid: str, client: str = "rf_pilot") -> str:
         now_ms = int(time.time() * 1000)

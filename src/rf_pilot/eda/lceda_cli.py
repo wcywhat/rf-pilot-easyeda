@@ -1248,6 +1248,7 @@ class LcedaCli:
         backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
 
         payload = {
+            "componentMoves": operations.get("component_moves") or [],
             "lineWidthUpdates": operations.get("line_width_updates") or [],
             "deleteLineIds": operations.get("delete_line_ids") or [],
             "deleteLineSpecs": operations.get("delete_line_specs") or [],
@@ -1270,6 +1271,7 @@ class LcedaCli:
         const targetPcb = pcbs.find(p => curPage && p.uuid === curPage.uuid) || pcbs[0];
         const tabId = await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
 
+        let movedComponents = 0;
         let modifiedLines = 0;
         let deletedLines = 0;
         let createdLines = 0;
@@ -1373,6 +1375,50 @@ class LcedaCli:
           }}
           return matched;
         }};
+
+        // 0. Move/rotate PCB components first so newly created traces land on updated pads
+        if (Array.isArray(ops.componentMoves) && ops.componentMoves.length > 0) {{
+          let allComps = [];
+          try {{
+            allComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+          }} catch (e) {{
+            allComps = [];
+          }}
+          for (const mv of ops.componentMoves) {{
+            try {{
+              let targetPid = String(mv.primitive_id || '').trim();
+              if (!targetPid && mv.designator) {{
+                const wantDes = String(mv.designator).trim().toUpperCase();
+                for (const c of allComps) {{
+                  const d = (c && typeof c.getState_Designator === 'function')
+                    ? String(c.getState_Designator() || '').trim().toUpperCase()
+                    : '';
+                  if (d === wantDes && typeof c.getState_PrimitiveId === 'function') {{
+                    targetPid = String(c.getState_PrimitiveId() || '').trim();
+                    break;
+                  }}
+                }}
+              }}
+              if (!targetPid) {{
+                errors.push(`component_moves error: component not found for designator=${{String(mv.designator || '')}}`);
+                continue;
+              }}
+              const prop = {{ x: Number(mv.x), y: Number(mv.y) }};
+              if (mv.rotation !== undefined && mv.rotation !== null) {{
+                prop.rotation = Number(mv.rotation);
+              }}
+              const cobj = await eda.pcb_PrimitiveComponent.modify(targetPid, prop);
+              if (cobj) {{
+                movedComponents += 1;
+                touchedIds.push(targetPid);
+                focusXs.push(Number(mv.x));
+                focusYs.push(Number(mv.y));
+              }}
+            }} catch (e) {{
+              errors.push(`component_moves error: ${{e && e.message ? e.message : String(e)}}`);
+            }}
+          }}
+        }}
 
         // A. Modify line widths
         for (const item of ops.lineWidthUpdates) {{
@@ -1523,6 +1569,7 @@ class LcedaCli:
             saved: false,
             errors,
             pcbName: targetPcb.name || 'PCB',
+            movedComponents,
             modifiedLines,
             deletedLines,
             createdLines,
@@ -1584,7 +1631,7 @@ class LcedaCli:
             }} catch (e) {{}}
           }}
           const msg = ops.toastMessage || (
-            `RF-Pilot 已实时修补画布: 调宽=${{modifiedLines}}, 新线=${{createdLines}}, 过孔=${{createdVias}}, 挖空区=${{createdRegions}} (可 Ctrl+Z 撤销)`
+            `RF-Pilot 已实时修补画布: 移位=${{movedComponents}}, 调宽=${{modifiedLines}}, 删旧线=${{deletedLines}}, 新布线=${{createdLines}}, 过孔=${{createdVias}}, 挖空区=${{createdRegions}} (可 Ctrl+Z 撤销)`
           );
           try {{
             if (eda.sys_Message && eda.sys_Message.showToastMessage) eda.sys_Message.showToastMessage(msg, 'info', 7);
@@ -1596,6 +1643,7 @@ class LcedaCli:
           ok: true,
           saved: savedOk,
           pcbName: targetPcb.name || 'PCB',
+          movedComponents,
           modifiedLines,
           deletedLines,
           createdLines,
@@ -1621,6 +1669,7 @@ class LcedaCli:
             "backup_snapshot_path": backup_snap.snapshot_path,
             "undo_hint": "修改前快照已自动备份，且可在嘉立创EDA窗口中直接按 Ctrl+Z 逐步撤销。",
             "applied_counts": {
+                "moved_components": int(val.get("movedComponents") or 0),
                 "modified_lines": int(val.get("modifiedLines") or 0),
                 "deleted_lines": int(val.get("deletedLines") or 0),
                 "created_lines": int(val.get("createdLines") or 0),

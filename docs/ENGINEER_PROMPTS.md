@@ -7,7 +7,7 @@
 
 ## 一、核心工作流：60+ 项体检 → 分级重塑方案 → 勾选改参 → 确认执行
 
-系统内置 **73 条确定性排雷规则代码**（覆盖连通性、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/差分对、多域接地、SI/PI/EMC）、**20 个标准 MCP 工具**（含第 19 号 `ingest_mcu_datasheet` 与第 20 号 `evaluate_mcu_swap`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
+系统内置 **73 条确定性排雷规则代码**（覆盖连通性、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/差分对、多域接地、SI/PI/EMC）、**21 个标准 MCP 工具**（含第 19 号 `ingest_mcu_datasheet`、第 20 号 `evaluate_mcu_swap` 与第 21 号自研 45° 多层 A\* 布局布线工具 `relocate_and_route_pcb`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
 
 调用 `plan_board_reshape`（或 `rf-pilot reshape-plan`）后，所有问题与改版建议会按风险与边界分成四级：
 
@@ -227,7 +227,33 @@
 
 ---
 
-## 七、真实能力边界对照表 & 20 工具速查
+### 📋 提示词模板 7：挪动 PCB 器件布局 + 自研 45° 多层 A\* 物理感知重布线（不依赖嘉立创自带自动布线）
+
+**第 1 轮（纯内存预演移位与 45° 避跨分割/自动换层布线方案，不改动文件）：**
+```text
+帮我用 `relocate_and_route_pcb`（先传 `confirmed=false` 仅内存预演）调整 `<工程路径>` 的 PCB 布局并重布受影响走线：
+1. 把退耦电容 `C2` 拉近到 `U2` 的 `+12V` 引脚附近（如果旁边有未锁定的小阻容挡路允许自动避让推挤），并把 `R1` 挪到 `(130, 330)`；
+2. 对 `SPI_CS`（按高速线，避开内层地跨分割槽且自动补回流地孔）、`+12V`（20 mil）和 `3V3`（18 mil，遇挡路自动打 `NORMAL` 过孔切底层 L2 跨线）用自研 45° 多层 A* 引擎重布，并自动接回所有失去地线的孤立 `GND` 焊盘；
+3. 告诉我移位后坐标、每条网的布通率、换层过孔数、参考地覆盖率和耗时，等我确认后再落盘或同步画布。
+```
+
+**第 2 轮（确认后落盘并跑嘉立创原生 DRC 验签）：**
+```text
+预演方案确认无误，请调用 `relocate_and_route_pcb(..., confirmed=true, validate_erc_drc=true)` 生成改版工程、`report_layout_route.html` 前后可视化对比图与 `ECO.md`，并把官方 `format validate` 和重铺铜后原生 `DRC` 结果发给我。
+```
+
+**对应 CLI 命令：**
+```powershell
+# 1. 纯内存零落盘预演
+.venv\Scripts\python.exe -m rf_pilot.cli layout-route cases/full_board_reshape_4layer --move C2:560:290 --move R1:130:330 --nets SPI_CS,+12V,3V3
+
+# 2. 工程师确认后落盘 + 官方 lceda-pro 格式校验 + 重铺铜 + 原生 DRC（加 --live 可实时同步打开的嘉立创窗口）
+.venv\Scripts\python.exe -m rf_pilot.cli layout-route cases/full_board_reshape_4layer --move C2:560:290 --move R1:130:330 --nets SPI_CS,+12V,3V3 --confirm --native-drc --out output/layout_route_demo
+```
+
+---
+
+## 七、真实能力边界对照表 & 21 工具速查
 
 ### 1. 真实能力边界对照表（100% 对齐当前代码实测行为）
 
@@ -239,15 +265,16 @@
 | **安全 GPIO 重映射 (场景 C)** | ESP32-S3/ESP32/STM32 全系列/RP2040 安全空闲脚识别（含 STM32 SWD/BOOT0/JTAG/PC13~15 防呆）；原理图剥离与重连；先清 PCB 旧焊盘走线再改 `PAD_NET`；尝试防撞折线拉线；生成 `board_pins.h` 与 `ECO.md` | 剩余 0 个安全空闲 GPIO 时绝不强占 Flash/PSRAM/Strapping/SWD/BOOT0/已占用脚；局部走线过密受阻时保留干净 `PAD_NET` 飞线并在 `ECO.md` 提醒人工拉线，不推挤全板其它信号总线 |
 | **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册或内置芯片库（带页码出处）；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔（`rf_single` 跳过天线禁空）+ `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔与 SCH/PCB 绑定 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
 | **主控换芯：跨异形封装 (`package_compatible=False`)** | 自动识别跨封装（如 `LQFP-48 → LQFP-100` / 异形封装），输出完整引脚迁移对照表 `pin_migration_table`、高速物理敏感度与风险报告、以及新版固件头文件草案 `board_pins_draft.h` | **绝不强行拆毁 PCB 封装焊盘或自动重排异形主控周边扇出**，全部安全转入 `MANUAL_REVIEW`（`MCU_SWAP_CROSS_PACKAGE_MANUAL_LAYOUT`）供工程师人工重绘封装布局 |
-| **原理图与 PCB 协同** | 原理图追加 V3 记录与活体 API 新增阻容、加减改 `WIRE`/`LINE`/`ATTR(NET)`、重映射引脚；PCB 改线宽/过孔/禁布区/铺铜、精确坐标与焊盘朝向（`[0,90,180,270]`）校验、`bom_jlcpcb_smt.csv` 三端同步 | 不做整板自动布局布线（Auto-Place/Auto-Route）或大规模推挤 BGA 扇出扇入总线；不替代三维全波电磁仿真（HFSS/CST） |
+| **原理图与 PCB 协同** | 原理图追加 V3 记录与活体 API 新增阻容、加减改 `WIRE`/`LINE`/`ATTR(NET)`、重映射引脚；PCB 改线宽/过孔/禁布区/铺铜、精确坐标与焊盘朝向（`[0,90,180,270]`）校验、`bom_jlcpcb_smt.csv` 三端同步 | 不替代三维全波电磁仿真（HFSS/CST）；不擅自跨封装扩焊盘 |
+| **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件保护与小阻容推挤）；自研 45° 多层 Steiner A\* 重布（参考地跨分割自动绕行 `100%` 覆盖、3W 串扰排斥、自动 `L1↔L2` 换层与伴随高速回流地孔、Rip-up & Reroute、拥塞推挤、孤立 GND 自动补地孔）；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版与局部/中小板（数十网络级）物理感知布局与布线修正**，不是 500 器件 8 层 DDR4/BGA 工业全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
 | **实机闭环与验签** | 连接 `lceda-pro v4.1.70+`；`.epru` 备份；单源真值 `importChanges` 同步；`format validate`；`rebuildAllCopperRegions()`；原生 `ERC + DRC` 验签 | 无桌面客户端纯服务器环境不运行原生 ERC/DRC（自动回退至离线 Shapely DRC）；实机同步途中遇错立即中止且不调用 `save()` |
 
-### 2. 20 个标准 MCP 工具速查
+### 2. 21 个标准 MCP 工具速查
 
 - **体检与摘要（5）**：`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`
 - **射频/差分物理求解与防撞调优（5）**：`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`
 - **客户端实时巡检/高亮/选型/手术/三端同步（6）**：`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`validate_with_lceda`
-- **人机协同整板重塑与数据手册换芯（4）**：`plan_board_reshape`（支持 `target_mcu_datasheet`）、`execute_board_reshape`（含 `post_swap_verification`）、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）
+- **人机协同整板重塑、数据手册换芯与 45° 多层布局布线（5）**：`plan_board_reshape`（支持 `target_mcu_datasheet`）、`execute_board_reshape`（含 `post_swap_verification`）、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）
 
 ---
 
