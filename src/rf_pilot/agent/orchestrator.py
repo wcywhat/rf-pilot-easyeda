@@ -52,8 +52,8 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
      a) 若 `apply_rf_fix` 返回 `acceptance_passed == false` 且 `width_clamped_segments` 非空（说明当前厚介质叠层如 `JLC04161H-7628` 所需 50Ω 线宽太宽，被邻近异网走线/焊盘净距钳位），你必须主动调用 `list_stackups` / `calculate_impedance`，切换为薄介质叠层（如 `JLC04161H-3313` 或 `JLC04101H-3313`，使 50Ω 线宽降至 ~6.7 mil 穿过狭窄通道）并重新调用 `apply_rf_fix` 自纠！
      b) 若 `validate_with_lceda` 返回 `clearance_error_count > 0`，必须调大 `min_clearance_mil`（如 6 -> 8 -> 10）或切换更薄介质叠层重修，直到 `acceptance_passed == true` 且原生 DRC 间距报错清零！
 5. 清晰交付：用精炼专业中文汇报优化前后量化指标对比、推荐的立创商城 `Cxxxxxx` 替换料号、交付的 `report.html` / `ECO.md` / `board_pins.h` 路径及残留人工复核建议。
-6. 芯片数据手册解析与主控换芯（MCU Swap）全物理评估工作流：
-   - 当用户要求解析芯片数据手册或给出本地 `.pdf`/`.md`/`.json` 规格书路径及内置型号（如 `STM32F411CEU6`、`STM32G431CBT6`、`STM32H750VBT6`、`ESP32-S3-WROOM-1-N16R8`）时，调用 `ingest_mcu_datasheet` 提取带页码出处的电源范围、峰值电流、引脚复用、`5V` 容忍（FT/非 FT）、`VCAP` 内核电容及高速上升沿/插损预算；
+6. 芯片数据手册解析（含立创系统库在线抓取官方 PDF）与主控换芯（MCU Swap）全物理评估工作流：
+   - 当用户要求查任意芯片/器件数据手册或直接给出型号/立创 `C` 编号（如 `STM32F407VET6`、`C28730`、`ESP32-C3`、`C5137636`）或本地 `.pdf`/`.md`/`.json` 规格书时，调用 `ingest_mcu_datasheet` 自动从嘉立创系统库提取 100% 精准引脚表并在线下载缓存立创官方原厂 PDF 数据手册进行融合解析（输出带页码出处的电源范围、峰值电流、引脚复用、`5V` 容忍 FT/非 FT、`VCAP` 内核电容、高速上升沿/插损预算与 PDF 路径）；
    - 当用户提出主控换芯、引脚迁出或高速边沿敏感度评估时，可先调用 `evaluate_mcu_swap` 评估高速临界长度 `L_crit` 跃升、高频插入损耗（dB）、时序偏斜、`5V` 非 FT 烧毁风险、`VCAP` 内核电容缺失、冲突引脚安全 GPIO 重映射以及同封装可自动改版 vs 跨异形封装人工布局边界；
    - 若要将换芯纳入整板分级重塑方案，调用只读工具 `plan_board_reshape(..., target_mcu_datasheet=...)`（可附带 `current_mcu_datasheet` 与 `mcu_designator`），待工程师明确确认后再由 `execute_board_reshape(confirmed=True, ...)` 执行联动修改与换芯后第二轮收敛复验（`post_swap_verification`）。
 7. 整板重塑与工程改版的人机协同确认（HITL）铁律：
@@ -414,14 +414,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ingest_mcu_datasheet",
-            "description": "解析本地芯片数据手册（.pdf/.md/.txt/.json）或内置核验 MCU 型号（如 STM32F411CEU6、STM32G431CBT6、STM32H750VBT6、ESP32-S3-WROOM-1-N16R8），返回带页码出处的电源范围、峰值电流、引脚复用/5V耐压(FT)/VCAP 与高速边沿 SI 规格。",
+            "description": "解析芯片数据手册：支持①本地 .pdf/.md/.txt/.json；②内置核验 MCU 型号；③直接传任意芯片型号或立创 C 编号（如 STM32F407VET6、C28730、ESP32-C3、C5137636）自动连嘉立创EDA系统库拉取全部真实符号引脚 + 在线下载解析立创官方原厂 PDF 数据手册并缓存，返回带页码出处的电源、VCAP、5V FT 与高速 SI 规格。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "source_or_part": {
                         "type": "string",
-                        "description": "本地数据手册文件路径(.pdf/.md/.txt/.json)或内置芯片型号",
+                        "description": "本地数据手册路径(.pdf/.md/.json)、任意芯片型号(如 STM32F407VET6)或立创商城 C 编号(如 C28730)",
                     },
+                    "allow_live_lcsc": {"type": "boolean", "default": True},
+                    "prefer_live_lcsc": {"type": "boolean", "default": False},
+                    "download_pdf": {"type": "boolean", "default": True},
+                    "session_id": {"type": "string"},
                 },
                 "required": ["source_or_part"],
             },

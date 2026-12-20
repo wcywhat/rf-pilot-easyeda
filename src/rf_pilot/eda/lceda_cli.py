@@ -1208,6 +1208,7 @@ class LcedaCli:
                     "voltage_v": parsed_v,
                     "jlcpcb_part_class": part_cls,
                     "is_basic_part": part_cls.lower().startswith("basic"),
+                    "datasheet_url": str(op.get("Datasheet") or "").strip(),
                     "description": str(op.get("Description") or it.get("description") or "").strip(),
                 }
             )
@@ -1221,6 +1222,197 @@ class LcedaCli:
             "query": {"keyword": keyword, "value": value, "package": package, "min_voltage_v": min_voltage_v},
             "total_matched": len(candidates),
             "candidates": candidates[: max(1, limit)],
+        }
+
+    def fetch_lcsc_device_and_datasheet(
+        self,
+        query_or_lcsc_id: str,
+        *,
+        cache_dir: str | Path = "output/datasheet_cache",
+        download_pdf: bool = True,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Query EasyEDA System Library for a chip/part, extract its full symbol pin table, and auto-fetch its official LCSC PDF datasheet."""
+        import urllib.request
+        from ..eprj3.parser import parse_epcb2_line
+
+        q = str(query_or_lcsc_id or "").strip()
+        if not q:
+            raise ValueError("query_or_lcsc_id 不能为空")
+
+        chosen = self._pick_alive_session(session_id)
+        if chosen is None:
+            raise RuntimeError(
+                "未检测到正在运行的嘉立创EDA客户端会话。请先打开嘉立创EDA专业版，或直接提供本地 PDF/MD 数据手册路径。"
+            )
+        sid = str(chosen["sessionId"])
+        is_lcsc_id = bool(re.fullmatch(r"C\d{3,10}", q, re.IGNORECASE))
+
+        js_search = f"""
+        const q = {json.dumps(q, ensure_ascii=False)};
+        const isLcsc = {json.dumps(is_lcsc_id)};
+        let items = [];
+        try {{
+          if (isLcsc && eda.lib_Device && eda.lib_Device.getByLcscIds) {{
+            items = (await eda.lib_Device.getByLcscIds([q.toUpperCase()])) || [];
+          }}
+        }} catch (e) {{ items = []; }}
+        if (!Array.isArray(items) || items.length === 0) {{
+          try {{
+            items = (await eda.lib_Device.search(q, undefined, undefined, undefined, 12, 1)) || [];
+          }} catch (e) {{ items = []; }}
+        }}
+        if (!Array.isArray(items) || items.length === 0) {{
+          return {{ ok: false, error: '在嘉立创系统库中未找到匹配器件: ' + q }};
+        }}
+
+        const qUp = q.toUpperCase();
+        const isDevBoardQuery = /BOARD|LITE|DEV|KIT|EVB|开发板|核心板/.test(qUp);
+        const scoreItem = (it) => {{
+          const op = (it && it.otherProperty) || {{}};
+          const mpn = String(op['Manufacturer Part'] || it.manufacturerId || it.name || '').trim().toUpperCase();
+          const cid = String(it.supplierId || op['Supplier Part'] || '').trim().toUpperCase();
+          const clsStr = JSON.stringify(it.classification || '');
+          const isDevBoard = /开发板|开发工具/.test(clsStr);
+          let sc = 0;
+          if (cid === qUp || mpn === qUp) sc += 100;
+          else if (mpn.startsWith(qUp)) sc += 60;
+          else if (mpn.includes(qUp)) sc += 30;
+          if (isDevBoard && !isDevBoardQuery) sc -= 80;
+          if (op['Datasheet']) sc += 15;
+          if (it.symbolUuid) sc += 10;
+          if (/^C99/.test(cid)) sc -= 50;
+          return sc;
+        }};
+        items.sort((a, b) => scoreItem(b) - scoreItem(a));
+        const best = items[0];
+        const op = (best && best.otherProperty) || {{}};
+
+        let symSrc = '';
+        try {{
+          const symUuid = best.symbolUuid || (best.symbol && best.symbol.uuid) || op['Symbol'] || '';
+          const libUuid = best.libraryUuid || (best.symbol && best.symbol.libraryUuid) || '';
+          if (symUuid && libUuid && eda.lib_Symbol && eda.lib_Symbol.getDocumentSource) {{
+            symSrc = (await eda.lib_Symbol.getDocumentSource(symUuid, libUuid)) || '';
+          }}
+        }} catch (e) {{ symSrc = ''; }}
+
+        const dsUrl = String(op['Datasheet'] || '').trim();
+        let pdfUrl = '';
+        let dsHttpStatus = null;
+        if ({json.dumps(bool(download_pdf))} && dsUrl) {{
+          if (/\\.pdf(\\?|$)/i.test(dsUrl)) {{
+            pdfUrl = dsUrl;
+            dsHttpStatus = 200;
+          }} else if (eda.sys_ClientUrl && eda.sys_ClientUrl.request) {{
+            try {{
+              const resp = await eda.sys_ClientUrl.request(dsUrl, 'GET');
+              dsHttpStatus = resp ? Number(resp.status || 0) : 0;
+              if (resp && resp.text && dsHttpStatus === 200) {{
+                const htmlTxt = await resp.text();
+                const m = htmlTxt.match(/https?:\\/\\/[^\\s'"<>]+?\\.pdf(?:\\?[^\\s'"<>]*)?/gi) || [];
+                const uniq = Array.from(new Set(m));
+                const pref = uniq.find(u => /atta\\.szlcsc\\.com|datasheet|pdf\\/source/i.test(u)) || uniq[0] || '';
+                pdfUrl = pref;
+              }}
+            }} catch (e) {{
+              dsHttpStatus = -1;
+            }}
+          }}
+        }}
+
+        return {{
+          ok: true,
+          device: {{
+            uuid: best.uuid || '',
+            libraryUuid: best.libraryUuid || '',
+            name: best.name || '',
+            mpn: String(op['Manufacturer Part'] || best.manufacturerId || best.name || '').trim(),
+            lcsc_id: String(best.supplierId || op['Supplier Part'] || '').trim().toUpperCase(),
+            manufacturer: String(op['Manufacturer'] || best.manufacturer || '').trim(),
+            package: String(op['Supplier Footprint'] || best.footprintName || (best.footprint && best.footprint.name) || '').trim(),
+            jlcpcb_part_class: String(op['JLCPCB Part Class'] || 'Extended Part').trim(),
+            classification: best.classification || [],
+            description: String(op['Description'] || best.description || '').trim(),
+            datasheet_page_url: dsUrl,
+            other_property: op,
+          }},
+          symSrc,
+          pdfUrl,
+          dsHttpStatus,
+        }};
+        """
+        inv = self.invoke(sid, js_search, timeout=45)
+        val = inv.get("value") or {}
+        if not inv.get("ok") or not val.get("ok"):
+            raise RuntimeError(str(val.get("error") or inv.get("error") or f"查询嘉立创系统库失败: {q}"))
+
+        dev = val["device"]
+        sym_src = str(val.get("symSrc") or "")
+        # Extract real symbol pins from V3 SYMBOL source
+        pin_attrs: dict[str, dict[str, str]] = {}
+        for raw_ln in sym_src.splitlines():
+            parsed = parse_epcb2_line(raw_ln)
+            if parsed is None:
+                continue
+            outer, inner = parsed
+            if outer.get("type") == "ATTR" and isinstance(inner, dict):
+                pid = str(inner.get("parentId") or "")
+                k = str(inner.get("key") or "")
+                if pid and k in ("Number", "Name", "Pin Number", "Pin Name", "Pin Type"):
+                    pin_attrs.setdefault(pid, {})[k] = str(inner.get("value") or "").strip()
+
+        symbol_pins: list[dict[str, str]] = []
+        seen_pnums: set[str] = set()
+        for attr_map in pin_attrs.values():
+            pnum = attr_map.get("Pin Number") or attr_map.get("Number") or ""
+            pname = attr_map.get("Pin Name") or attr_map.get("Name") or ""
+            ptype = attr_map.get("Pin Type") or ""
+            if pnum and pnum not in seen_pnums:
+                seen_pnums.add(pnum)
+                symbol_pins.append({"pin_number": pnum, "pin_name": pname, "pin_type": ptype})
+        symbol_pins.sort(key=lambda x: (int(x["pin_number"]) if x["pin_number"].isdigit() else 999999, x["pin_number"]))
+
+        pdf_url = str(val.get("pdfUrl") or "").strip()
+        downloaded_pdf_path = ""
+        pdf_download_status = "skipped"
+        if download_pdf:
+            cdir = Path(cache_dir)
+            cdir.mkdir(parents=True, exist_ok=True)
+            safe_mpn = re.sub(r"[^A-Za-z0-9_.\-]+", "_", dev.get("mpn") or q)[:64]
+            safe_cid = re.sub(r"[^A-Za-z0-9]+", "", dev.get("lcsc_id") or "")
+            fname = f"{safe_mpn}_{safe_cid}.pdf" if safe_cid else f"{safe_mpn}.pdf"
+            cached_pdf = cdir / fname
+            if cached_pdf.is_file() and cached_pdf.stat().st_size > 1024 and cached_pdf.read_bytes()[:5] == b"%PDF-":
+                downloaded_pdf_path = str(cached_pdf)
+                pdf_download_status = "cached"
+            elif pdf_url:
+                try:
+                    req = urllib.request.Request(pdf_url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=35) as resp:
+                        pdf_bytes = resp.read()
+                    if len(pdf_bytes) > 1024 and pdf_bytes[:5] == b"%PDF-":
+                        cached_pdf.write_bytes(pdf_bytes)
+                        downloaded_pdf_path = str(cached_pdf)
+                        pdf_download_status = "downloaded"
+                    else:
+                        pdf_download_status = "non_pdf_response"
+                except Exception as exc:
+                    pdf_download_status = f"download_failed:{type(exc).__name__}"
+            else:
+                pdf_download_status = "no_pdf_url_found"
+
+        return {
+            "ok": True,
+            "source": "live_easyeda_lcsc_library",
+            "session_id": sid,
+            "device": dev,
+            "symbol_pin_count": len(symbol_pins),
+            "symbol_pins": symbol_pins,
+            "datasheet_page_url": dev.get("datasheet_page_url") or "",
+            "pdf_url": pdf_url,
+            "downloaded_pdf_path": downloaded_pdf_path,
+            "pdf_download_status": pdf_download_status,
         }
 
     def apply_live_canvas_operations(
@@ -3536,3 +3728,20 @@ def search_lcsc_components(
         "total_matched": len(matched),
         "candidates": matched[: max(1, limit)],
     }
+
+
+def fetch_lcsc_device_datasheet(
+    query_or_lcsc_id: str,
+    *,
+    cache_dir: str | Path = "output/datasheet_cache",
+    download_pdf: bool = True,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Fetch official LCSC device specs, complete symbol pin table, and cached PDF datasheet via live EasyEDA Pro."""
+    cli = LcedaCli()
+    return cli.fetch_lcsc_device_and_datasheet(
+        query_or_lcsc_id,
+        cache_dir=cache_dir,
+        download_pdf=download_pdf,
+        session_id=session_id,
+    )

@@ -1127,12 +1127,24 @@ def mcp_execute_board_reshape(
     return _mcp_json_with_trace("execute_board_reshape", kw, lambda: execute_board_reshape_json(**kw))
 
 
-def ingest_mcu_datasheet_json(source_or_part: str) -> dict[str, Any]:
-    """Parse a local MCU datasheet (PDF/MD/JSON) or built-in verified part number into a citation-backed `McuDatasheetProfile`."""
+def ingest_mcu_datasheet_json(
+    source_or_part: str,
+    allow_live_lcsc: bool = True,
+    prefer_live_lcsc: bool = False,
+    download_pdf: bool = True,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Parse a local MCU datasheet (PDF/MD/JSON), built-in verified part, or auto-fetch symbol pinout + official LCSC PDF via live EasyEDA Pro."""
     try:
         if not str(source_or_part or "").strip():
-            raise ValueError("source_or_part 不能为空，请提供本地数据手册路径或内置芯片型号。")
-        profile = ingest_mcu_datasheet(source_or_part)
+            raise ValueError("source_or_part 不能为空，请提供本地数据手册路径、芯片型号或立创商城 C 编号。")
+        profile = ingest_mcu_datasheet(
+            source_or_part,
+            allow_live_lcsc=allow_live_lcsc,
+            prefer_live_lcsc=prefer_live_lcsc,
+            download_pdf=download_pdf,
+            session_id=session_id,
+        )
         return profile.to_dict()
     except (FileNotFoundError, ValueError) as exc:
         return {
@@ -1142,13 +1154,22 @@ def ingest_mcu_datasheet_json(source_or_part: str) -> dict[str, Any]:
 
 
 @mcp.tool(name="ingest_mcu_datasheet")
-def mcp_ingest_mcu_datasheet(source_or_part: str) -> str:
-    """Ingest a local chip datasheet (.pdf/.md/.txt/.json) or built-in verified MCU part number (e.g. STM32F411CEU6, STM32G431CBT6, STM32H750VBT6, ESP32-S3-WROOM-1-N16R8) and return electrical/pinmux/VCAP/high-speed SI specs with page citations."""
-    return _mcp_json_with_trace(
-        "ingest_mcu_datasheet",
-        {"source_or_part": source_or_part},
-        lambda: ingest_mcu_datasheet_json(source_or_part=source_or_part),
+def mcp_ingest_mcu_datasheet(
+    source_or_part: str,
+    allow_live_lcsc: bool = True,
+    prefer_live_lcsc: bool = False,
+    download_pdf: bool = True,
+    session_id: str | None = None,
+) -> str:
+    """Ingest a chip datasheet from: (1) local .pdf/.md/.txt/.json file, (2) built-in verified catalog, or (3) LIVE EasyEDA System Library + official LCSC PDF auto-download by ANY part number or LCSC C-number (e.g. 'STM32F407VET6', 'C28730', 'ESP32-C3', 'C5137636')! Returns complete pinout, VDD, VCAP, 5V FT flags, high-speed SI specs, datasheet_url, cached PDF path, and page citations."""
+    kw = dict(
+        source_or_part=source_or_part,
+        allow_live_lcsc=allow_live_lcsc,
+        prefer_live_lcsc=prefer_live_lcsc,
+        download_pdf=download_pdf,
+        session_id=session_id,
     )
+    return _mcp_json_with_trace("ingest_mcu_datasheet", kw, lambda: ingest_mcu_datasheet_json(**kw))
 
 
 def evaluate_mcu_swap_json(

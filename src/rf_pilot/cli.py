@@ -196,10 +196,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ing = sub.add_parser(
         "ingest-datasheet",
-        help="Parse local MCU datasheet (.pdf/.md/.txt/.json) or built-in MPN into citation-backed McuDatasheetProfile JSON",
+        help="Parse local MCU datasheet (.pdf/.md/.txt/.json), built-in MPN, or auto-fetch symbol pinout + official LCSC PDF via live EasyEDA",
     )
-    p_ing.add_argument("source", nargs="?", default=None, help="Path to local datasheet (.pdf/.md/.json) or built-in MPN")
-    p_ing.add_argument("--source", dest="source_opt", default=None, help="Alternative flag for datasheet path or built-in MPN")
+    p_ing.add_argument("source", nargs="?", default=None, help="Path to local datasheet, part number (e.g. STM32F407VET6), or LCSC C-number (e.g. C28730)")
+    p_ing.add_argument("--source", dest="source_opt", default=None, help="Alternative flag for datasheet path, MPN, or LCSC C-number")
+    p_ing.add_argument("--prefer-live-lcsc", action="store_true", help="Force fetching live symbol pinout & official PDF from EasyEDA LCSC Library even if part is in built-in catalog")
+    p_ing.add_argument("--no-live-lcsc", action="store_true", help="Disable live EasyEDA LCSC Library fetch (offline local/builtin only)")
+    p_ing.add_argument("--no-pdf", action="store_true", help="Fetch EasyEDA System Library metadata + symbol pins only without downloading official PDF")
+    p_ing.add_argument("--session-id", default=None, help="Explicit EasyEDA live session ID")
     p_ing.add_argument("--json-out", default=None, help="Optional output path to save extracted McuDatasheetProfile JSON")
 
     p_mswap = sub.add_parser(
@@ -731,9 +735,15 @@ def main(argv: list[str] | None = None) -> int:
 
         src_val = args.source_opt if args.source_opt is not None else args.source
         if src_val is None or not str(src_val).strip():
-            print("错误：请提供数据手册文件路径或内置芯片型号（source 或 --source）。", file=sys.stderr)
+            print("错误：请提供数据手册文件路径、芯片型号或立创 C 编号（source 或 --source）。", file=sys.stderr)
             return 2
-        res_ds = ingest_mcu_datasheet_json(str(src_val).strip())
+        res_ds = ingest_mcu_datasheet_json(
+            str(src_val).strip(),
+            allow_live_lcsc=not args.no_live_lcsc,
+            prefer_live_lcsc=bool(args.prefer_live_lcsc),
+            download_pdf=not args.no_pdf,
+            session_id=args.session_id,
+        )
         if args.json_out:
             out_p = Path(args.json_out)
             out_p.parent.mkdir(parents=True, exist_ok=True)

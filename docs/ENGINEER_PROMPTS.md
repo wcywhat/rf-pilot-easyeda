@@ -149,9 +149,9 @@
 
 ---
 
-## 五、场景 D：换主控 + 丢入 PDF/MD 数据手册做高速敏感度评估与二次改版迭代
+## 五、场景 D：换主控 + 自动拉取立创官方 PDF 数据手册（或丢入本地 PDF）做高速敏感度评估与二次改版迭代
 
-当你把旧主控（例如 `STM32F103C8T6`）升级为高速新主控（例如 `STM32G431CBT6`、`STM32F411CEU6` 或跨封装 `STM32H750VBT6`）时，表面上“同封装脚位一样”往往藏着五大隐蔽翻车点：
+当你把旧主控（例如 `STM32F103C8T6`）升级为高速新主控（例如 `STM32G431CBT6`、`STM32F411CEU6` 或跨封装 `STM32F407VET6` / `STM32H750VBT6`）时，**只要电脑开着嘉立创EDA，直接报新芯片型号或立创 `C` 编号（如 `STM32F407VET6`、`C28730`、`ESP32-C3`）即可由系统自动从嘉立创系统库抓取全引脚表并在线下载缓存原厂官方 PDF 融合解析**（离线时依然支持丢入本地 PDF/MD）；表面上“同封装脚位一样”往往藏着五大隐蔽翻车点：
 1. **高速边沿突变（`L_crit` 急剧缩短）**：新芯片 I/O 上升沿 `tr` 从 `8ns` 缩到 `1.5ns` 甚至 `0.5ns`，原本低速安全的 `60mm` SPI/CLK 走线瞬间跨过临界长度 $L_{\text{crit}}$，立刻需要按传输线控 50Ω、补 `SUTURE` 回流地孔或切换薄介质叠层（如 `JLC04161H-3313`）；
 2. **高频插入损耗超标（dB）**：长距离走线在新芯片高频带宽下的介质+导体衰减超出数据手册预算上限，需要写回低损/薄介质 `LAYER_PHYS`；
 3. **5V 非容忍引脚（Non-FT）烧毁**：旧芯片某些脚支持 `5V` 容忍（FT），新芯片同脚变成 `TT_a`（仅耐 `3.6V`），外接 5V 上拉会直接烧坏 IO，必须自动重映射到新芯片的安全 `FT` 空闲脚；
@@ -180,7 +180,9 @@
 
 **对应 CLI 命令：**
 ```powershell
-# 1. 单独解析本地 PDF/MD 数据手册（带页码出处）
+# 1. 直接报任意芯片型号/立创 C 编号由嘉立创在线抓取全引脚表+下载原厂 PDF 解析（也支持传本地 PDF 路径）
+.venv\Scripts\python.exe -m rf_pilot.cli ingest-datasheet STM32F407VET6
+.venv\Scripts\python.exe -m rf_pilot.cli ingest-datasheet C5137636
 .venv\Scripts\python.exe -m rf_pilot.cli ingest-datasheet cases/datasheets/STM32G431CBT6_datasheet.pdf
 
 # 2. 单独做换芯物理与引脚边界评估，并导出新版引脚头文件草案

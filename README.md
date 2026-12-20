@@ -46,7 +46,7 @@
 
 ### 4. 嘉立创EDA 官方客户端实机闭环、画布实时动手改板、立创商城真实选型与镜头高亮（`src/rf_pilot/eda/lceda_cli.py`）
 - **活跃窗口一键只读巡检（`inspect_active_easyeda` / `rf-pilot inspect-live`）**：无需手工导出文件，直接连上用户当前打开的嘉立创EDA 客户端窗口，只读抓取实时画布与内嵌器件库，一键输出前置防呆 SVG 报告、射频链/差分对诊断及实时原生 DRC 结果；
-- **立创商城真实 `Cxxxxxx` 器件库搜索（`search_lcsc_part` / `rf-pilot search-lcsc`）**：调用嘉立创系统库 `eda.lib_Device.searchByProperties / search` 按数值、封装（0402/0603/0805）与最低额定耐压检索真实可采购料号（自动过滤 `C99*` 社区伪料号，优先推荐 **嘉立创 SMT 基础库 Basic Part** 免换料费型号）；
+- **立创商城真实 `Cxxxxxx` 器件库搜索 + 全引脚符号提取 + 官方 PDF 数据手册自动拉取（`search_lcsc_part` & `ingest_mcu_datasheet` / `rf-pilot ingest-datasheet`）**：调用嘉立创系统库 `eda.lib_Device.search / getByLcscIds` 按数值、封装与耐压检索真实可采购料号（自动过滤 `C99*` 伪料号，优先推荐 **嘉立创 SMT 基础库 Basic Part**，并返回官方 `datasheet_url`）；更进一步，直接报**任意芯片型号或立创 `C` 编号**（如 `STM32F407VET6`、`C28730`、`ESP32-C3-WROOM-02`、`C5137636`），即可通过 `eda.lib_Symbol.getDocumentSource` 拉取 100% 精准全引脚表，再经 `eda.sys_ClientUrl.request` 自动下载缓存立创官方原厂 PDF 数据手册并融合解析带真实页码出处的电源、VCAP、5V FT 与高速上升沿参数；
 - **整板级综合手术、实时画布改板与《ECO 工程变更单》/ 单片机引脚头文件生成（`apply_board_fix` / `rf-pilot fix-board`）**：支持无线模组（如 ESP32）板载天线**全层自动写入 `PROHIBIT` 挖空区**、**细脖子电源干路空间感知防撞加粗**、**单端高速时钟换层自动补伴随回流地孔**、**物理叠层 `LAYER_PHYS` 写回工程**，自动输出包含立创商城替换料号的标准 **`ECO.md`** 与零抄写错误的单片机 C 头文件 **`board_pins.h`**，并支持 `--live` **直接在打开的嘉立创EDA 画布上实时改线/打孔/挖空+重铺铜**（修改前自动备份 `.epru` 快照，且支持画布 `Ctrl+Z` 撤销）；
 - **原理图 + PCB + 嘉立创 SMT 生产 BOM 三端无损联动回写与原生 `ERC + DRC` 双重验签（`sync_bom_and_run_erc` / `rf-pilot sync-bom`）**：在不破坏原理图连线拓扑的前提下，将立创商城 `Cxxxxxx` 替换料号、阻容数值、额定耐压（`Voltage Rating`）及制造商型号（MPN）通过单调递增 `ticket` 同步无损写回原理图（`.esch2` / `SCH_PAGE`）与 PCB（`.epcb2`），一键导出可直接上传嘉立创 SMT 贴片下单的 **`bom_jlcpcb_smt.csv`**（自动剔除 `DNP/NC` 空贴件）与 `ECO.md`，并同时调用官方原生原理图 **`eda.sch_Drc.check`（ERC）** 与 PCB **`eda.pcb_Drc.check`（DRC）** 完成双端验签（同样支持 `--live` 实时同步打开的嘉立创窗口）；
 - **画布镜头自动跳转与雷达高亮（`highlight_in_easyeda` / `rf-pilot highlight`）**：查出问题器件、网络或违规坐标后，AI 可直接遥控当前打开的嘉立创EDA 窗口自动缩放飞到目标位置、高亮选中问题器件/走线、绘制无损三环十字准星雷达定位标记并弹出客户端内提示条；
@@ -60,7 +60,7 @@
     - **场景 A（基础库降本）**：离线内置 **71 颗已验证器件（含 68 颗嘉立创 SMT 基础库 Basic Part）** 并可联机查系统库，跳过 `DNP`，严格豁免 RF 链/`C0G`/`<100pF`/`≤1%`/nH 电感及跨封装变更（转 `MANUAL_REVIEW`），且遵循供电升规耐压优先；
     - **场景 B（供电升规）**：电容耐压升级、SCH+PCB 同步补增退耦/储能电容（自动就近连线打孔消灭飞线）、电源干路加粗、并联 `NORMAL` 电源过孔与电源铺铜重塑；对未知 `Vref` 的 FB 分压与 **3 脚 LDO 换 6 脚开关 Buck（如扩展库 `TPS54302DDCR C8598` + 配套基础库阻容）** 诚实输出人工重构清单与参考料号，不强行乱连芯片；
     - **场景 C（空闲安全 GPIO 自动重映射）**：覆盖 ESP32-S3 Octal PSRAM（GPIO33–37）/Flash（GPIO26–32）/Strapping（0/3/45/46）/UART0（43/44 默认保留）、经典 ESP32 Flash（6–11）/只读脚（34–39）及 **STM32 全系列 `SWD` / `BOOT0` 悬空 / `JTAG` 默认复用 / `PC13~15` 弱驱动与晶振脚防呆**；先清 PCB 旧铜线再改 `PAD_NET`、防撞布线（受阻则保留飞线并在 `ECO.md` 提醒）并同步生成 `board_pins.h`；
-    - **场景 D（芯片数据手册驱动的主控换芯与二次迭代复验：`ingest_mcu_datasheet` + `evaluate_mcu_swap`）**：支持解析本地 `.pdf`/`.md`/`.txt`/`.json` 数据手册（带页码出处）与内置核验芯片库（`STM32F103C8T6` / `STM32F411CEU6` / `STM32G431CBT6` / `STM32H750VBT6` / `ESP32-S3-WROOM-1-N16R8`）；量化评估高速边沿临界线长 $L_{\text{crit}}$ 缩短、高频插入损耗（dB）、时序偏斜、`5V` 非 FT 烧毁风险、`VCAP` 内核电容缺失与引脚冲突、晶振负载电容 $C_L$ 失配；同封装换芯（`package_compatible=True`）自动联动写回 `LAYER_PHYS`（如 `JLC04161H-3313`）、调宽高速线、`5V`/`VCAP` 安全重映射与 `VCAP` 电容自动连线打孔，并在执行后自动跑第二轮 `post_swap_verification` 复验；跨异形封装（`package_compatible=False`）绝不强行拆毁 PCB 焊盘，只转 `MANUAL_REVIEW` 并输出 `pin_migration_table` 与 `board_pins_draft.h`；
+    - **场景 D（芯片数据手册驱动的主控换芯与二次迭代复验：`ingest_mcu_datasheet` + `evaluate_mcu_swap`）**：支持**三种数据源**——① 直接报立创商城任意芯片型号/`C` 编号（如 `STM32F407VET6`、`C28730`、`ESP32-C3`）通过嘉立创官方 API 自动抓取 100% 精准符号引脚表并在线下载缓存原厂官方 PDF 融合解析；② 本地 `.pdf`/`.md`/`.txt`/`.json` 数据手册（带真实 PDF 树形页码出处）；③ 内置核验芯片库（`STM32F103C8T6` / `STM32F411CEU6` / `STM32G431CBT6` / `STM32H750VBT6` / `ESP32-S3-WROOM-1-N16R8`）；量化评估高速边沿临界线长 $L_{\text{crit}}$ 缩短、高频插入损耗（dB）、时序偏斜、`5V` 非 FT 烧毁风险、`VCAP` 内核电容缺失与引脚冲突、晶振负载电容 $C_L$ 失配；同封装换芯（`package_compatible=True`）自动联动写回 `LAYER_PHYS`（如 `JLC04161H-3313`）、调宽高速线、`5V`/`VCAP` 安全重映射与 `VCAP` 电容自动连线打孔，并在执行后自动跑第二轮 `post_swap_verification` 复验；跨异形封装（`package_compatible=False`）绝不强行拆毁 PCB 焊盘，只转 `MANUAL_REVIEW` 并输出 `pin_migration_table` 与 `board_pins_draft.h`；
     - **场景 E（物理约束 PCB 器件挪位 + 自研 45° 多层 A\* Steiner 布线：`relocate_and_route_pcb` / `rf-pilot layout-route`）**：**完全自主编写（不依赖嘉立创自带 Beta 自动布线）**，支持指定坐标或“贴近目标芯片引脚自动寻位”（带板框/禁布区/锁定件保护与小阻容自动避让推挤），删净旧走线后自动识别**所有因移位失去共享地线的孤立 `GND` 焊盘**，随后按 `高速/射频 → 电源 → 普通信号` 优先级调用向量化 8 方向（45°）多层 A\* 求解器完成真 **Steiner 45° T 型分支**、**参考地跨分割槽自动绕行（实测 `100%` 完整地覆盖）**、**3W 串扰排斥**、**自动 `L1 ↔ NORMAL 过孔 ↔ L2` 换层跨线 + 高速伴随回流地孔**、**Rip-up & Reroute 拆线重布**与**拥塞小阻容自愈微调**；支持 `confirmed=False` 纯内存预演、交互式 `report_layout_route.html` 前后可视化对比、离线 `.eprj3` 落盘、`--live` 实机画布移位与画线同步及 `lceda-pro` 原生 `DRC = 0` 验签；
   - 完整大白话提示词模板与能力边界对照表见 **[docs/ENGINEER_PROMPTS.md](docs/ENGINEER_PROMPTS.md)**。
 - **暴露 21 个标准 MCP 工具**：`plan_board_reshape`、`execute_board_reshape`、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）、`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
@@ -77,7 +77,7 @@
 | **Case 3：4层 USB 90Ω 差分板** | `cases/usb_hs_diff_4layer` | 差分阻抗 90Ω±10%、补齐全部漏回流地过孔（=0）、格式校验 = 0 错、原生 DRC = 0 错 | `Zdiff: 151.9 → 89.99Ω`、漏回流孔 `2 → 0`、格式校验 `0` 错、真机原生 DRC **`0` 报错（全绿）**、评分 `45 → 100` | ✅ PASS |
 | **Case 4：高密度拥挤板多轮自纠** | `cases/crowded_rf_self_heal_4layer` | 首轮 7628 叠层被邻线钳位在 7.2mil (`~67Ω` 未过) → Agent 自主查叠层切换 3313 薄介质重修达 50Ω±5% 且原生 DRC=0 | 首轮钳位拦截 → 二轮自主切换 `JLC04161H-3313` 写回 `LAYER_PHYS`，`Z0 → 50.0Ω`、拐角 `2 → 0`、真机原生 DRC **`0` 间距报错** | ✅ PASS |
 | **Case 5：4层全板多域协同重塑样板** | `cases/full_board_reshape_4layer` | RF + `+12V`加粗/升耐压 + `3V3`补电容自动连线打孔 + 基础库降本 + `ESP32-S3` GPIO重映射；`format validate`=0 错、原生 `ERC`=0 错、重铺铜 `DRC` 零间距且 **`Connection Error = 0`** | 四域协同执行，新补退耦电容自动 `auto_lines` + `NORMAL` `auto_vias` 连入 `L15 GND` 铺铜；`.esch2`/`.epcb2` `format validate` `0` 错、原生 `ERC error_count=0`、原生 `DRC clearance_error_count=0`、**`Connection Error=0`（0 飞线全绿）** | ✅ PASS |
-| **官方客户端实机闭环** | 全部 5 个基准工程 + STM32/PDF 换芯 + 自研 45° 多层 A\* 布局布线 + 活跃窗口直连/实时改板/三端换料同步 + `lceda-pro v4.1.128` | `.esch2`+`.epcb2` `format validate` 0 错、无头重铺铜保存成功、真机原生 `ERC + DRC` 验签通过 | 全部通过（**163 项 pytest 全绿：0 failed, 0 skipped**，覆盖图元级原理图修补、三端换料同步、新增电容自动连线打孔、STM32 与 PDF 数据手册换芯二次迭代收敛、物理约束挪位与 45° 多层 A\* 避跨分割/自动换层/Rip-up 重布、整板重塑与对抗边界场景、原生 ERC/DRC） | ✅ PASS |
+| **官方客户端实机闭环** | 全部 5 个基准工程 + 立创在线 PDF 手册自动拉取 & STM32/PDF 换芯 + 自研 45° 多层 A\* 布局布线 + 活跃窗口直连/实时改板/三端换料同步 + `lceda-pro v4.1.128` | `.esch2`+`.epcb2` `format validate` 0 错、无头重铺铜保存成功、真机原生 `ERC + DRC` 验签通过 | 全部通过（**166 项 pytest 全绿：0 failed, 0 skipped**，覆盖图元级原理图修补、三端换料同步、新增电容自动连线打孔、立创系统库全引脚+官方PDF在线拉取缓存与换芯二次迭代收敛、物理约束挪位与 45° 多层 A\* 避跨分割/自动换层/Rip-up 重布、整板重塑与对抗边界场景、原生 ERC/DRC） | ✅ PASS |
 | **人机协同整板重塑与换芯实机脚本** | `scripts/verify_live_reshape.py`（`Lab1` 只读巡检 + `full_board_reshape_4layer` 隔离闭环 + 同封装 STM32 换芯 Case A/B） | `Lab1` 100% 只读零破坏；隔离闭环 `format validate`=0、原生 `ERC=0`、原生 `DRC clearance=0` & `Connection Error=0`；同封装换芯 `post_swap_verification.converged=True` | `Lab1` 只读零破坏巡检通过；`cases/full_board_reshape_4layer` 离线+实机验证 `format validate=0`、`ERC=0`、`DRC clearance=0`、`Connection Error=0`；同封装 `STM32F103->G431` 与 `UFQFPN-48->F411 VCAP` 均达成 `post_swap_verification.converged=True` | ✅ PASS |
 | **8 层真实商业大板压测** | 立创·泰山派 RK3566（6.7MB, 8层, 497器件, 5339条弧线） | 1 秒内完成扫描；100% 解析全板 R/L/C 与耐压；分布 ABCD 射频核算与 8 层异网参考面回流审计准确 | `414/414 (100%)` 阻容感解析；揪出 `VCC12V_DCIN` 上 `C258` 误用 `10V` 耐压电容及 `SDMMC0_CLK`/`EMMC_CLKOUT` 在 `L20(VCC7)` 上的跨分割与异网换层缺缝合电容；分布 ABCD $S_{11}=-28.0\text{ dB}$；USB `88.84Ω` | ✅ PASS |
 | **多厂商模型兼容性评测** | 同一代码版本 + Cases 1–3 | 接入并实测通过多家全球主流模型厂商，附完整可复现日志 | Google Antigravity 宿主实测通过；多厂商批量评测持续推进中 | 🚧 进行中 |
@@ -97,7 +97,7 @@ python -m venv .venv
 ### 2. 运行全部自动化测试与一键全案总验收
 
 ```powershell
-# 运行全部 163 项测试（0 failed, 0 skipped，含 lceda-pro 实机与端到端闭环测试）
+# 运行全部 166 项测试（0 failed, 0 skipped，含 lceda-pro 实机与端到端闭环测试）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 运行离线快速测试（无需启动桌面客户端）
@@ -208,8 +208,10 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\verify_live_reshape.py
 .venv\Scripts\python.exe -m rf_pilot.cli reshape-plan cases/esp32_2g4_4layer --out output/reshape_demo
 .venv\Scripts\python.exe -m rf_pilot.cli reshape-plan <工程路径> --target-mcu cases/datasheets/STM32G431CBT6_datasheet.pdf --out output/swap_plan
 
-# 解析本地芯片数据手册 (.pdf/.md/.json) 或内置型号并输出带页码出处的规格 JSON
+# 解析本地芯片数据手册 (.pdf/.md/.json) 或直接报任意型号/立创 C 编号由嘉立创系统库自动拉取全引脚表+官方 PDF 融合解析
 .venv\Scripts\python.exe -m rf_pilot.cli ingest-datasheet cases/datasheets/STM32G431CBT6_datasheet.pdf
+.venv\Scripts\python.exe -m rf_pilot.cli ingest-datasheet STM32F407VET6
+.venv\Scripts\python.exe -m rf_pilot.cli ingest-datasheet C5137636
 
 # 独立评估主控换芯物理边界（L_crit 跃升、dB 插损、5V 非 FT、VCAP 碰撞、同/跨封装）并导出 board_pins_draft.h
 .venv\Scripts\python.exe -m rf_pilot.cli mcu-swap <工程路径> --target cases/datasheets/STM32F411CEU6_VCAP_datasheet.md --header-out output/board_pins_draft.h
@@ -289,7 +291,7 @@ rf-pilot-easyeda/
 │   ├── agent/                   # 12 厂商 OpenAI 兼容适配层、ReAct HITL 自纠编排与批量跑分套件
 │   ├── mcp_server.py            # 标准 MCP Server（21 个确定性工具 + 宿主调用自动留痕）
 │   └── cli.py                   # rf-pilot 命令行入口
-├── tests/                       # 163 项单元、图元修补、换芯迭代、45°多层A*布局布线、重塑场景、对抗边界、HITL门禁、三端同步与 lceda-pro 实机 ERC/DRC 测试
+├── tests/                       # 166 项单元、图元修补、立创在线PDF手册拉取与换芯迭代、45°多层A*布局布线、重塑场景、对抗边界、HITL门禁、三端同步与 lceda-pro 实机 ERC/DRC 测试
 ├── SKILL.md                     # Agent Skill 标准操作手册
 └── vendors.example.yaml         # 多厂商模型配置模板（不含密钥）
 ```

@@ -77,6 +77,8 @@ class McuDatasheetProfile:
     high_speed_si: McuHighSpeedSpec = field(default_factory=McuHighSpeedSpec)
     peripherals: McuPeripheralSpec = field(default_factory=McuPeripheralSpec)
     source_path: str = "builtin_verified_catalog"
+    datasheet_url: str = ""
+    downloaded_pdf_path: str = ""
     citations: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -107,6 +109,8 @@ class McuDatasheetProfile:
             high_speed_si=hs,
             peripherals=pr,
             source_path=str(data.get("source_path") or ""),
+            datasheet_url=str(data.get("datasheet_url") or ""),
+            downloaded_pdf_path=str(data.get("downloaded_pdf_path") or ""),
             citations=list(data.get("citations") or []),
         )
 
@@ -210,11 +214,38 @@ def extract_pdf_pages_text(pdf_path: str | Path) -> list[tuple[int, str]]:
                     return ""
         return _extract_text_from_pdf_content_stream(payload.decode("latin-1", errors="replace"))
 
-    page_objs: list[tuple[int, bytes]] = []
-    for obj_num in sorted(objects):
-        ob = objects[obj_num]
-        if re.search(rb"/Type\s*/Page\b", ob) and not re.search(rb"/Type\s*/Pages\b", ob):
-            page_objs.append((obj_num, ob))
+    # Traverse PDF /Root -> /Pages -> /Kids tree so 1-based page numbers match real PDF viewers
+    ordered_page_nums: list[int] = []
+    visited_nodes: set[int] = set()
+
+    def _walk_pages_node(oid: int) -> None:
+        if oid in visited_nodes or oid not in objects:
+            return
+        visited_nodes.add(oid)
+        ob = objects[oid]
+        if re.search(rb"/Type\s*/Pages\b", ob):
+            kids_m = re.search(rb"/Kids\s*\[(.*?)\]", ob, flags=re.DOTALL)
+            if kids_m:
+                for ref_s in re.findall(rb"(\d+)\s+0\s+R", kids_m.group(1)):
+                    _walk_pages_node(int(ref_s))
+        elif re.search(rb"/Type\s*/Page\b", ob):
+            ordered_page_nums.append(oid)
+
+    root_m = re.search(rb"/Root\s+(\d+)\s+0\s+R", raw)
+    if root_m:
+        cat_ob = objects.get(int(root_m.group(1)), b"")
+        pages_m = re.search(rb"/Pages\s+(\d+)\s+0\s+R", cat_ob)
+        if pages_m:
+            _walk_pages_node(int(pages_m.group(1)))
+
+    if ordered_page_nums:
+        page_objs = [(oid, objects[oid]) for oid in ordered_page_nums if oid in objects]
+    else:
+        page_objs = []
+        for obj_num in sorted(objects):
+            ob = objects[obj_num]
+            if re.search(rb"/Type\s*/Page\b", ob) and not re.search(rb"/Type\s*/Pages\b", ob):
+                page_objs.append((obj_num, ob))
 
     pages_text: list[tuple[int, str]] = []
     if page_objs:
@@ -755,12 +786,17 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
 
             m_vdd = re.search(r"VDD(?:\s*Range)?\s*[:=]\s*(\d+(?:\.\d+)?)\s*V?\s*(?:to|~|-)\s*(\d+(?:\.\d+)?)\s*V", ln, re.IGNORECASE)
             if m_vdd:
-                vdd_min, vdd_max = float(m_vdd.group(1)), float(m_vdd.group(2))
-                citations.append({"page": page_num, "field": "vdd_range", "excerpt": ln[:120]})
+                lo_v, hi_v = float(m_vdd.group(1)), float(m_vdd.group(2))
+                if 0.8 <= lo_v < hi_v <= 6.5:
+                    # Prefer the widest primary operating VDD range (don't let narrow ADC sub-tables shrink VDD_min)
+                    if not any(c.get("field") == "vdd_range" for c in citations) or lo_v < vdd_min:
+                        vdd_min, vdd_max = lo_v, hi_v
+                    citations.append({"page": page_num, "field": "vdd_range", "excerpt": ln[:120]})
 
             m_cur = re.search(r"(?:Peak|Max)\s*(?:Supply\s*)?Current\s*[:=]\s*(\d+(?:\.\d+)?)\s*mA", ln, re.IGNORECASE)
             if m_cur:
                 peak_ma = float(m_cur.group(1))
+                citations.append({"page": page_num, "field": "peak_current_ma", "excerpt": ln[:120]})
 
             m_tr = re.search(r"(?:Fastest\s*)?(?:Rise\s*Time|tr|Output\s*Slew)\s*[:=]\s*(\d+(?:\.\d+)?)\s*ns", ln, re.IGNORECASE)
             if m_tr:
@@ -771,6 +807,13 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
             m_freq = re.search(r"(?:Max\s*(?:Bus|IO|Interface)\s*Freq(?:uency)?|fmax)\s*[:=]\s*(\d+(?:\.\d+)?)\s*MHz", ln, re.IGNORECASE)
             if m_freq:
                 max_freq_mhz = float(m_freq.group(1))
+                citations.append({"page": page_num, "field": "max_bus_freq_mhz", "excerpt": ln[:120]})
+            else:
+                # Real ST/GD32/ESP manufacturer PDF patterns: `CPU frequency up to 168 MHz` or `Fmax(IO)out ... 100 MHz`
+                m_cpu_f = re.search(r"(?:CPU\s+frequency\s+up\s+to|up\s+to)\s*(\d+(?:\.\d+)?)\s*MHz", ln, re.IGNORECASE)
+                if m_cpu_f and float(m_cpu_f.group(1)) > max_freq_mhz and float(m_cpu_f.group(1)) <= 1000.0:
+                    max_freq_mhz = float(m_cpu_f.group(1))
+                    citations.append({"page": page_num, "field": "max_bus_freq_mhz", "excerpt": ln[:120]})
 
             m_loss = re.search(r"Max\s*Insertion\s*Loss\s*[:=]\s*(\d+(?:\.\d+)?)\s*dB", ln, re.IGNORECASE)
             if m_loss:
@@ -786,14 +829,21 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
             if m_damp:
                 damping_ohm = float(m_damp.group(1))
 
-            m_vcap = re.search(r"VCAP(?:\s*Capacitance)?\s*[:=]\s*(\d+(?:\.\d+)?)\s*uF", ln, re.IGNORECASE)
+            m_vcap = re.search(r"VCAP(?:\s*Capacitance)?\s*[:=]\s*(\d+(?:\.\d+)?)\s*(?:uF|µF|μF|\xb5F)", ln, re.IGNORECASE)
+            if not m_vcap:
+                # Real ST datasheet prose: `two 2.2µF VCAP capacitors` or `2.2 uF ... VCAP`
+                m_vcap = re.search(r"(\d+(?:\.\d+)?)\s*(?:uF|µF|μF|\xb5F)[^.\n]{0,30}VCAP", ln, re.IGNORECASE)
             if m_vcap:
                 vcap_uf = float(m_vcap.group(1))
                 periph_cit = f"Page {page_num}: {ln[:100]}"
+                citations.append({"page": page_num, "field": "vcap_capacitance_uf", "excerpt": ln[:120]})
 
             m_cl = re.search(r"(?:Crystal\s*Load\s*Cap(?:acitance)?|CL)\s*[:=]\s*(\d+(?:\.\d+)?)\s*pF", ln, re.IGNORECASE)
             if m_cl:
-                cl_pf = float(m_cl.group(1))
+                cl_cand = float(m_cl.group(1))
+                # Exclude I/O AC capacitive test loads (e.g. `CL = 30pF, VDD > 2.70V`)
+                if not re.search(r"VDD|Fmax|I/O|output", ln, re.IGNORECASE) and 4.0 <= cl_cand <= 32.0:
+                    cl_pf = cl_cand
 
             # Table rows: `| 22 | VCAP_1 | VCAP | No | VCAP | Kernel cap 4.7uF |` or pipe-delimited PDF lines
             if "|" in ln:
@@ -836,6 +886,23 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
                 manufacturer = ref.manufacturer
             break
 
+    # Deduplicate citations cleanly while keeping page order
+    dedup_cits: list[dict[str, Any]] = []
+    seen_c = set()
+    for c in citations:
+        ck = (c.get("page"), c.get("field"), c.get("excerpt"))
+        if ck not in seen_c:
+            seen_c.add(ck)
+            dedup_cits.append(c)
+
+    # If real manufacturer PDF gave high bus/CPU frequency (>50MHz) without explicit numeric rise time,
+    # derive conservative CMOS rise time tr ≈ 0.35 / f_IO (clamped [1.0, 5.0] ns) with transparent citation.
+    has_explicit_tr = any(c.get("field") == "fastest_rise_time_ns" for c in dedup_cits)
+    if (not has_explicit_tr) and max_freq_mhz >= 80.0:
+        eff_io_mhz = min(max_freq_mhz, 240.0)
+        rise_ns = round(max(1.0, min(4.5, 350.0 / eff_io_mhz)), 2)
+        hs_cit = hs_cit or f"Derived from datasheet fmax={max_freq_mhz:g}MHz (tr ≈ 0.35/fmax = {rise_ns}ns)"
+
     vcap_pins = sorted([pn for pn, ps in pins.items() if ps.electrical_type == "VCAP"], key=lambda x: int(x) if x.isdigit() else 999)
     return McuDatasheetProfile(
         part_number=part_number,
@@ -868,12 +935,302 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
             citation=periph_cit or f"Page 1 ({Path(source_path).name})",
         ),
         source_path=str(source_path),
-        citations=citations,
+        citations=dedup_cits[:40],
     )
 
 
-def ingest_mcu_datasheet(source_or_part: str | Path | dict[str, Any] | McuDatasheetProfile) -> McuDatasheetProfile:
-    """Load an `McuDatasheetProfile` from a local PDF/MD/JSON datasheet file or a verified part number."""
+def _classify_lcsc_symbol_pin(pin_num: str, pin_name: str, part_number: str) -> McuPinSpec:
+    """Deterministically classify a real EasyEDA System Library symbol pin into `McuPinSpec`."""
+    pn = str(pin_num).strip()
+    name = str(pin_name).strip() or f"PIN{pn}"
+    u = name.upper()
+    part_u = part_number.upper()
+
+    etype = "IO"
+    is_trap = False
+    trap_reason = ""
+    funcs: list[str] = []
+    ft = False
+
+    if "VCAP" in u:
+        etype = "VCAP"
+        is_trap = True
+        trap_reason = "Internal regulator stabilization pin: MUST connect low-ESR MLCC to GND"
+        funcs = ["VCAP"]
+    elif re.search(r"\b(VSS\w*|VSSA|GND\w*|AGND|DGND|PGND|EPAD|EP)\b", u):
+        etype = "GND"
+        is_trap = True
+        trap_reason = "Ground reference pin"
+    elif re.search(r"\b(VDD\w*|VDDA|VBAT|VREF\+?|VCC\w*|3V3|VIN|VBUS|VOUT)\b", u):
+        etype = "POWER"
+        is_trap = True
+        trap_reason = "Power supply / reference pin"
+    elif re.search(r"(SWDIO|SWCLK|JTMS|JTCK|JTDI|JTDO|NJTRST|PA13|PA14)", u):
+        etype = "DEBUG"
+        is_trap = True
+        trap_reason = "SWD/JTAG debug programming pin (hijacking locks out flashing)"
+        funcs = ["SWD" if ("SWD" in u or "PA13" in u or "PA14" in u) else "JTAG"]
+        ft = "STM32" in part_u or "GD32" in part_u or "CH32" in part_u
+    elif re.search(r"(BOOT0|BOOT1|NRST|RESET|\bEN\b|CHIP_PU)", u):
+        etype = "BOOT"
+        is_trap = True
+        trap_reason = "Boot mode or reset control pin"
+        funcs = ["RESET" if ("RST" in u or "RESET" in u or u == "EN") else "BOOT"]
+    elif re.search(r"(OSC32|OSC_IN|OSC_OUT|XTAL|XIN|XOUT)", u):
+        etype = "CLOCK"
+        is_trap = True
+        trap_reason = "Crystal oscillator pin"
+        funcs = ["OSC32" if "32" in u else "OSC"]
+    elif re.fullmatch(r"N/?C\d*", u):
+        etype = "NC"
+        is_trap = True
+        trap_reason = "No-connect pin"
+    else:
+        funcs.append("GPIO")
+        for kw, fn in (
+            ("SPI", "SPI"),
+            ("I2C", "I2C"),
+            ("UART", "UART"),
+            ("USART", "UART"),
+            ("TXD", "UART"),
+            ("RXD", "UART"),
+            ("USB", "USB"),
+            ("CAN", "CAN"),
+            ("ADC", "ADC"),
+            ("DAC", "DAC"),
+            ("ETH", "ETH"),
+            ("SDIO", "SDIO"),
+            ("PWM", "PWM"),
+            ("TIM", "PWM"),
+        ):
+            if kw in u and fn not in funcs:
+                funcs.append(fn)
+        if ("STM32" in part_u or "GD32" in part_u) and re.search(r"\b(PA15|PB3|PB4)\b", u):
+            etype = "DEBUG"
+            is_trap = True
+            trap_reason = "Default JTAG pin out of reset (requires AF remap before GPIO use)"
+            if "JTAG" not in funcs:
+                funcs.append("JTAG")
+            ft = True
+        elif ("STM32" in part_u or "GD32" in part_u) and re.search(r"\bPC13\b", u):
+            is_trap = True
+            trap_reason = "Backup domain weak drive (<=3mA max)"
+        elif "ESP32-S3" in part_u and ("R8" in part_u or "R16" in part_u) and re.search(r"\b(?:GP)?IO3[567]\b", u):
+            is_trap = True
+            trap_reason = "Internally occupied by Octal PSRAM (DO NOT use as external GPIO)"
+            funcs = ["OSPI"]
+        elif "ESP32-S3" in part_u and re.search(r"\b(?:GP)?IO(?:0|3|45|46)\b", u):
+            etype = "BOOT"
+            is_trap = True
+            trap_reason = "ESP32-S3 boot/VDD_SPI strapping pin"
+            funcs = ["BOOT"]
+
+    return McuPinSpec(
+        pin_number=pn,
+        pin_name=name,
+        electrical_type=etype,
+        five_volt_tolerant=ft,
+        functions=funcs,
+        is_reserved_or_trap=is_trap,
+        trap_reason=trap_reason,
+        citation=f"EasyEDA System Library Symbol Pin {pn} ({name})",
+    )
+
+
+def _enrich_pin_ft_from_pdf_pages(pins: dict[str, McuPinSpec], pages: list[tuple[int, str]]) -> int:
+    """Scan real manufacturer PDF pin-definition pages for `FT` (5V tolerant) vs `TTa`/`TC` tags."""
+    updated = 0
+    port_to_pnums: dict[str, list[str]] = {}
+    for pnum, ps in pins.items():
+        m_port = re.search(r"\b(P[A-I]\d{1,2})\b", ps.pin_name.upper())
+        if m_port:
+            port_to_pnums.setdefault(m_port.group(1), []).append(pnum)
+    if not port_to_pnums:
+        return 0
+
+    for page_num, txt in pages:
+        if not re.search(r"pin\s+(?:and\s+ball\s+)?definitions|I/O\s+structure", txt, re.IGNORECASE):
+            continue
+        for ln in txt.splitlines():
+            m_p = re.search(r"\b(P[A-I]\d{1,2})\b", ln)
+            if not m_p:
+                continue
+            port_tok = m_p.group(1).upper()
+            if port_tok not in port_to_pnums:
+                continue
+            has_ft = bool(re.search(r"\bFT(?:_[a-zA-Z]+)?\b", ln))
+            has_non_ft = bool(re.search(r"\b(?:TTa?|TC)\b", ln))
+            if not (has_ft or has_non_ft):
+                continue
+            for pnum in port_to_pnums[port_tok]:
+                ps = pins[pnum]
+                if ps.electrical_type in ("IO", "DEBUG", "BOOT"):
+                    ps.five_volt_tolerant = has_ft and not has_non_ft
+                    tag = "FT (5V tolerant)" if ps.five_volt_tolerant else "TTa/TC (3.6V max, non-FT)"
+                    ps.citation = f"Page {page_num} PDF Pin Table: {port_tok} = {tag}"
+                    updated += 1
+    return updated
+
+
+def build_profile_from_lcsc_and_pdf(fetch_res: dict[str, Any]) -> McuDatasheetProfile:
+    """Fuse EasyEDA System Library metadata + 100% real symbol pinout + auto-downloaded official LCSC PDF."""
+    dev = fetch_res.get("device") or {}
+    op = dev.get("other_property") or {}
+    part_number = str(dev.get("mpn") or dev.get("name") or "UNKNOWN_PART").strip()
+    manufacturer = str(dev.get("manufacturer") or "Unknown").strip()
+    lcsc_id = str(dev.get("lcsc_id") or "").strip().upper()
+    part_class = str(dev.get("jlcpcb_part_class") or "Extended Part").strip()
+    raw_pkg = str(dev.get("package") or "")
+    package = normalize_mcu_package(raw_pkg)
+    ds_url = str(fetch_res.get("pdf_url") or fetch_res.get("datasheet_page_url") or "")
+    pdf_path = str(fetch_res.get("downloaded_pdf_path") or "")
+
+    # 1. Build exact pin table directly from EasyEDA System Library symbol source
+    pins: dict[str, McuPinSpec] = {}
+    for sp in fetch_res.get("symbol_pins") or []:
+        pnum = str(sp.get("pin_number") or "").strip()
+        pname = str(sp.get("pin_name") or "").strip()
+        if pnum:
+            pins[pnum] = _classify_lcsc_symbol_pin(pnum, pname, part_number)
+
+    # 2. Extract baseline electrical parameters from LCSC structured properties
+    vdd_min, vdd_max = 2.0, 3.6
+    v_str = str(op.get("Voltage - Supply") or op.get("Voltage Rating") or "").strip()
+    m_vr = re.search(r"(\d+(?:\.\d+)?)\s*V?\s*(?:~|-|to)\s*(\d+(?:\.\d+)?)\s*V", v_str, re.IGNORECASE)
+    if m_vr:
+        vdd_min, vdd_max = float(m_vr.group(1)), float(m_vr.group(2))
+    else:
+        m_vs = re.search(r"(\d+(?:\.\d+)?)\s*V", v_str, re.IGNORECASE)
+        if m_vs:
+            vdd_max = float(m_vs.group(1))
+            vdd_min = 0.0
+
+    max_freq_mhz = 50.0
+    spd_str = str(op.get("CPU Maximum Speed") or op.get("Frequency") or op.get("Description") or "")
+    m_spd = re.search(r"(\d+(?:\.\d+)?)\s*MHz", spd_str, re.IGNORECASE)
+    if m_spd:
+        max_freq_mhz = float(m_spd.group(1))
+
+    citations: list[dict[str, Any]] = [
+        {
+            "source": "EasyEDA System Library (LCSC)",
+            "field": "device_metadata",
+            "excerpt": f"{part_number} ({lcsc_id}) | Pkg={raw_pkg or package} | Supply={v_str or 'N/A'} | Speed={max_freq_mhz:g}MHz | Pins={len(pins)}",
+        }
+    ]
+    if ds_url:
+        citations.append({"source": "LCSC Official Datasheet", "field": "datasheet_url", "excerpt": ds_url})
+
+    peak_ma = 80.0
+    if max_freq_mhz >= 400:
+        peak_ma = 250.0
+    elif max_freq_mhz >= 140:
+        peak_ma = 140.0
+    elif max_freq_mhz >= 80:
+        peak_ma = 100.0
+
+    rise_ns = round(max(1.0, min(5.0, 350.0 / max(max_freq_mhz, 50.0))), 2)
+    max_loss_db = 1.5 if max_freq_mhz >= 120 else (2.5 if max_freq_mhz >= 70 else 3.5)
+    max_skew_ps = 60.0 if max_freq_mhz >= 120 else 100.0
+    vcap_uf = 0.0
+    cl_pf: float | None = 12.0 if any(p.electrical_type == "CLOCK" for p in pins.values()) else None
+    hs_cit = f"EasyEDA System Library (fmax={max_freq_mhz:g}MHz, derived tr={rise_ns}ns)"
+    periph_cit = f"EasyEDA System Library Symbol ({len(pins)} pins)"
+
+    # 3. Enrich with real auto-downloaded LCSC manufacturer PDF when available!
+    if pdf_path and Path(pdf_path).is_file():
+        pages = extract_pdf_pages_text(pdf_path)
+        pdf_prof = _parse_paged_text_into_profile(pages, pdf_path)
+        _enrich_pin_ft_from_pdf_pages(pins, pages)
+
+        if any(c.get("field") == "vdd_range" for c in pdf_prof.citations):
+            vdd_min, vdd_max = pdf_prof.vdd_min_v, pdf_prof.vdd_max_v
+        if any(c.get("field") == "peak_current_ma" for c in pdf_prof.citations):
+            peak_ma = pdf_prof.peak_current_ma
+        if any(c.get("field") == "fastest_rise_time_ns" for c in pdf_prof.citations):
+            rise_ns = pdf_prof.high_speed_si.fastest_rise_time_ns
+            hs_cit = pdf_prof.high_speed_si.citation
+        elif pdf_prof.high_speed_si.max_bus_freq_mhz > max_freq_mhz:
+            max_freq_mhz = pdf_prof.high_speed_si.max_bus_freq_mhz
+            rise_ns = pdf_prof.high_speed_si.fastest_rise_time_ns
+            hs_cit = pdf_prof.high_speed_si.citation
+        if pdf_prof.peripherals.vcap_capacitance_uf > 0:
+            vcap_uf = pdf_prof.peripherals.vcap_capacitance_uf
+            periph_cit = pdf_prof.peripherals.citation
+        if pdf_prof.peripherals.crystal_load_cap_pf is not None:
+            cl_pf = pdf_prof.peripherals.crystal_load_cap_pf
+        citations.extend(pdf_prof.citations[:20])
+
+    vcap_pins = sorted(
+        [pn for pn, ps in pins.items() if ps.electrical_type == "VCAP"],
+        key=lambda x: int(x) if x.isdigit() else 9999,
+    )
+    if vcap_pins and vcap_uf <= 0:
+        vcap_uf = 2.2 if len(vcap_pins) >= 2 else 4.7
+
+    vdd_pin_cnt = sum(1 for ps in pins.values() if ps.electrical_type == "POWER" and "VDD" in ps.pin_name.upper())
+    min_decoup = max(2, vdd_pin_cnt) if vdd_pin_cnt else 4
+
+    source_tag = (
+        f"live_easyeda_lcsc_library+pdf:{Path(pdf_path).name}"
+        if pdf_path
+        else "live_easyeda_lcsc_library"
+    )
+    if pins:
+        resolved_pin_count = len(pins)
+    else:
+        m_pkg_pins = re.search(r"(?:LQFP|UFQFPN|QFN|QFP|TSSOP|SOP|SOIC|BGA|DIP|SMD)-?(\d+)", package, re.IGNORECASE)
+        resolved_pin_count = int(m_pkg_pins.group(1)) if m_pkg_pins else 0
+
+    return McuDatasheetProfile(
+        part_number=part_number,
+        manufacturer=manufacturer,
+        package=package,
+        pin_count=resolved_pin_count,
+        lcsc_id=lcsc_id,
+        jlcpcb_part_class=part_class,
+        vdd_min_v=vdd_min,
+        vdd_max_v=vdd_max,
+        peak_current_ma=peak_ma,
+        pins=pins,
+        high_speed_si=McuHighSpeedSpec(
+            fastest_rise_time_ns=rise_ns,
+            max_bus_freq_mhz=max_freq_mhz,
+            max_insertion_loss_db=max_loss_db,
+            target_single_ended_z0_ohm=50.0,
+            target_diff_z_ohm=90.0,
+            max_skew_ps=max_skew_ps,
+            recommended_series_damping_ohm=22.0,
+            adc_max_source_impedance_ohm=10000.0,
+            citation=hs_cit,
+        ),
+        peripherals=McuPeripheralSpec(
+            vcap_pins=vcap_pins,
+            vcap_capacitance_uf=vcap_uf,
+            min_decoupling_caps=min_decoup,
+            decoupling_cap_value="100nF",
+            bulk_cap_value="10uF",
+            crystal_load_cap_pf=cl_pf,
+            reset_rc_min_ms=1.0,
+            citation=periph_cit,
+        ),
+        source_path=source_tag,
+        datasheet_url=ds_url,
+        downloaded_pdf_path=pdf_path,
+        citations=citations[:40],
+    )
+
+
+def ingest_mcu_datasheet(
+    source_or_part: str | Path | dict[str, Any] | McuDatasheetProfile,
+    *,
+    allow_live_lcsc: bool = True,
+    prefer_live_lcsc: bool = False,
+    download_pdf: bool = True,
+    cache_dir: str | Path = "output/datasheet_cache",
+    session_id: str | None = None,
+) -> McuDatasheetProfile:
+    """Load an `McuDatasheetProfile` from local PDF/MD/JSON, built-in verified catalog, or live EasyEDA LCSC Library + official PDF."""
     if isinstance(source_or_part, McuDatasheetProfile):
         return source_or_part
     if isinstance(source_or_part, dict):
@@ -892,7 +1249,6 @@ def ingest_mcu_datasheet(source_or_part: str | Path | dict[str, Any] | McuDatash
             return _parse_paged_text_into_profile(pages, str(p))
         # Markdown / plain text datasheet
         txt = p.read_text(encoding="utf-8", errors="replace")
-        # Split synthetic page markers `--- PAGE N ---` if present, else page 1
         chunks = re.split(r"(?m)^---\s*PAGE\s+(\d+)\s*---\s*$", txt)
         if len(chunks) > 1:
             pages = []
@@ -904,12 +1260,47 @@ def ingest_mcu_datasheet(source_or_part: str | Path | dict[str, Any] | McuDatash
             pages = [(1, txt)]
         return _parse_paged_text_into_profile(pages, str(p))
 
+    # If the caller explicitly gave a filesystem path that does not exist, fail fast without querying LCSC
+    if ("/" in raw_s or "\\" in raw_s or p.suffix.lower() in (".pdf", ".md", ".txt", ".json")):
+        raise FileNotFoundError(
+            f"未找到本地芯片数据手册文件: '{raw_s}' (也可直接传入芯片型号或立创 C 编号由嘉立创系统库在线拉取，或使用内置型号: {list_builtin_mcu_profiles()})"
+        )
+
     key_u = raw_s.upper()
+    is_lcsc_cid = bool(re.fullmatch(r"C\d{3,10}", key_u))
+
+    # 1. Exact built-in verified match (fast offline path unless prefer_live_lcsc=True or explicit LCSC C-number)
+    if not prefer_live_lcsc and not is_lcsc_cid:
+        if key_u in _BUILTIN_PROFILES_BUILDERS:
+            return _BUILTIN_PROFILES_BUILDERS[key_u]()
+        for k, builder in _BUILTIN_PROFILES_BUILDERS.items():
+            if k in key_u or key_u in k:
+                return builder()
+
+    # 2. Live EasyEDA System Library + official LCSC PDF auto-download & fusion!
+    live_err: str = ""
+    if allow_live_lcsc:
+        try:
+            from ..eda.lceda_cli import fetch_lcsc_device_datasheet
+
+            fetch_res = fetch_lcsc_device_datasheet(
+                raw_s,
+                cache_dir=cache_dir,
+                download_pdf=download_pdf,
+                session_id=session_id,
+            )
+            return build_profile_from_lcsc_and_pdf(fetch_res)
+        except Exception as exc:
+            live_err = str(exc)
+
+    # 3. Fallback to built-in verified catalog if live EasyEDA is unavailable
     if key_u in _BUILTIN_PROFILES_BUILDERS:
         return _BUILTIN_PROFILES_BUILDERS[key_u]()
     for k, builder in _BUILTIN_PROFILES_BUILDERS.items():
         if k in key_u or key_u in k:
             return builder()
+
+    extra_hint = f"；嘉立创在线抓取回退信息：{live_err}" if live_err else ""
     raise FileNotFoundError(
-        f"未找到芯片数据手册文件或内置核验档案: '{raw_s}' (内置支持: {list_builtin_mcu_profiles()})"
+        f"未找到芯片数据手册文件或内置核验档案: '{raw_s}' (内置支持: {list_builtin_mcu_profiles()}{extra_hint})"
     )

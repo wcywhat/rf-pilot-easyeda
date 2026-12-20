@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（163 / 163 测试全绿）
+## 二、当前已完成的核心架构与功能（166 / 166 测试全绿）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -34,8 +34,8 @@
    - `plan_board_reshape` 只读输出四级重塑菜单（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`）及交互式网页 `report_reshape_plan.html`；
    - `execute_board_reshape` 硬性校验 `confirmed is True`、`plan_hash`、`source_fingerprint` 与 `live_session_id`；
    - 支持 **全板扩展库转嘉立创 SMT 基础库降本**（豁免射频/C0G/≤1%/跨封装）、**供电升规**（补退耦/储能电容并通过 `plan_added_passive_auto_connections` 自动生成防撞短铜线 + `NORMAL` `GND` 过孔，实现原生 DRC **`Connection Error = 0` 零飞线**）、**空闲安全 GPIO 自动重映射**，同步输出 `.esch2` + `.epcb2` + `bom_jlcpcb_smt.csv` + `board_pins.h` + `ECO.md`。
-5. **芯片数据手册（PDF/MD/JSON）解析驱动的主控换型与二次迭代（`datasheet_ingest.py`、`mcu_swap.py`）**
-   - `ingest_mcu_datasheet`：纯 Python 确定性提取 PDF/MD 数据手册引脚表、`FT` 5V 耐受、`VCAP` 内核电容、最快上升沿 $t_r$、最大插损预算（dB）（带页码出处）；
+5. **芯片数据手册（嘉立创系统库在线抓取原厂 PDF + 本地 PDF/MD）解析驱动的主控换型与二次迭代（`datasheet_ingest.py`、`mcu_swap.py`）**
+   - `ingest_mcu_datasheet`：支持①直接报立创商城任意型号/`C` 编号（如 `STM32F407VET6`、`C28730`、`ESP32-C3`、`C5137636`）通过嘉立创官方 `eda.lib_Device.search` + `eda.lib_Symbol.getDocumentSource` + `eda.sys_ClientUrl.request` 自动提取全引脚表并下载缓存原厂官方 PDF 融合解析；②纯 Python 确定性提取本地 PDF（真实 `/Pages /Kids` 树形页码）/MD 数据手册引脚表、`FT` 5V 耐受、`VCAP` 内核电容、最快上升沿 $t_r$、最大插损预算（dB）（带页码出处）；
    - `evaluate_mcu_swap`：计算换芯后临界传输线长 $L_{\text{crit}} = (t_r \cdot v_p)/6$ 缩短导致的新晋高速敏感线、高频衰减（dB）、`5V` 非 FT 烧毁风险与 `VCAP` 需求；**同封装换芯**全自动闭环并触发第二轮 `post_swap_verification` 收敛复验；**跨异形封装换芯**自动输出一对一引脚迁移表与 `board_pins_draft.h` 并诚实归入 `MANUAL_REVIEW`。
 6. **物理约束 PCB 器件挪位 + 自研 45° 多层 A\* Steiner 布线引擎（`layout_router.py`）**
    - `relocate_and_route_pcb`（MCP 工具 #21 / CLI `rf-pilot layout-route`）：**不调用嘉立创自带 Beta 自动布线**，自研向量化 8 方向（45°）多层 A\* Steiner 路由器；支持指定坐标或按引脚贴近自动布局、板框/禁布区/锁定件保护与小阻容邻居推挤、参考地跨分割自动绕行（`100%` 完整地覆盖）、3W 串扰排斥、自动 `L1↔L2` `NORMAL` 过孔换层 + 高速伴随回流地孔、Rip-up & Reroute 拆线重布、拥塞小阻容自愈推挤、共享地线拆除后的孤立 `GND` 焊盘全板检测与接地闭环、前后对比 `report_layout_route.html`、`confirmed=True` 安全门禁、`--live` 实机画布移位/画线同步及 `lceda-pro` 原生 `DRC = 0` 验签。
@@ -47,7 +47,7 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 163 项自动化与实机测试
+# 1. 跑全套 166 项自动化与实机测试
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）
