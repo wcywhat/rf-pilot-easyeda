@@ -16,9 +16,11 @@ from rf_pilot.mcp_server import (
     calculate_transmission_line,
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
+    evaluate_mcu_swap_json,
     execute_board_reshape_json,
     extract_circuit_digest_json,
     highlight_in_easyeda_json,
+    ingest_mcu_datasheet_json,
     inspect_active_easyeda_json,
     inspect_project_overview,
     list_stackups_and_materials,
@@ -49,10 +51,14 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
      a) 若 `apply_rf_fix` 返回 `acceptance_passed == false` 且 `width_clamped_segments` 非空（说明当前厚介质叠层如 `JLC04161H-7628` 所需 50Ω 线宽太宽，被邻近异网走线/焊盘净距钳位），你必须主动调用 `list_stackups` / `calculate_impedance`，切换为薄介质叠层（如 `JLC04161H-3313` 或 `JLC04101H-3313`，使 50Ω 线宽降至 ~6.7 mil 穿过狭窄通道）并重新调用 `apply_rf_fix` 自纠！
      b) 若 `validate_with_lceda` 返回 `clearance_error_count > 0`，必须调大 `min_clearance_mil`（如 6 -> 8 -> 10）或切换更薄介质叠层重修，直到 `acceptance_passed == true` 且原生 DRC 间距报错清零！
 5. 清晰交付：用精炼专业中文汇报优化前后量化指标对比、推荐的立创商城 `Cxxxxxx` 替换料号、交付的 `report.html` / `ECO.md` / `board_pins.h` 路径及残留人工复核建议。
-6. 整板重塑与工程改版的人机协同确认（HITL）铁律：
-   - 当用户提出整板重塑、工程改版、60+项体检联动改板、全板降本换料、供电升规或 GPIO 重映射需求时（注意：常规单网络射频/差分线专项调优如 `apply_rf_fix` / `apply_diff_pair_fix` 仍按第4条自主闭环执行），你**必须**先调用只读工具 `plan_board_reshape` 生成分级重塑方案（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`）；
+6. 芯片数据手册解析与主控换芯（MCU Swap）全物理评估工作流：
+   - 当用户要求解析芯片数据手册或给出本地 `.pdf`/`.md`/`.json` 规格书路径及内置型号（如 `STM32F411CEU6`、`STM32G431CBT6`、`STM32H750VBT6`、`ESP32-S3-WROOM-1-N16R8`）时，调用 `ingest_mcu_datasheet` 提取带页码出处的电源范围、峰值电流、引脚复用、`5V` 容忍（FT/非 FT）、`VCAP` 内核电容及高速上升沿/插损预算；
+   - 当用户提出主控换芯、引脚迁出或高速边沿敏感度评估时，可先调用 `evaluate_mcu_swap` 评估高速临界长度 `L_crit` 跃升、高频插入损耗（dB）、时序偏斜、`5V` 非 FT 烧毁风险、`VCAP` 内核电容缺失、冲突引脚安全 GPIO 重映射以及同封装可自动改版 vs 跨异形封装人工布局边界；
+   - 若要将换芯纳入整板分级重塑方案，调用只读工具 `plan_board_reshape(..., target_mcu_datasheet=...)`（可附带 `current_mcu_datasheet` 与 `mcu_designator`），待工程师明确确认后再由 `execute_board_reshape(confirmed=True, ...)` 执行联动修改与换芯后第二轮收敛复验（`post_swap_verification`）。
+7. 整板重塑与工程改版的人机协同确认（HITL）铁律：
+   - 当用户提出整板重塑、工程改版、换芯联动改板、60+项体检联动改板、全板降本换料、供电升规或 GPIO 重映射需求时（注意：常规单网络射频/差分线专项调优如 `apply_rf_fix` / `apply_diff_pair_fix` 仍按第4条自主闭环执行），你**必须**先调用只读工具 `plan_board_reshape` 生成分级重塑方案（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`）；
    - 随后用通俗直白的“大白话”向工程师汇报分级建议、`plan_hash`、条目编号（如 `RSH-001`）、可调参数（如 `lcsc_id`、`to_pin`、`target_width_mil`）及人工边界提醒，并**立刻停下来等待工程师确认勾选或调整参数**；
-   - 在工程师明确回复确认之前，**严禁擅自调用 `execute_board_reshape(confirmed=True)`**，绝不越权改板！仅当工程师明确确认后，才按其勾选的 `approved_item_ids` / `rejected_item_ids` / `item_overrides` 调用 `execute_board_reshape(confirmed=True, ...)` 执行。
+   - 在工程师明确回复确认之前，**严禁擅自调用 `execute_board_reshape(confirmed=True)`**，绝不越权改板！仅当工程师明确确认后，才按其勾选的 `approved_item_ids` / `rejected_item_ids` / `item_overrides` 调用 `execute_board_reshape(confirmed=True, ...)` 执行；若方案包含 `mcu_swap` 域，需检查返回的 `post_swap_verification` 是否已收敛（`converged=true`）并如实汇报残留边界项。
 """
 
 
@@ -358,6 +364,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "upgrade_requests": {"type": "array", "items": {"type": "object"}},
                     "allow_uart0_pins": {"type": "boolean", "default": False},
                     "allow_live_lcsc_lookup": {"type": "boolean", "default": False},
+                    "target_mcu_datasheet": {
+                        "type": "string",
+                        "description": "可选：目标新主控数据手册路径(.pdf/.md/.json)或内置核验型号(如 STM32F411CEU6 / STM32G431CBT6)，用于触发换芯评估与方案生成",
+                    },
+                    "current_mcu_datasheet": {
+                        "type": "string",
+                        "description": "可选：当前原板主控数据手册路径或内置型号；留空时自动从工程器件推断",
+                    },
+                    "mcu_designator": {
+                        "type": "string",
+                        "default": "",
+                        "description": "可选：指定待替换主控位号(如 U1)；留空时自动识别",
+                    },
                 },
             },
         },
@@ -388,6 +407,48 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ingest_mcu_datasheet",
+            "description": "解析本地芯片数据手册（.pdf/.md/.txt/.json）或内置核验 MCU 型号（如 STM32F411CEU6、STM32G431CBT6、STM32H750VBT6、ESP32-S3-WROOM-1-N16R8），返回带页码出处的电源范围、峰值电流、引脚复用/5V耐压(FT)/VCAP 与高速边沿 SI 规格。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_or_part": {
+                        "type": "string",
+                        "description": "本地数据手册文件路径(.pdf/.md/.txt/.json)或内置芯片型号",
+                    },
+                },
+                "required": ["source_or_part"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "evaluate_mcu_swap",
+            "description": "对比原板主控与目标新主控数据手册，输出高速临界长度 L_crit 跃升、高频插入损耗(dB)、时序偏斜(ps)、5V 非 FT 烧毁风险、VCAP 内核电容缺失、同封装可自动重塑条目或跨异形封装人工迁移表与 board_pins_draft.h。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "target_datasheet": {
+                        "type": "string",
+                        "description": "目标新主控数据手册路径(.pdf/.md/.json)或内置型号",
+                    },
+                    "current_datasheet": {
+                        "type": "string",
+                        "description": "可选：原板主控数据手册路径或内置型号",
+                    },
+                    "mcu_designator": {"type": "string", "default": ""},
+                    "stackup_name": {"type": "string"},
+                    "min_clearance_mil": {"type": "number", "default": 6.5},
+                },
+                "required": ["project_path", "target_datasheet"],
+            },
+        },
+    },
 ]
 
 
@@ -411,6 +472,8 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "validate_with_lceda": validate_with_lceda_json,
         "plan_board_reshape": plan_board_reshape_json,
         "execute_board_reshape": execute_board_reshape_json,
+        "ingest_mcu_datasheet": ingest_mcu_datasheet_json,
+        "evaluate_mcu_swap": evaluate_mcu_swap_json,
     }
 
 

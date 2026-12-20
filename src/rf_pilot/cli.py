@@ -189,7 +189,31 @@ def main(argv: list[str] | None = None) -> int:
     p_rplan.add_argument("--allow-uart0", action="store_true", help="Allow UART0 pins (GPIO43/44 on ESP32-S3) as remap candidates")
     p_rplan.add_argument("--live-lcsc", action="store_true", help="Enable live EasyEDA System Library lookup in addition to offline catalog")
     p_rplan.add_argument("--session-id", default=None, help="Explicit EasyEDA live session ID")
+    p_rplan.add_argument("--target-mcu", default=None, help="Target MCU datasheet path (.pdf/.md/.json) or built-in MPN for MCU swap evaluation")
+    p_rplan.add_argument("--current-mcu", default=None, help="Optional current MCU datasheet path or built-in MPN")
+    p_rplan.add_argument("--mcu-des", default="", help="Optional target MCU designator (e.g. U1)")
     p_rplan.add_argument("--out", default="output/reshape_plan", help="Output directory for proposal artifacts")
+
+    p_ing = sub.add_parser(
+        "ingest-datasheet",
+        help="Parse local MCU datasheet (.pdf/.md/.txt/.json) or built-in MPN into citation-backed McuDatasheetProfile JSON",
+    )
+    p_ing.add_argument("source", nargs="?", default=None, help="Path to local datasheet (.pdf/.md/.json) or built-in MPN")
+    p_ing.add_argument("--source", dest="source_opt", default=None, help="Alternative flag for datasheet path or built-in MPN")
+    p_ing.add_argument("--json-out", default=None, help="Optional output path to save extracted McuDatasheetProfile JSON")
+
+    p_mswap = sub.add_parser(
+        "mcu-swap",
+        help="Evaluate MCU swap physics (L_crit, dB insertion loss, 5V non-FT, VCAP, package boundary) & export board_pins_draft.h",
+    )
+    p_mswap.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2 project")
+    p_mswap.add_argument("--target", required=True, help="Target MCU datasheet path (.pdf/.md/.json) or built-in MPN")
+    p_mswap.add_argument("--current", default=None, help="Optional current MCU datasheet path or built-in MPN")
+    p_mswap.add_argument("--mcu-des", default="", help="Optional target MCU designator (e.g. U1)")
+    p_mswap.add_argument("--stackup", default=None, help="Optional stackup preset name override")
+    p_mswap.add_argument("--min-clearance", type=float, default=6.5, help="Minimum copper clearance in mil (default: 6.5)")
+    p_mswap.add_argument("--json-out", default=None, help="Optional output path for MCU swap JSON report")
+    p_mswap.add_argument("--header-out", default=None, help="Optional output path for board_pins_draft.h")
 
     p_rapply = sub.add_parser(
         "reshape-apply",
@@ -642,7 +666,14 @@ def main(argv: list[str] | None = None) -> int:
             new_signal_nets=_flatten_tokens(args.new_net),
             allow_uart0_pins=args.allow_uart0,
             allow_live_lcsc_lookup=args.live_lcsc,
+            target_mcu_datasheet=args.target_mcu,
+            current_mcu_datasheet=args.current_mcu,
+            mcu_designator=args.mcu_des,
         )
+
+        if "error" in plan:
+            print(f"错误：{plan['error']}", file=sys.stderr)
+            return 2
 
         tc = plan.get("tier_counts") or {}
         print(f"=== 整板智能重塑方案提案: {plan.get('project_name')} ===")
@@ -655,6 +686,15 @@ def main(argv: list[str] | None = None) -> int:
             f"P2降本={tc.get('P2_OPTIMIZE', 0)} | "
             f"人工核对={tc.get('MANUAL_REVIEW', 0)}"
         )
+        if plan.get("mcu_swap_summary"):
+            ms = plan["mcu_swap_summary"]
+            phys = ms.get("physics_summary") or {}
+            print(
+                f"换芯物理评估        : {ms.get('mcu_designator')} {ms.get('current_mcu')} ({ms.get('current_package')}) -> "
+                f"{ms.get('target_mcu')} ({ms.get('target_package')}) | "
+                f"同封装兼容={ms.get('package_compatible')} | "
+                f"L_crit={phys.get('l_crit_old_mm')}->{phys.get('l_crit_new_mm')}mm"
+            )
         for it in plan.get("items") or []:
             mark = "[x]" if it.get("selected_by_default") else "[ ]"
             auto_txt = "可自动" if it.get("automatable") else "仅人工"
@@ -663,6 +703,49 @@ def main(argv: list[str] | None = None) -> int:
         print(f"JSON 方案   : {plan.get('plan_json_path', '')}")
         print(f"Markdown    : {plan.get('plan_markdown_path', '')}")
         print(f"交互确认页  : {plan.get('plan_html_path', '')}")
+        return 0
+
+    if args.cmd == "ingest-datasheet":
+        from rf_pilot.mcp_server import ingest_mcu_datasheet_json
+
+        src_val = args.source_opt if args.source_opt is not None else args.source
+        if src_val is None or not str(src_val).strip():
+            print("错误：请提供数据手册文件路径或内置芯片型号（source 或 --source）。", file=sys.stderr)
+            return 2
+        res_ds = ingest_mcu_datasheet_json(str(src_val).strip())
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res_ds, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(res_ds, indent=2, ensure_ascii=False))
+        if "error" in res_ds:
+            print(f"错误：{res_ds['error']}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.cmd == "mcu-swap":
+        from rf_pilot.mcp_server import evaluate_mcu_swap_json
+
+        res_sw = evaluate_mcu_swap_json(
+            project_path=args.project,
+            target_datasheet=args.target,
+            current_datasheet=args.current,
+            mcu_designator=args.mcu_des,
+            stackup_name=args.stackup,
+            min_clearance_mil=args.min_clearance,
+        )
+        if args.json_out:
+            out_j = Path(args.json_out)
+            out_j.parent.mkdir(parents=True, exist_ok=True)
+            out_j.write_text(json.dumps(res_sw, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.header_out and "board_pins_draft_h" in res_sw:
+            out_h = Path(args.header_out)
+            out_h.parent.mkdir(parents=True, exist_ok=True)
+            out_h.write_text(str(res_sw["board_pins_draft_h"]), encoding="utf-8")
+        print(json.dumps(res_sw, indent=2, ensure_ascii=False))
+        if "error" in res_sw:
+            print(f"错误：{res_sw['error']}", file=sys.stderr)
+            return 1
         return 0
 
     if args.cmd == "reshape-apply":

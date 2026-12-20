@@ -926,7 +926,7 @@ def test_scenario_c_classic_esp32_generic_mcu_and_blocked_ratline_warning(tmp_pa
     doc.component_pin_nets["u_stm"] = {"7": "", "8": "USED_SPI"}
 
     fam_stm, cands_stm, _ = find_safe_idle_gpios(doc, "u_stm")
-    assert fam_stm == "generic_mcu"
+    assert fam_stm == "stm32"
     assert [c.pin_name for c in cands_stm] == ["PA4"]
 
     # Dense routing blockage test: box in new_pad with a foreign wall so auto-route fails gracefully -> ratline + ECO warning

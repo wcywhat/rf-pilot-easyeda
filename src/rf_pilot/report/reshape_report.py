@@ -77,6 +77,37 @@ def render_reshape_plan_markdown(plan_dict: dict[str, Any]) -> str:
         "",
     ]
 
+    ms = plan_dict.get("mcu_swap_summary")
+    if isinstance(ms, dict) and ms:
+        phys = dict(ms.get("physics_summary") or {})
+        lines.extend(
+            [
+                "## 数据手册驱动换主控评估摘要 (MCU Swap)",
+                "",
+                f"- **主控替换**: `{ms.get('mcu_designator', '')}`: `{ms.get('current_mcu', '')}` ({ms.get('current_package', '')}) -> `{ms.get('target_mcu', '')}` ({ms.get('target_package', '')})",
+                f"- **封装物理兼容**: `{'是 (同封装 Pin-to-Pin 可自动化)' if ms.get('package_compatible') else '否 (跨异形封装，仅生成映射表与 MANUAL_REVIEW)'}`",
+                f"- **高速临界线长变化**: `L_crit`: `{phys.get('l_crit_old_mm', 0)} mm` -> `{phys.get('l_crit_new_mm', 0)} mm`（新晋敏感高速线 `{phys.get('newly_sensitive_hs_net_count', 0)}` 条）",
+                f"- **叠层评估**: 当前 `{phys.get('stackup_used', '')}`" + (f"，建议切换 `{phys.get('recommended_stackup')}`" if phys.get("recommended_stackup") else ""),
+                f"- **换芯风险数**: `{ms.get('findings_count', len(ms.get('findings') or []))}` 项",
+                "",
+            ]
+        )
+        mig_rows = list(ms.get("pin_migration_table") or [])
+        if mig_rows:
+            lines.append("### 引脚迁移对照亮点（前 12 项）")
+            lines.append("")
+            lines.append("| 原引脚 | 网络 | 目标引脚 | 状态 |")
+            lines.append("|---|---|---|---|")
+            for r in mig_rows[:12]:
+                lines.append(
+                    f"| #{r.get('old_pin_number', '')} ({r.get('old_pin_name', '')}) | `{r.get('net_name', '')}` | "
+                    f"#{r.get('target_pin_number', '')} ({r.get('target_pin_name', '')}) | `{r.get('status', '')}` |"
+                )
+            lines.append("")
+        draft_h = str(ms.get("board_pins_draft_h") or "").strip()
+        if draft_h:
+            lines.extend(["### `board_pins_draft.h` 草案", "", "```c", draft_h, "```", ""])
+
     for tier_key in ("P0_CRITICAL", "P1_RECOMMENDED", "P2_OPTIMIZE", "MANUAL_REVIEW"):
         title, _, _ = _TIER_META[tier_key]
         group = [it for it in items if it.get("tier") == tier_key]
@@ -144,6 +175,54 @@ def generate_reshape_plan_html_report(plan_dict: dict[str, Any], output_path: st
     miss_cnt = int(cost_summary.get("missing_part_count") or 0)
     auto_swap_cnt = int(cost_summary.get("auto_swappable_count") or 0)
     dnp_cnt = int(cost_summary.get("dnp_skipped_count") or 0)
+
+    mcu_swap_html = ""
+    ms = plan_dict.get("mcu_swap_summary")
+    if isinstance(ms, dict) and ms:
+        phys = dict(ms.get("physics_summary") or {})
+        pkg_ok = bool(ms.get("package_compatible"))
+        mig_rows = list(ms.get("pin_migration_table") or [])
+        mig_html_rows = "".join(
+            f"<tr><td>#{html.escape(str(r.get('old_pin_number', '')))} ({html.escape(str(r.get('old_pin_name', '')))})</td>"
+            f"<td><code>{html.escape(str(r.get('net_name', '')))}</code></td>"
+            f"<td>#{html.escape(str(r.get('target_pin_number', '')))} ({html.escape(str(r.get('target_pin_name', '')))})</td>"
+            f"<td><code>{html.escape(str(r.get('status', '')))}</code></td></tr>"
+            for r in mig_rows[:12]
+        )
+        mig_tbl = (
+            f'<table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-top:10px;">'
+            f'<thead><tr style="color:#94a3b8;text-align:left;border-bottom:1px solid #1e293b;">'
+            f'<th>原引脚</th><th>网络</th><th>目标引脚</th><th>状态</th></tr></thead>'
+            f'<tbody>{mig_html_rows}</tbody></table>'
+            if mig_html_rows
+            else ""
+        )
+        draft_h = str(ms.get("board_pins_draft_h") or "").strip()
+        draft_html = (
+            f'<div style="margin-top:10px;"><div style="font-size:12px;color:#7dd3fc;font-weight:600;margin-bottom:4px;">board_pins_draft.h 草案</div>'
+            f'<pre style="background:#020617;border:1px solid #1e293b;border-radius:8px;padding:10px;">{html.escape(draft_h)}</pre></div>'
+            if draft_h
+            else ""
+        )
+        mcu_swap_html = f"""
+        <section class="tier-sec" style="border-left: 4px solid #06b6d4;">
+          <div class="tier-hdr">
+            <h2>🔄 数据手册驱动换主控评估摘要 ({html.escape(str(ms.get('mcu_designator') or ''))})</h2>
+            <div class="tier-desc">
+              <code>{html.escape(str(ms.get('current_mcu') or ''))}</code> ({html.escape(str(ms.get('current_package') or ''))})
+              → <code>{html.escape(str(ms.get('target_mcu') or ''))}</code> ({html.escape(str(ms.get('target_package') or ''))}) ｜
+              封装兼容：<code>{'是 (同封装 Pin-to-Pin)' if pkg_ok else '否 (跨异形封装 MANUAL_REVIEW)'}</code> ｜
+              临界高速线长 <code>L_crit</code>：<code>{phys.get('l_crit_old_mm', 0)} mm → {phys.get('l_crit_new_mm', 0)} mm</code> ｜
+              新晋敏感线：<code>{phys.get('newly_sensitive_hs_net_count', 0)}</code> 条 ｜
+              叠层：<code>{html.escape(str(phys.get('stackup_used') or ''))}</code>
+              {f" → 建议 <code>{html.escape(str(phys.get('recommended_stackup')))}</code>" if phys.get('recommended_stackup') else ''} ｜
+              风险项：<code>{int(ms.get('findings_count') or len(ms.get('findings') or []))}</code>
+            </div>
+          </div>
+          {mig_tbl}
+          {draft_html}
+        </section>
+        """
 
     tiers_html: list[str] = []
     for tier_key in ("P0_CRITICAL", "P1_RECOMMENDED", "P2_OPTIMIZE", "MANUAL_REVIEW"):
@@ -357,6 +436,8 @@ def generate_reshape_plan_html_report(plan_dict: dict[str, Any], output_path: st
     上电就绪度：<code>{"READY" if bringup_ready else "需先排雷"}</code> ｜ 需结合原理图人工核对项：<code>{manual_pf_cnt}</code>
   </div>
 
+  {mcu_swap_html}
+
   <div class="toolbar">
     <button type="button" class="btn" onclick="selectPreset('default')">恢复默认勾选 (P0+P1)</button>
     <button type="button" class="btn" onclick="selectPreset('all')">全选所有可执行项</button>
@@ -559,6 +640,7 @@ def generate_reshape_result_html_report(result_dict: dict[str, Any], output_path
     native_erc = result_dict.get("native_erc")
     native_drc = result_dict.get("native_drc")
     live_sync = result_dict.get("live_easyeda_sync")
+    post_swap = result_dict.get("post_swap_verification")
 
     def _badge(ok: bool | None, ok_txt: str = "PASS", fail_txt: str = "FAIL", na_txt: str = "未运行") -> str:
         if ok is None:
@@ -596,6 +678,27 @@ def generate_reshape_result_html_report(result_dict: dict[str, Any], output_path
     if eco_warnings:
         witems = "".join(f"<li>⚠️ {html.escape(w)}</li>" for w in eco_warnings)
         warn_html = f'<div class="card warn-card"><div class="card-title">⚠️ 工程边界与飞线人工提醒 ({len(eco_warnings)} 项)</div><ul>{witems}</ul></div>'
+
+    post_swap_html = ""
+    if isinstance(post_swap, dict) and post_swap.get("ran"):
+        conv_ok = bool(post_swap.get("converged"))
+        vcap_ok = bool(post_swap.get("vcap_resolved"))
+        ft5_ok = bool(post_swap.get("non_ft_5v_resolved"))
+        rem_codes = [str(c) for c in (post_swap.get("remaining_critical_codes") or [])]
+        post_swap_html = (
+            f'<div class="card">'
+            f'<div class="card-title">🔄 换主控二次迭代复验 (post_swap_verification) {_badge(conv_ok, "已收敛 CONVERGED", "未完全收敛")}</div>'
+            f'<ul>'
+            f'<li>主控位号：<code>{html.escape(str(post_swap.get("mcu_designator") or ""))}</code> ｜ 目标型号：<code>{html.escape(str(post_swap.get("target_mcu") or ""))}</code></li>'
+            f'<li>写入叠层：<code>{html.escape(str(post_swap.get("stackup_written") or "未变更"))}</code> ｜ 复验叠层：<code>{html.escape(str(post_swap.get("after_stackup") or ""))}</code></li>'
+            f'<li>高速临界线长 <code>L_crit</code>：<code>{post_swap.get("l_crit_old_mm", 0)} mm → {post_swap.get("l_crit_new_mm", 0)} mm</code></li>'
+            f'<li>换芯风险数变化：<code>{post_swap.get("before_findings_count", 0)} → {post_swap.get("after_findings_count", 0)}</code> ｜ '
+            f'全板致命项变化：<code>{post_swap.get("before_preflight_critical_count", 0)} → {post_swap.get("after_preflight_critical_count", 0)}</code></li>'
+            f'<li>VCAP 核电容闭环：{_badge(vcap_ok, "已解决", "未解决")} ｜ 5V 非 FT 引脚防烧：{_badge(ft5_ok, "已解决", "未解决")}</li>'
+            f'<li>剩余 CRITICAL 码：<code>{html.escape(", ".join(rem_codes) if rem_codes else "无")}</code></li>'
+            f'</ul>'
+            f'</div>'
+        )
 
     bom_csv = str(bom_info.get("bom_csv_path") or "")
     bom_rows = (
@@ -674,6 +777,8 @@ def generate_reshape_result_html_report(result_dict: dict[str, Any], output_path
   </div>
 
   {warn_html}
+
+  {post_swap_html}
 
   <div class="card">
     <div class="card-title">一、已执行改版动作 ({len(executed_items)} 项)</div>

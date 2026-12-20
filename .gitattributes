@@ -1,5 +1,13 @@
-# Ensure EasyEDA V3 .epcb2 / .eprj3 files always stay LF on checkout (avoids lceda-pro CRLF_DETECTED)
+# Ensure EasyEDA V3 .epcb2 / .esch2 / .eprj3 files always stay LF on checkout (avoids lceda-pro CRLF_DETECTED)
 *.epcb2 text eol=lf
+*.esch2 text eol=lf
 *.eprj3 text eol=lf
+*.ecfg text eol=lf
+*.epru text eol=lf
+*.elib2 text eol=lf
+*.esym2 text eol=lf
+*.efoo2 text eol=lf
+*.edev2 text eol=lf
+*.h text eol=lf
 *.py text eol=lf
 *.md text eol=lf

@@ -25,7 +25,9 @@ from shapely.ops import unary_union
 from rf_pilot.eprj3.geometry import line_to_geometry, pad_to_geometry, parse_complex_polygon
 from rf_pilot.eprj3.parser import LinePrimitive, PadPrimitive, PcbDocument, SafeEpcb2Patcher
 from rf_pilot.eprj3.sch_parser import SafeEschPatcher, SchematicDocument, _point_on_segment
+from .board_surgery import extract_stm32_port_pin, infer_stm32_48pin_table
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
+from .pi_emc import _is_gnd_net, _is_power_net
 from .preflight import PreflightReport, _match_pad_to_comp
 from .rf_chain import _build_comp_net_maps, _extract_device_name
 from .rlc_audit import classify_component_role
@@ -94,14 +96,29 @@ def extract_gpio_number(pin_name: str) -> int | None:
     return None
 
 
+def _comp_full_upper(comp: Any) -> str:
+    return f"{_extract_device_name(comp)} {comp.attrs.get('LCSC Part Name', '')} {comp.attrs.get('Value', '')}".upper()
+
+
 def _detect_mcu_family(doc: PcbDocument, cid: str) -> str:
     comp = doc.components[cid]
-    full_u = f"{_extract_device_name(comp)} {comp.attrs.get('LCSC Part Name', '')} {comp.attrs.get('Value', '')}".upper()
+    full_u = _comp_full_upper(comp)
     if "ESP32-S3" in full_u or "ESP32S3" in full_u:
         return "esp32_s3"
     if "ESP32" in full_u and "ESP32-C" not in full_u and "ESP32-S" not in full_u:
         return "esp32_classic"
+    if "STM32" in full_u:
+        return "stm32"
     return "generic_mcu"
+
+
+def _is_stm32f1_osc_pd01_device(doc: PcbDocument, cid: str) -> bool:
+    """True for 36/48/64-pin STM32F1 devices where PD0/PD1 are dedicated OSC_IN/OSC_OUT pins."""
+    comp = doc.components.get(cid)
+    if comp is None:
+        return False
+    full_u = _comp_full_upper(comp)
+    return bool(re.search(r"\bSTM32F10[012357][TCR][0-9A-Z]*\b", full_u))
 
 
 def _is_usb_used_on_board(doc: PcbDocument, mcu_cid: str) -> bool:
@@ -142,11 +159,50 @@ def _classify_pin_safety(
     usb_used: bool = True,
     allow_uart0_pins: bool = False,
     signal_direction: str = "bidirectional",
+    is_stm32f1_osc_pd01: bool = False,
 ) -> tuple[bool, str]:
     """Return (is_safe, block_reason_if_unsafe)."""
     u = pin_name.strip().upper()
     if not u:
         return False, "引脚名称未知"
+
+    if family == "stm32":
+        port = extract_stm32_port_pin(u)
+        sub_tokens = [tok for tok in re.split(r"[/\-\s,;|()+]+", u) if tok]
+        # 1. Power / Reset / Reference / VCAP / VBAT / NC pins (even if multiplexed like PG10-NRST)
+        if any(
+            tok in ("NRST", "NRESET", "RESET", "RST", "VBAT", "VBUS", "VDDA", "VSSA", "GND", "AGND", "DGND", "PGND", "NC")
+            or tok.startswith(("VDD", "VSS", "VCC", "AVDD", "DVDD", "VREF", "VCAP"))
+            for tok in sub_tokens
+        ):
+            return False, f"STM32 电源/复位/参考电压引脚 ({pin_name})"
+        # 2. BOOT0 & PB2 (when marked BOOT1)
+        if "BOOT0" in sub_tokens or "BOOT1" in sub_tokens or u.startswith("BOOT"):
+            return False, f"STM32 启动模式配置引脚 ({pin_name})"
+        # 3. PA13 / PA14 SWD debug programming pins
+        if port in ("PA13", "PA14") or any(tok in ("SWDIO", "SWCLK", "JTMS", "JTCK") for tok in sub_tokens):
+            return False, f"{port or pin_name} 为 STM32 SWD 烧录调试专用引脚 (SWDIO/SWCLK)"
+        # 4. PB3 / PB4 / PA15 JTAG reset-default trap pins
+        if port in ("PB3", "PB4", "PA15") or any(tok in ("JTDI", "JTDO", "NJTRST", "JTRST", "SWO", "TRACESWO") for tok in sub_tokens):
+            return False, f"{port or pin_name} 为 STM32 JTAG 复位默认复用陷阱引脚"
+        # 5. PC13 / PC14 / PC15 Backup-domain 3mA weak-drive & LSE 32.768kHz crystal pins
+        if port in ("PC13", "PC14", "PC15") or any(tok.startswith("OSC32") for tok in sub_tokens):
+            return False, f"{port or pin_name} 为 STM32 备份域 3mA 弱驱动与 LSE 32.768kHz 晶振引脚"
+        # 6. HSE Main Crystal pins (PD0/PD1/PH0/PH1/PF0/PF1 with OSC, or 48/64-pin STM32F1 PD0/PD1)
+        has_osc_tok = any(tok in ("OSC_IN", "OSC_OUT", "OSC", "XTAL") or tok.startswith("OSC_") for tok in sub_tokens)
+        if has_osc_tok or (is_stm32f1_osc_pd01 and port in ("PD0", "PD1")):
+            return False, f"{port or pin_name} 为 STM32 主晶振时钟引脚 (OSC_IN/OSC_OUT)"
+        # 7. PA11 / PA12 USB pins when USB is used on board (or pure dedicated USB_DP/USB_DM pins)
+        if port in ("PA11", "PA12"):
+            if usb_used:
+                return False, f"{port} 保留给板载 USB 接口 (USB_DM/USB_DP)"
+            return True, ""
+        if any(k in u for k in ("USB_DP", "USB_DM", "USBD+", "USBD-", "USB_D+", "USB_D-")):
+            return False, f"USB 专用引脚 ({pin_name})"
+        # 8. Remaining PAx..PKx pins are safe general-purpose GPIOs!
+        if port is not None:
+            return True, ""
+        return False, f"非标准 STM32 通用 GPIO 引脚 ({pin_name})"
 
     # Exact or token match against generic reserved/power/debug/clock pins
     tokens = [tok for tok in re.split(r"[/\s,;|]+", u) if tok]
@@ -184,7 +240,7 @@ def _classify_pin_safety(
             return False, f"GPIO{gpio_n} 为只读输入引脚 (GPIO34-39 无输出驱动能力)"
         return True, ""
 
-    # Generic MCU (STM32 / RP2040 / nRF52 / etc.)
+    # Generic MCU (RP2040 / nRF52 / GD32 / etc.)
     if any(k in u for k in ("USB_DP", "USB_DM", "USB_D+", "USB_D-")):
         return False, f"USB 专用引脚 ({pin_name})"
     if re.match(r"^(?:P[A-K]\d{1,2}|G?P?IO_?\d{1,2}|D\d{1,2}|A\d{1,2}|PIN_?\d+)", u) or gpio_n is not None:
@@ -215,23 +271,31 @@ def find_safe_idle_gpios(
     """Return (mcu_family, safe_idle_candidates, blocked_reasons_summary) for mcu_cid."""
     comp_pins, _ = _build_comp_net_maps(doc)
     family = _detect_mcu_family(doc, mcu_cid)
+    is_f1_pd01 = _is_stm32f1_osc_pd01_device(doc, mcu_cid) if family == "stm32" else False
     usb_used = _is_usb_used_on_board(doc, mcu_cid) if usb_in_use is None else bool(usb_in_use)
     pmeta = doc.component_pin_meta.get(mcu_cid, {})
+    has_named_pmeta = any(bool(str(v.get("name") or "").strip()) for v in pmeta.values())
+    fb_48 = infer_stm32_48pin_table(_comp_full_upper(doc.components[mcu_cid])) if (family == "stm32" and mcu_cid in doc.components) else None
     excl = {str(p).strip() for p in (excluded_pins or set())}
 
     pad_xy_by_num: dict[str, tuple[float, float]] = {}
     for pad in doc.pads.values():
-        if pad.id.startswith(mcu_cid) and pad.num:
+        if pad.id.startswith(mcu_cid) and len(pad.id) > len(mcu_cid) and pad.num:
             pad_xy_by_num[str(pad.num).strip()] = (round(pad.center_x, 2), round(pad.center_y, 2))
 
     candidates: list[SafeGpioCandidate] = []
     blocked_notes: list[str] = []
 
-    all_pnums = sorted(set(pmeta.keys()) | set(comp_pins.get(mcu_cid, {}).keys()), key=lambda s: (len(s), s))
+    pnum_pool = set(pmeta.keys()) | set(comp_pins.get(mcu_cid, {}).keys())
+    if not has_named_pmeta and fb_48 is not None:
+        pnum_pool |= set(pad_xy_by_num.keys())
+    all_pnums = sorted(pnum_pool, key=lambda s: (len(s), s))
     for pnum in all_pnums:
         if pnum in excl:
             continue
         pname = str(pmeta.get(pnum, {}).get("name") or "").strip()
+        if not pname and not has_named_pmeta and fb_48 is not None:
+            pname = fb_48.get(pnum, "")
         if not pname:
             continue
         if _is_pin_occupied(doc, mcu_cid, pnum, comp_pins):
@@ -243,6 +307,7 @@ def find_safe_idle_gpios(
             usb_used=usb_used,
             allow_uart0_pins=allow_uart0_pins,
             signal_direction=signal_direction,
+            is_stm32f1_osc_pd01=is_f1_pd01,
         )
         if not safe:
             blocked_notes.append(f"#{pnum}({pname}): {reason}")
@@ -286,6 +351,8 @@ def _find_pin_by_request(doc: PcbDocument, mcu_cid: str, req: dict[str, Any]) ->
     comp_pins, _ = _build_comp_net_maps(doc)
     pmeta = doc.component_pin_meta.get(mcu_cid, {})
     pmap = comp_pins.get(mcu_cid, {})
+    has_named_pmeta = any(bool(str(v.get("name") or "").strip()) for v in pmeta.values())
+    fb_48 = infer_stm32_48pin_table(_comp_full_upper(doc.components[mcu_cid])) if mcu_cid in doc.components else None
 
     want_pin = str(req.get("from_pin") or req.get("pin") or "").strip()
     want_gpio = req.get("from_gpio")
@@ -293,8 +360,15 @@ def _find_pin_by_request(doc: PcbDocument, mcu_cid: str, req: dict[str, Any]) ->
 
     for pnum in sorted(set(pmeta.keys()) | set(pmap.keys()), key=lambda s: (len(s), s)):
         pname = str(pmeta.get(pnum, {}).get("name") or "").strip()
+        if not pname and not has_named_pmeta and fb_48 is not None:
+            pname = fb_48.get(pnum, "")
         net = (pmap.get(pnum) or pmeta.get(pnum, {}).get("net", "")).strip()
-        if want_pin and (pnum == want_pin or pname.upper() == want_pin.upper()):
+        port = extract_stm32_port_pin(pname)
+        if want_pin and (
+            pnum == want_pin
+            or pname.upper() == want_pin.upper()
+            or (port is not None and port == want_pin.upper())
+        ):
             return pnum, pname, net
         if want_gpio is not None and extract_gpio_number(pname) == int(want_gpio):
             return pnum, pname, net
@@ -335,7 +409,17 @@ def build_gpio_remap_reshape_items(
         )
         chosen: SafeGpioCandidate | None = None
         if explicit_to_pin:
-            chosen = next((c for c in cands if c.pin_number == str(explicit_to_pin).strip() or c.pin_name.upper() == str(explicit_to_pin).strip().upper()), None)
+            wp = str(explicit_to_pin).strip()
+            chosen = next(
+                (
+                    c
+                    for c in cands
+                    if c.pin_number == wp
+                    or c.pin_name.upper() == wp.upper()
+                    or extract_stm32_port_pin(c.pin_name) == wp.upper()
+                ),
+                None,
+            )
         elif explicit_to_gpio is not None:
             chosen = next((c for c in cands if c.gpio_number == int(explicit_to_gpio)), None)
         elif cands:
@@ -346,9 +430,23 @@ def build_gpio_remap_reshape_items(
 
     seen_remap_targets: set[tuple[str, str, str]] = set()  # (mcu_cid, from_pin, signal_net)
 
+    _AUTO_REMAP_CODES = (
+        "MCU_OCTAL_PSRAM_PIN_CONFLICT",
+        "MCU_STRAPPING_PIN_HAZARD",
+        "MCU_INTERNAL_FLASH_PIN_CONFLICT",
+        "STM32_SWD_DEBUG_PIN_CONFLICT",
+        "STM32_JTAG_DEFAULT_PIN_TRAP",
+        "STM32_BACKUP_DOMAIN_WEAK_DRIVE",
+    )
+
     # 1. Auto-triggered from Preflight MCU pinmux trap findings
     for f in preflight_report.findings:
-        if f.code not in ("MCU_OCTAL_PSRAM_PIN_CONFLICT", "MCU_STRAPPING_PIN_HAZARD", "MCU_INTERNAL_FLASH_PIN_CONFLICT"):
+        if f.code not in _AUTO_REMAP_CODES:
+            continue
+        if f.metrics.get("remap_eligible") is False or f.metrics.get("has_crystal"):
+            continue
+        signal_net = (f.net_name or "").strip()
+        if not signal_net or _is_gnd_net(signal_net) or _is_power_net(signal_net):
             continue
         mcu_des = f.designators[0] if f.designators else ""
         mcu_cid, resolved_des = _resolve_mcu_component(doc, mcu_des)
@@ -357,11 +455,22 @@ def build_gpio_remap_reshape_items(
         from_pin = str(f.metrics.get("pin") or "")
         from_gpio = f.metrics.get("gpio")
         if not from_pin:
-            from_pin, from_pname, _ = _find_pin_by_request(doc, mcu_cid, {"from_gpio": from_gpio, "signal_net": f.net_name})
+            from_pin, from_pname, _ = _find_pin_by_request(
+                doc,
+                mcu_cid,
+                {"from_pin": f.metrics.get("port"), "from_gpio": from_gpio, "signal_net": signal_net},
+            )
         else:
-            from_pname = str(doc.component_pin_meta.get(mcu_cid, {}).get(from_pin, {}).get("name") or f"GPIO{from_gpio}")
-        signal_net = (f.net_name or "").strip()
-        if not from_pin or not signal_net:
+            from_pname = str(
+                doc.component_pin_meta.get(mcu_cid, {}).get(from_pin, {}).get("name")
+                or f.metrics.get("pin_name")
+                or f.metrics.get("port")
+                or (f"GPIO{from_gpio}" if from_gpio is not None else f"Pin{from_pin}")
+            )
+        if not from_pin:
+            continue
+        if (mcu_cid, from_pin, signal_net.upper()) in seen_remap_targets:
+            covered_keys.add((f.code, mcu_des.upper(), signal_net.upper()))
             continue
 
         covered_keys.add((f.code, mcu_des.upper(), signal_net.upper()))
@@ -369,6 +478,11 @@ def build_gpio_remap_reshape_items(
 
         family, cand, blocked = _next_safe_pin(mcu_cid)
         if cand is None:
+            reserved_desc = (
+                "SWD/JTAG/备份域/BOOT/晶振/USB 保留脚"
+                if family == "stm32"
+                else "Flash/PSRAM/Strapping/UART0 保留脚"
+            )
             items.append(
                 {
                     "tier": "MANUAL_REVIEW",
@@ -376,7 +490,7 @@ def build_gpio_remap_reshape_items(
                     "title": f"{resolved_des} 无可用安全空闲 GPIO 替代 #{from_pin}({from_pname})",
                     "plain_summary": (
                         f"主控 {resolved_des} ({family}) 的引脚 #{from_pin}({from_pname}, 网络 '{signal_net}') 存在冲突，"
-                        f"但排查全芯片引脚后剩余 0 个安全空闲 GPIO（其余引脚均已被占用或属于 Flash/PSRAM/Strapping/UART0 保留脚），"
+                        f"但排查全芯片引脚后剩余 0 个安全空闲 GPIO（其余引脚均已被占用或属于 {reserved_desc}），"
                         f"无法自动重映射，请人工释放其他非关键引脚或调整外设方案。"
                     ),
                     "finding_codes": [f.code, "GPIO_NO_SAFE_IDLE_PIN"],
@@ -393,7 +507,7 @@ def build_gpio_remap_reshape_items(
                         "blocked_summary": blocked[:12],
                     },
                     "adjustable_fields": [],
-                    "risk_note": "安全边界：零空闲可用 GPIO 时严禁强制占用 Flash/PSRAM/Strapping/已占用引脚。",
+                    "risk_note": f"安全边界：零空闲可用 GPIO 时严禁强制占用 {reserved_desc} 或已占用引脚。",
                 }
             )
             continue

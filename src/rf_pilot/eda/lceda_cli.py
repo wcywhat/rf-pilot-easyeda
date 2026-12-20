@@ -910,8 +910,9 @@ class LcedaCli:
         rebuild_copper: bool = True,
         save_after_rebuild: bool = True,
         load_retries: int = 10,
+        sync_from_sch: bool = False,
     ) -> NativeDrcResult:
-        """Open .eprj3 in EasyEDA Pro, optionally rebuild all copper pours, save, and run native DRC."""
+        """Open .eprj3 in EasyEDA Pro, optionally sync from linked SCH, rebuild copper pours, save, and run native DRC."""
         import time
 
         sid = self.open_project(eprj3_file, headless=headless)
@@ -936,6 +937,21 @@ class LcedaCli:
                 )
 
             pcb_uuid = pcbs[0]["uuid"]
+            sync_js = (
+                f"""
+            const pcbUuid = {json.dumps(pcb_uuid)};
+            const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo) ? ((await eda.dmt_Board.getAllBoardsInfo()) || []) : [];
+            const linkedBoard = boards.find(b => b && b.pcb && b.pcb.uuid === pcbUuid && b.schematic && b.schematic.uuid) || boards.find(b => b && b.schematic && b.schematic.uuid && b.pcb && b.pcb.uuid);
+            compCountBefore = ((await eda.pcb_PrimitiveComponent.getAll()) || []).length;
+            if (linkedBoard) {{
+              try {{ importedFromSch = Boolean(await eda.pcb_Document.importChanges(linkedBoard.schematic.uuid, true)); }} catch (e) {{ importedFromSch = Boolean(await eda.pcb_Document.importChanges(linkedBoard.schematic.uuid)); }}
+              await new Promise(r => setTimeout(r, 400));
+            }}
+            compCountAfter = ((await eda.pcb_PrimitiveComponent.getAll()) || []).length;
+            """
+                if sync_from_sch
+                else ""
+            )
             repour_js = (
                 "const repourOk = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();"
                 "await new Promise(r => setTimeout(r, 800));"
@@ -950,6 +966,10 @@ class LcedaCli:
             js = f"""
             const tabId = await eda.dmt_EditorControl.openDocument({json.dumps(pcb_uuid)});
             await new Promise(r => setTimeout(r, 1200));
+            let importedFromSch = false;
+            let compCountBefore = null;
+            let compCountAfter = null;
+            {sync_js}
             {repour_js}
             {save_js}
             const rfLines = await eda.pcb_PrimitiveLine.getAll({json.dumps(rf_net)});
@@ -958,6 +978,9 @@ class LcedaCli:
             const drcDetail = await eda.pcb_Drc.check(true, false, true);
             return {{
               tabId,
+              importedFromSch,
+              compCountBefore,
+              compCountAfter,
               repourOk,
               savedOk,
               rfLineCount: Array.isArray(rfLines) ? rfLines.length : 0,
@@ -971,15 +994,30 @@ class LcedaCli:
             val = res.get("value") or {}
             ok_exec = bool(res.get("ok"))
             drc_ok = bool(val.get("drcOk"))
+            passed = ok_exec and drc_ok
+            comp_before = val.get("compCountBefore")
+            comp_after = val.get("compCountAfter")
+            sync_note = ""
+            if sync_from_sch:
+                sync_note = (
+                    f", importedFromSch={val.get('importedFromSch')}, "
+                    f"compCountBefore={comp_before}, compCountAfter={comp_after}"
+                )
+                if comp_before is not None and comp_after is not None and comp_after != comp_before:
+                    passed = False
+                    sync_note += (
+                        f" [SYNC MISMATCH: importChanges altered PCB component count "
+                        f"from {comp_before} to {comp_after}; offline PCB patch missed component sync]"
+                    )
             by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
             clearance_errs = by_cat.get("Clearance Error", 0)
             return NativeDrcResult(
                 ran=ok_exec,
-                passed=ok_exec and drc_ok,
+                passed=passed,
                 summary=(
                     f"repour={val.get('repourOk')}, saved={val.get('savedOk')}, "
                     f"rfLines={val.get('rfLineCount', 0)}, gndVias={val.get('gndViaCount', 0)}, "
-                    f"clearanceErrors={clearance_errs}, byCategory={by_cat}"
+                    f"clearanceErrors={clearance_errs}, byCategory={by_cat}{sync_note}"
                 ),
                 clearance_error_count=clearance_errs,
                 total_leaf_errors=total_leaf,
@@ -1193,6 +1231,7 @@ class LcedaCli:
         rebuild_copper: bool = True,
         run_drc: bool = True,
         highlight_after: bool = True,
+        save_after: bool = False,
     ) -> dict[str, Any]:
         """Execute collision-checked PCB surgeries directly on the active EasyEDA canvas (with backup & Ctrl+Z support)."""
         chosen = self._pick_alive_session(session_id)
@@ -1211,12 +1250,14 @@ class LcedaCli:
         payload = {
             "lineWidthUpdates": operations.get("line_width_updates") or [],
             "deleteLineIds": operations.get("delete_line_ids") or [],
+            "deleteLineSpecs": operations.get("delete_line_specs") or [],
             "createLines": operations.get("create_lines") or [],
             "createVias": operations.get("create_vias") or [],
             "createKeepoutRegions": operations.get("create_keepout_regions") or [],
             "rebuildCopper": bool(rebuild_copper),
             "runDrc": bool(run_drc),
             "highlightAfter": bool(highlight_after),
+            "saveAfter": bool(save_after),
             "toastMessage": str(operations.get("toast_message") or ""),
         }
         js = f"""
@@ -1234,29 +1275,161 @@ class LcedaCli:
         let createdLines = 0;
         let createdVias = 0;
         let createdRegions = 0;
+        const errors = [];
         const focusXs = [];
         const focusYs = [];
         const touchedIds = [];
 
+        const resolveLiveLineIds = async (idStr, spec) => {{
+          if (idStr !== undefined && idStr !== null && String(idStr).trim() !== '') {{
+            let direct = null;
+            try {{
+              direct = await eda.pcb_PrimitiveLine.get(String(idStr));
+            }} catch (e) {{}}
+            if (direct && typeof direct.getState_PrimitiveId === 'function') {{
+              const pid = String(direct.getState_PrimitiveId() || '').trim();
+              if (pid) return [pid];
+            }}
+          }}
+          if (!spec) return [];
+          const sx = Number(spec.start_x);
+          const sy = Number(spec.start_y);
+          const ex = Number(spec.end_x);
+          const ey = Number(spec.end_y);
+          if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(ex) || !Number.isFinite(ey)) {{
+            return [];
+          }}
+          const dx = ex - sx;
+          const dy = ey - sy;
+          const segLen = Math.hypot(dx, dy);
+          if (segLen < 1e-6) return [];
+          const ux = dx / segLen;
+          const uy = dy / segLen;
+
+          const wantNet = (spec.net !== undefined && spec.net !== null && String(spec.net).trim() !== '')
+            ? String(spec.net).trim()
+            : undefined;
+          const wantLayer = (spec.layer !== undefined && spec.layer !== null)
+            ? Number(spec.layer)
+            : undefined;
+
+          let cands = [];
+          try {{
+            cands = (await eda.pcb_PrimitiveLine.getAll(wantNet, wantLayer)) || [];
+          }} catch (e) {{
+            cands = [];
+          }}
+          if (!Array.isArray(cands) || cands.length === 0) {{
+            try {{
+              cands = (await eda.pcb_PrimitiveLine.getAll(undefined, wantLayer)) || [];
+            }} catch (e) {{
+              cands = [];
+            }}
+          }}
+          if (!Array.isArray(cands) || cands.length === 0) {{
+            try {{
+              cands = (await eda.pcb_PrimitiveLine.getAll()) || [];
+            }} catch (e) {{
+              cands = [];
+            }}
+          }}
+
+          const matched = [];
+          const seen = new Set();
+          for (const ln of cands) {{
+            if (!ln || typeof ln.getState_PrimitiveId !== 'function') continue;
+            if (wantLayer !== undefined && typeof ln.getState_Layer === 'function') {{
+              const lLayer = Number(ln.getState_Layer());
+              if (Number.isFinite(lLayer) && lLayer !== wantLayer) continue;
+            }}
+            if (wantNet !== undefined && typeof ln.getState_Net === 'function') {{
+              const lNet = String(ln.getState_Net() || '').trim();
+              if (lNet && lNet.toUpperCase() !== wantNet.toUpperCase()) continue;
+            }}
+            const lsx = ln.getState_StartX ? Number(ln.getState_StartX()) : NaN;
+            const lsy = ln.getState_StartY ? Number(ln.getState_StartY()) : NaN;
+            const lex = ln.getState_EndX ? Number(ln.getState_EndX()) : NaN;
+            const ley = ln.getState_EndY ? Number(ln.getState_EndY()) : NaN;
+            if (!Number.isFinite(lsx) || !Number.isFinite(lsy) || !Number.isFinite(lex) || !Number.isFinite(ley)) continue;
+
+            const perp1 = Math.abs((lsx - sx) * uy - (lsy - sy) * ux);
+            const perp2 = Math.abs((lex - sx) * uy - (ley - sy) * ux);
+            if (perp1 > 2.5 || perp2 > 2.5) continue;
+
+            const p1 = (lsx - sx) * ux + (lsy - sy) * uy;
+            const p2 = (lex - sx) * ux + (ley - sy) * uy;
+            const pMin = Math.min(p1, p2);
+            const pMax = Math.max(p1, p2);
+            if (pMin < -2.5 || pMax > segLen + 2.5) continue;
+
+            const overlap = Math.min(segLen, pMax) - Math.max(0, pMin);
+            if (overlap <= 1.0) continue;
+
+            const pid = String(ln.getState_PrimitiveId() || '').trim();
+            if (pid && !seen.has(pid)) {{
+              seen.add(pid);
+              matched.push(pid);
+            }}
+          }}
+          return matched;
+        }};
+
         // A. Modify line widths
         for (const item of ops.lineWidthUpdates) {{
           try {{
-            const obj = await eda.pcb_PrimitiveLine.modify(String(item.id), {{ lineWidth: Number(item.width_mil) }});
-            if (obj) {{
-              modifiedLines += 1;
-              touchedIds.push(String(item.id));
-              if (obj.getState_StartX) focusXs.push(Number(obj.getState_StartX()));
-              if (obj.getState_StartY) focusYs.push(Number(obj.getState_StartY()));
+            const matchedIds = await resolveLiveLineIds(item.id, item);
+            if (!matchedIds || matchedIds.length === 0) {{
+              errors.push(`line_width_updates error: live line not found for id=${{String(item.id || '')}}`);
+              continue;
             }}
-          }} catch (e) {{}}
+            for (const tid of matchedIds) {{
+              const curObj = await eda.pcb_PrimitiveLine.get(String(tid));
+              if (!curObj) continue;
+              const obj = await eda.pcb_PrimitiveLine.modify(String(tid), {{ lineWidth: Number(item.width_mil) }});
+              if (obj) {{
+                modifiedLines += 1;
+                touchedIds.push(String(tid));
+                if (obj.getState_StartX) focusXs.push(Number(obj.getState_StartX()));
+                if (obj.getState_StartY) focusYs.push(Number(obj.getState_StartY()));
+              }}
+            }}
+          }} catch (e) {{
+            errors.push(`line_width_updates error: ${{e && e.message ? e.message : String(e)}}`);
+          }}
         }}
 
         // B. Delete stub/replaced lines
-        if (ops.deleteLineIds.length > 0) {{
+        const resolvedDeleteSet = new Set();
+        const coveredDeleteIds = new Set();
+        for (const spec of (ops.deleteLineSpecs || [])) {{
           try {{
-            const delOk = await eda.pcb_PrimitiveLine.delete(ops.deleteLineIds.map(String));
-            if (delOk) deletedLines += ops.deleteLineIds.length;
-          }} catch (e) {{}}
+            if (spec && spec.id !== undefined && spec.id !== null) {{
+              coveredDeleteIds.add(String(spec.id));
+            }}
+            const mids = await resolveLiveLineIds(spec ? spec.id : '', spec);
+            for (const mid of mids) resolvedDeleteSet.add(String(mid));
+          }} catch (e) {{
+            errors.push(`delete_line_specs error: ${{e && e.message ? e.message : String(e)}}`);
+          }}
+        }}
+        for (const did of (ops.deleteLineIds || [])) {{
+          const dStr = String(did);
+          if (coveredDeleteIds.has(dStr)) continue;
+          try {{
+            const mids = await resolveLiveLineIds(dStr, null);
+            for (const mid of mids) resolvedDeleteSet.add(String(mid));
+          }} catch (e) {{
+            errors.push(`delete_line_ids error: ${{e && e.message ? e.message : String(e)}}`);
+          }}
+        }}
+        const resolvedDeleteIds = Array.from(resolvedDeleteSet);
+        if (resolvedDeleteIds.length > 0) {{
+          try {{
+            const delOk = await eda.pcb_PrimitiveLine.delete(resolvedDeleteIds);
+            if (delOk) deletedLines += resolvedDeleteIds.length;
+          }} catch (e) {{
+            errors.push(`delete_line_ids error: ${{e && e.message ? e.message : String(e)}}`);
+          }}
         }}
 
         // C. Create new chamfer / strap lines
@@ -1278,7 +1451,9 @@ class LcedaCli:
               focusXs.push(Number(ln.start_x), Number(ln.end_x));
               focusYs.push(Number(ln.start_y), Number(ln.end_y));
             }}
-          }} catch (e) {{}}
+          }} catch (e) {{
+            errors.push(`create_lines error: ${{e && e.message ? e.message : String(e)}}`);
+          }}
         }}
 
         // D. Create SUTURE (viaType=2) or normal (viaType=0) vias
@@ -1302,7 +1477,9 @@ class LcedaCli:
               focusXs.push(Number(v.x));
               focusYs.push(Number(v.y));
             }}
-          }} catch (e) {{}}
+          }} catch (e) {{
+            errors.push(`create_vias error: ${{e && e.message ? e.message : String(e)}}`);
+          }}
         }}
 
         // E. Create PROHIBIT keepout regions (ruleType=[5,6,7,8]: NO_WIRES, NO_FILLS, NO_POURS, NO_INNER_PLANE)
@@ -1334,15 +1511,39 @@ class LcedaCli:
                 }}
               }}
             }}
-          }} catch (e) {{}}
+          }} catch (e) {{
+            errors.push(`create_keepout_regions error: ${{e && e.message ? e.message : String(e)}}`);
+          }}
         }}
 
-        // F. Live copper repour & native DRC check
+        if (errors.length > 0) {{
+          return {{
+            ok: false,
+            abortedWithoutSave: true,
+            saved: false,
+            errors,
+            pcbName: targetPcb.name || 'PCB',
+            modifiedLines,
+            deletedLines,
+            createdLines,
+            createdVias,
+            createdRegions
+          }};
+        }}
+
+        // F. Live copper repour, optional save, & native DRC check
         let repourOk = null;
         if (ops.rebuildCopper) {{
           try {{
             repourOk = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
             await new Promise(r => setTimeout(r, 600));
+          }} catch (e) {{}}
+        }}
+
+        let savedOk = false;
+        if (ops.saveAfter) {{
+          try {{
+            savedOk = Boolean(await eda.pcb_Document.save());
           }} catch (e) {{}}
         }}
 
@@ -1393,6 +1594,7 @@ class LcedaCli:
 
         return {{
           ok: true,
+          saved: savedOk,
           pcbName: targetPcb.name || 'PCB',
           modifiedLines,
           deletedLines,
@@ -1407,11 +1609,12 @@ class LcedaCli:
         res = self.invoke(sid, js, timeout=60)
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
-            raise RuntimeError(f"嘉立创EDA 画布实时修改失败: {val.get('error') or res}")
+            raise RuntimeError(f"嘉立创EDA 画布实时修改失败: {val.get('errors') or val.get('error') or res}")
 
         by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
         return {
             "ok": True,
+            "saved": bool(val.get("saved", False)),
             "session_id": sid,
             "window_title": title,
             "pcb_name": val.get("pcbName"),
@@ -1948,6 +2151,7 @@ class LcedaCli:
             "created_net_flag_ids": list(val.get("createdNetFlagIds") or []),
             "imported_to_pcb": bool(val.get("importedToPcb")),
             "imported_pcb_component_ids": list(val.get("importedPcbComponentIds") or []),
+            "placed_pcb_components": list(val.get("placedPcbComponents") or []),
             "import_skipped_reason": val.get("importSkippedReason"),
             "native_erc": {
                 "ran": bool(run_erc),
@@ -2579,9 +2783,10 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
       } catch (e) {}
     }
 
-    // Optional safe importChanges into linked PCB with collision-free footprint placement
+    // Optional safe importChanges into linked PCB with exact planned placement & pad orientation verification
     let importedToPcb = false;
     const importedPcbComponentIds = [];
+    const placedPcbComponents = [];
     let importSkippedReason = null;
     if (req.importToPcb) {
       const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo)
@@ -2633,6 +2838,13 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
           }
         } catch (e) {}
 
+        const addTargetByDes = new Map();
+        for (const op of (req.addComponents || [])) {
+          if (op && op.designator && op.pcb_x !== undefined && op.pcb_x !== null && op.pcb_y !== undefined && op.pcb_y !== null) {
+            addTargetByDes.set(String(op.designator).trim().toUpperCase(), op);
+          }
+        }
+
         const schUuid = linkedBoard.schematic.uuid;
         try {
           importedToPcb = Boolean(await eda.pcb_Document.importChanges(schUuid, true));
@@ -2661,10 +2873,102 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
             const pid = pc.getState_PrimitiveId ? String(pc.getState_PrimitiveId()) : '';
             if (pid && !beforeIds.has(pid)) {
               importedPcbComponentIds.push(pid);
-              const spot = findFreeSpot();
-              try {
-                await eda.pcb_PrimitiveComponent.modify(pid, { x: spot.x, y: spot.y });
-              } catch (e) {}
+              const pDes = pc.getState_Designator ? String(pc.getState_Designator() || '').trim() : '';
+              const target = addTargetByDes.get(pDes.toUpperCase());
+              if (target && target.pcb_x !== undefined && target.pcb_x !== null && target.pcb_y !== undefined && target.pcb_y !== null) {
+                const baseAngle = Number(target.angle ?? 0);
+                const readPadPair = async () => {
+                  const pins = (eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId
+                    ? (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(pid))
+                    : []) || [];
+                  let p1 = null;
+                  let p2 = null;
+                  for (const p of pins) {
+                    const pnum = p.getState_PadNumber ? String(p.getState_PadNumber() || '').trim() : '';
+                    const px = p.getState_X ? Number(p.getState_X()) : null;
+                    const py = p.getState_Y ? Number(p.getState_Y()) : null;
+                    if (px === null || py === null || Number.isNaN(px) || Number.isNaN(py)) continue;
+                    if (pnum === '1') p1 = [px, py];
+                    else if (pnum === '2') p2 = [px, py];
+                  }
+                  return { p1, p2 };
+                };
+
+                const buildPatch = (rot) => {
+                  const patch = {
+                    x: Number(target.pcb_x),
+                    y: Number(target.pcb_y),
+                    rotation: rot
+                  };
+                  if (target.layer_id !== undefined && target.layer_id !== null) {
+                    patch.layer = Number(target.layer_id);
+                  }
+                  return patch;
+                };
+
+                let chosenRot = ((baseAngle % 360) + 360) % 360;
+                try {
+                  await eda.pcb_PrimitiveComponent.modify(pid, buildPatch(chosenRot));
+                } catch (e) {}
+                let bestPins = await readPadPair();
+
+                if (Array.isArray(target.pad1_xy) && target.pad1_xy.length >= 2 && Array.isArray(target.pad2_xy) && target.pad2_xy.length >= 2) {
+                  const t1x = Number(target.pad1_xy[0]);
+                  const t1y = Number(target.pad1_xy[1]);
+                  const t2x = Number(target.pad2_xy[0]);
+                  const t2y = Number(target.pad2_xy[1]);
+                  const calcErr = (pair) => {
+                    if (!pair || !pair.p1 || !pair.p2) return Infinity;
+                    return Math.hypot(pair.p1[0] - t1x, pair.p1[1] - t1y) + Math.hypot(pair.p2[0] - t2x, pair.p2[1] - t2y);
+                  };
+
+                  let bestRot = chosenRot;
+                  let bestErr = calcErr(bestPins);
+                  let lastAppliedRot = chosenRot;
+                  if (bestErr > 2.0) {
+                    for (const delta of [0, 90, 180, 270]) {
+                      if (delta === 0) continue;
+                      const candRot = ((baseAngle + delta) % 360 + 360) % 360;
+                      lastAppliedRot = candRot;
+                      try {
+                        await eda.pcb_PrimitiveComponent.modify(pid, buildPatch(candRot));
+                      } catch (e) {}
+                      const candPins = await readPadPair();
+                      const candErr = calcErr(candPins);
+                      if (candErr < bestErr) {
+                        bestErr = candErr;
+                        bestRot = candRot;
+                        bestPins = candPins;
+                      }
+                      if (bestErr <= 2.0) break;
+                    }
+                    if (lastAppliedRot !== bestRot) {
+                      try {
+                        await eda.pcb_PrimitiveComponent.modify(pid, buildPatch(bestRot));
+                        bestPins = await readPadPair();
+                      } catch (e) {}
+                    }
+                  }
+                  chosenRot = bestRot;
+                }
+
+                occupied.push({ x: Number(target.pcb_x), y: Number(target.pcb_y) });
+                placedPcbComponents.push({
+                  primitiveId: pid,
+                  designator: pDes,
+                  x: Number(target.pcb_x),
+                  y: Number(target.pcb_y),
+                  rotation: chosenRot,
+                  layer: (target.layer_id !== undefined && target.layer_id !== null) ? Number(target.layer_id) : 1,
+                  pad1_xy: bestPins.p1,
+                  pad2_xy: bestPins.p2
+                });
+              } else {
+                const spot = findFreeSpot();
+                try {
+                  await eda.pcb_PrimitiveComponent.modify(pid, { x: spot.x, y: spot.y });
+                } catch (e) {}
+              }
             }
           }
           try { await eda.pcb_Document.save(); } catch (e) {}
@@ -2689,6 +2993,7 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
       ercDetail,
       importedToPcb,
       importedPcbComponentIds,
+      placedPcbComponents,
       importSkippedReason
     };
     """

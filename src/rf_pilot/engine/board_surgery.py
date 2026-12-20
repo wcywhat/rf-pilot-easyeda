@@ -56,6 +56,544 @@ def _extract_gpio_number(pin_name: str) -> int | None:
     return None
 
 
+def _audit_stm32_component_traps(
+    doc: PcbDocument,
+    cid: str,
+    comp: ComponentPrimitive,
+    full_u: str,
+    subseries: str,
+    comp_pins: dict[str, dict[str, str]],
+    net_to_comps: dict[str, set[str]],
+    roles: dict[str, str],
+) -> list[PreflightFinding]:
+    """Deterministic datasheet pinmux & boot/debug/backup-domain checks for STM32 family MCUs."""
+    findings: list[PreflightFinding] = []
+    des = comp.designator or cid
+    dev_disp = _extract_device_name(comp)
+    pmeta = doc.component_pin_meta.get(cid, {})
+    pmap = comp_pins.get(cid, {})
+    comp_pad_nums = {
+        str(p.num).strip()
+        for p in doc.pads.values()
+        if p.id.startswith(cid) and len(p.id) > len(cid) and str(p.num).strip()
+    }
+    fb_48 = infer_stm32_48pin_table(full_u)
+    has_named_pmeta = any(bool(str(v.get("name") or "").strip()) for v in pmeta.values())
+    used_pin_tokens = {
+        extract_stm32_port_pin(str(v.get("name") or "")) or str(v.get("name") or "").strip().upper()
+        for v in pmeta.values()
+        if str(v.get("name") or "").strip()
+    }
+
+    all_pnums_set = set(pmeta.keys()) | set(pmap.keys()) | comp_pad_nums
+    if not has_named_pmeta and fb_48 is not None and len(all_pnums_set) >= 6:
+        for fpn, fpname in fb_48.items():
+            if "BOOT0" in fpname.upper():
+                all_pnums_set.add(fpn)
+
+    def _resolve_pname(pnum: str) -> str:
+        raw = str(pmeta.get(pnum, {}).get("name") or "").strip()
+        if raw:
+            return raw
+        if fb_48 is not None and pnum in fb_48:
+            cand = fb_48[pnum]
+            cand_tok = extract_stm32_port_pin(cand) or cand.upper()
+            if not has_named_pmeta or cand_tok not in used_pin_tokens:
+                return cand
+        return ""
+
+    # Pre-collect all nets on this MCU whose pin is an OSC/OSC32 pin (for crystal feedback resistor recognition)
+    mcu_osc_nets: set[str] = set()
+    for pn_pre in all_pnums_set:
+        pn_name_u = _resolve_pname(pn_pre).upper()
+        pn_port = extract_stm32_port_pin(pn_name_u)
+        pn_net = (pmap.get(pn_pre) or pmeta.get(pn_pre, {}).get("net", "")).strip()
+        if pn_net and ("OSC" in pn_name_u or pn_port in ("PC14", "PC15", "PD0", "PD1", "PH0", "PH1", "PF0", "PF1")):
+            mcu_osc_nets.add(pn_net)
+
+    for pn in sorted(all_pnums_set, key=lambda s: (len(s), s)):
+        net = (pmap.get(pn) or pmeta.get(pn, {}).get("net", "")).strip()
+        pname = _resolve_pname(pn)
+        if not pname:
+            continue
+        pname_u = pname.upper()
+        sub_tokens = [tok for tok in re.split(r"[/\-\s,;|()+]+", pname_u) if tok]
+        port = extract_stm32_port_pin(pname_u)
+        other_cids = [oc for oc in net_to_comps.get(net, set()) if oc != cid and oc in doc.components] if net else []
+
+        # Rule 2: STM32_BOOT0_FLOATING_HAZARD (CRITICAL)
+        if "BOOT0" in sub_tokens:
+            is_terminated = bool(net) and (_is_gnd_net(net) or _is_power_net(net) or len(other_cids) > 0)
+            if not is_terminated:
+                findings.append(
+                    PreflightFinding(
+                        code="STM32_BOOT0_FLOATING_HAZARD",
+                        severity="CRITICAL",
+                        confidence="CONFIRMED",
+                        category="boot_interface",
+                        message=(
+                            f"STM32 启动模式引脚悬空致命风险：{des} ({dev_disp}) 的 #{pn}({pname}) "
+                            + (f"所连网络 '{net}' 未接任何上下拉电阻、跳线或电源/地" if net else "完全悬空未连接")
+                            + "！上电复位瞬间引脚高阻态拾取噪声必导致随机卡死在系统 Bootloader 无法运行用户固件，请通过 10kΩ 电阻下拉至 GND"
+                        ),
+                        designators=[des],
+                        net_name=net,
+                        location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                        metrics={"pin": pn, "pin_name": pname, "port": port or "BOOT0", "remap_eligible": False},
+                    )
+                )
+
+        if not net:
+            continue
+
+        # Rule 1: STM32_SWD_DEBUG_PIN_CONFLICT (PA13=SWDIO, PA14=SWCLK)
+        is_swd_pin = port in ("PA13", "PA14") or any(t in ("SWDIO", "SWCLK", "JTMS", "JTCK") for t in sub_tokens)
+        if is_swd_pin:
+            if _is_gnd_net(net) or _is_power_net(net):
+                findings.append(
+                    PreflightFinding(
+                        code="STM32_SWD_DEBUG_PIN_CONFLICT",
+                        severity="CRITICAL",
+                        confidence="CONFIRMED",
+                        category="boot_interface",
+                        message=(
+                            f"STM32 SWD 烧录调试口被死锁：{des} ({dev_disp}) 的 #{pn}({pname}) 被直接短接至电源/地网络 '{net}'，"
+                            f"ST-Link 无法翻转调试时钟/数据线（上电即变砖）！"
+                        ),
+                        designators=[des],
+                        net_name=net,
+                        location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                        metrics={"pin": pn, "port": port or pname, "pin_name": pname, "remap_eligible": False},
+                    )
+                )
+            elif other_cids:
+                is_swd_net = any(k in net.upper() for k in _STM32_SWD_NET_KEYWORDS)
+                is_neutral_breakout_net = net.upper() in ("PA13", "PA14") or net.upper().startswith(("$", "NET", "N$"))
+                bad_swd_des: list[str] = []
+                for oc in other_cids:
+                    r_oc = roles.get(oc, "other")
+                    oc_comp = doc.components[oc]
+                    oc_des = oc_comp.designator or oc
+                    oc_full = f"{_extract_device_name(oc_comp)} {oc_des} {oc_comp.attrs.get('Value', '')}".upper()
+                    if r_oc == "testpoint_or_jumper":
+                        continue
+                    if r_oc == "tvs_esd" and is_swd_net:
+                        continue
+                    if r_oc == "connector":
+                        if any(k in oc_full for k in ("TYPE-C", "TYPE_C", "USB", "SMA", "IPEX", "U.FL", "RJ45")):
+                            bad_swd_des.append(oc_des)
+                        elif is_swd_net or any(k in oc_full for k in _STM32_SWD_NET_KEYWORDS) or is_neutral_breakout_net:
+                            continue
+                        else:
+                            bad_swd_des.append(oc_des)
+                        continue
+                    if r_oc == "resistor":
+                        rv = parse_resistance_ohm(oc_comp)
+                        far_nets = [fn for fn in comp_pins.get(oc, {}).values() if fn and fn != net]
+                        if far_nets and (_is_gnd_net(far_nets[0]) or _is_power_net(far_nets[0])):
+                            if (rv is not None and rv < 4700.0) or (not is_swd_net and rv is None):
+                                bad_swd_des.append(oc_des)
+                            continue
+                        if far_nets:
+                            far_cids = [fc for fc in net_to_comps.get(far_nets[0], set()) if fc not in (cid, oc) and fc in doc.components]
+                            if (
+                                is_swd_net
+                                and (rv is None or rv <= 220.0)
+                                and far_cids
+                                and all(roles.get(fc) in ("connector", "testpoint_or_jumper", "tvs_esd") for fc in far_cids)
+                            ):
+                                continue
+                            bad_swd_des.append(oc_des)
+                            for fc in far_cids:
+                                bad_swd_des.append(doc.components[fc].designator or fc)
+                            continue
+                    bad_swd_des.append(oc_des)
+
+                if bad_swd_des:
+                    uniq_bad = sorted(set(bad_swd_des))
+                    findings.append(
+                        PreflightFinding(
+                            code="STM32_SWD_DEBUG_PIN_CONFLICT",
+                            severity="CRITICAL",
+                            confidence="CONFIRMED",
+                            category="boot_interface",
+                            message=(
+                                f"STM32 SWD 烧录调试引脚冲突：{des} ({dev_disp}) 的 #{pn}({pname}) 被外设器件 {uniq_bad} "
+                                f"(网络 '{net}') 占用或强拉！这将导致 ST-Link 无法连接烧录与单步调试（变砖风险），请将外设迁移至普通空闲 GPIO"
+                            ),
+                            designators=[des, *uniq_bad[:4]],
+                            net_name=net,
+                            location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                            metrics={
+                                "pin": pn,
+                                "port": port or pname,
+                                "pin_name": pname,
+                                "connected_to": uniq_bad,
+                                "remap_eligible": True,
+                            },
+                        )
+                    )
+
+        # Rule 3: STM32_JTAG_DEFAULT_PIN_TRAP (PB3=JTDO, PB4=NJTRST, PA15=JTDI on Full-SWJ STM32 series)
+        has_full_swj = subseries not in ("F0", "G0", "L0", "C0")
+        is_jtag_pin = (not is_swd_pin) and (
+            (has_full_swj and port in ("PA15", "PB3", "PB4"))
+            or any(t in ("JTDI", "JTDO", "NJTRST", "JTRST") for t in sub_tokens)
+        )
+        if is_jtag_pin and other_cids and not _is_gnd_net(net) and not _is_power_net(net):
+            is_jtag_net = any(k in net.upper() for k in _STM32_JTAG_NET_KEYWORDS)
+            bad_jtag_des: list[str] = []
+            for oc in other_cids:
+                r_oc = roles.get(oc, "other")
+                oc_comp = doc.components[oc]
+                oc_des = oc_comp.designator or oc
+                if r_oc == "testpoint_or_jumper":
+                    continue
+                if is_jtag_net and r_oc in ("connector", "tvs_esd"):
+                    continue
+                if is_jtag_net and r_oc == "resistor":
+                    rv = parse_resistance_ohm(oc_comp)
+                    far_nets = [fn for fn in comp_pins.get(oc, {}).values() if fn and fn != net]
+                    if far_nets and (_is_gnd_net(far_nets[0]) or _is_power_net(far_nets[0])) and (rv is None or rv >= 4700.0):
+                        continue
+                bad_jtag_des.append(oc_des)
+                if r_oc == "resistor":
+                    for fn in comp_pins.get(oc, {}).values():
+                        if fn and fn != net and not _is_gnd_net(fn) and not _is_power_net(fn):
+                            for fc in net_to_comps.get(fn, set()):
+                                if fc not in (cid, oc) and fc in doc.components:
+                                    bad_jtag_des.append(doc.components[fc].designator or fc)
+            if bad_jtag_des:
+                uniq_jtag = sorted(set(bad_jtag_des))
+                findings.append(
+                    PreflightFinding(
+                        code="STM32_JTAG_DEFAULT_PIN_TRAP",
+                        severity="WARNING",
+                        confidence="CONFIRMED",
+                        category="boot_interface",
+                        message=(
+                            f"STM32 JTAG 复位默认复用陷阱：{des} ({dev_disp}) 的 #{pn}({pname}) 上电复位默认处于 JTAG 调试态并带内部上下拉，"
+                            f"外部连接了功能器件 {uniq_jtag} (网络 '{net}')！上电瞬间会产生电平毛刺且不关闭 JTAG 将无法驱动外设，建议改派至普通 PA/PB 引脚"
+                        ),
+                        designators=[des, *uniq_jtag[:4]],
+                        net_name=net,
+                        location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                        metrics={
+                            "pin": pn,
+                            "port": port or pname,
+                            "pin_name": pname,
+                            "connected_to": uniq_jtag,
+                            "remap_eligible": True,
+                        },
+                    )
+                )
+
+        # Rule 4a: STM32_BACKUP_DOMAIN_WEAK_DRIVE (PC13, PC14/OSC32_IN, PC15/OSC32_OUT <= 3mA & LSE crystal)
+        is_bkp_pin = port in ("PC13", "PC14", "PC15") or "OSC32" in pname_u
+        if is_bkp_pin and other_cids and not _is_gnd_net(net) and not _is_power_net(net):
+            has_xtal = any(roles.get(oc) == "crystal" for oc in other_cids)
+            if has_xtal:
+                non_xtal_des: list[str] = []
+                for oc in other_cids:
+                    r_oc = roles.get(oc, "other")
+                    if r_oc in ("crystal", "testpoint_or_jumper"):
+                        continue
+                    if r_oc == "capacitor":
+                        fnets = [fn for fn in comp_pins.get(oc, {}).values() if fn and fn != net]
+                        if fnets and _is_gnd_net(fnets[0]):
+                            continue
+                    if r_oc == "resistor":
+                        fnets = [fn for fn in comp_pins.get(oc, {}).values() if fn and fn != net]
+                        if fnets and (fnets[0] in mcu_osc_nets or any(roles.get(fc) == "crystal" for fc in net_to_comps.get(fnets[0], set()))):
+                            continue
+                    non_xtal_des.append(doc.components[oc].designator or oc)
+                if non_xtal_des:
+                    uniq_ext = sorted(set(non_xtal_des))
+                    findings.append(
+                        PreflightFinding(
+                            code="STM32_BACKUP_DOMAIN_WEAK_DRIVE",
+                            severity="CRITICAL",
+                            confidence="CONFIRMED",
+                            category="boot_interface",
+                            message=(
+                                f"STM32 LSE 32.768kHz 晶振引脚复用冲突：{des} ({dev_disp}) 的 #{pn}({pname}, 网络 '{net}') "
+                                f"已挂载 RTC 晶振，却同时被外设 {uniq_ext} 复用，必导致 32.768kHz 停振！"
+                            ),
+                            designators=[des, *uniq_ext[:4]],
+                            net_name=net,
+                            location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                            metrics={
+                                "pin": pn,
+                                "port": port or pname,
+                                "pin_name": pname,
+                                "connected_to": uniq_ext,
+                                "has_crystal": True,
+                                "remap_eligible": False,
+                            },
+                        )
+                    )
+            else:
+                # Inspect connected load (button input vs >=2.2k low-current LED vs <1.5k high-current LED / relay / buzzer / power gate)
+                has_switch = any(roles.get(oc) == "switch" for oc in other_cids)
+                bkp_sev: str | None = None
+                bkp_reason = ""
+                involved_des: list[str] = []
+                min_series_r: float | None = None
+
+                for oc in other_cids:
+                    r_oc = roles.get(oc, "other")
+                    oc_comp = doc.components[oc]
+                    oc_des = oc_comp.designator or oc
+                    oc_u_des = oc_des.upper()
+                    oc_full = f"{_extract_device_name(oc_comp)} {oc_des} {oc_comp.attrs.get('Value', '')}".upper()
+                    if r_oc in ("testpoint_or_jumper", "switch", "capacitor", "tvs_esd"):
+                        continue
+                    if oc_u_des.startswith(("K", "RLY", "BZ", "LS", "SPK")) or any(kw in oc_full for kw in _STM32_HEAVY_LOAD_KEYWORDS) or r_oc == "inductor":
+                        bkp_sev = "CRITICAL"
+                        bkp_reason = f"直驱大电流/感性负载 {oc_des}"
+                        involved_des.extend([oc_des])
+                        continue
+                    if r_oc == "transistor":
+                        bkp_sev = "CRITICAL"
+                        bkp_reason = f"无栅/基极限流直驱功率管 {oc_des}"
+                        involved_des.append(oc_des)
+                        continue
+                    if r_oc == "led":
+                        # Check series current-limiting resistor on the OTHER side of the LED (e.g. +3V3 -> R_lim -> LED -> PC13)
+                        led_far_nets = [fn for fn in comp_pins.get(oc, {}).values() if fn and fn != net]
+                        series_r_vals: list[float] = []
+                        series_r_found = False
+                        for lfn in led_far_nets:
+                            if _is_gnd_net(lfn) or _is_power_net(lfn):
+                                continue
+                            for fc in net_to_comps.get(lfn, set()):
+                                if fc != oc and fc in doc.components and roles.get(fc) == "resistor":
+                                    series_r_found = True
+                                    rv_fc = parse_resistance_ohm(doc.components[fc])
+                                    involved_des.append(doc.components[fc].designator or fc)
+                                    if rv_fc is not None:
+                                        series_r_vals.append(rv_fc)
+                        if not series_r_found:
+                            bkp_sev = "CRITICAL"
+                            bkp_reason = f"无限流电阻直驱发光二极管 {oc_des} (电流远超 3mA 极限)"
+                            involved_des.append(oc_des)
+                        elif series_r_vals:
+                            r_min = min(series_r_vals)
+                            min_series_r = r_min if min_series_r is None else min(min_series_r, r_min)
+                            if r_min < 1500.0:
+                                bkp_sev = "CRITICAL"
+                                bkp_reason = f"经低阻限流电阻 ({r_min:g}Ω < 1.5kΩ) 驱动 {oc_des}，拉/灌电流逼近或超出 3mA 极限"
+                                involved_des.append(oc_des)
+                            elif r_min < 2200.0 and bkp_sev != "CRITICAL":
+                                bkp_sev = "WARNING"
+                                bkp_reason = f"经 {r_min:g}Ω (< 2.2kΩ) 电阻驱动 {oc_des}，备份域电流偏大"
+                                involved_des.append(oc_des)
+                        elif bkp_sev != "CRITICAL":
+                            bkp_sev = "WARNING"
+                            bkp_reason = f"驱动 LED {oc_des}（未标明限流阻值，需确保电流 < 3mA）"
+                            involved_des.append(oc_des)
+                        continue
+                    if r_oc == "resistor":
+                        rv = parse_resistance_ohm(oc_comp)
+                        far_nets = [fn for fn in comp_pins.get(oc, {}).values() if fn and fn != net]
+                        if far_nets and (_is_gnd_net(far_nets[0]) or _is_power_net(far_nets[0])):
+                            if rv is not None and rv < 1500.0 and not has_switch:
+                                bkp_sev = "CRITICAL"
+                                min_series_r = rv
+                                bkp_reason = f"挂载强上下拉/低阻负载电阻 {oc_des} ({rv:g}Ω < 1.5kΩ)"
+                                involved_des.append(oc_des)
+                            continue
+                        for fn in far_nets:
+                            for fc in net_to_comps.get(fn, set()):
+                                if fc in (cid, oc) or fc not in doc.components:
+                                    continue
+                                r_fc = roles.get(fc, "other")
+                                fc_comp = doc.components[fc]
+                                fc_des = fc_comp.designator or fc
+                                fc_full = f"{_extract_device_name(fc_comp)} {fc_des}".upper()
+                                if r_fc == "led":
+                                    if rv is not None:
+                                        min_series_r = rv if min_series_r is None else min(min_series_r, rv)
+                                        if rv < 1500.0:
+                                            bkp_sev = "CRITICAL"
+                                            bkp_reason = f"经 {oc_des} ({rv:g}Ω < 1.5kΩ) 驱动 LED {fc_des}，灌/拉电流超出备份域安全裕量"
+                                            involved_des.extend([oc_des, fc_des])
+                                        elif rv < 2200.0 and bkp_sev != "CRITICAL":
+                                            bkp_sev = "WARNING"
+                                            bkp_reason = f"经 {oc_des} ({rv:g}Ω < 2.2kΩ) 驱动 LED {fc_des}"
+                                            involved_des.extend([oc_des, fc_des])
+                                    elif bkp_sev != "CRITICAL":
+                                        bkp_sev = "WARNING"
+                                        bkp_reason = f"经 {oc_des} 驱动 LED {fc_des}"
+                                        involved_des.extend([oc_des, fc_des])
+                                elif r_fc == "transistor" or fc_des.upper().startswith(("K", "RLY", "BZ")) or any(kw in fc_full for kw in _STM32_HEAVY_LOAD_KEYWORDS):
+                                    if rv is not None and rv < 1500.0:
+                                        bkp_sev = "CRITICAL"
+                                    elif bkp_sev != "CRITICAL":
+                                        bkp_sev = "WARNING"
+                                    bkp_reason = f"经 {oc_des} 驱动功率开关/负载 {fc_des}"
+                                    involved_des.extend([oc_des, fc_des])
+                                elif r_fc in ("ic", "dcdc") and bkp_sev != "CRITICAL":
+                                    bkp_sev = "WARNING"
+                                    bkp_reason = f"经 {oc_des} 连接外部功能芯片 {fc_des}"
+                                    involved_des.extend([oc_des, fc_des])
+                        continue
+                    if not has_switch and bkp_sev != "CRITICAL":
+                        bkp_sev = "WARNING"
+                        bkp_reason = f"连接外部外设器件 {oc_des}"
+                        involved_des.append(oc_des)
+
+                if bkp_sev is not None:
+                    uniq_inv = sorted(set(involved_des)) or sorted({doc.components[oc].designator or oc for oc in other_cids})
+                    metrics_bkp: dict[str, Any] = {
+                        "pin": pn,
+                        "port": port or pname,
+                        "pin_name": pname,
+                        "connected_to": uniq_inv,
+                        "remap_eligible": True,
+                    }
+                    if min_series_r is not None:
+                        metrics_bkp["series_resistor_ohm"] = min_series_r
+                    findings.append(
+                        PreflightFinding(
+                            code="STM32_BACKUP_DOMAIN_WEAK_DRIVE",
+                            severity=bkp_sev,
+                            confidence="CONFIRMED",
+                            category="boot_interface",
+                            message=(
+                                f"STM32 备份域引脚弱驱动违规：{des} ({dev_disp}) 的 #{pn}({pname}, 网络 '{net}') "
+                                f"手册限制最大灌/拉电流 ≤ 3mA 且翻转频率受限，当前{bkp_reason}！易损伤备份域电源开关并干扰 RTC，请迁移至普通 GPIO"
+                            ),
+                            designators=[des, *uniq_inv[:4]],
+                            net_name=net,
+                            location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                            metrics=metrics_bkp,
+                        )
+                    )
+
+        # Rule 4b: STM32_OSC_PIN_CONFLICT (Main HSE crystal pins OSC_IN/OSC_OUT simultaneously wired to non-crystal peripherals)
+        is_hse_pin = ("OSC32" not in pname_u) and (
+            "OSC_IN" in pname_u or "OSC_OUT" in pname_u or port in ("PD0", "PD1", "PH0", "PH1", "PF0", "PF1")
+        )
+        if is_hse_pin and other_cids and any(roles.get(oc) == "crystal" for oc in other_cids):
+            osc_bad_des: list[str] = []
+            for oc in other_cids:
+                r_oc = roles.get(oc, "other")
+                if r_oc in ("crystal", "testpoint_or_jumper"):
+                    continue
+                if r_oc == "capacitor":
+                    fnets = [fn for fn in comp_pins.get(oc, {}).values() if fn and fn != net]
+                    if fnets and _is_gnd_net(fnets[0]):
+                        continue
+                if r_oc == "resistor":
+                    fnets = [fn for fn in comp_pins.get(oc, {}).values() if fn and fn != net]
+                    if fnets and (fnets[0] in mcu_osc_nets or any(roles.get(fc) == "crystal" for fc in net_to_comps.get(fnets[0], set()))):
+                        continue
+                osc_bad_des.append(doc.components[oc].designator or oc)
+            if osc_bad_des:
+                uniq_osc = sorted(set(osc_bad_des))
+                findings.append(
+                    PreflightFinding(
+                        code="STM32_OSC_PIN_CONFLICT",
+                        severity="CRITICAL",
+                        confidence="CONFIRMED",
+                        category="boot_interface",
+                        message=(
+                            f"STM32 主晶振引脚复用冲突：{des} ({dev_disp}) 的 #{pn}({pname}, 网络 '{net}') "
+                            f"已接外部无源晶振，同时又误连了外设器件 {uniq_osc}，必导致 HSE 主时钟无法起振！"
+                        ),
+                        designators=[des, *uniq_osc[:4]],
+                        net_name=net,
+                        location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                        metrics={
+                            "pin": pn,
+                            "port": port or pname,
+                            "pin_name": pname,
+                            "connected_to": uniq_osc,
+                            "has_crystal": True,
+                            "remap_eligible": False,
+                        },
+                    )
+                )
+
+    return findings
+_STM32F103CX_48_PINMAP: dict[str, str] = {
+    "1": "VBAT", "2": "PC13-TAMPER-RTC", "3": "PC14-OSC32_IN", "4": "PC15-OSC32_OUT",
+    "5": "PD0-OSC_IN", "6": "PD1-OSC_OUT", "7": "NRST", "8": "VSSA", "9": "VDDA",
+    "10": "PA0-WKUP", "11": "PA1", "12": "PA2", "13": "PA3", "14": "PA4", "15": "PA5",
+    "16": "PA6", "17": "PA7", "18": "PB0", "19": "PB1", "20": "PB2/BOOT1",
+    "21": "PB10", "22": "PB11", "23": "VSS", "24": "VDD", "25": "PB12", "26": "PB13",
+    "27": "PB14", "28": "PB15", "29": "PA8", "30": "PA9", "31": "PA10", "32": "PA11",
+    "33": "PA12", "34": "PA13/SWDIO", "35": "VSS", "36": "VDD", "37": "PA14/SWCLK",
+    "38": "PA15/JTDI", "39": "PB3/JTDO", "40": "PB4/NJTRST", "41": "PB5", "42": "PB6",
+    "43": "PB7", "44": "BOOT0", "45": "PB8", "46": "PB9", "47": "VSS", "48": "VDD",
+}
+
+_STM32G431CT_LQFP48_PINMAP: dict[str, str] = {
+    "1": "VBAT", "2": "PC13", "3": "PC14-OSC32_IN", "4": "PC15-OSC32_OUT",
+    "5": "PF0-OSC_IN", "6": "PF1-OSC_OUT", "7": "PG10-NRST", "8": "PA0", "9": "PA1",
+    "10": "PA2", "11": "PA3", "12": "PA4", "13": "PA5", "14": "PA6", "15": "PA7",
+    "16": "PB0", "17": "PB1", "18": "PB2", "19": "VSSA", "20": "VREF+", "21": "VDDA",
+    "22": "PB10", "23": "VSS", "24": "VDD", "25": "PB11", "26": "PB12", "27": "PB13",
+    "28": "PB14", "29": "PB15", "30": "PA8", "31": "PA9", "32": "PA10", "33": "PA11",
+    "34": "PA12", "35": "VSS", "36": "VDD", "37": "PA13/SWDIO", "38": "PA14/SWCLK",
+    "39": "PA15/JTDI", "40": "PB3/JTDO", "41": "PB4/NJTRST", "42": "PB5", "43": "PB6",
+    "44": "PB7", "45": "PB8-BOOT0", "46": "PB9", "47": "VSS", "48": "VDD",
+}
+
+_STM32G431CU_UFQFPN48_PINMAP: dict[str, str] = {
+    "1": "VBAT", "2": "PC13", "3": "PC14-OSC32_IN", "4": "PC15-OSC32_OUT",
+    "5": "PF0-OSC_IN", "6": "PF1-OSC_OUT", "7": "PG10-NRST", "8": "PA0", "9": "PA1",
+    "10": "PA2", "11": "PA3", "12": "PA4", "13": "PA5", "14": "PA6", "15": "PA7",
+    "16": "PC4", "17": "PB0", "18": "PB1", "19": "PB2", "20": "VREF+", "21": "VDDA",
+    "22": "PB10", "23": "VDD", "24": "PB11", "25": "PB12", "26": "PB13", "27": "PB14",
+    "28": "PB15", "29": "PC6", "30": "PA8", "31": "PA9", "32": "PA10", "33": "PA11",
+    "34": "PA12", "35": "VDD", "36": "PA13/SWDIO", "37": "PA14/SWCLK", "38": "PA15/JTDI",
+    "39": "PC10", "40": "PC11", "41": "PB3/JTDO", "42": "PB4/NJTRST", "43": "PB5",
+    "44": "PB6", "45": "PB7", "46": "PB8-BOOT0", "47": "PB9", "48": "VDD", "49": "VSS",
+}
+
+_STM32_SWD_NET_KEYWORDS = (
+    "SWD", "SWDIO", "SWCLK", "JTMS", "JTCK", "STLINK", "ST_LINK", "ST-LINK", "DBG", "DEBUG",
+)
+_STM32_JTAG_NET_KEYWORDS = (
+    "JTAG", "JTDI", "JTDO", "NJTRST", "JTRST", "TRACESWO", "SWO", "TDI", "TDO", "TRST", "STLINK", "DBG", "DEBUG",
+)
+_STM32_HEAVY_LOAD_KEYWORDS = ("RELAY", "继电器", "BUZZER", "蜂鸣器", "SOLENOID", "电磁阀", "MOTOR", "SPEAKER", "喇叭")
+
+
+def extract_stm32_port_pin(pin_name: str) -> str | None:
+    """Extract canonical STM32 GPIO port token `PA0..PK15` from pin names like 'PA13/SWDIO', 'PC13-TAMPER-RTC'."""
+    u = pin_name.strip().upper()
+    if not u:
+        return None
+    m = re.search(r"(?:^|[^A-Z0-9])(P[A-K](?:1[0-5]|[0-9]))(?=$|[^A-Z0-9])", u)
+    return m.group(1) if m else None
+
+
+def infer_stm32_48pin_table(full_u: str) -> dict[str, str] | None:
+    """Return exact 48-pin datasheet pinmap ONLY for explicit 48-pin STM32F10xCx / STM32G4xxCx models."""
+    u = full_u.upper()
+    if re.search(r"\bSTM32F10[123]C[468B][TU][0-9A-Z]*\b", u):
+        return _STM32F103CX_48_PINMAP
+    if re.search(r"\bSTM32G4(?:31|41|73|74|91)C[68BC]T[0-9A-Z]*\b", u):
+        return _STM32G431CT_LQFP48_PINMAP
+    if re.search(r"\bSTM32G4(?:31|41|73|74|91)C[68BC]U[0-9A-Z]*\b", u):
+        return _STM32G431CU_UFQFPN48_PINMAP
+    return None
+
+
+def _is_stm32_device(full_u: str) -> tuple[bool, str]:
+    """Return (is_stm32, subseries_tag like 'F1', 'F4', 'G4', 'H7', or '')."""
+    u = full_u.upper()
+    m = re.search(r"\bSTM32([CFGHLMUW][0-9B-Z])", u)
+    if m:
+        return True, m.group(1)
+    if "STM32" in u:
+        return True, ""
+    return False, ""
+
+
 def audit_mcu_pinmux_traps(doc: PcbDocument) -> list[PreflightFinding]:
     """Check MCU modules/SoCs for datasheet-prohibited pin usages & strapping pull-up traps."""
     findings: list[PreflightFinding] = []
@@ -71,7 +609,17 @@ def audit_mcu_pinmux_traps(doc: PcbDocument) -> list[PreflightFinding]:
         des = comp.designator or cid
         dev_u = _extract_device_name(comp).upper()
         lcsc_name_u = str(comp.attrs.get("LCSC Part Name") or "").upper()
-        full_u = f"{dev_u} {lcsc_name_u}"
+        val_u = str(comp.attrs.get("Value") or "").upper()
+        full_u = f"{dev_u} {lcsc_name_u} {val_u}"
+
+        is_stm32, stm32_sub = _is_stm32_device(full_u)
+        if is_stm32:
+            findings.extend(
+                _audit_stm32_component_traps(
+                    doc, cid, comp, full_u, stm32_sub, comp_pins, net_to_comps, roles
+                )
+            )
+            continue
 
         is_esp32s3 = "ESP32-S3" in full_u or "ESP32S3" in full_u
         has_octal_psram = is_esp32s3 and bool(re.search(r"(?:N\d+R8|N\d+R16|-R8\b|-R16\b)", full_u))
@@ -196,6 +744,7 @@ def generate_firmware_pin_header(doc: PcbDocument) -> str:
     ]
 
     macro_used: set[str] = set()
+    stm32_ports_guarded: set[str] = set()
     mcu_count = 0
     for cid, comp in sorted(doc.components.items(), key=lambda kv: kv[1].designator or kv[0]):
         if roles.get(cid) != "ic":
@@ -206,16 +755,35 @@ def generate_firmware_pin_header(doc: PcbDocument) -> str:
             continue
         des = comp.designator or cid
         dev = _extract_device_name(comp)
+        full_u = f"{dev} {comp.attrs.get('LCSC Part Name', '')} {comp.attrs.get('Value', '')}".upper()
+        fb_48 = infer_stm32_48pin_table(full_u)
+        has_named_pmeta = any(bool(str(v.get("name") or "").strip()) for v in pmeta.values())
         mcu_count += 1
         lines.append(f"/* === {des}: {dev} === */")
         all_pnums = sorted(set(pmeta.keys()) | set(pmap.keys()), key=lambda s: (len(s), s))
+        mcu_define_lines: list[str] = []
+        mcu_new_ports: list[str] = []
         for pn in all_pnums:
             net = (pmap.get(pn) or pmeta.get(pn, {}).get("net", "")).strip()
             pname = str(pmeta.get(pn, {}).get("name") or "").strip()
+            if not pname and fb_48 is not None and not has_named_pmeta:
+                pname = fb_48.get(pn, "")
             if not net or _is_gnd_net(net) or _is_power_net(net) or net.startswith("$"):
                 continue
             gpio_n = _extract_gpio_number(pname)
-            val_tok = str(gpio_n) if gpio_n is not None else f"/* Pin {pn} ({pname or '?'}) */ {pn if pn.isdigit() else 0}"
+            stm32_port = extract_stm32_port_pin(pname) if gpio_n is None else None
+            if gpio_n is not None:
+                val_tok = str(gpio_n)
+                comment_pin = pname or f"pin {pn}"
+            elif stm32_port is not None:
+                val_tok = stm32_port
+                if stm32_port not in stm32_ports_guarded:
+                    stm32_ports_guarded.add(stm32_port)
+                    mcu_new_ports.append(stm32_port)
+                comment_pin = f"{stm32_port}, pin {pn}" if pname.upper() == stm32_port else f"{pname}, pin {pn}"
+            else:
+                val_tok = f"/* Pin {pn} ({pname or '?'}) */ {pn if pn.isdigit() else 0}"
+                comment_pin = pname or f"pin {pn}"
             clean_net = re.sub(r"[^A-Z0-9]+", "_", net.upper()).strip("_")
             if not clean_net or clean_net[0].isdigit():
                 clean_net = f"NET_{clean_net}"
@@ -230,8 +798,16 @@ def generate_firmware_pin_header(doc: PcbDocument) -> str:
                     if oc != cid and oc in doc.components
                 }
             )
-            peer_comment = f"  // -> {', '.join(peers[:5])} ({pname or 'pin ' + pn})" if peers else f"  // ({pname or 'pin ' + pn})"
-            lines.append(f"#define {macro:<32} {val_tok}{peer_comment}")
+            peer_comment = f"  // -> {', '.join(peers[:5])} ({comment_pin})" if peers else f"  // ({comment_pin})"
+            mcu_define_lines.append(f"#define {macro:<32} {val_tok}{peer_comment}")
+        for pt in mcu_new_ports:
+            p_bank = pt[1]
+            p_idx = int(pt[2:])
+            hex_id = ((ord(p_bank) - ord("A")) << 4) | p_idx
+            lines.append(f"#ifndef {pt}")
+            lines.append(f"#define {pt:<8} 0x{hex_id:02X}  /* GPIO{p_bank}, GPIO_PIN_{p_idx} */")
+            lines.append("#endif")
+        lines.extend(mcu_define_lines)
         lines.append("")
 
     if mcu_count == 0:

@@ -1184,20 +1184,43 @@ class SafeEpcb2Patcher:
         width: float,
     ) -> str:
         rec_id = self._new_id()
+        t_val = self._alloc_ticket()
+        sx = round(start_x, 4)
+        sy = round(start_y, 4)
+        ex = round(end_x, 4)
+        ey = round(end_y, 4)
+        w_val = round(width, 4)
         payload = {
             "partitionId": "",
             "groupId": 0,
             "netName": net_name,
             "layerId": layer_id,
-            "startX": round(start_x, 4),
-            "startY": round(start_y, 4),
-            "endX": round(end_x, 4),
-            "endY": round(end_y, 4),
-            "width": round(width, 4),
+            "startX": sx,
+            "startY": sy,
+            "endX": ex,
+            "endY": ey,
+            "width": w_val,
             "locked": False,
             "zIndex": -1,
         }
-        self._pending_lines.append(self._format_record("LINE", rec_id, self._alloc_ticket(), payload))
+        self._pending_lines.append(self._format_record("LINE", rec_id, t_val, payload))
+        lp = LinePrimitive(
+            id=rec_id,
+            ticket=t_val,
+            net_name=net_name,
+            layer_id=layer_id,
+            start_x=sx,
+            start_y=sy,
+            end_x=ex,
+            end_y=ey,
+            width=w_val,
+            locked=False,
+            raw=payload,
+        )
+        if layer_id == 11:
+            self.doc.board_outline.append(lp)
+        else:
+            self.doc.lines[rec_id] = lp
         return rec_id
 
     def delete_line(self, line_id: str) -> None:
@@ -2128,6 +2151,7 @@ class SafeEpcb2Patcher:
                     next_cand += 1
                 sub_lid = next_cand
                 sub_ids.append(sub_lid)
+                sub_lname = f"Dielectric_{idx + 1}_{material_label}"
                 lid_json = json.dumps(["LAYER", sub_lid], separators=(",", ":"))
                 self._pending_lines.append(
                     self._format_record(
@@ -2137,7 +2161,7 @@ class SafeEpcb2Patcher:
                         {
                             "layerId": sub_lid,
                             "layerType": "SUBSTRATE",
-                            "layerName": f"Dielectric_{idx + 1}_{material_label}",
+                            "layerName": sub_lname,
                             "use": True,
                             "show": True,
                             "locked": False,
@@ -2147,6 +2171,13 @@ class SafeEpcb2Patcher:
                             "inactiveTransparency": 1,
                         },
                     )
+                )
+                self.doc.layers[sub_lid] = LayerInfo(
+                    layer_id=sub_lid,
+                    layer_type="SUBSTRATE",
+                    layer_name=sub_lname,
+                    used=True,
+                    order_index=len(self.doc.layers),
                 )
 
         cu_sum = 2 * outer_cu_mil + max(0, n_cu - 2) * inner_cu_mil
@@ -2159,7 +2190,7 @@ class SafeEpcb2Patcher:
 
         z_idx = 1
         for i, cu_lid in enumerate(copper_ids):
-            cu_th = outer_cu_mil if i in (0, n_cu - 1) else inner_cu_mil
+            cu_th = round(outer_cu_mil if i in (0, n_cu - 1) else inner_cu_mil, 4)
             cu_rec_id = json.dumps(["LAYER_PHYS", cu_lid], separators=(",", ":"))
             self._pending_lines.append(
                 self._format_record(
@@ -2168,7 +2199,7 @@ class SafeEpcb2Patcher:
                     self._alloc_ticket(),
                     {
                         "material": "COPPER",
-                        "thickness": round(cu_th, 4),
+                        "thickness": cu_th,
                         "permittivity": None,
                         "lossTangent": None,
                         "isKeepIsland": True,
@@ -2176,12 +2207,23 @@ class SafeEpcb2Patcher:
                     },
                 )
             )
+            self.doc.layer_phys[cu_lid] = LayerPhysInfo(
+                layer_id=cu_lid,
+                material="COPPER",
+                thickness_mil=cu_th,
+                permittivity=None,
+                loss_tangent=None,
+                z_index=z_idx,
+            )
             written_ids.append(cu_rec_id)
             z_idx += 1
 
             if i < len(sub_ids):
                 sub_lid = sub_ids[i]
                 is_outer_pp = i in (0, len(sub_ids) - 1)
+                sub_mat = material_label if is_outer_pp else "FR4_CORE"
+                sub_er = round(er, 3)
+                sub_df = round(loss_tangent, 4)
                 sub_rec_id = json.dumps(["LAYER_PHYS", sub_lid], separators=(",", ":"))
                 self._pending_lines.append(
                     self._format_record(
@@ -2189,14 +2231,22 @@ class SafeEpcb2Patcher:
                         sub_rec_id,
                         self._alloc_ticket(),
                         {
-                            "material": material_label if is_outer_pp else "FR4_CORE",
+                            "material": sub_mat,
                             "thickness": d_heights[i],
-                            "permittivity": round(er, 3),
-                            "lossTangent": round(loss_tangent, 4),
+                            "permittivity": sub_er,
+                            "lossTangent": sub_df,
                             "isKeepIsland": True,
                             "zIndex": z_idx,
                         },
                     )
+                )
+                self.doc.layer_phys[sub_lid] = LayerPhysInfo(
+                    layer_id=sub_lid,
+                    material=sub_mat,
+                    thickness_mil=d_heights[i],
+                    permittivity=sub_er,
+                    loss_tangent=sub_df,
+                    z_index=z_idx,
                 )
                 written_ids.append(sub_rec_id)
                 z_idx += 1

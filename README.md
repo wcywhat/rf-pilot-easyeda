@@ -14,8 +14,8 @@
 2. **看不懂 `.eprj3`（`.esch2` + `.epcb2`）底层结构与空间防撞**：直接改文件极易破坏 V3 追加日志 `ticket` 一致性，或在加粗电源线、打缝合孔、补电容时撞上邻近异网焊盘导致满屏短路，甚至出现原理图、PCB 与导出 BOM 三端对不上的生产事故；
 3. **缺少人机协同安全锁与官方原生 `ERC + DRC` 闭环**：没有分级确认门禁极易越权改坏原图，离线改完未触发嘉立创EDA 重新铺铜（Repour）及原生原理图 `ERC` + PCB `DRC` 终审，无法保证真实可打样。
 
-**RF-Pilot for EasyEDA** 采用 **「确定性物理/几何与三端改版引擎（Python） + 人机协同确认门禁（HITL） + 标准化 18 工具 MCP / Skill + 多厂商 AI Agent 编排」** 架构：
-- **73 项物理体检、立创商城选型、空间碰撞避让、原理图/PCB/BOM 三端无损写回与 `board_pins.h` / `ECO.md` 生成**全部由确定性 Python 工具完成（零幻觉、可复现、未获工程师 `confirmed=true` 绝不越权动刀）；
+**RF-Pilot for EasyEDA** 采用 **「确定性物理/几何与三端改版引擎（Python） + 人机协同确认门禁（HITL） + 标准化 20 工具 MCP / Skill + 多厂商 AI Agent 编排」** 架构：
+- **73 项物理体检、芯片 PDF 数据手册解析与换芯物理边界评估、立创商城选型、空间碰撞避让（含新补退耦/VCAP 电容短铜线直连与 `NORMAL` 过孔打入 GND 铺铜）、原理图/PCB/BOM 三端无损写回与 `board_pins.h` / `ECO.md` 生成**全部由确定性 Python 工具完成（零幻觉、可复现、未获工程师 `confirmed=true` 绝不越权动刀）；
 - **改版意图理解、四级重塑方案汇报、拥挤通道叠层切换多轮自纠与 `ERC/DRC` 复验**交给 AI Agent 自主编排，天然兼容 **Google Antigravity、Claude Code、Cursor、Trae、嘉立创官方 Agent** 及全球主流大模型厂商。
 
 ---
@@ -52,16 +52,17 @@
 - **画布镜头自动跳转与雷达高亮（`highlight_in_easyeda` / `rf-pilot highlight`）**：查出问题器件、网络或违规坐标后，AI 可直接遥控当前打开的嘉立创EDA 窗口自动缩放飞到目标位置、高亮选中问题器件/走线、绘制无损三环十字准星雷达定位标记并弹出客户端内提示条；
 - **无头重铺铜与原生 ERC/DRC 终审闭环**：自动定位本机 `lceda-pro`（v4.1.70+），依次执行官方 `format validate`（同时校验 `.esch2` 与 `.epcb2`）→ 无头模式调用 `eda.pcb_PrimitivePour.rebuildAllCopperRegions()` 重新铺铜 + `save()` → 执行原生 `eda.sch_Drc.check`（ERC）与 `eda.pcb_Drc.check`（DRC）并将报错树归类统计。
 
-### 5. 人机协同（HITL）整板重塑、标准 MCP Server（18 个工具）与三通道评测套件
+### 5. 人机协同（HITL）整板重塑、STM32 + 数据手册换芯引擎与标准 MCP Server（20 个工具）
 - **报告驱动的人机协同整板重塑闭环（`plan_board_reshape` / `execute_board_reshape`｜`rf-pilot reshape-plan` / `reshape-apply`）**：
-  - 将 **73 项确定性排雷规则**、整板电路摘要、射频/差分诊断整合为四级提案（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`），输出通俗大白话说明、交互式勾选改参页 `report_reshape_plan.html` 与 `plan_hash` / `source_fingerprint`；
+  - 将 **73 项确定性排雷规则**、整板电路摘要、射频/差分诊断以及可选的**芯片数据手册换芯物理评估**整合为四级提案（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`），输出通俗大白话说明、交互式勾选改参页 `report_reshape_plan.html` 与 `plan_hash` / `source_fingerprint`；
   - **硬性确认门禁**：严格要求 `confirmed is True`（或 CLI `--confirm`），未确认一律返回 `CONFIRMATION_REQUIRED` 且零文件/画布改动；实机同步绑定 `live_session_id` + `pcb_uuid`（`LIVE_SESSION_MISMATCH` 防串台），执行前自动备份 `.epru` 并采用“半路出错立即中止且不 `save()`”保护；
-  - **原理图图元级修补 + PCB 铺铜重塑 + 三大典型改版场景**：支持 `sch_parser.py` 原理图新增阻容与连线（`SYMBOL`/`DEVICE`/`COMPONENT`/`WIRE`/`LINE`/`ATTR(NET)`）、引脚重映射及 PCB `POUR` 铺铜整形（自动裁切越界/禁布区并清理旧 `POURED` 缓存）：
+  - **原理图图元级修补 + PCB 铺铜重塑 + 新补电容“最后一厘米自动连线打孔” + 四大核心改版场景**：支持 `sch_parser.py` 原理图新增阻容与连线（`SYMBOL`/`DEVICE`/`COMPONENT`/`WIRE`/`LINE`/`ATTR(NET)`）、引脚重映射、PCB `POUR` 铺铜整形（自动裁切越界/禁布区并清理旧 `POURED` 缓存）、以及 `plan_added_passive_auto_connections` 对新增退耦/`VCAP` 电容做 Shapely 防撞摆位 + `auto_lines` 短铜线直连 + `NORMAL` `GND` `auto_vias` 打入内层地铺铜（无障碍场景实现 **0 飞线**；彻底封死则诚实降级保留飞线并在 `eco_warnings` 提醒）：
     - **场景 A（基础库降本）**：离线内置 **71 颗已验证器件（含 68 颗嘉立创 SMT 基础库 Basic Part）** 并可联机查系统库，跳过 `DNP`，严格豁免 RF 链/`C0G`/`<100pF`/`≤1%`/nH 电感及跨封装变更（转 `MANUAL_REVIEW`），且遵循供电升规耐压优先；
-    - **场景 B（供电升规）**：电容耐压升级、SCH+PCB 同步补增退耦/储能电容、电源干路加粗、并联 `NORMAL` 电源过孔与电源铺铜重塑；对未知 `Vref` 的 FB 分压与 **3 脚 LDO 换 6 脚开关 Buck（如扩展库 `TPS54302DDCR C8598` + 配套基础库阻容）** 诚实输出人工重构清单与参考料号，不强行乱连芯片；
-    - **场景 C（空闲安全 GPIO 自动重映射）**：自动避开 ESP32-S3 Octal PSRAM（GPIO33–37）/Flash（GPIO26–32）/Strapping（0/3/45/46）/UART0（43/44 默认保留）、经典 ESP32 Flash（6–11）/只读脚（34–39）及通用 MCU 系统保留脚；先清 PCB 旧铜线再改 `PAD_NET`、防撞布线（受阻则保留飞线并在 `ECO.md` 提醒）并同步生成 `board_pins.h`；
+    - **场景 B（供电升规）**：电容耐压升级、SCH+PCB 同步补增退耦/储能电容（自动就近连线打孔消灭飞线）、电源干路加粗、并联 `NORMAL` 电源过孔与电源铺铜重塑；对未知 `Vref` 的 FB 分压与 **3 脚 LDO 换 6 脚开关 Buck（如扩展库 `TPS54302DDCR C8598` + 配套基础库阻容）** 诚实输出人工重构清单与参考料号，不强行乱连芯片；
+    - **场景 C（空闲安全 GPIO 自动重映射）**：覆盖 ESP32-S3 Octal PSRAM（GPIO33–37）/Flash（GPIO26–32）/Strapping（0/3/45/46）/UART0（43/44 默认保留）、经典 ESP32 Flash（6–11）/只读脚（34–39）及 **STM32 全系列 `SWD` / `BOOT0` 悬空 / `JTAG` 默认复用 / `PC13~15` 弱驱动与晶振脚防呆**；先清 PCB 旧铜线再改 `PAD_NET`、防撞布线（受阻则保留飞线并在 `ECO.md` 提醒）并同步生成 `board_pins.h`；
+    - **场景 D（芯片数据手册驱动的主控换芯与二次迭代复验：`ingest_mcu_datasheet` + `evaluate_mcu_swap`）**：支持解析本地 `.pdf`/`.md`/`.txt`/`.json` 数据手册（带页码出处）与内置核验芯片库（`STM32F103C8T6` / `STM32F411CEU6` / `STM32G431CBT6` / `STM32H750VBT6` / `ESP32-S3-WROOM-1-N16R8`）；量化评估高速边沿临界线长 $L_{\text{crit}}$ 缩短、高频插入损耗（dB）、时序偏斜、`5V` 非 FT 烧毁风险、`VCAP` 内核电容缺失与引脚冲突、晶振负载电容 $C_L$ 失配；同封装换芯（`package_compatible=True`）自动联动写回 `LAYER_PHYS`（如 `JLC04161H-3313`）、调宽高速线、`5V`/`VCAP` 安全重映射与 `VCAP` 电容自动连线打孔，并在执行后自动跑第二轮 `post_swap_verification` 复验；跨异形封装（`package_compatible=False`）绝不强行拆毁 PCB 焊盘，只转 `MANUAL_REVIEW` 并输出 `pin_migration_table` 与 `board_pins_draft.h`；
   - 完整大白话提示词模板与能力边界对照表见 **[docs/ENGINEER_PROMPTS.md](docs/ENGINEER_PROMPTS.md)**。
-- **暴露 18 个标准 MCP 工具**：`plan_board_reshape`、`execute_board_reshape`、`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
+- **暴露 20 个标准 MCP 工具**：`plan_board_reshape`、`execute_board_reshape`、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
 - 全面支持官方规则三大模型接入通道：**① 云端 API（12 家主流厂商适配）**、**② Agent 宿主 MCP 自动留痕（Google Antigravity / Trae / Claude Code / 嘉立创专用 Agent）**、**③ 本地模型（Ollama）**，自动归档同一版本下的 `trace.jsonl` / `run_record.json` 并生成 [benchmarks/LEADERBOARD.md](benchmarks/LEADERBOARD.md)。
 
 ---
@@ -74,8 +75,9 @@
 | **Case 2：4层 868MHz LoRa 跨分割板** | `cases/lora_subg_split_gnd` | 检出跨分割/3W串扰/Stub/并联电感/叠层缺失；剪除 Stub、补匹配地孔、调优至 50Ω±5%、拐角=0、覆盖≥90%、原生 DRC=0 | `Z0: 73.96 → 50.0Ω`、Stub `1 → 0`、拐角 `3 → 0`、过孔覆盖 `20% → 100%`、格式校验 `0` 错、真机原生 DRC **`0` 报错（全绿）**、评分 `14 → 90` | ✅ PASS |
 | **Case 3：4层 USB 90Ω 差分板** | `cases/usb_hs_diff_4layer` | 差分阻抗 90Ω±10%、补齐全部漏回流地过孔（=0）、格式校验 = 0 错、原生 DRC = 0 错 | `Zdiff: 151.9 → 89.99Ω`、漏回流孔 `2 → 0`、格式校验 `0` 错、真机原生 DRC **`0` 报错（全绿）**、评分 `45 → 100` | ✅ PASS |
 | **Case 4：高密度拥挤板多轮自纠** | `cases/crowded_rf_self_heal_4layer` | 首轮 7628 叠层被邻线钳位在 7.2mil (`~67Ω` 未过) → Agent 自主查叠层切换 3313 薄介质重修达 50Ω±5% 且原生 DRC=0 | 首轮钳位拦截 → 二轮自主切换 `JLC04161H-3313` 写回 `LAYER_PHYS`，`Z0 → 50.0Ω`、拐角 `2 → 0`、真机原生 DRC **`0` 间距报错** | ✅ PASS |
-| **官方客户端实机闭环** | 全部 4 个基准工程 + 活跃窗口直连/实时改板/三端换料同步 + `lceda-pro v4.1.128` | `.esch2`+`.epcb2` `format validate` 0 错、无头重铺铜保存成功、真机原生 `ERC + DRC` 验签通过 | 全部通过（**110 项 pytest 全绿**：104 项离线 + 6 项 `lceda-pro` 实机测试，覆盖图元级原理图修补、三端换料同步、整板重塑与对抗边界场景、原生 ERC/DRC） | ✅ PASS |
-| **人机协同整板重塑实机闭环** | `scripts/verify_live_reshape.py`（活跃窗口 `Lab1` 只读巡检 + 隔离多域工程场景 A+B+C） | 未确认拒绝执行；确认后 SCH+PCB+BOM 三端同步、`format validate` 0 错、实机重铺铜与原生 `ERC` 通过、`DRC` 零间距报错（新增器件未拉飞线如实上报） | `Lab1` 只读零破坏巡检通过（DRC `0` 报错）；隔离多域工程确认执行 9 项（`confirmed=False` 成功拦截），`.epcb2`/`.esch2` `format validate` `0` 错、原生 ERC `passed=True`（`0` 错/`8` 警）、实机 `dmt_Board` 同步 + 重铺铜 `saved=True`，实机原生 DRC `clearance_error_count=0`（`passed=False`, `total_leaf_errors=4`, `Connection Error: 4` 为新补 `C5` 未拉线飞线；离线 `patched_project` DRC 为 `Connection Error: 4, Netlist Error: 1`, `clearance_error_count=0`） | ⚠️ CLEARANCE-CLEAN + ERC-PASS |
+| **Case 5：4层全板多域协同重塑样板** | `cases/full_board_reshape_4layer` | RF + `+12V`加粗/升耐压 + `3V3`补电容自动连线打孔 + 基础库降本 + `ESP32-S3` GPIO重映射；`format validate`=0 错、原生 `ERC`=0 错、重铺铜 `DRC` 零间距且 **`Connection Error = 0`** | 四域协同执行，新补退耦电容自动 `auto_lines` + `NORMAL` `auto_vias` 连入 `L15 GND` 铺铜；`.esch2`/`.epcb2` `format validate` `0` 错、原生 `ERC error_count=0`、原生 `DRC clearance_error_count=0`、**`Connection Error=0`（0 飞线全绿）** | ✅ PASS |
+| **官方客户端实机闭环** | 全部 5 个基准工程 + STM32/PDF 换芯 + 活跃窗口直连/实时改板/三端换料同步 + `lceda-pro v4.1.128` | `.esch2`+`.epcb2` `format validate` 0 错、无头重铺铜保存成功、真机原生 `ERC + DRC` 验签通过 | 全部通过（**155 项 pytest 全绿：0 failed, 0 skipped**，覆盖图元级原理图修补、三端换料同步、新增电容自动连线打孔、STM32 与 PDF 数据手册换芯二次迭代收敛、整板重塑与对抗边界场景、原生 ERC/DRC） | ✅ PASS |
+| **人机协同整板重塑与换芯实机脚本** | `scripts/verify_live_reshape.py`（`Lab1` 只读巡检 + `full_board_reshape_4layer` 隔离闭环 + 同封装 STM32 换芯 Case A/B） | `Lab1` 100% 只读零破坏；隔离闭环 `format validate`=0、原生 `ERC=0`、原生 `DRC clearance=0` & `Connection Error=0`；同封装换芯 `post_swap_verification.converged=True` | `Lab1` 只读零破坏巡检通过；`cases/full_board_reshape_4layer` 离线+实机验证 `format validate=0`、`ERC=0`、`DRC clearance=0`、`Connection Error=0`；同封装 `STM32F103->G431` 与 `UFQFPN-48->F411 VCAP` 均达成 `post_swap_verification.converged=True` | ✅ PASS |
 | **8 层真实商业大板压测** | 立创·泰山派 RK3566（6.7MB, 8层, 497器件, 5339条弧线） | 1 秒内完成扫描；100% 解析全板 R/L/C 与耐压；分布 ABCD 射频核算与 8 层异网参考面回流审计准确 | `414/414 (100%)` 阻容感解析；揪出 `VCC12V_DCIN` 上 `C258` 误用 `10V` 耐压电容及 `SDMMC0_CLK`/`EMMC_CLKOUT` 在 `L20(VCC7)` 上的跨分割与异网换层缺缝合电容；分布 ABCD $S_{11}=-28.0\text{ dB}$；USB `88.84Ω` | ✅ PASS |
 | **多厂商模型兼容性评测** | 同一代码版本 + Cases 1–3 | 接入并实测通过多家全球主流模型厂商，附完整可复现日志 | Google Antigravity 宿主实测通过；多厂商批量评测持续推进中 | 🚧 进行中 |
 | **物理仪器实测闭环** | 4 层 2.45GHz 对比打样板（VNA + SA） | 嘉立创打样前后对比板，实测 S11/S21 与频谱杂散对比验证 | 规划中（2027-01 打样实测） | 📋 计划中 |
@@ -91,22 +93,22 @@ python -m venv .venv
 .venv\Scripts\pip.exe install -e ".[dev]"
 ```
 
-### 2. 运行全部自动化测试与一键三案总验收
+### 2. 运行全部自动化测试与一键全案总验收
 
 ```powershell
-# 运行全部 110 项测试（含 lceda-pro 实机集成测试）
-$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -v
+# 运行全部 155 项测试（0 failed, 0 skipped，含 lceda-pro 实机与端到端闭环测试）
+$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
-# 运行离线单元与集成测试（104 项快速测试，无需启动桌面客户端）
-$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest tests -k "not test_lceda_cli and not test_live_isolated" -v
+# 运行离线快速测试（无需启动桌面客户端）
+$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest tests -k "not test_lceda_cli and not test_live_isolated and not test_r3_full_board_reshape" -v
 
 # 若本机已安装嘉立创EDA专业版 v4.1.70+，运行实机闭环与重铺铜/ERC/DRC 测试
-$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest tests\test_lceda_cli.py tests\test_lceda_live_sch_sync.py -v
+$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest tests\test_lceda_cli.py tests\test_lceda_live_sch_sync.py tests\test_full_reshape_e2e.py -v
 
 # 一键批量验证 3 个可运行核心测试案例
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli verify-all --cases-dir cases --out output/verify_all
 
-# 一键复现人机协同整板重塑实机闭环验证（Lab1 只读巡检 + 隔离多域工程实机 ERC/DRC）
+# 一键复现人机协同整板重塑实机闭环验证（Lab1 只读巡检 + Case 5 实机闭环 + STM32 同封装换芯二次迭代收敛）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\verify_live_reshape.py --out output/live_reshape_verification
 ```
 
@@ -154,6 +156,31 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\verify_live_reshape.py
   - 自动在换层信号过孔旁补齐对称伴随回流地过孔（缺失回流孔 `2 → 0`）；
   - 差分健康评分从 **`45` → `100`**；生成 `output/case3_fixed/report.html`；真机重铺铜后原生 DRC **`totalErrors=0`（0 报错）**。
 
+#### ▶ 案例 5：`cases/full_board_reshape_4layer`（4层开源全板多域重塑样板：0 飞线全绿 ERC/DRC 闭环）
+- **预设多域复合缺陷**（可通过 `scripts/build_full_board_reshape_case.py` 确定性重建）：
+  - **射频与天线净空**：`RF_ANT` 走线 `6 mil` 严重失配、含 2 处 90° 直角拐角、缺 $\lambda_g/20$ 缝合地孔、`ANT1` 与 `U1` 板载天线缺全层 `PROHIBIT` 净空区；
+  - **供电安全与无障碍自动补容**：`+12V` 干路 `6 mil` 细脖子瓶颈、`C1` 在 `+12V` 上误贴 `10V` 电容（`CAP_VOLTAGE_OVERSTRESS` `P0_CRITICAL`）、`U1`/`U2` `3V3` 电源轨缺失 `100nF`/`10uF` 退耦与储能电容（旁留充足无障碍净空供自动短铜线直连 + `NORMAL` `GND` 过孔打入 L15 地铺铜）；
+  - **基础库降本与豁免边界**：扩展库 `C2 (100nF)` / `R1 (10k)` 转基础库 `C14663` / `C25744`；RF/C0G `C3 (10pF)` 与 `L1 (3.9nH)`、跨封装 `C4 (0402 10uF)` 转 `MANUAL_REVIEW`；`DNP` `R2` 自动跳过；
+  - **主控引脚冲突**：`U1` (`ESP32-S3-WROOM-1-N16R8`) 引脚 `#1 (GPIO36)` Octal PSRAM 冲突占用 `SPI_CS`，自动迁至安全空闲脚 `#3 (GPIO10)` 并保持铜网完整连通。
+- **独立运行复现命令**：
+  ```powershell
+  # （可选）确定性重新生成标准样板工程
+  $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\build_full_board_reshape_case.py
+
+  # 第 1 步：只读体检与四级重塑方案规划（生成 report_reshape_plan.html）
+  $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli reshape-plan cases/full_board_reshape_4layer --out output/case5_plan
+
+  # 第 2 步：确认执行全部可自动项 + 官方 format validate / 原生 ERC / 重铺铜 + 原生 DRC
+  $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli reshape-apply cases/full_board_reshape_4layer `
+    --plan output/case5_plan/reshape_plan.json `
+    --approve RSH-001,RSH-002,RSH-003,RSH-004,RSH-005,RSH-006,RSH-007,RSH-008,RSH-009,RSH-010 `
+    --confirm --erc-drc --out output/case5_applied
+  ```
+- **预期结果**：
+  - 源工程与改版后 `output/case5_applied/patched_project` 的 `.esch2` / `.epcb2` `format validate` 均为 **`0` 错误**；
+  - 官方原生原理图 **`ERC` `passed=True` (`error_count=0`)**；
+  - 官方重铺铜后原生 PCB **`DRC` `passed=True`**、**`clearance_error_count=0`**、且 **`Connection Error=0`（`total_leaf_errors=0`，0 飞线全绿通过）**；同步产出 `bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_reshape_result.html`。
+
 #### ▶ 条件变化、多轮自纠与异常边界处理演示命令
 ```powershell
 # Case 4 高密度通道多轮自纠对照：首轮按 7628 厚介质修补因邻线仅距 9.6mil 被安全钳位在 7.2mil (~67Ω)；切换 JLC04161H-3313 薄介质后精准收敛至 50.0Ω 且原生 DRC 0 冲突
@@ -176,8 +203,15 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\verify_live_reshape.py
 ### 4. 其他常用 CLI 命令（人机协同整板重塑、实时巡检、画布高亮、多模型评测）
 
 ```powershell
-# 人机协同整板重塑：第1步只读生成四级方案与交互式确认页 report_reshape_plan.html（加 --live 可直连当前打开的嘉立创窗口）
+# 人机协同整板重塑：第1步只读生成四级方案与交互式确认页 report_reshape_plan.html（加 --live 可直连当前打开的嘉立创窗口，加 --target-mcu 可带入换芯评估）
 .venv\Scripts\python.exe -m rf_pilot.cli reshape-plan cases/esp32_2g4_4layer --out output/reshape_demo
+.venv\Scripts\python.exe -m rf_pilot.cli reshape-plan <工程路径> --target-mcu cases/datasheets/STM32G431CBT6_datasheet.pdf --out output/swap_plan
+
+# 解析本地芯片数据手册 (.pdf/.md/.json) 或内置型号并输出带页码出处的规格 JSON
+.venv\Scripts\python.exe -m rf_pilot.cli ingest-datasheet cases/datasheets/STM32G431CBT6_datasheet.pdf
+
+# 独立评估主控换芯物理边界（L_crit 跃升、dB 插损、5V 非 FT、VCAP 碰撞、同/跨封装）并导出 board_pins_draft.h
+.venv\Scripts\python.exe -m rf_pilot.cli mcu-swap <工程路径> --target cases/datasheets/STM32F411CEU6_VCAP_datasheet.md --header-out output/board_pins_draft.h
 
 # 人机协同整板重塑：第2步带 --confirm 确认执行（支持 --approve / --reject / --set / --erc-drc / --live）
 .venv\Scripts\python.exe -m rf_pilot.cli reshape-apply cases/esp32_2g4_4layer --plan output/reshape_demo/reshape_plan.json --confirm --erc-drc --out output/reshape_applied
@@ -235,21 +269,23 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\verify_live_reshape.py
 ```text
 rf-pilot-easyeda/
 ├── benchmarks/                  # 多厂商大模型同版本评测排行榜 LEADERBOARD.md 与可复现日志
-├── cases/                       # 4 个可复现基准测试工程 (.eprj3 / .epcb2)
+├── cases/                       # 5 个可复现基准测试工程 (.eprj3 / .epcb2) + datasheets/ 芯片数据手册库
+│   └── full_board_reshape_4layer/ # Case 5：4层全板多域协同重塑标准样板 (ERC=0, DRC=0, Connection Error=0)
 ├── docs/
-│   └── ENGINEER_PROMPTS.md      # 工程师大白话使用指南、5类可复制提示词模板与能力边界对照表
+│   └── ENGINEER_PROMPTS.md      # 工程师大白话使用指南、6类可复制提示词模板（含换主控+PDF评估）与能力边界对照表
 ├── scripts/
-│   └── verify_live_reshape.py   # lceda-pro --live 非破坏式巡检 + 多域工程实机闭环验证脚本
+│   ├── build_full_board_reshape_case.py # Case 5 标准样板工程确定性生成脚本
+│   └── verify_live_reshape.py   # lceda-pro --live 非破坏式巡检 + Case 5 实机闭环 + STM32 同封装换芯核验脚本
 ├── src/rf_pilot/
 │   ├── eprj3/                   # .epcb2/.epru/.epro2/.esch2 双向解析器、ARC/多边形几何转换、图元级安全补丁器
 │   ├── physics/                 # 6 拓扑传输线阻抗/损耗引擎 + 嘉立创/Rogers 叠层材料库
-│   ├── engine/                  # 73 项体检规则、整板重塑规划器、降本/供电/GPIO重映射引擎、R/L/C与ABCD求解
+│   ├── engine/                  # 73 项体检规则、芯片数据手册解析与换芯评估、STM32/ESP32引脚重映射、新增电容自动连线打孔、整板重塑规划器
 │   ├── eda/                     # 嘉立创EDA 官方 lceda-pro 活跃窗口抓取、实时原理图/铺铜API、无头重铺铜与ERC/DRC
 │   ├── report/                  # 射频/差分/防呆 SVG HTML 报告 & 人机协同方案确认单 report_reshape_plan.html
 │   ├── agent/                   # 12 厂商 OpenAI 兼容适配层、ReAct HITL 自纠编排与批量跑分套件
-│   ├── mcp_server.py            # 标准 MCP Server（18 个确定性工具 + 宿主调用自动留痕）
+│   ├── mcp_server.py            # 标准 MCP Server（20 个确定性工具 + 宿主调用自动留痕）
 │   └── cli.py                   # rf-pilot 命令行入口
-├── tests/                       # 110 项单元、图元修补、重塑场景、对抗边界、HITL门禁、三端同步与 lceda-pro 实机 ERC/DRC 测试
+├── tests/                       # 155 项单元、图元修补、换芯迭代、重塑场景、对抗边界、HITL门禁、三端同步与 lceda-pro 实机 ERC/DRC 测试
 ├── SKILL.md                     # Agent Skill 标准操作手册
 └── vendors.example.yaml         # 多厂商模型配置模板（不含密钥）
 ```
@@ -262,8 +298,8 @@ rf-pilot-easyeda/
 
 1. **离线“裸单文件 `.epcb2`”的外部封装焊盘依赖**：当输入完整 `.eprj3` 工程目录、`.epru`/`.epro2` 工程包或使用 `inspect_active_easyeda` 在线直连时，引擎可 100% 展开焊盘几何与原理图属性；若仅单独拷贝了脱离 `library/*.elib2` 外部库的单个 `.epcb2` 文件，离线模式下无法获取外部封装焊盘多边形（但仍可通过走线、过孔、`PAD_NET` 及标准 MPN 料号完成阻抗、射频链与阻容耐压核验）。
 2. **准静态电磁模型与分布 ABCD 矩阵的频段边界**：内置 6 拓扑传输线色散公式与级联微带 ABCD 矩阵面向常见板级射频与高速数字频段（`DC ~ 12 GHz` 准 TEM 主模），不能替代毫米波（`> 24 GHz`）、腔体谐振或 3D 天线远场辐射方向图的全波三维电磁仿真（如 HFSS / CST）。
-3. **自动改板的动作范围边界**：当前确定性重塑与修补器支持单端射频与耦合差分走线的碰撞安全调宽、防撞 45° 倒角、悬空 Stub 剪除、缝合地孔/换层回流地孔/并联匹配地孔/板边屏蔽地孔补打、无线模组板载天线全层禁布区挖空、细电源干路防撞加粗、**电源 `POUR` 铺铜整形裁切与实机重铺铜**、**原理图增补阻容/连线/安全 GPIO 跨端重映射（含 `board_pins.h` 与 `ECO.md`）**，以及**【原理图 `.esch2` + PCB `.epcb2` + 嘉立创 SMT 生产 BOM 表】三端属性无损联动回写与原生 `ERC + DRC` 验签**；对于需要 **3 脚 LDO 换 6 脚开关 Buck（如 TPS54302）**、**跨封装扩焊盘**、**未知 `Vref` 的复杂 FB 分压**、大范围推挤邻近异网总线或整板自动布局布线的场景，当前以输出分级 `MANUAL_REVIEW` 检查清单、推荐基础库料号与 `ECO.md` 改版建议为主，绝不越权拆毁原理图拓扑（详见 [docs/ENGINEER_PROMPTS.md](docs/ENGINEER_PROMPTS.md) 边界对照表）。
-4. **桌面客户端实机闭环的环境要求**：`validate_with_lceda`（无头重铺铜与官方原生 DRC）、`inspect_active_easyeda`、`highlight_in_easyeda` 与 `execute_board_reshape(..., apply_to_live_easyeda=True)` 需本机已安装 **嘉立创EDA 专业版客户端（v4.1.70+）**；在无图形桌面的纯服务器 CI 环境中，引擎自动切换至内置 Shapely 离线几何安全 DRC 与 104 项离线测试套件运行。
+3. **自动改板的动作范围边界**：当前确定性重塑与修补器支持单端射频与耦合差分走线的碰撞安全调宽、防撞 45° 倒角、悬空 Stub 剪除、缝合地孔/换层回流地孔/并联匹配地孔/板边屏蔽地孔补打、无线模组板载天线全层禁布区挖空、细电源干路防撞加粗、**电源 `POUR` 铺铜整形裁切与实机重铺铜**、**原理图增补阻容/连线/新增电容就近短铜线与 `NORMAL` 地孔直连（`Connection Error = 0`）/安全 GPIO 跨端重映射（含 `board_pins.h` 与 `ECO.md`）**、**同封装主控换芯联动改版与 `post_swap_verification` 二次迭代复验**，以及**【原理图 `.esch2` + PCB `.epcb2` + 嘉立创 SMT 生产 BOM 表】三端属性无损联动回写与原生 `ERC + DRC` 验签**；对于需要 **3 脚 LDO 换 6 脚开关 Buck（如 TPS54302）**、**跨异形封装主控替换（如 LQFP-48 → LQFP-100）**、**跨封装扩焊盘**、**未知 `Vref` 的复杂 FB 分压**、大范围推挤邻近异网总线或整板自动布局布线的场景，当前以输出分级 `MANUAL_REVIEW` 检查清单、引脚迁移表、`board_pins_draft.h`、推荐基础库料号与 `ECO.md` 改版建议为主，绝不越权拆毁原理图或封装焊盘拓扑（详见 [docs/ENGINEER_PROMPTS.md](docs/ENGINEER_PROMPTS.md) 边界对照表）。
+4. **桌面客户端实机闭环的环境要求**：`validate_with_lceda`（无头重铺铜与官方原生 DRC）、`inspect_active_easyeda`、`highlight_in_easyeda` 与 `execute_board_reshape(..., apply_to_live_easyeda=True)` 需本机已安装 **嘉立创EDA 专业版客户端（v4.1.70+）**；在无图形桌面的纯服务器 CI 环境中，引擎自动切换至内置 Shapely 离线几何安全 DRC 与离线测试套件运行。
 
 ---
 

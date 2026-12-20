@@ -11,19 +11,20 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, Point, box
 
 from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable, search_lcsc_components
 from rf_pilot.eprj3.parser import MIL_TO_MM, PcbDocument, SafeEpcb2Patcher, find_epcb2_files, parse_epcb2
 from rf_pilot.eprj3.sch_parser import SafeEschPatcher, SchematicDocument, find_esch2_files, parse_esch2
 from rf_pilot.physics.impedance import max_stitching_via_pitch_mil, solve_width_for_impedance_mil
-from rf_pilot.physics.stackups import resolve_stackup
+from rf_pilot.physics.stackups import JLCPCB_STACKUPS, resolve_stackup
 from rf_pilot.report.html_report import generate_preflight_html_report
 from .analyzer import analyze_rf_pcb, detect_antenna_zone, detect_sharp_corners
 from .board_surgery import (
@@ -38,10 +39,17 @@ from .diff_pair import analyze_diff_pair
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .gpio_remap import apply_gpio_remap_item, build_gpio_remap_reshape_items
 from .grounding_si import audit_high_speed_return_paths
+from .mcu_swap import evaluate_mcu_swap
 from .pi_emc import check_power_trunk_capacity
-from .power_upgrade import _find_catalog_part, build_power_upgrade_reshape_items
+from .power_upgrade import (
+    _find_catalog_part,
+    _pick_free_sch_spot,
+    build_power_upgrade_reshape_items,
+    plan_added_passive_auto_connections,
+)
 from .preflight import PreflightFinding, PreflightReport, _match_pad_to_comp, run_preflight_audit
-from .rf_chain import discover_rf_chains
+from .rf_chain import _build_comp_net_maps, discover_rf_chains
+from .rlc_audit import classify_component_role, parse_capacitance_farad
 
 
 TierType = Literal["P0_CRITICAL", "P1_RECOMMENDED", "P2_OPTIMIZE", "MANUAL_REVIEW"]
@@ -100,6 +108,7 @@ class ReshapePlan:
     circuit_summary: dict[str, Any] = field(default_factory=dict)
     tier_counts: dict[str, int] = field(default_factory=dict)
     items: list[ReshapeItem] = field(default_factory=list)
+    mcu_swap_summary: dict[str, Any] | None = None
     confirmation_required: bool = True
     confirmation_instructions: str = ""
 
@@ -151,6 +160,40 @@ def _try_parse_sch(project_path: str | Path) -> SchematicDocument | None:
     return None
 
 
+def _sch_spot_collides_with_pins_or_wires(
+    sch_doc: SchematicDocument | None,
+    cx: float,
+    cy: float,
+    *,
+    page_uuid: str | None = None,
+) -> bool:
+    """Return True if placing a 2-pin passive (+ +/-40 stub) at (cx, cy) collides with centers, pins, or wires."""
+    if sch_doc is None:
+        return False
+    footprint_box = box(cx - 48.0, cy - 14.0, cx + 48.0, cy + 14.0)
+    for comp in sch_doc.components.values():
+        if comp.is_drawing_frame:
+            continue
+        if page_uuid and comp.page_uuid and comp.page_uuid != page_uuid:
+            continue
+        if math.hypot(cx - comp.x, cy - comp.y) < 45.0:
+            return True
+        for px, py in sch_doc.get_component_pin_tips(comp.id).values():
+            if cx - 48.0 <= px <= cx + 48.0 and cy - 14.0 <= py <= cy + 14.0:
+                return True
+    for wg in sch_doc.wires.values():
+        if page_uuid and wg.page_uuid and wg.page_uuid != page_uuid:
+            continue
+        for seg in wg.segments:
+            if (cx - 48.0 <= seg.start_x <= cx + 48.0 and cy - 14.0 <= seg.start_y <= cy + 14.0) or (
+                cx - 48.0 <= seg.end_x <= cx + 48.0 and cy - 14.0 <= seg.end_y <= cy + 14.0
+            ):
+                return True
+            if LineString([(seg.start_x, seg.start_y), (seg.end_x, seg.end_y)]).intersects(footprint_box):
+                return True
+    return False
+
+
 def _render_plan_markdown(plan: ReshapePlan) -> str:
     lines = [
         f"# 整板智能重塑方案提案 (`{plan.project_name}`)",
@@ -168,6 +211,37 @@ def _render_plan_markdown(plan: ReshapePlan) -> str:
         f"> **人机协同门禁**：{plan.confirmation_instructions}",
         "",
     ]
+
+    if isinstance(plan.mcu_swap_summary, dict) and plan.mcu_swap_summary:
+        ms = plan.mcu_swap_summary
+        phys = dict(ms.get("physics_summary") or {})
+        lines.extend(
+            [
+                "## 数据手册驱动换主控评估摘要 (MCU Swap)",
+                "",
+                f"- **主控替换**: `{ms.get('mcu_designator', '')}`: `{ms.get('current_mcu', '')}` ({ms.get('current_package', '')}) -> `{ms.get('target_mcu', '')}` ({ms.get('target_package', '')})",
+                f"- **封装物理兼容**: `{'是 (同封装 Pin-to-Pin 可自动化)' if ms.get('package_compatible') else '否 (跨异形封装，仅生成映射表与 MANUAL_REVIEW)'}`",
+                f"- **高速临界线长变化**: `L_crit`: `{phys.get('l_crit_old_mm', 0)} mm` -> `{phys.get('l_crit_new_mm', 0)} mm`（新晋敏感高速线 `{phys.get('newly_sensitive_hs_net_count', 0)}` 条）",
+                f"- **叠层评估**: 当前 `{phys.get('stackup_used', '')}`" + (f"，建议切换 `{phys.get('recommended_stackup')}`" if phys.get("recommended_stackup") else ""),
+                f"- **换芯风险数**: `{ms.get('findings_count', len(ms.get('findings') or []))}` 项",
+                "",
+            ]
+        )
+        mig_rows = list(ms.get("pin_migration_table") or [])
+        if mig_rows:
+            lines.append("### 引脚迁移对照亮点（前 12 项）")
+            lines.append("")
+            lines.append("| 原引脚 | 网络 | 目标引脚 | 状态 |")
+            lines.append("|---|---|---|---|")
+            for r in mig_rows[:12]:
+                lines.append(
+                    f"| #{r.get('old_pin_number', '')} ({r.get('old_pin_name', '')}) | `{r.get('net_name', '')}` | "
+                    f"#{r.get('target_pin_number', '')} ({r.get('target_pin_name', '')}) | `{r.get('status', '')}` |"
+                )
+            lines.append("")
+        draft_h = str(ms.get("board_pins_draft_h") or "").strip()
+        if draft_h:
+            lines.extend(["### `board_pins_draft.h` 草案", "", "```c", draft_h, "```", ""])
 
     tier_labels = {
         "P0_CRITICAL": "一、P0 致命排雷（强烈建议优先修复）",
@@ -465,6 +539,27 @@ def _build_preflight_and_rf_items(
     return items, extra_protected_des
 
 
+def _item_dedup_key(it: dict[str, Any]) -> tuple[str, tuple[str, ...], tuple[str, ...], str, str]:
+    params = it.get("params") or {}
+    return (
+        str(it.get("execution_mode") or ""),
+        tuple(str(x) for x in (it.get("designators") or [])),
+        tuple(str(x) for x in (it.get("nets") or [])),
+        str(params.get("op") or ""),
+        str(params.get("from_pin") or ""),
+    )
+
+
+def _serialize_datasheet_ref(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        return val
+    if hasattr(val, "to_dict"):
+        return val.to_dict()
+    return str(val)
+
+
 def plan_board_reshape(
     project_path: str | Path | None = None,
     output_dir: str | Path | None = None,
@@ -478,14 +573,21 @@ def plan_board_reshape(
     upgrade_requests: list[dict[str, Any]] | None = None,
     allow_uart0_pins: bool = False,
     allow_live_lcsc_lookup: bool = False,
+    target_mcu_datasheet: str | Path | dict[str, Any] | None = None,
+    current_mcu_datasheet: str | Path | dict[str, Any] | None = None,
+    mcu_designator: str = "",
 ) -> dict[str, Any]:
     """Strictly read-only whole-board audit + tiered reshape proposal generator."""
     norm_goals = {str(g).strip().lower() for g in goals if str(g).strip()} if goals else None
+    if norm_goals is not None and "mcu_swap" in norm_goals and not target_mcu_datasheet:
+        raise ValueError("goals 包含 'mcu_swap' 时必须提供 target_mcu_datasheet 参数")
+
     want_power = include_power_upgrade and (norm_goals is None or "power_upgrade" in norm_goals or "power" in norm_goals or "all" in norm_goals)
     want_gpio = include_gpio_remap and (norm_goals is None or "gpio_remap" in norm_goals or "gpio" in norm_goals or "all" in norm_goals)
     want_cost = include_cost_down and (norm_goals is None or "cost_down" in norm_goals or "bom" in norm_goals or "all" in norm_goals)
     want_preflight = norm_goals is None or "preflight" in norm_goals or "all" in norm_goals
     want_rf = norm_goals is None or "rf" in norm_goals or "rf_si_emc" in norm_goals or "preflight" in norm_goals or "all" in norm_goals
+    want_mcu_swap = bool(target_mcu_datasheet) and (norm_goals is None or "all" in norm_goals or "mcu_swap" in norm_goals)
 
     source_mode: Literal["offline_project", "live_easyeda"] = "offline_project"
     resolved_sid = live_session_id
@@ -571,6 +673,80 @@ def plan_board_reshape(
             "skipped_protected_count": cd_rep.skipped_protected_count,
         }
 
+    mcu_swap_summary: dict[str, Any] | None = None
+    if want_mcu_swap:
+        stackup_name_resolved = resolve_stackup(doc, None).name
+        mcu_swap_res = evaluate_mcu_swap(
+            doc,
+            sch_doc,
+            target_datasheet=target_mcu_datasheet,  # type: ignore[arg-type]
+            current_datasheet=current_mcu_datasheet,
+            mcu_designator=mcu_designator,
+            stackup_name=stackup_name_resolved if stackup_name_resolved in JLCPCB_STACKUPS else None,
+            min_clearance_mil=6.5,
+        )
+        seen_dedup_keys = {_item_dedup_key(it) for it in raw_items}
+        seen_widen_nets = {
+            str((it.get("params") or {}).get("net") or (it.get("nets") or [""])[0]).strip().upper()
+            for it in raw_items
+            if it.get("execution_mode") == "pcb_geometry_fix"
+            and (it.get("params") or {}).get("op") == "widen_power_trunk"
+        }
+        seen_gpio_remaps = {
+            (
+                str(
+                    (it.get("params") or {}).get("mcu")
+                    or (it.get("params") or {}).get("mcu_designator")
+                    or ((it.get("designators") or [""])[0])
+                ).strip().upper(),
+                str((it.get("params") or {}).get("from_pin") or "").strip(),
+            )
+            for it in raw_items
+            if it.get("execution_mode") == "gpio_remap" and (it.get("params") or {}).get("from_pin")
+        }
+        for ms_it in mcu_swap_res.get("reshape_items") or []:
+            dkey = _item_dedup_key(ms_it)
+            if dkey in seen_dedup_keys:
+                continue
+            ms_mode = str(ms_it.get("execution_mode") or "")
+            ms_params = ms_it.get("params") or {}
+            ms_op = str(ms_params.get("op") or "")
+            if ms_mode == "pcb_geometry_fix" and ms_op == "widen_power_trunk":
+                w_net = str(ms_params.get("net") or (ms_it.get("nets") or [""])[0]).strip().upper()
+                if w_net and w_net in seen_widen_nets:
+                    continue
+                if w_net:
+                    seen_widen_nets.add(w_net)
+            if ms_mode == "gpio_remap" and ms_params.get("from_pin"):
+                g_mcu = str(
+                    ms_params.get("mcu")
+                    or ms_params.get("mcu_designator")
+                    or ((ms_it.get("designators") or [""])[0])
+                ).strip().upper()
+                g_pin = str(ms_params.get("from_pin") or "").strip()
+                if (g_mcu, g_pin) in seen_gpio_remaps:
+                    continue
+                seen_gpio_remaps.add((g_mcu, g_pin))
+            seen_dedup_keys.add(dkey)
+            raw_items.append(ms_it)
+
+        ms_findings = list(mcu_swap_res.get("findings") or [])
+        mcu_swap_summary = {
+            "mcu_designator": mcu_swap_res.get("mcu_designator", ""),
+            "current_mcu": mcu_swap_res.get("current_mcu", ""),
+            "current_package": mcu_swap_res.get("current_package", ""),
+            "target_mcu": mcu_swap_res.get("target_mcu", ""),
+            "target_package": mcu_swap_res.get("target_package", ""),
+            "package_compatible": bool(mcu_swap_res.get("package_compatible")),
+            "physics_summary": dict(mcu_swap_res.get("physics_summary") or {}),
+            "findings_count": len(ms_findings),
+            "findings": ms_findings,
+            "pin_migration_table": list(mcu_swap_res.get("pin_migration_table") or []),
+            "board_pins_draft_h": str(mcu_swap_res.get("board_pins_draft_h") or ""),
+            "target_mcu_datasheet": _serialize_datasheet_ref(target_mcu_datasheet),
+            "current_mcu_datasheet": _serialize_datasheet_ref(current_mcu_datasheet),
+        }
+
     # Sort deterministically by tier rank then title/designator
     raw_items.sort(key=lambda it: (_TIER_RANK.get(it["tier"], 9), it["domain"], it["title"]))
 
@@ -602,13 +778,22 @@ def plan_board_reshape(
         "MANUAL_REVIEW": sum(1 for it in items if it.tier == "MANUAL_REVIEW"),
     }
 
-    hash_core = {
+    hash_core: dict[str, Any] = {
         "project_path": str(actual_project_path),
         "source_fingerprint": src_fp,
         "source_pcb_uuid": source_pcb_uuid,
         "live_session_id": resolved_sid,
         "items": [it.to_dict() for it in items],
     }
+    if want_mcu_swap and mcu_swap_summary is not None:
+        hash_core["mcu_swap"] = {
+            "mcu_designator": mcu_swap_summary.get("mcu_designator"),
+            "current_mcu": mcu_swap_summary.get("current_mcu"),
+            "target_mcu": mcu_swap_summary.get("target_mcu"),
+            "package_compatible": mcu_swap_summary.get("package_compatible"),
+            "target_mcu_datasheet": mcu_swap_summary.get("target_mcu_datasheet"),
+            "current_mcu_datasheet": mcu_swap_summary.get("current_mcu_datasheet"),
+        }
     plan_hash = _compute_plan_hash(hash_core)
     plan_id = f"plan_{plan_hash}"
 
@@ -639,6 +824,7 @@ def plan_board_reshape(
         circuit_summary=circuit_summary,
         tier_counts=tier_counts,
         items=items,
+        mcu_swap_summary=mcu_swap_summary,
         confirmation_required=True,
         confirmation_instructions=(
             "请工程师审阅上述分级方案并勾选/微调参数后，传入 confirmed=True（及可选 approved_item_ids / item_overrides）"
@@ -697,7 +883,18 @@ def _apply_rf_or_diff_to_patcher(
                         safe_w = max(ln.width, round(max(4.0, max_w), 2))
                 if abs(ln.width - safe_w) > 0.2:
                     pcb_patcher.update_line(ln, width=round(safe_w, 4))
-                    live_pcb_ops["line_width_updates"].append({"id": ln.id, "width_mil": round(safe_w, 4)})
+                    live_pcb_ops["line_width_updates"].append(
+                        {
+                            "id": ln.id,
+                            "net": ln.net_name,
+                            "layer": ln.layer_id,
+                            "start_x": ln.start_x,
+                            "start_y": ln.start_y,
+                            "end_x": ln.end_x,
+                            "end_y": ln.end_y,
+                            "width_mil": round(safe_w, 4),
+                        }
+                    )
                     updated += 1
         return f"差分对 ({pos_net}/{neg_net}) 调宽 {updated} 段至目标 {target_z:g}Ω", {"updated_segments": updated}
 
@@ -722,12 +919,23 @@ def _apply_rf_or_diff_to_patcher(
                 safe_w = max(ln.width, round(max(4.0, max_w), 2))
         if abs(safe_w - ln.width) > 0.2:
             pcb_patcher.update_line(ln, width=round(safe_w, 4))
-            live_pcb_ops["line_width_updates"].append({"id": ln.id, "width_mil": round(safe_w, 4)})
+            live_pcb_ops["line_width_updates"].append(
+                {
+                    "id": ln.id,
+                    "net": ln.net_name,
+                    "layer": ln.layer_id,
+                    "start_x": ln.start_x,
+                    "start_y": ln.start_y,
+                    "end_x": ln.end_x,
+                    "end_y": ln.end_y,
+                    "width_mil": round(safe_w, 4),
+                }
+            )
             tuned += 1
 
-    # Add antenna keepout if missing
+    # Add antenna keepout if missing (skip for digital HS single-ended `rf_single` mode)
     ant_added = 0
-    if not rep.has_antenna_keepout:
+    if str(params.get("mode") or "").strip().lower() != "rf_single" and not rep.has_antenna_keepout:
         ant_rect = detect_antenna_zone(doc)
         if ant_rect is not None:
             pcb_patcher.add_keepout_region(layer_id=primary_layer, rect_xywh=ant_rect, name="RF_ANT_KEEPOUT")
@@ -737,11 +945,13 @@ def _apply_rf_or_diff_to_patcher(
             )
             ant_added = 1
 
-    # Add stitching vias if missing
+    # Add stitching vias if missing (check foreign obstacles across ALL copper layers for through-hole vias)
     stackup = resolve_stackup(doc, None)
     imp = solve_width_for_impedance_mil(target_z0, stackup, freq_ghz=freq_ghz)
     pitch = min(max_stitching_via_pitch_mil(freq_ghz, imp.er_eff, fraction=20.0) * 0.72, 85.0)
     board_poly = _board_bounds_polygon(doc)
+    copper_layers = doc.copper_layer_ids() or [1, 2]
+    gnd_all_layer_obs = [_build_foreign_obstacles(doc, {"GND"}, lid) for lid in copper_layers]
     existing_gnd = [Point(v.center_x, v.center_y) for v in doc.net_vias("GND")]
     vias_added = 0
     for ln in rf_lines:
@@ -762,7 +972,7 @@ def _apply_rf_or_diff_to_patcher(
                 cand = Point(cx, cy)
                 if board_poly is not None and not board_poly.buffer(-15.0).contains(cand.buffer(12.0)):
                     continue
-                if not foreign_top.is_empty and cand.buffer(12.0).distance(foreign_top) < min_clr:
+                if any((not obs.is_empty and cand.buffer(12.0).distance(obs) < min_clr) for obs in gnd_all_layer_obs):
                     continue
                 if any(cand.distance(ep) < 35.0 for ep in existing_gnd):
                     continue
@@ -979,7 +1189,8 @@ def execute_board_reshape(
                     "invalid_keys": bad_keys,
                     "allowed_fields": sorted(allowed),
                 }
-            new_params = dict(target_it.get("params") or {})
+            orig_params = dict(target_it.get("params") or {})
+            new_params = dict(orig_params)
             new_params.update(ov_vals)
             # If engineer overrode lcsc_id on bom_3way_sync, refresh catalog specs when not explicitly overridden
             if "lcsc_id" in ov_vals and target_it.get("execution_mode") == "bom_3way_sync":
@@ -996,6 +1207,10 @@ def execute_board_reshape(
                     ):
                         if k_dst not in ov_vals and hit.get(k_src):
                             new_params[k_dst] = hit[k_src]
+            changed_keys = {k for k in ov_vals.keys() if new_params.get(k) != orig_params.get(k)}
+            target_it["_changed_override_fields"] = sorted(
+                set(target_it.get("_changed_override_fields") or []) | changed_keys
+            )
             target_it["params"] = new_params
 
     # 6. Execute offline deterministic patching pipeline
@@ -1023,6 +1238,7 @@ def execute_board_reshape(
     live_pcb_ops: dict[str, list[Any]] = {
         "line_width_updates": [],
         "delete_line_ids": [],
+        "delete_line_specs": [],
         "create_lines": [],
         "create_vias": [],
         "create_keepout_regions": [],
@@ -1038,12 +1254,13 @@ def execute_board_reshape(
     eco_actions: list[dict[str, Any]] = []
     eco_warnings: list[str] = []
     bom_recs: list[dict[str, Any]] = []
+    stackup_written: str | None = None
 
-    # Sort execution order: bom_3way_sync -> sch_primitive_patch -> gpio_remap -> pcb_geometry_fix -> pcb_pour_reshape -> rf_or_diff_fix
+    # Sort execution order: bom_3way_sync -> gpio_remap -> sch_primitive_patch -> pcb_geometry_fix -> pcb_pour_reshape -> rf_or_diff_fix
     exec_order = {
         "bom_3way_sync": 0,
-        "sch_primitive_patch": 1,
-        "gpio_remap": 2,
+        "gpio_remap": 1,
+        "sch_primitive_patch": 2,
         "pcb_geometry_fix": 3,
         "pcb_pour_reshape": 4,
         "rf_or_diff_fix": 5,
@@ -1128,19 +1345,161 @@ def execute_board_reshape(
             op = str(params.get("op") or "add_passive_component")
             if op == "add_passive_component":
                 prefix = str(params.get("prefix") or "C").strip() or "C"
+                net_a_val = str(params.get("net_a") or "3V3")
+                net_b_val = str(params.get("net_b") or "GND")
+                pkg_val = str(params.get("package") or "0402")
+                layer_id_val = int(params["layer_id"]) if params.get("layer_id") is not None else 1
+                anchor_des = str(params.get("anchor_designator") or "").strip()
+
+                # VCAP pin net binding prerequisite (PCB + SCH) BEFORE auto-connection placement
+                if anchor_des:
+                    m_vcap = re.match(rf"^{re.escape(anchor_des)}_VCAP_(.+)$", net_a_val.strip(), re.IGNORECASE)
+                    if m_vcap:
+                        vpin = m_vcap.group(1).strip()
+                        mcu_comp = des_to_comp.get(anchor_des.upper())
+                        if vpin and mcu_comp is not None:
+                            cur_pcb_net = (doc.component_pin_nets.get(mcu_comp.id, {}).get(vpin) or "").strip()
+                            if not cur_pcb_net:
+                                for p_obj in doc.pads.values():
+                                    if p_obj.id.startswith(mcu_comp.id) and str(p_obj.num).strip() == vpin:
+                                        cur_pcb_net = (p_obj.net_name or "").strip()
+                                        break
+                            if cur_pcb_net == "":
+                                pcb_patcher.update_pad_net(mcu_comp.id, vpin, pad_eid="", new_net=net_a_val)
+                                live_pour_sync_ops["pad_net_updates"].append(
+                                    {"designator": anchor_des, "pad_number": vpin, "net": net_a_val}
+                                )
+                            if sch_patcher is not None and sch_patcher.doc.get_component_pin_info(anchor_des, vpin)[0] is not None:
+                                sch_patcher.remap_pin_net(anchor_des, vpin, "", net_a_val)
+                                live_sch_ops["remap_component_pins"].append(
+                                    {
+                                        "designator": anchor_des,
+                                        "from_pin": "",
+                                        "pin_number": vpin,
+                                        "signal_net": net_a_val,
+                                        "new_net": net_a_val,
+                                    }
+                                )
+
+                changed_ov = set(it.get("_changed_override_fields") or [])
+                # Schematic coordinates (preserve explicit 0.0 via `is not None`)
+                sch_x_raw = params.get("sch_x")
+                sch_y_raw = params.get("sch_y")
+                if sch_x_raw is None or sch_y_raw is None:
+                    picked_sx, picked_sy = (
+                        _pick_free_sch_spot(sch_patcher.doc, anchor_des=anchor_des)
+                        if sch_patcher is not None
+                        else (260.0, -220.0)
+                    )
+                    sch_x = float(sch_x_raw) if sch_x_raw is not None else float(picked_sx)
+                    sch_y = float(sch_y_raw) if sch_y_raw is not None else float(picked_sy)
+                else:
+                    sch_x = float(sch_x_raw)
+                    sch_y = float(sch_y_raw)
+
+                if sch_patcher is not None and not (changed_ov & {"sch_x", "sch_y"}):
+                    target_sch_pg = sch_patcher._target_page(None)
+                    if _sch_spot_collides_with_pins_or_wires(
+                        sch_patcher.doc, sch_x, sch_y, page_uuid=target_sch_pg
+                    ):
+                        found_safe: tuple[float, float] | None = None
+                        for dy in (0.0, -60.0, 60.0, -120.0, 120.0, -180.0, 180.0):
+                            for dx in (0.0, 60.0, 120.0, 180.0, -60.0, -120.0):
+                                cand_x = round(sch_x + dx, 2)
+                                cand_y = round(sch_y + dy, 2)
+                                if not _sch_spot_collides_with_pins_or_wires(
+                                    sch_patcher.doc, cand_x, cand_y, page_uuid=target_sch_pg
+                                ):
+                                    found_safe = (cand_x, cand_y)
+                                    break
+                            if found_safe is not None:
+                                break
+                        if found_safe is None:
+                            max_x = max(
+                                [c.x for c in sch_patcher.doc.components.values() if not c.is_drawing_frame]
+                                + [
+                                    max(s.start_x, s.end_x)
+                                    for wg in sch_patcher.doc.wires.values()
+                                    for s in wg.segments
+                                ],
+                                default=sch_x,
+                            )
+                            found_safe = (round(max_x + 120.0, 2), round(sch_y, 2))
+                        sch_x, sch_y = found_safe
+
+                # Dynamic auto-connection calculation when missing or overridden
+                ov_triggers_recalc = bool(
+                    changed_ov & {"package", "net_a", "net_b", "anchor_designator", "preferred_xy"}
+                )
+                missing_auto_fields = (
+                    params.get("auto_lines") is None
+                    or params.get("auto_vias") is None
+                    or params.get("pcb_x") is None
+                    or params.get("pcb_y") is None
+                )
+                auto_conn: dict[str, Any] | None = None
+                if missing_auto_fields or ov_triggers_recalc:
+                    if (changed_ov & {"package", "net_a", "net_b", "anchor_designator"}) and (
+                        "preferred_xy" not in changed_ov
+                    ):
+                        pref_xy = None
+                    elif params.get("preferred_xy") is not None:
+                        pxy = params["preferred_xy"]
+                        pref_xy = (float(pxy[0]), float(pxy[1]))
+                    elif params.get("pcb_x") is not None and params.get("pcb_y") is not None:
+                        pref_xy = (float(params["pcb_x"]), float(params["pcb_y"]))
+                    else:
+                        pref_xy = None
+
+                    auto_conn = plan_added_passive_auto_connections(
+                        doc,
+                        anchor_designator=anchor_des,
+                        package=pkg_val,
+                        layer_id=layer_id_val,
+                        net_a=net_a_val,
+                        net_b=net_b_val,
+                        preferred_xy=pref_xy,
+                        min_clearance_mil=float(params["min_clearance_mil"])
+                        if params.get("min_clearance_mil") is not None
+                        else 6.5,
+                        trace_width_mil=float(params["trace_width_mil"])
+                        if params.get("trace_width_mil") is not None
+                        else 12.0,
+                    )
+                    pcb_x = float(auto_conn["pcb_x"])
+                    pcb_y = float(auto_conn["pcb_y"])
+                    angle = float(auto_conn["angle"])
+                    layer_id_val = int(auto_conn["layer_id"])
+                    pad1_xy = list(auto_conn["pad1_xy"]) if auto_conn.get("pad1_xy") is not None else None
+                    pad2_xy = list(auto_conn["pad2_xy"]) if auto_conn.get("pad2_xy") is not None else None
+                    auto_lines = list(auto_conn.get("auto_lines") or [])
+                    auto_vias = list(auto_conn.get("auto_vias") or [])
+                    fully_connected = bool(auto_conn.get("fully_connected", True))
+                    fallback_note = str(auto_conn.get("fallback_ratline_note") or "")
+                else:
+                    pcb_x = float(params["pcb_x"])
+                    pcb_y = float(params["pcb_y"])
+                    angle = float(params["angle"]) if params.get("angle") is not None else 0.0
+                    pad1_xy = list(params["pad1_xy"]) if params.get("pad1_xy") is not None else None
+                    pad2_xy = list(params["pad2_xy"]) if params.get("pad2_xy") is not None else None
+                    auto_lines = list(params.get("auto_lines") or [])
+                    auto_vias = list(params.get("auto_vias") or [])
+                    fully_connected = bool(params.get("fully_connected", True))
+                    fallback_note = str(params.get("fallback_ratline_note") or "")
+
                 pcb_des_set = {c.designator for c in doc.components.values() if c.designator}
                 if sch_patcher is not None:
                     new_des = sch_patcher.next_designator(prefix, pcb_des_set)
                     sch_res = sch_patcher.add_passive_component(
                         designator=new_des,
                         value=str(params.get("value") or "100nF"),
-                        package=str(params.get("package") or "0402"),
+                        package=pkg_val,
                         lcsc_id=str(params.get("lcsc_id") or ""),
                         mpn=str(params.get("mpn") or ""),
-                        x=float(params.get("sch_x") or 260.0),
-                        y=float(params.get("sch_y") or -220.0),
-                        net_a=str(params.get("net_a") or "3V3"),
-                        net_b=str(params.get("net_b") or "GND"),
+                        x=sch_x,
+                        y=sch_y,
+                        net_a=net_a_val,
+                        net_b=net_b_val,
                         role=str(params.get("role") or "capacitor"),
                         voltage_rating=str(params.get("voltage_rating") or ""),
                         manufacturer=str(params.get("manufacturer") or ""),
@@ -1160,43 +1519,116 @@ def execute_board_reshape(
                 pcb_res = pcb_patcher.add_passive_component_pcb(
                     designator=new_des,
                     value=str(params.get("value") or "100nF"),
-                    package=str(params.get("package") or "0402"),
+                    package=pkg_val,
                     lcsc_id=str(params.get("lcsc_id") or ""),
                     mpn=str(params.get("mpn") or ""),
-                    x=params.get("pcb_x"),
-                    y=params.get("pcb_y"),
-                    net_a=str(params.get("net_a") or "3V3"),
-                    net_b=str(params.get("net_b") or "GND"),
+                    x=pcb_x,
+                    y=pcb_y,
+                    net_a=net_a_val,
+                    net_b=net_b_val,
                     voltage_rating=str(params.get("voltage_rating") or ""),
                     unique_id=uid_val,
                     device_uuid=dev_uuid,
+                    angle=angle,
+                    layer_id=layer_id_val,
                     manufacturer=str(params.get("manufacturer") or ""),
                 )
                 des_to_comp[new_des.upper()] = doc.components[pcb_res["component_id"]]
 
-                live_sch_ops["add_components"].append(
-                    {
-                        "designator": new_des,
-                        "value": str(params.get("value") or "100nF"),
-                        "voltage_rating": str(params.get("voltage_rating") or ""),
-                        "lcsc_id": str(params.get("lcsc_id") or ""),
-                        "mpn": str(params.get("mpn") or ""),
-                        "manufacturer": str(params.get("manufacturer") or ""),
-                        "x": float(params.get("sch_x") or 260.0),
-                        "y": float(params.get("sch_y") or -220.0),
-                        "connect_pins": [
-                            {"pin": "1", "net": str(params.get("net_a") or "3V3")},
-                            {"pin": "2", "net": str(params.get("net_b") or "GND")},
-                        ],
-                    }
-                )
+                added_line_ids: list[str] = []
+                for ln in auto_lines:
+                    ln_net = str(ln["net"])
+                    ln_layer = int(ln["layer"])
+                    sx = float(ln["start_x"])
+                    sy = float(ln["start_y"])
+                    ex = float(ln["end_x"])
+                    ey = float(ln["end_y"])
+                    w_mil = float(ln["width_mil"])
+                    lid = pcb_patcher.add_line(
+                        net_name=ln_net,
+                        layer_id=ln_layer,
+                        start_x=sx,
+                        start_y=sy,
+                        end_x=ex,
+                        end_y=ey,
+                        width=w_mil,
+                    )
+                    added_line_ids.append(lid)
+                    live_pcb_ops["create_lines"].append(
+                        {
+                            "net": ln_net,
+                            "layer": ln_layer,
+                            "start_x": sx,
+                            "start_y": sy,
+                            "end_x": ex,
+                            "end_y": ey,
+                            "width_mil": w_mil,
+                        }
+                    )
+
+                added_via_ids: list[str] = []
+                for v in auto_vias:
+                    v_net = str(v["net"])
+                    vx = float(v["x"])
+                    vy = float(v["y"])
+                    hole_mil = float(v.get("hole_mil", 11.811))
+                    dia_mil = float(v.get("diameter_mil", 23.622))
+                    is_suture = bool(v.get("suture", False))
+                    vid = pcb_patcher.add_via(
+                        center_x=vx,
+                        center_y=vy,
+                        net_name=v_net,
+                        hole_diameter=hole_mil,
+                        via_diameter=dia_mil,
+                        via_type="SUTURE" if is_suture else "NORMAL",
+                    )
+                    added_via_ids.append(vid)
+                    live_pcb_ops["create_vias"].append(
+                        {
+                            "net": v_net,
+                            "x": vx,
+                            "y": vy,
+                            "hole_mil": hole_mil,
+                            "diameter_mil": dia_mil,
+                            "suture": is_suture,
+                        }
+                    )
+
+                if (not fully_connected) and fallback_note.strip():
+                    eco_warnings.append(fallback_note.strip())
+
+                live_add_entry: dict[str, Any] = {
+                    "designator": new_des,
+                    "value": str(params.get("value") or "100nF"),
+                    "voltage_rating": str(params.get("voltage_rating") or ""),
+                    "lcsc_id": str(params.get("lcsc_id") or ""),
+                    "mpn": str(params.get("mpn") or ""),
+                    "manufacturer": str(params.get("manufacturer") or ""),
+                    "x": sch_x,
+                    "y": sch_y,
+                    "pcb_x": pcb_x,
+                    "pcb_y": pcb_y,
+                    "angle": float(angle),
+                    "layer_id": int(layer_id_val),
+                    "connect_pins": [
+                        {"pin": "1", "net": net_a_val},
+                        {"pin": "2", "net": net_b_val},
+                    ],
+                }
+                if pad1_xy is not None:
+                    live_add_entry["pad1_xy"] = pad1_xy
+                if pad2_xy is not None:
+                    live_add_entry["pad2_xy"] = pad2_xy
+                live_sch_ops["add_components"].append(live_add_entry)
+
                 eco_actions.append(
                     {
                         "action": "ADD_SYNCHRONIZED_PASSIVE",
                         "detail": (
-                            f"[{iid}] 三端同步新增器件 {new_des} ({params.get('package')} {params.get('value')} "
-                            f"{params.get('voltage_rating', '')}, LCSC={params.get('lcsc_id')}), 连接 {params.get('net_a')}↔{params.get('net_b')}, "
-                            f"PCB 放置于 ({pcb_res['x']:.1f}, {pcb_res['y']:.1f}) mil"
+                            f"[{iid}] 三端同步新增器件 {new_des} ({pkg_val} {params.get('value')} "
+                            f"{params.get('voltage_rating', '')}, LCSC={params.get('lcsc_id')}), 连接 {net_a_val}↔{net_b_val}, "
+                            f"PCB 放置于 ({pcb_res['x']:.1f}, {pcb_res['y']:.1f}) mil (angle={angle:g}°, L{layer_id_val}), "
+                            f"自动连线 {len(added_line_ids)} 段 / 过孔 {len(added_via_ids)} 颗"
                         ),
                     }
                 )
@@ -1207,12 +1639,32 @@ def execute_board_reshape(
                         "designator": new_des,
                         "unique_id": pcb_res["unique_id"],
                         "pcb_xy": [pcb_res["x"], pcb_res["y"]],
+                        "angle": float(angle),
+                        "layer_id": int(layer_id_val),
+                        "auto_lines_count": len(added_line_ids),
+                        "auto_vias_count": len(added_via_ids),
+                        "fully_connected": fully_connected,
                         "status": "applied",
                     }
                 )
 
         elif mode == "gpio_remap":
-            g_res = apply_gpio_remap_item(doc, sch_doc, pcb_patcher, sch_patcher, params)
+            norm_params = dict(params)
+            if not norm_params.get("mcu") and norm_params.get("mcu_designator"):
+                norm_params["mcu"] = norm_params["mcu_designator"]
+            pre_lines_snap = {
+                lid: {
+                    "id": ln.id,
+                    "net": ln.net_name,
+                    "layer": ln.layer_id,
+                    "start_x": ln.start_x,
+                    "start_y": ln.start_y,
+                    "end_x": ln.end_x,
+                    "end_y": ln.end_y,
+                }
+                for lid, ln in doc.lines.items()
+            }
+            g_res = apply_gpio_remap_item(doc, sch_doc, pcb_patcher, sch_patcher, norm_params)
             if g_res.get("ratline_warning"):
                 eco_warnings.append(g_res["ratline_warning"])
             live_sch_ops["remap_component_pins"].append(
@@ -1226,6 +1678,9 @@ def execute_board_reshape(
             )
             if g_res["deleted_line_ids"]:
                 live_pcb_ops["delete_line_ids"].extend(g_res["deleted_line_ids"])
+                for dlid in g_res["deleted_line_ids"]:
+                    if dlid in pre_lines_snap:
+                        live_pcb_ops["delete_line_specs"].append(pre_lines_snap[dlid])
             for lid in g_res["created_line_ids"]:
                 ln_obj = doc.lines.get(lid)
                 if ln_obj is not None:
@@ -1298,7 +1753,18 @@ def execute_board_reshape(
                     if cand_w >= ln.width + 1.5 and cand_w >= 14.0:
                         pcb_patcher.update_line(ln, width=cand_w)
                         ln.width = cand_w
-                        live_pcb_ops["line_width_updates"].append({"id": ln.id, "width_mil": cand_w})
+                        live_pcb_ops["line_width_updates"].append(
+                            {
+                                "id": ln.id,
+                                "net": ln.net_name,
+                                "layer": ln.layer_id,
+                                "start_x": ln.start_x,
+                                "start_y": ln.start_y,
+                                "end_x": ln.end_x,
+                                "end_y": ln.end_y,
+                                "width_mil": cand_w,
+                            }
+                        )
                         widened += 1
                 eco_actions.append({"action": "WIDEN_POWER_TRUNK", "detail": f"[{iid}] 电源干路 '{rail}' 安全加粗 {widened} 段细导线至 ≤{req_w:g} mil"})
                 executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, "widened_segments": widened, "status": "applied"})
@@ -1353,6 +1819,45 @@ def execute_board_reshape(
                         added += 1
                 eco_actions.append({"action": "ADD_HS_RETURN_VIAS", "detail": f"[{iid}] 补打 {added} 颗高速回流地过孔"})
                 executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, "vias_added": added, "status": "applied"})
+
+            elif op == "write_stackup_layer_phys":
+                stackup_name = str(params.get("stackup_name") or "").strip()
+                if stackup_name in JLCPCB_STACKUPS:
+                    st = JLCPCB_STACKUPS[stackup_name]
+                    written_ids = pcb_patcher.write_stackup_layer_phys(
+                        prepreg_h_mil=st.prepreg_h_mm / MIL_TO_MM,
+                        er=st.er,
+                        loss_tangent=st.loss_tangent,
+                        material_label=stackup_name,
+                        outer_cu_mil=st.outer_copper_mm / MIL_TO_MM,
+                        inner_cu_mil=st.inner_copper_mm / MIL_TO_MM,
+                        total_board_mil=st.board_thickness_mm / MIL_TO_MM,
+                    )
+                    stackup_written = stackup_name
+                    eco_actions.append(
+                        {
+                            "action": "WRITE_STACKUP_LAYER_PHYS",
+                            "detail": (
+                                f"[{iid}] 写入物理叠层 {stackup_name} "
+                                f"(H={st.prepreg_h_mm}mm, Er={st.er}, tanδ={st.loss_tangent}, {len(written_ids)} 条 LAYER_PHYS)"
+                            ),
+                        }
+                    )
+                    executed_items.append(
+                        {
+                            "item_id": iid,
+                            "execution_mode": mode,
+                            "op": op,
+                            "stackup_name": stackup_name,
+                            "written_layer_phys_count": len(written_ids),
+                            "status": "applied",
+                        }
+                    )
+                else:
+                    eco_warnings.append(f"[{iid}] 未知叠层预设 '{stackup_name}'，已跳过 LAYER_PHYS 写入。")
+                    skipped_items.append(
+                        {"item_id": iid, "title": it.get("title"), "reason": f"unknown_stackup:{stackup_name}"}
+                    )
 
         elif mode == "pcb_pour_reshape":
             op = str(params.get("op") or "reshape_pour")
@@ -1443,7 +1948,17 @@ def execute_board_reshape(
         if open_candidates:
             erc_res = cli.run_native_erc(open_candidates[0], headless=True)
             native_erc_dict = erc_res.to_dict()
-            drc_res = cli.run_native_drc(open_candidates[0], headless=True, rebuild_copper=True, save_after_rebuild=True)
+            has_sch_mutations = bool(patched_esch_files) and any(
+                it.get("execution_mode") in ("sch_primitive_patch", "gpio_remap", "bom_3way_sync")
+                for it in executed_items
+            )
+            drc_res = cli.run_native_drc(
+                open_candidates[0],
+                headless=True,
+                rebuild_copper=True,
+                save_after_rebuild=True,
+                sync_from_sch=has_sch_mutations,
+            )
             native_drc_dict = {
                 "ran": drc_res.ran,
                 "passed": drc_res.passed,
@@ -1466,6 +1981,15 @@ def execute_board_reshape(
         has_board_link = any(
             isinstance(b, dict) and b.get("schematicUuid") and b.get("pcbUuid")
             for b in (pre_snap.boards or [])
+        )
+        # Single-source-of-truth: only apply standalone pad_net_updates if NO dmt_Board link exists!
+        pour_ops_filtered = dict(live_pour_sync_ops)
+        if has_board_link:
+            pour_ops_filtered["pad_net_updates"] = []
+        will_run_live_pour = bool(
+            pour_ops_filtered.get("pour_updates")
+            or pour_ops_filtered.get("create_pours")
+            or pour_ops_filtered.get("pad_net_updates")
         )
         live_sch_res: dict[str, Any] | None = None
         live_pcb_res: dict[str, Any] | None = None
@@ -1511,9 +2035,10 @@ def execute_board_reshape(
                     live_pcb_ops,
                     session_id=str(target_sid),
                     backup_dir=backup_dir,
-                    rebuild_copper=not has_live_pour,
-                    run_drc=not has_live_pour,
+                    rebuild_copper=not will_run_live_pour,
+                    run_drc=not will_run_live_pour,
                     highlight_after=True,
+                    save_after=not will_run_live_pour,
                 )
             except Exception as exc:
                 return {
@@ -1530,11 +2055,7 @@ def execute_board_reshape(
                     "patched_epcb2": str(out_epcb2),
                 }
 
-        # Single-source-of-truth: only apply standalone pad_net_updates if NO dmt_Board link exists!
-        pour_ops_filtered = dict(live_pour_sync_ops)
-        if has_board_link:
-            pour_ops_filtered["pad_net_updates"] = []
-        if pour_ops_filtered["pour_updates"] or pour_ops_filtered["create_pours"] or pour_ops_filtered["pad_net_updates"]:
+        if will_run_live_pour:
             try:
                 live_pour_res = cli.apply_live_pcb_pour_and_sync_operations(
                     pour_ops_filtered,
@@ -1582,7 +2103,178 @@ def execute_board_reshape(
             "native_drc": (live_pour_res or live_pcb_res or {}).get("native_drc"),
         }
 
-    # Render ECO.md (including any GPIO ratline warnings)
+    # Second-pass MCU swap verification (post_swap_verification)
+    post_swap_verification: dict[str, Any] | None = None
+    is_mcu_swap_run = (plan.get("mcu_swap_summary") is not None) or any(
+        str(it.get("domain") or "") == "mcu_swap" for it in items_list
+    )
+    if is_mcu_swap_run:
+        ms_summary = dict(plan.get("mcu_swap_summary") or {})
+        mcu_des_sw = str(ms_summary.get("mcu_designator") or "")
+        if not mcu_des_sw:
+            ms_it0 = next((it for it in items_list if str(it.get("domain") or "") == "mcu_swap" and it.get("designators")), None)
+            if ms_it0:
+                mcu_des_sw = str((ms_it0.get("designators") or [""])[0])
+        target_ds = ms_summary.get("target_mcu_datasheet") or ms_summary.get("target_mcu") or ""
+        if not target_ds:
+            ms_bom = next(
+                (
+                    it
+                    for it in items_list
+                    if str(it.get("domain") or "") == "mcu_swap" and str(it.get("execution_mode") or "") == "bom_3way_sync"
+                ),
+                None,
+            )
+            if ms_bom:
+                target_ds = (ms_bom.get("params") or {}).get("mpn") or (ms_bom.get("params") or {}).get("value") or ""
+
+        if target_ds:
+            after_sch_doc = _try_parse_sch(patched_proj_dir)
+            after_stackup = resolve_stackup(after_doc, None).name
+            after_swap = evaluate_mcu_swap(
+                after_doc,
+                after_sch_doc,
+                target_datasheet=target_ds,
+                current_datasheet=target_ds,
+                mcu_designator=mcu_des_sw,
+                stackup_name=after_stackup if after_stackup in JLCPCB_STACKUPS else None,
+                min_clearance_mil=6.5,
+            )
+            after_eff_des = str(after_swap.get("mcu_designator") or mcu_des_sw)
+            raw_after_findings = list(after_swap.get("findings") or [])
+            after_swap_items = list(after_swap.get("reshape_items") or [])
+
+            after_comp_pins, _ = _build_comp_net_maps(after_doc)
+            after_roles = {cid: classify_component_role(after_doc, cid, after_comp_pins) for cid in after_doc.components}
+            vcap_req_pins = {
+                str(f.get("pin_number") or "").strip()
+                for f in raw_after_findings
+                if str(f.get("code") or "") == "MCU_SWAP_VCAP_REQUIRED"
+            }
+
+            def _is_vcap_collision_exempt(finding: dict[str, Any]) -> bool:
+                if str(finding.get("code") or "") != "MCU_SWAP_VCAP_PIN_COLLISION":
+                    return False
+                pnum = str(finding.get("pin_number") or "").strip()
+                if not pnum or pnum in vcap_req_pins:
+                    return False
+                f_net = str(finding.get("net_name") or "").strip()
+                if not f_net:
+                    return False
+                f_net_u = f_net.upper()
+                norm_f = re.sub(r"[^A-Z0-9]+", "_", f_net_u).strip("_")
+                norm_exp = re.sub(r"[^A-Z0-9]+", "_", f"{after_eff_des.upper()}_VCAP_{pnum}").strip("_")
+                if norm_f != norm_exp:
+                    return False
+                mcu_cid = next(
+                    (
+                        cid
+                        for cid, c in after_doc.components.items()
+                        if (c.designator or "").strip().upper() == after_eff_des.strip().upper()
+                    ),
+                    None,
+                )
+                if mcu_cid is None:
+                    return False
+                saw_mcu_pin = False
+                valid_cap_cnt = 0
+                for cid, pmap in after_comp_pins.items():
+                    for p_k, n_val in pmap.items():
+                        if str(n_val or "").strip().upper() != f_net_u:
+                            continue
+                        if cid == mcu_cid:
+                            if str(p_k).strip() != pnum:
+                                return False
+                            saw_mcu_pin = True
+                        else:
+                            if after_roles.get(cid) != "capacitor":
+                                return False
+                            cap_f = parse_capacitance_farad(after_doc.components[cid])
+                            if cap_f is None or cap_f < 1.0e-6:
+                                return False
+                            valid_cap_cnt += 1
+                for pad in after_doc.pads.values():
+                    if (pad.net_name or "").strip().upper() == f_net_u and pad.id.startswith(mcu_cid):
+                        if str(pad.num).strip() != pnum:
+                            return False
+                        saw_mcu_pin = True
+                return saw_mcu_pin and valid_cap_cnt >= 1
+
+            remaining_findings = [f for f in raw_after_findings if not _is_vcap_collision_exempt(f)]
+
+            def _is_swap_finding_automatable(f: dict[str, Any]) -> bool:
+                code = str(f.get("code") or "")
+                net_u = str(f.get("net_name") or "").strip().upper()
+                for s_it in after_swap_items:
+                    if bool(s_it.get("automatable")) and code in (s_it.get("finding_codes") or []):
+                        s_nets = {str(n).strip().upper() for n in (s_it.get("nets") or [])}
+                        if not net_u or not s_nets or net_u in s_nets:
+                            return True
+                if code in {
+                    "MCU_SWAP_VDD_OVERSTRESS",
+                    "MCU_SWAP_CROSS_PACKAGE_MANUAL_LAYOUT",
+                    "MCU_SWAP_SKEW_EXCEEDED",
+                    "MCU_SWAP_5V_NON_FT_HAZARD",
+                }:
+                    return False
+                return code in {
+                    "MCU_SWAP_VCAP_REQUIRED",
+                    "MCU_SWAP_VCAP_PIN_COLLISION",
+                    "MCU_SWAP_RESERVED_PIN_CONFLICT",
+                    "MCU_SWAP_NEWLY_SENSITIVE_HS_LINE",
+                    "MCU_SWAP_INSERTION_LOSS_EXCEEDED",
+                    "MCU_SWAP_POWER_CURRENT_UPGRADE",
+                    "MCU_SWAP_CRYSTAL_CL_MISMATCH",
+                }
+
+            vcap_resolved = not any(
+                str(f.get("code") or "") in ("MCU_SWAP_VCAP_REQUIRED", "MCU_SWAP_VCAP_PIN_COLLISION")
+                for f in remaining_findings
+            )
+            non_ft_5v_resolved = not any(
+                str(f.get("code") or "") == "MCU_SWAP_5V_NON_FT_HAZARD" for f in remaining_findings
+            )
+            remaining_critical_codes = sorted(
+                {str(f.get("code") or "") for f in remaining_findings if str(f.get("severity") or "") == "CRITICAL"}
+            )
+            remaining_auto_critical = [
+                f
+                for f in remaining_findings
+                if str(f.get("severity") or "") == "CRITICAL" and _is_swap_finding_automatable(f)
+            ]
+            converged = bool(vcap_resolved and non_ft_5v_resolved and len(remaining_auto_critical) == 0)
+
+            after_phys = dict(after_swap.get("physics_summary") or {})
+            before_phys = dict(ms_summary.get("physics_summary") or {})
+            l_crit_old = (
+                before_phys.get("l_crit_old_mm")
+                if before_phys.get("l_crit_old_mm") is not None
+                else after_phys.get("l_crit_old_mm", 0.0)
+            )
+            post_swap_verification = {
+                "ran": True,
+                "mcu_designator": after_eff_des,
+                "target_mcu": str(after_swap.get("target_mcu") or ms_summary.get("target_mcu") or ""),
+                "stackup_written": stackup_written,
+                "after_stackup": after_stackup,
+                "l_crit_old_mm": float(l_crit_old or 0.0),
+                "l_crit_new_mm": float(after_phys.get("l_crit_new_mm") or 0.0),
+                "before_findings_count": int(
+                    ms_summary.get("findings_count")
+                    if ms_summary.get("findings_count") is not None
+                    else len(ms_summary.get("findings") or [])
+                ),
+                "after_findings_count": len(remaining_findings),
+                "before_preflight_critical_count": int(before_rep.confirmed_critical_count),
+                "after_preflight_critical_count": int(after_rep.confirmed_critical_count),
+                "vcap_resolved": vcap_resolved,
+                "non_ft_5v_resolved": non_ft_5v_resolved,
+                "remaining_critical_codes": remaining_critical_codes,
+                "remaining_findings": remaining_findings,
+                "converged": converged,
+            }
+
+    # Render ECO.md (including any GPIO/cap ratline warnings & post-swap second-pass verification)
     eco_path = out_root / "ECO.md"
     eco_md = _render_eco_markdown(
         project_name=before_rep.project_name,
@@ -1598,7 +2290,19 @@ def execute_board_reshape(
         native_drc=native_drc_dict,
     )
     if eco_warnings:
-        eco_md += "\n## 四、GPIO 飞线与布线受阻人工提醒\n\n" + "\n".join(f"- ⚠️ {w}" for w in eco_warnings) + "\n"
+        eco_md += "\n## 四、GPIO / 补容飞线与布线受阻人工提醒\n\n" + "\n".join(f"- ⚠️ {w}" for w in eco_warnings) + "\n"
+    if post_swap_verification is not None:
+        eco_md += (
+            "\n## 五、换主控二次迭代复验 (`post_swap_verification`)\n\n"
+            f"- **主控位号**: `{post_swap_verification['mcu_designator']}` -> `{post_swap_verification['target_mcu']}`\n"
+            f"- **写入叠层 / 复验叠层**: `{post_swap_verification['stackup_written'] or '未变更'}` / `{post_swap_verification['after_stackup']}`\n"
+            f"- **高速临界线长变化 (`L_crit`)**: `{post_swap_verification['l_crit_old_mm']} mm` -> `{post_swap_verification['l_crit_new_mm']} mm`\n"
+            f"- **换芯风险数收敛**: `{post_swap_verification['before_findings_count']}` -> `{post_swap_verification['after_findings_count']}`\n"
+            f"- **全板致命项收敛**: `{post_swap_verification['before_preflight_critical_count']}` -> `{post_swap_verification['after_preflight_critical_count']}`\n"
+            f"- **VCAP 核电容闭环**: `{post_swap_verification['vcap_resolved']}` ｜ **5V 非 FT 防烧闭环**: `{post_swap_verification['non_ft_5v_resolved']}`\n"
+            f"- **剩余 CRITICAL 码**: `{post_swap_verification['remaining_critical_codes']}`\n"
+            f"- **二次迭代收敛状态 (`converged`)**: `{post_swap_verification['converged']}`\n"
+        )
     eco_path.write_text(eco_md, encoding="utf-8", newline="\n")
 
     result: dict[str, Any] = {
@@ -1627,6 +2331,7 @@ def execute_board_reshape(
         "native_erc": native_erc_dict,
         "native_drc": native_drc_dict,
         "live_easyeda_sync": live_res,
+        "post_swap_verification": post_swap_verification,
     }
 
     res_json_path = out_root / "reshape_result.json"

@@ -23,10 +23,13 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServerClass  # type: ignore[no-redef]  # mcp 1.x
 
 from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
+from rf_pilot.eprj3.sch_parser import find_esch2_files, parse_esch2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
 from rf_pilot.engine.circuit_digest import extract_circuit_digest
+from rf_pilot.engine.datasheet_ingest import ingest_mcu_datasheet, list_builtin_mcu_profiles
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
+from rf_pilot.engine.mcu_swap import evaluate_mcu_swap as engine_evaluate_mcu_swap
 from rf_pilot.engine.preflight import run_preflight_audit
 from rf_pilot.engine.rf_chain import discover_rf_chains
 from rf_pilot.physics.impedance import (
@@ -975,24 +978,43 @@ def plan_board_reshape_json(
     upgrade_requests: list[dict[str, Any]] | None = None,
     allow_uart0_pins: bool = False,
     allow_live_lcsc_lookup: bool = False,
+    target_mcu_datasheet: str | None = None,
+    current_mcu_datasheet: str | None = None,
+    mcu_designator: str = "",
 ) -> dict[str, Any]:
     """Read-only whole-board audit and tiered HITL reshape proposal generator (`P0_CRITICAL`, `P1_RECOMMENDED`, `P2_OPTIMIZE`, `MANUAL_REVIEW`)."""
     from rf_pilot.engine.reshape_planner import plan_board_reshape
 
-    return plan_board_reshape(
-        project_path=project_path,
-        output_dir=output_dir,
-        goals=goals,
-        include_cost_down=include_cost_down,
-        include_power_upgrade=include_power_upgrade,
-        include_gpio_remap=include_gpio_remap,
-        live_session_id=live_session_id,
-        remap_requests=remap_requests,
-        new_signal_nets=new_signal_nets,
-        upgrade_requests=upgrade_requests,
-        allow_uart0_pins=allow_uart0_pins,
-        allow_live_lcsc_lookup=allow_live_lcsc_lookup,
+    target_ds = (
+        (target_mcu_datasheet.strip() or None)
+        if isinstance(target_mcu_datasheet, str)
+        else target_mcu_datasheet
     )
+    current_ds = (
+        (current_mcu_datasheet.strip() or None)
+        if isinstance(current_mcu_datasheet, str)
+        else current_mcu_datasheet
+    )
+    try:
+        return plan_board_reshape(
+            project_path=project_path,
+            output_dir=output_dir,
+            goals=goals,
+            include_cost_down=include_cost_down,
+            include_power_upgrade=include_power_upgrade,
+            include_gpio_remap=include_gpio_remap,
+            live_session_id=live_session_id,
+            remap_requests=remap_requests,
+            new_signal_nets=new_signal_nets,
+            upgrade_requests=upgrade_requests,
+            allow_uart0_pins=allow_uart0_pins,
+            allow_live_lcsc_lookup=allow_live_lcsc_lookup,
+            target_mcu_datasheet=target_ds,
+            current_mcu_datasheet=current_ds,
+            mcu_designator=mcu_designator,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return {"error": str(exc)}
 
 
 @mcp.tool(name="plan_board_reshape")
@@ -1009,8 +1031,11 @@ def mcp_plan_board_reshape(
     upgrade_requests: list[dict[str, Any]] | None = None,
     allow_uart0_pins: bool = False,
     allow_live_lcsc_lookup: bool = False,
+    target_mcu_datasheet: str | None = None,
+    current_mcu_datasheet: str | None = None,
+    mcu_designator: str = "",
 ) -> str:
-    """Strictly read-only whole-board audit + tiered Human-in-the-Loop (HITL) reshape proposal across 60+ preflight checks, JLCPCB Basic Library cost-down, power supply upgrade, and safe GPIO auto-remapping. Writes `reshape_plan.json`, `reshape_plan.md`, and interactive `report_reshape_plan.html` without mutating any design files."""
+    """Strictly read-only whole-board audit + tiered Human-in-the-Loop (HITL) reshape proposal across 60+ preflight checks, JLCPCB Basic Library cost-down, power supply upgrade, safe GPIO auto-remapping, and optional datasheet-driven MCU swap evaluation. Writes `reshape_plan.json`, `reshape_plan.md`, and interactive `report_reshape_plan.html` without mutating any design files."""
     kw = dict(
         project_path=project_path,
         output_dir=output_dir,
@@ -1024,6 +1049,9 @@ def mcp_plan_board_reshape(
         upgrade_requests=upgrade_requests,
         allow_uart0_pins=allow_uart0_pins,
         allow_live_lcsc_lookup=allow_live_lcsc_lookup,
+        target_mcu_datasheet=target_mcu_datasheet,
+        current_mcu_datasheet=current_mcu_datasheet,
+        mcu_designator=mcu_designator,
     )
     return _mcp_json_with_trace("plan_board_reshape", kw, lambda: plan_board_reshape_json(**kw))
 
@@ -1096,6 +1124,100 @@ def mcp_execute_board_reshape(
         live_session_id=live_session_id,
     )
     return _mcp_json_with_trace("execute_board_reshape", kw, lambda: execute_board_reshape_json(**kw))
+
+
+def ingest_mcu_datasheet_json(source_or_part: str) -> dict[str, Any]:
+    """Parse a local MCU datasheet (PDF/MD/JSON) or built-in verified part number into a citation-backed `McuDatasheetProfile`."""
+    try:
+        if not str(source_or_part or "").strip():
+            raise ValueError("source_or_part 不能为空，请提供本地数据手册路径或内置芯片型号。")
+        profile = ingest_mcu_datasheet(source_or_part)
+        return profile.to_dict()
+    except (FileNotFoundError, ValueError) as exc:
+        return {
+            "error": str(exc),
+            "available_builtin_profiles": list_builtin_mcu_profiles(),
+        }
+
+
+@mcp.tool(name="ingest_mcu_datasheet")
+def mcp_ingest_mcu_datasheet(source_or_part: str) -> str:
+    """Ingest a local chip datasheet (.pdf/.md/.txt/.json) or built-in verified MCU part number (e.g. STM32F411CEU6, STM32G431CBT6, STM32H750VBT6, ESP32-S3-WROOM-1-N16R8) and return electrical/pinmux/VCAP/high-speed SI specs with page citations."""
+    return _mcp_json_with_trace(
+        "ingest_mcu_datasheet",
+        {"source_or_part": source_or_part},
+        lambda: ingest_mcu_datasheet_json(source_or_part=source_or_part),
+    )
+
+
+def evaluate_mcu_swap_json(
+    project_path: str,
+    target_datasheet: str,
+    current_datasheet: str | None = None,
+    mcu_designator: str = "",
+    stackup_name: str | None = None,
+    min_clearance_mil: float = 6.5,
+) -> dict[str, Any]:
+    """Compare current board MCU vs target MCU datasheet across L_crit, dB insertion loss, 5V non-FT, VCAP, and package boundaries."""
+    curr_ds = (
+        (current_datasheet.strip() or None)
+        if isinstance(current_datasheet, str)
+        else current_datasheet
+    )
+    stk_name = (
+        (stackup_name.strip() or None)
+        if isinstance(stackup_name, str)
+        else stackup_name
+    )
+    try:
+        if not str(target_datasheet or "").strip():
+            raise ValueError("target_datasheet 不能为空，请提供目标新主控数据手册路径或内置型号。")
+        files = find_epcb2_files(project_path)
+        doc = parse_epcb2(files[0])
+        sch_doc = None
+        try:
+            sch_files = find_esch2_files(project_path)
+            if sch_files:
+                sch_doc = parse_esch2(sch_files[0])
+        except (FileNotFoundError, Exception):
+            sch_doc = None
+        return engine_evaluate_mcu_swap(
+            doc,
+            sch_doc,
+            target_datasheet=target_datasheet,
+            current_datasheet=curr_ds,
+            mcu_designator=mcu_designator,
+            stackup_name=stk_name,
+            min_clearance_mil=min_clearance_mil,
+        )
+    except FileNotFoundError as exc:
+        return {
+            "error": str(exc),
+            "available_builtin_profiles": list_builtin_mcu_profiles(),
+        }
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool(name="evaluate_mcu_swap")
+def mcp_evaluate_mcu_swap(
+    project_path: str,
+    target_datasheet: str,
+    current_datasheet: str | None = None,
+    mcu_designator: str = "",
+    stackup_name: str | None = None,
+    min_clearance_mil: float = 6.5,
+) -> str:
+    """Evaluate an MCU swap against the board's existing PCB/schematic: computes L_crit shift, high-frequency dB insertion loss, timing skew, 5V non-FT burn hazards, VCAP requirements, and same-package vs cross-package reshape items + board_pins_draft.h."""
+    kw = dict(
+        project_path=project_path,
+        target_datasheet=target_datasheet,
+        current_datasheet=current_datasheet,
+        mcu_designator=mcu_designator,
+        stackup_name=stackup_name,
+        min_clearance_mil=min_clearance_mil,
+    )
+    return _mcp_json_with_trace("evaluate_mcu_swap", kw, lambda: evaluate_mcu_swap_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

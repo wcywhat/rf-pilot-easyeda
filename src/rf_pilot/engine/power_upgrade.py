@@ -21,12 +21,21 @@ import math
 import re
 from typing import Any
 
-from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import unary_union
+from shapely import affinity
+from shapely.geometry import LineString, MultiPoint, Point, Polygon, box
+from shapely.ops import nearest_points, polygonize, unary_union
+from shapely.prepared import prep
 
 from rf_pilot.eda.lceda_cli import _OFFLINE_VERIFIED_JLCPCB_CATALOG, search_lcsc_components
-from rf_pilot.eprj3.geometry import parse_complex_polygon
-from rf_pilot.eprj3.parser import ComponentPrimitive, PcbDocument
+from rf_pilot.eprj3.geometry import (
+    build_layer_copper_geometry,
+    fill_to_geometry,
+    line_to_geometry,
+    pad_to_geometry,
+    parse_complex_polygon,
+    via_to_geometry,
+)
+from rf_pilot.eprj3.parser import ComponentPrimitive, PadPrimitive, PcbDocument, SafeEpcb2Patcher
 from rf_pilot.eprj3.sch_parser import SchematicDocument
 from .cost_down import _extract_smd_package, _parse_catalog_si
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
@@ -152,6 +161,1022 @@ def _pick_free_sch_spot(sch_doc: SchematicDocument | None, anchor_des: str = "")
             if all(math.hypot(cx - ox, cy - oy) >= 45.0 for ox, oy in occupied):
                 return (cx, cy)
     return (round(max((p[0] for p in occupied), default=100.0) + 80.0, 2), round(base_y, 2))
+
+
+# Exact SMD passive dimensions matching SafeEpcb2Patcher._ensure_passive_footprint (in mil):
+# (pad_cx, pad_w, pad_h, body_w, body_h)
+_PASSIVE_SMD_DIMS: dict[str, tuple[float, float, float, float, float]] = {
+    "0402": (17.717, 19.685, 21.26, 39.37, 19.685),
+    "0603": (31.496, 31.496, 35.433, 62.992, 31.496),
+    "0805": (39.37, 39.37, 49.213, 78.74, 49.213),
+    "1206": (62.992, 43.307, 62.992, 125.984, 62.992),
+}
+
+
+def _compute_passive_footprint_geoms(
+    px: float,
+    py: float,
+    angle: float,
+    package: str,
+) -> tuple[tuple[float, float], tuple[float, float], Any, Any, Any]:
+    """Compute exact world (pad1_xy, pad2_xy, pad1_geom, pad2_geom, full_envelope_geom) matching SafeEpcb2Patcher."""
+    pkg_norm = SafeEpcb2Patcher._normalize_smd_package(package)
+    pad_cx, pad_w, pad_h, body_w, body_h = _PASSIVE_SMD_DIMS.get(pkg_norm, _PASSIVE_SMD_DIMS["0603"])
+    px_r = round(float(px), 4)
+    py_r = round(float(py), 4)
+    ang = float(angle)
+    rad = math.radians(ang)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    # Local centerY is 0.0 for both pads, so bottom-layer mirror (ly -> -ly) leaves world (wx, wy) invariant
+    p1x = round(px_r - pad_cx * cos_a, 4)
+    p1y = round(py_r - pad_cx * sin_a, 4)
+    p2x = round(px_r + pad_cx * cos_a, 4)
+    p2y = round(py_r + pad_cx * sin_a, 4)
+
+    pad1_geom = box(p1x - pad_w / 2.0, p1y - pad_h / 2.0, p1x + pad_w / 2.0, p1y + pad_h / 2.0)
+    pad2_geom = box(p2x - pad_w / 2.0, p2y - pad_h / 2.0, p2x + pad_w / 2.0, p2y + pad_h / 2.0)
+    hx = round(body_w / 2.0, 3)
+    hy = round(body_h / 2.0, 3)
+    body_geom = box(px_r - hx, py_r - hy, px_r + hx, py_r + hy)
+
+    if abs(ang % 360.0) > 1e-6:
+        pad1_geom = affinity.rotate(pad1_geom, ang, origin=(p1x, p1y))
+        pad2_geom = affinity.rotate(pad2_geom, ang, origin=(p2x, p2y))
+        body_geom = affinity.rotate(body_geom, ang, origin=(px_r, py_r))
+
+    full_geom = unary_union([pad1_geom, pad2_geom, body_geom])
+    return (p1x, p1y), (p2x, p2y), pad1_geom, pad2_geom, full_geom
+
+
+def _extract_board_polygon(doc: PcbDocument) -> Any | None:
+    """Return closed board_outline polygon (supporting non-rectangular outlines) with box fallback."""
+    if doc.board_outline:
+        segs = [
+            LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+            for ln in doc.board_outline
+            if math.hypot(ln.end_x - ln.start_x, ln.end_y - ln.start_y) > 0.2
+        ]
+        if segs:
+            polys = list(polygonize(segs))
+            if polys:
+                u = unary_union(polys)
+                if not u.is_empty:
+                    return u
+    return _board_bounds_polygon(doc)
+
+
+def _matching_net_names(doc: PcbDocument, net_name: str) -> set[str]:
+    """Collect exact + case-insensitive matching net names present in `doc`."""
+    raw = (net_name or "").strip()
+    if not raw:
+        return set()
+    want_u = raw.upper()
+    out = {raw, want_u}
+    for ln in doc.lines.values():
+        if ln.net_name and ln.net_name.strip().upper() == want_u:
+            out.add(ln.net_name)
+    for ar in doc.arcs.values():
+        if ar.net_name and ar.net_name.strip().upper() == want_u:
+            out.add(ar.net_name)
+    for pd in doc.pads.values():
+        if pd.net_name and pd.net_name.strip().upper() == want_u:
+            out.add(pd.net_name)
+    for vi in doc.vias.values():
+        if vi.net_name and vi.net_name.strip().upper() == want_u:
+            out.add(vi.net_name)
+    for fl in doc.fills.values():
+        if fl.net_name and fl.net_name.strip().upper() == want_u:
+            out.add(fl.net_name)
+    return out
+
+
+def _build_layer_extra_obstacles(
+    doc: PcbDocument,
+    layer_id: int,
+    *,
+    include_all_regions: bool = False,
+) -> list[Any]:
+    """Collect PROHIBIT/keepout REGION polygons and unnamed solid copper FILLs on `layer_id`."""
+    geoms: list[Any] = []
+    for rg in doc.regions.values():
+        if rg.layer_id not in (layer_id, 0, 12):
+            continue
+        ptypes_u = {str(x).upper() for x in rg.prohibit_types}
+        is_prohibit = (
+            include_all_regions
+            or rg.prohibits_copper_or_plane
+            or str(rg.region_type).upper() == "PROHIBIT"
+            or bool(ptypes_u & {"TRACK", "VIA", "COMPONENT", "1", "2", "3", "5"})
+        )
+        if is_prohibit:
+            g = parse_complex_polygon(rg.path)
+            if g is not None and not g.is_empty:
+                geoms.append(g)
+    for fl in doc.fills.values():
+        if fl.layer_id == layer_id and not fl.net_name and fl.fill_style in (0, 1, 2):
+            fg = fill_to_geometry(fl)
+            if not fg.is_empty:
+                geoms.append(fg)
+    return geoms
+
+
+def _build_existing_comp_body_obstacles(doc: PcbDocument, layer_id: int, pad_to_comp: dict[str, str]) -> Any:
+    """Build multi-pin IC/package interior body polygons on `layer_id` so new passives never land inside an IC body."""
+    pads_by_cid: dict[str, list[PadPrimitive]] = {}
+    for pid, pad in doc.pads.items():
+        cid = pad_to_comp.get(pid)
+        if cid:
+            pads_by_cid.setdefault(cid, []).append(pad)
+
+    bodies: list[Any] = []
+    for cid, comp in doc.components.items():
+        if comp.layer_id != layer_id:
+            continue
+        fp_u = str(comp.attrs.get("Footprint") or "")
+        if fp_u and fp_u in doc.footprint_body_bboxes:
+            bx0, by0, bx1, by1 = doc.footprint_body_bboxes[fp_u]
+            if bx1 - bx0 > 2.0 and by1 - by0 > 2.0:
+                b_box = box(comp.x + bx0, comp.y + by0, comp.x + bx1, comp.y + by1)
+                if abs(comp.angle % 360.0) > 1e-6:
+                    b_box = affinity.rotate(b_box, comp.angle, origin=(comp.x, comp.y))
+                bodies.append(b_box)
+        cpads = pads_by_cid.get(cid, [])
+        if len(cpads) >= 3:
+            hull = MultiPoint([(p.center_x, p.center_y) for p in cpads]).convex_hull
+            if not hull.is_empty:
+                bodies.append(hull.buffer(4.0))
+        elif not cpads:
+            bodies.append(Point(comp.x, comp.y).buffer(18.0))
+    return unary_union(bodies) if bodies else Polygon()
+
+
+def _is_pour_connected_to_board_net(doc: PcbDocument, pour_layer: int, pour_geom: Any, net_name: str) -> bool:
+    """Verify whether `pour_geom` physically connects to the board's existing pads/vias on `net_name`."""
+    if pour_geom is None or pour_geom.is_empty:
+        return False
+    want_u = net_name.strip().upper()
+    net_pads = [p for p in doc.pads.values() if p.net_name.strip().upper() == want_u]
+    net_vias = [v for v in doc.vias.values() if v.net_name.strip().upper() == want_u]
+    if not net_pads and not net_vias:
+        return True
+    bridged = pour_geom.buffer(22.0)
+    for v in net_vias:
+        if bridged.intersects(via_to_geometry(v)):
+            return True
+    for p in net_pads:
+        if (p.layer_id in (pour_layer, 12) or p.hole is not None) and bridged.intersects(pad_to_geometry(p)):
+            return True
+    for ln in doc.lines.values():
+        if ln.layer_id == pour_layer and ln.net_name.strip().upper() == want_u and bridged.intersects(line_to_geometry(ln)):
+            return True
+    return False
+
+
+def _route_short_collision_free_trace(
+    start_xy: tuple[float, float],
+    targets: list[tuple[float, float, PadPrimitive | None]],
+    *,
+    net_name: str,
+    layer_id: int,
+    trace_width_mil: float,
+    min_clearance_mil: float,
+    foreign_obs: Any,
+    safe_board_trace: Any | None,
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Try ① straight, ② orthogonal L-shapes, ③ 45° doglegs, ④ compact detours to connect `start_xy` cleanly."""
+    sx, sy = round(float(start_xy[0]), 4), round(float(start_xy[1]), 4)
+    if not targets:
+        return [], []
+
+    width_trials = [round(float(trace_width_mil), 4)]
+    if trace_width_mil > 10.0:
+        width_trials.append(10.0)
+    if trace_width_mil > 8.0:
+        width_trials.append(8.0)
+
+    has_obs = foreign_obs is not None and not foreign_obs.is_empty
+    prepped_obs = prep(foreign_obs) if has_obs else None
+
+    for w_try in width_trials:
+        half_w = w_try / 2.0
+        req_buf = half_w + min_clearance_mil + 0.14
+        for base_tx, base_ty, tpad in targets:
+            attach_pts: list[tuple[float, float]] = [(round(float(base_tx), 4), round(float(base_ty), 4))]
+            if tpad is not None and isinstance(tpad.default_pad, dict):
+                vx, vy = sx - base_tx, sy - base_ty
+                vd = math.hypot(vx, vy)
+                if vd > 2.0:
+                    pw = float(tpad.default_pad.get("width", 20.0))
+                    ph = float(tpad.default_pad.get("height", 20.0))
+                    shift = min(pw, ph) * 0.30
+                    if shift >= 2.5:
+                        cand_att = (round(base_tx + (vx / vd) * shift, 4), round(base_ty + (vy / vd) * shift, 4))
+                        if pad_to_geometry(tpad).buffer(-1.0).contains(Point(cand_att)):
+                            attach_pts.append(cand_att)
+
+            for tx, ty in attach_pts:
+                dist = math.hypot(tx - sx, ty - sy)
+                if dist < 0.8:
+                    return [], []
+                dx, dy = tx - sx, ty - sy
+                adx, ady = abs(dx), abs(dy)
+
+                # ① Straight line -> ② Orthogonal L-shapes -> ③ 45° two-segment paths -> ④ Small detours
+                cand_polylines: list[list[tuple[float, float]]] = [
+                    [(sx, sy), (tx, ty)],
+                    [(sx, sy), (tx, sy), (tx, ty)],
+                    [(sx, sy), (sx, ty), (tx, ty)],
+                ]
+                if adx > 2.0 and ady > 2.0:
+                    if adx >= ady:
+                        step_x = math.copysign(ady, dx)
+                        cand_polylines.append([(sx, sy), (round(sx + step_x, 4), ty), (tx, ty)])
+                        cand_polylines.append([(sx, sy), (round(tx - step_x, 4), sy), (tx, ty)])
+                    else:
+                        step_y = math.copysign(adx, dy)
+                        cand_polylines.append([(sx, sy), (tx, round(sy + step_y, 4)), (tx, ty)])
+                        cand_polylines.append([(sx, sy), (sx, round(ty - step_y, 4)), (tx, ty)])
+
+                # Symmetric 2-segment angled V-deflection around collinear micro-obstacles
+                nx, ny = -dy / dist, dx / dist
+                mx, my = 0.5 * (sx + tx), 0.5 * (sy + ty)
+                for v_off in (22.0, -22.0, 36.0, -36.0):
+                    if abs(v_off) <= 0.55 * dist:
+                        cand_polylines.append([(sx, sy), (round(mx + nx * v_off, 4), round(my + ny * v_off, 4)), (tx, ty)])
+
+                for d_off in (28.0, -28.0, 48.0, -48.0):
+                    cand_polylines.append([(sx, sy), (sx, round(sy + d_off, 4)), (tx, round(sy + d_off, 4)), (tx, ty)])
+                    cand_polylines.append([(sx, sy), (round(sx + d_off, 4), sy), (round(sx + d_off, 4), ty), (tx, ty)])
+
+                for raw_pts in cand_polylines:
+                    pts: list[tuple[float, float]] = [raw_pts[0]]
+                    for pt in raw_pts[1:]:
+                        rpt = (round(float(pt[0]), 4), round(float(pt[1]), 4))
+                        if math.hypot(rpt[0] - pts[-1][0], rpt[1] - pts[-1][1]) >= 0.6:
+                            pts.append(rpt)
+                    if len(pts) < 2:
+                        continue
+                    ls = LineString(pts)
+                    if prepped_obs is not None and prepped_obs.intersects(ls.buffer(req_buf, cap_style="round", join_style="round")):
+                        continue
+                    seg_geoms = [
+                        LineString([pts[i], pts[i + 1]]).buffer(half_w, cap_style="round")
+                        for i in range(len(pts) - 1)
+                    ]
+                    trace_u = unary_union(seg_geoms)
+                    if safe_board_trace is not None and not safe_board_trace.contains(trace_u):
+                        continue
+                    if has_obs and trace_u.distance(foreign_obs) < min_clearance_mil + 0.10:
+                        continue
+                    line_dicts = [
+                        {
+                            "net": net_name,
+                            "layer": layer_id,
+                            "start_x": pts[i][0],
+                            "start_y": pts[i][1],
+                            "end_x": pts[i + 1][0],
+                            "end_y": pts[i + 1][1],
+                            "width_mil": w_try,
+                        }
+                        for i in range(len(pts) - 1)
+                    ]
+                    return line_dicts, seg_geoms
+    return [], []
+
+
+def _collect_same_layer_net_targets(
+    doc: PcbDocument,
+    origin_xy: tuple[float, float],
+    net_name: str,
+    layer_id: int,
+    anchor_cid: str | None,
+    pad_to_comp: dict[str, str],
+    *,
+    max_dist_mil: float = 320.0,
+) -> list[tuple[float, float, PadPrimitive | None]]:
+    """Collect nearby same-layer pads, vias, line endpoints & closest line projections for `net_name`."""
+    ox, oy = origin_xy
+    origin_pt = Point(ox, oy)
+    want_u = (net_name or "").strip().upper()
+    if not want_u:
+        return []
+
+    scored: list[tuple[float, float, float, PadPrimitive | None]] = []
+    for pid, pad in doc.pads.items():
+        if pad.net_name.strip().upper() != want_u:
+            continue
+        if pad.layer_id not in (layer_id, 12) and pad.hole is None:
+            continue
+        d = math.hypot(pad.center_x - ox, pad.center_y - oy)
+        if d <= max_dist_mil:
+            is_anc = anchor_cid is not None and pad_to_comp.get(pid) == anchor_cid
+            # Anchor chip's own pad gets top priority when reachable
+            prio = d - (14.0 if is_anc else 0.0)
+            scored.append((0.0 if is_anc else 1.0, prio, d, pad))
+
+    pad_targets: list[tuple[float, float, PadPrimitive | None]] = [
+        (p.center_x, p.center_y, p)
+        for _, _, _, p in sorted(scored, key=lambda t: (t[0], t[1]))
+        if p is not None
+    ]
+
+    aux_scored: list[tuple[float, float, float]] = []
+    for via in doc.vias.values():
+        if via.net_name.strip().upper() != want_u:
+            continue
+        d = math.hypot(via.center_x - ox, via.center_y - oy)
+        if d <= max_dist_mil:
+            aux_scored.append((d + 4.0, via.center_x, via.center_y))
+
+    for ln in doc.lines.values():
+        if ln.layer_id != layer_id or ln.net_name.strip().upper() != want_u:
+            continue
+        seg = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+        if seg.length > 0.2:
+            proj = nearest_points(seg, origin_pt)[0]
+            dp = math.hypot(proj.x - ox, proj.y - oy)
+            if dp <= max_dist_mil:
+                aux_scored.append((dp + 12.0, round(proj.x, 4), round(proj.y, 4)))
+        for ex, ey in ((ln.start_x, ln.start_y), (ln.end_x, ln.end_y)):
+            de = math.hypot(ex - ox, ey - oy)
+            if de <= max_dist_mil:
+                aux_scored.append((de + 14.0, ex, ey))
+
+    for ar in doc.arcs.values():
+        if ar.layer_id != layer_id or ar.net_name.strip().upper() != want_u:
+            continue
+        for ex, ey in ((ar.start_x, ar.start_y), (ar.end_x, ar.end_y)):
+            de = math.hypot(ex - ox, ey - oy)
+            if de <= max_dist_mil:
+                aux_scored.append((de + 16.0, ex, ey))
+
+    aux_scored.sort(key=lambda t: t[0])
+    out = list(pad_targets)
+    for _, tx, ty in aux_scored:
+        if all(math.hypot(tx - ox_t, ty - oy_t) > 1.5 for ox_t, oy_t, _ in out):
+            out.append((tx, ty, None))
+    return out[:14]
+
+
+def _find_pour_via_strap(
+    pad_xy: tuple[float, float],
+    pad_geom: Any,
+    away_from_xy: tuple[float, float],
+    *,
+    net_name: str,
+    layer_id: int,
+    trace_width_mil: float,
+    min_clearance_mil: float,
+    pour_geoms: list[Any],
+    foreign_layer_obs: Any,
+    foreign_all_obs: Any,
+    existing_vias: list[tuple[float, float, float]],
+    safe_board_via: Any | None,
+    safe_board_trace: Any | None,
+    radii: tuple[float, ...],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, Any | None, Any | None]:
+    """Search 30~55 mil around `pad_xy` for a collision-free NORMAL via + short strap into `pour_geoms`."""
+    if not pour_geoms:
+        return None, None, None, None
+    px, py = pad_xy
+    ax, ay = away_from_xy
+    base_away_deg = math.degrees(math.atan2(py - ay, px - ax))
+
+    hole_dia = 11.811
+    via_dia = 23.622
+    via_r = via_dia / 2.0
+    strap_w = round(float(trace_width_mil), 4)
+    half_w = strap_w / 2.0
+
+    has_layer_obs = foreign_layer_obs is not None and not foreign_layer_obs.is_empty
+    has_all_obs = foreign_all_obs is not None and not foreign_all_obs.is_empty
+    prepped_all = prep(foreign_all_obs) if has_all_obs else None
+
+    # Sort angles so directions pointing away from the opposite pad are tested first
+    cand_degs = sorted(
+        range(0, 360, 15),
+        key=lambda d: abs(((d - base_away_deg + 180.0) % 360.0) - 180.0),
+    )
+
+    for r_mil in radii:
+        for deg in cand_degs:
+            rad = math.radians(deg)
+            vx = round(px + r_mil * math.cos(rad), 2)
+            vy = round(py + r_mil * math.sin(rad), 2)
+            v_pt = Point(vx, vy)
+            v_circle = v_pt.buffer(via_r)
+
+            if safe_board_via is not None and not safe_board_via.contains(v_circle):
+                continue
+            if v_circle.distance(pad_geom) < 3.5:
+                continue
+            if any(
+                math.hypot(vx - evx, vy - evy) < max(via_dia, 0.5 * (via_dia + ev_d)) + min_clearance_mil + 0.15
+                for evx, evy, ev_d in existing_vias
+            ):
+                continue
+            if not any(pg.buffer(-4.0).contains(v_pt) or pg.contains(v_circle) for pg in pour_geoms):
+                continue
+            if prepped_all is not None and prepped_all.intersects(v_pt.buffer(via_r + min_clearance_mil + 0.15)):
+                continue
+            if has_all_obs and v_circle.distance(foreign_all_obs) < min_clearance_mil + 0.12:
+                continue
+
+            strap_geom = LineString([(px, py), (vx, vy)]).buffer(half_w, cap_style="round")
+            if safe_board_trace is not None and not safe_board_trace.contains(strap_geom):
+                continue
+            if has_layer_obs and strap_geom.distance(foreign_layer_obs) < min_clearance_mil + 0.12:
+                continue
+
+            ln_dict = {
+                "net": net_name,
+                "layer": layer_id,
+                "start_x": round(px, 4),
+                "start_y": round(py, 4),
+                "end_x": vx,
+                "end_y": vy,
+                "width_mil": strap_w,
+            }
+            via_dict = {
+                "net": net_name,
+                "x": vx,
+                "y": vy,
+                "hole_mil": hole_dia,
+                "diameter_mil": via_dia,
+                "suture": False,
+            }
+            return ln_dict, via_dict, strap_geom, v_circle
+    return None, None, None, None
+
+
+def _plan_passive_with_reservations(
+    doc: PcbDocument,
+    *,
+    anchor_designator: str = "",
+    package: str = "0402",
+    layer_id: int = 1,
+    net_a: str = "3V3",
+    net_b: str = "GND",
+    preferred_xy: tuple[float, float] | None = None,
+    min_clearance_mil: float = 6.5,
+    trace_width_mil: float = 12.0,
+    prior_plans: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Internal implementation supporting multi-component reservation awareness without mutating `doc`."""
+    pkg_norm = SafeEpcb2Patcher._normalize_smd_package(package)
+    eff_layer = int(layer_id) if int(layer_id) in (1, 2) else 1
+    copper_layers = doc.copper_layer_ids() or [1, 2]
+    if eff_layer not in copper_layers:
+        copper_layers = [eff_layer, *copper_layers]
+
+    pad_to_comp = _match_pad_to_comp(doc)
+    board_poly = _extract_board_polygon(doc)
+    place_clr = float(min_clearance_mil) + 2.0
+
+    safe_board_comp = None
+    safe_board_trace = None
+    safe_board_via = None
+    if board_poly is not None and not board_poly.is_empty:
+        safe_board_comp = board_poly.buffer(-max(12.0, place_clr))
+        if safe_board_comp.is_empty:
+            safe_board_comp = board_poly.buffer(-5.0)
+        safe_board_trace = board_poly.buffer(-max(8.0, float(min_clearance_mil)))
+        if safe_board_trace.is_empty:
+            safe_board_trace = board_poly
+        safe_board_via = board_poly.buffer(-15.0)
+        if safe_board_via.is_empty:
+            safe_board_via = board_poly.buffer(-6.0)
+
+    # Resolve anchor component & anchor power pad coordinates
+    anc_u = (anchor_designator or "").strip().upper()
+    anchor_cid: str | None = None
+    anchor_comp: ComponentPrimitive | None = None
+    if anc_u:
+        for cid, c in doc.components.items():
+            if (c.designator or "").strip().upper() == anc_u or cid.upper() == anc_u:
+                anchor_cid = cid
+                anchor_comp = c
+                break
+
+    net_a_u = (net_a or "").strip().upper()
+    net_b_u = (net_b or "").strip().upper()
+
+    anchor_pts: list[tuple[float, float]] = []
+    if anchor_cid is not None:
+        anc_b_pads = [
+            p for pid, p in doc.pads.items()
+            if pad_to_comp.get(pid) == anchor_cid and p.net_name.strip().upper() == net_b_u
+        ]
+        anc_a_pads = [
+            p for pid, p in doc.pads.items()
+            if pad_to_comp.get(pid) == anchor_cid
+            and p.net_name.strip().upper() == net_a_u
+            and (p.layer_id in (eff_layer, 12) or p.hole is not None)
+        ]
+        if anc_a_pads:
+            anc_a_pads.sort(
+                key=lambda ap: min(
+                    (math.hypot(ap.center_x - bp.center_x, ap.center_y - bp.center_y) for bp in anc_b_pads),
+                    default=0.0,
+                )
+            )
+            anchor_pts.extend((p.center_x, p.center_y) for p in anc_a_pads[:4])
+
+    if not anchor_pts:
+        ref_x = preferred_xy[0] if preferred_xy else (anchor_comp.x if anchor_comp else 200.0)
+        ref_y = preferred_xy[1] if preferred_xy else (anchor_comp.y if anchor_comp else 200.0)
+        board_a_pads = [
+            p for p in doc.pads.values()
+            if p.net_name.strip().upper() == net_a_u and (p.layer_id in (eff_layer, 12) or p.hole is not None)
+        ]
+        if board_a_pads:
+            board_a_pads.sort(key=lambda p: math.hypot(p.center_x - ref_x, p.center_y - ref_y))
+            anchor_pts.append((board_a_pads[0].center_x, board_a_pads[0].center_y))
+        else:
+            board_a_lines = [ln for ln in doc.lines.values() if ln.layer_id == eff_layer and ln.net_name.strip().upper() == net_a_u]
+            if board_a_lines:
+                eps = [(ln.start_x, ln.start_y) for ln in board_a_lines] + [(ln.end_x, ln.end_y) for ln in board_a_lines]
+                eps.sort(key=lambda pt: math.hypot(pt[0] - ref_x, pt[1] - ref_y))
+                anchor_pts.append(eps[0])
+            elif anchor_comp is not None:
+                anchor_pts.append((anchor_comp.x, anchor_comp.y))
+            elif preferred_xy is not None:
+                anchor_pts.append((float(preferred_xy[0]), float(preferred_xy[1])))
+            elif board_poly is not None and not board_poly.is_empty:
+                c_pt = board_poly.centroid
+                anchor_pts.append((round(c_pt.x, 2), round(c_pt.y, 2)))
+            else:
+                anchor_pts.append((200.0, 200.0))
+
+    # Build reserved geometries from previously scheduled caps in the same reshape batch
+    prior_all_geoms: list[Any] = []
+    prior_foreign_a_layer: list[Any] = []
+    prior_foreign_a_all: list[Any] = []
+    prior_foreign_b_layer: list[Any] = []
+    prior_foreign_b_all: list[Any] = []
+    prior_vias: list[tuple[float, float, float]] = []
+
+    for pp in prior_plans or []:
+        if pp.get("pcb_x") is None or pp.get("pcb_y") is None:
+            continue
+        pp_layer = int(pp.get("layer_id") or 1)
+        _, _, pp_p1, pp_p2, pp_full = _compute_passive_footprint_geoms(
+            float(pp["pcb_x"]), float(pp["pcb_y"]), float(pp.get("angle") or 0.0), str(pp.get("package") or "0402")
+        )
+        if pp_layer == eff_layer:
+            prior_all_geoms.append(pp_full)
+            if str(pp.get("net_a") or "").strip().upper() != net_a_u:
+                prior_foreign_a_layer.append(pp_p1)
+                prior_foreign_a_all.append(pp_p1)
+            if str(pp.get("net_b") or "").strip().upper() != net_a_u:
+                prior_foreign_a_layer.append(pp_p2)
+                prior_foreign_a_all.append(pp_p2)
+            if str(pp.get("net_a") or "").strip().upper() != net_b_u:
+                prior_foreign_b_layer.append(pp_p1)
+                prior_foreign_b_all.append(pp_p1)
+            if str(pp.get("net_b") or "").strip().upper() != net_b_u:
+                prior_foreign_b_layer.append(pp_p2)
+                prior_foreign_b_all.append(pp_p2)
+        for aln in pp.get("auto_lines") or []:
+            lg = LineString([(aln["start_x"], aln["start_y"]), (aln["end_x"], aln["end_y"])]).buffer(
+                float(aln.get("width_mil", 12.0)) / 2.0, cap_style="round"
+            )
+            if int(aln.get("layer", 1)) == eff_layer:
+                prior_all_geoms.append(lg)
+            if str(aln.get("net") or "").strip().upper() != net_a_u:
+                if int(aln.get("layer", 1)) == eff_layer:
+                    prior_foreign_a_layer.append(lg)
+                prior_foreign_a_all.append(lg)
+            if str(aln.get("net") or "").strip().upper() != net_b_u:
+                if int(aln.get("layer", 1)) == eff_layer:
+                    prior_foreign_b_layer.append(lg)
+                prior_foreign_b_all.append(lg)
+        for avi in pp.get("auto_vias") or []:
+            vd = float(avi.get("diameter_mil", 23.622))
+            vg = Point(float(avi["x"]), float(avi["y"])).buffer(vd / 2.0)
+            prior_vias.append((float(avi["x"]), float(avi["y"]), vd))
+            prior_all_geoms.append(vg)
+            if str(avi.get("net") or "").strip().upper() != net_a_u:
+                prior_foreign_a_layer.append(vg)
+                prior_foreign_a_all.append(vg)
+            if str(avi.get("net") or "").strip().upper() != net_b_u:
+                prior_foreign_b_layer.append(vg)
+                prior_foreign_b_all.append(vg)
+
+    # 1) All-obstacle union for component placement on `eff_layer`
+    th_pads_all = [pad_to_geometry(p) for p in doc.pads.values() if p.hole is not None and p.layer_id not in (eff_layer, 12)]
+    all_copper_obs = unary_union(
+        [
+            g
+            for g in [
+                _build_foreign_obstacles(doc, set(), eff_layer),
+                *th_pads_all,
+                *_build_layer_extra_obstacles(doc, eff_layer, include_all_regions=True),
+                *prior_all_geoms,
+            ]
+            if g is not None and not g.is_empty
+        ]
+    ) if (doc.pads or doc.lines or doc.arcs or doc.vias or doc.regions or doc.fills or prior_all_geoms) else Polygon()
+
+    comp_body_obs = _build_existing_comp_body_obstacles(doc, eff_layer, pad_to_comp)
+    has_all_copper = not all_copper_obs.is_empty
+    has_comp_body = not comp_body_obs.is_empty
+
+    _, pad_w_dim, pad_h_dim, _, body_h_dim = _PASSIVE_SMD_DIMS.get(pkg_norm, _PASSIVE_SMD_DIMS["0603"])
+    min_center_clear = min(pad_w_dim, pad_h_dim, body_h_dim) / 2.0 + place_clr - 0.3
+    prepped_center_block = prep(all_copper_obs.buffer(min_center_clear)) if has_all_copper else None
+
+    # 2) Precompute base foreign obstacle unions for net_a and net_b
+    ignore_a = _matching_net_names(doc, net_a)
+    ignore_b = _matching_net_names(doc, net_b)
+    prohibit_eff = _build_layer_extra_obstacles(doc, eff_layer, include_all_regions=False)
+    th_foreign_a = [pad_to_geometry(p) for p in doc.pads.values() if p.hole is not None and p.net_name not in ignore_a]
+    th_foreign_b = [pad_to_geometry(p) for p in doc.pads.values() if p.hole is not None and p.net_name not in ignore_b]
+
+    base_foreign_a_layer = unary_union(
+        [
+            g
+            for g in [
+                _build_foreign_obstacles(doc, ignore_a, eff_layer),
+                *th_foreign_a,
+                *prohibit_eff,
+                *prior_foreign_a_layer,
+            ]
+            if g is not None and not g.is_empty
+        ]
+    )
+    base_foreign_b_layer = unary_union(
+        [
+            g
+            for g in [
+                _build_foreign_obstacles(doc, ignore_b, eff_layer),
+                *th_foreign_b,
+                *prohibit_eff,
+                *prior_foreign_b_layer,
+            ]
+            if g is not None and not g.is_empty
+        ]
+    )
+
+    all_prohibits: list[Any] = []
+    for lid_c in copper_layers:
+        all_prohibits.extend(_build_layer_extra_obstacles(doc, lid_c, include_all_regions=False))
+
+    base_foreign_a_all = unary_union(
+        [
+            g
+            for g in [
+                *(_build_foreign_obstacles(doc, ignore_a, lid_c) for lid_c in copper_layers),
+                *th_foreign_a,
+                *all_prohibits,
+                *prior_foreign_a_all,
+            ]
+            if g is not None and not g.is_empty
+        ]
+    )
+    base_foreign_b_all = unary_union(
+        [
+            g
+            for g in [
+                *(_build_foreign_obstacles(doc, ignore_b, lid_c) for lid_c in copper_layers),
+                *th_foreign_b,
+                *all_prohibits,
+                *prior_foreign_b_all,
+            ]
+            if g is not None and not g.is_empty
+        ]
+    )
+
+    # Precompute connected POUR copper polygons for net_a (inner/other layers) and net_b (all copper layers)
+    connected_a_pours: list[Any] = []
+    connected_b_pours: list[Any] = []
+    for lid_c in copper_layers:
+        layer_ko = unary_union(_build_layer_extra_obstacles(doc, lid_c, include_all_regions=False))
+        if lid_c != eff_layer:
+            ga = build_layer_copper_geometry(doc, lid_c, net_a)
+            if not ga.is_empty:
+                if not layer_ko.is_empty:
+                    ga = ga.difference(layer_ko)
+                if not ga.is_empty and _is_pour_connected_to_board_net(doc, lid_c, ga, net_a):
+                    connected_a_pours.append(ga)
+        gb = build_layer_copper_geometry(doc, lid_c, net_b)
+        if not gb.is_empty:
+            if not layer_ko.is_empty:
+                gb = gb.difference(layer_ko)
+            if not gb.is_empty and _is_pour_connected_to_board_net(doc, lid_c, gb, net_b):
+                connected_b_pours.append(gb)
+
+    existing_via_tuples: list[tuple[float, float, float]] = [
+        (v.center_x, v.center_y, v.via_diameter) for v in doc.vias.values()
+    ] + prior_vias
+
+    def _placement_valid(cx: float, cy: float, ang: float) -> tuple[bool, tuple[float, float], tuple[float, float], Any, Any, Any]:
+        p1_xy, p2_xy, p1_g, p2_g, full_g = _compute_passive_footprint_geoms(cx, cy, ang, pkg_norm)
+        if safe_board_comp is not None and not safe_board_comp.contains(full_g):
+            return False, p1_xy, p2_xy, p1_g, p2_g, full_g
+        if has_comp_body and full_g.intersects(comp_body_obs):
+            return False, p1_xy, p2_xy, p1_g, p2_g, full_g
+        if has_all_copper and full_g.distance(all_copper_obs) < place_clr + 0.12:
+            return False, p1_xy, p2_xy, p1_g, p2_g, full_g
+        return True, p1_xy, p2_xy, p1_g, p2_g, full_g
+
+    def _evaluate_candidate(cx: float, cy: float, ang: float) -> dict[str, Any] | None:
+        ok, p1_xy, p2_xy, p1_g, p2_g, _ = _placement_valid(cx, cy, ang)
+        if not ok:
+            return None
+
+        auto_lines: list[dict[str, Any]] = []
+        auto_vias: list[dict[str, Any]] = []
+        net_a_geoms_layer: list[Any] = []
+        net_a_geoms_all: list[Any] = []
+        cur_vias = list(existing_via_tuples)
+
+        # Step 2: Connect pad1 (net_a) — include own pad2_geom as foreign obstacle!
+        obs_a_layer = p2_g if base_foreign_a_layer.is_empty else base_foreign_a_layer.union(p2_g)
+        targets_a = _collect_same_layer_net_targets(
+            doc, p1_xy, net_a, eff_layer, anchor_cid, pad_to_comp, max_dist_mil=320.0
+        )
+        a_lines, a_seg_geoms = _route_short_collision_free_trace(
+            p1_xy,
+            targets_a,
+            net_name=net_a,
+            layer_id=eff_layer,
+            trace_width_mil=trace_width_mil,
+            min_clearance_mil=min_clearance_mil,
+            foreign_obs=obs_a_layer,
+            safe_board_trace=safe_board_trace,
+        )
+        net_a_connected = False
+        if a_lines:
+            auto_lines.extend(a_lines)
+            net_a_geoms_layer.extend(a_seg_geoms)
+            net_a_geoms_all.extend(a_seg_geoms)
+            net_a_connected = True
+        elif connected_a_pours:
+            obs_a_all = p2_g if base_foreign_a_all.is_empty else base_foreign_a_all.union(p2_g)
+            va_ln, va_vi, va_sg, va_vg = _find_pour_via_strap(
+                p1_xy,
+                p1_g,
+                p2_xy,
+                net_name=net_a,
+                layer_id=eff_layer,
+                trace_width_mil=trace_width_mil,
+                min_clearance_mil=min_clearance_mil,
+                pour_geoms=connected_a_pours,
+                foreign_layer_obs=obs_a_layer,
+                foreign_all_obs=obs_a_all,
+                existing_vias=cur_vias,
+                safe_board_via=safe_board_via,
+                safe_board_trace=safe_board_trace,
+                radii=(30.0, 35.0, 40.0, 46.0, 52.0, 55.0),
+            )
+            if va_ln is not None and va_vi is not None:
+                auto_lines.append(va_ln)
+                auto_vias.append(va_vi)
+                net_a_geoms_layer.append(va_sg)
+                net_a_geoms_all.extend([va_sg, va_vg])
+                cur_vias.append((va_vi["x"], va_vi["y"], va_vi["diameter_mil"]))
+                net_a_connected = True
+
+        # Step 3: Connect pad2 (net_b / GND) — include own pad1_geom + planned net_a copper as foreign obstacles!
+        extra_b_layer = unary_union([p1_g, *net_a_geoms_layer])
+        extra_b_all = unary_union([p1_g, *net_a_geoms_all])
+        obs_b_layer = extra_b_layer if base_foreign_b_layer.is_empty else base_foreign_b_layer.union(extra_b_layer)
+        obs_b_all = extra_b_all if base_foreign_b_all.is_empty else base_foreign_b_all.union(extra_b_all)
+
+        net_b_connected = False
+        if connected_b_pours:
+            # Case A: Connected GND pour exists -> short 12-mil strap + NORMAL GND via (30~52 mil)
+            vb_ln, vb_vi, _, _ = _find_pour_via_strap(
+                p2_xy,
+                p2_g,
+                p1_xy,
+                net_name=net_b,
+                layer_id=eff_layer,
+                trace_width_mil=trace_width_mil,
+                min_clearance_mil=min_clearance_mil,
+                pour_geoms=connected_b_pours,
+                foreign_layer_obs=obs_b_layer,
+                foreign_all_obs=obs_b_all,
+                existing_vias=cur_vias,
+                safe_board_via=safe_board_via,
+                safe_board_trace=safe_board_trace,
+                radii=(32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 30.0),
+            )
+            if vb_ln is not None and vb_vi is not None:
+                auto_lines.append(vb_ln)
+                auto_vias.append(vb_vi)
+                net_b_connected = True
+
+        if not net_b_connected:
+            # Case B (or fallback when via spot around pad2 is blocked): direct same-layer short trace <= 320 mil
+            targets_b = _collect_same_layer_net_targets(
+                doc, p2_xy, net_b, eff_layer, anchor_cid, pad_to_comp, max_dist_mil=320.0
+            )
+            b_lines, _ = _route_short_collision_free_trace(
+                p2_xy,
+                targets_b,
+                net_name=net_b,
+                layer_id=eff_layer,
+                trace_width_mil=trace_width_mil,
+                min_clearance_mil=min_clearance_mil,
+                foreign_obs=obs_b_layer,
+                safe_board_trace=safe_board_trace,
+            )
+            if b_lines:
+                auto_lines.extend(b_lines)
+                net_b_connected = True
+
+        fully_conn = bool(net_a_connected and net_b_connected)
+        fallback_note = ""
+        if not fully_conn:
+            missing_nets = []
+            if not net_a_connected:
+                missing_nets.append(f"电源端 '{net_a}' (Pin 1)")
+            if not net_b_connected:
+                missing_nets.append(f"接地端 '{net_b}' (Pin 2)")
+            joined_missing = " 与 ".join(missing_nets)
+            fallback_note = (
+                f"新增 {pkg_norm} 电容在 ({round(cx, 2)}, {round(cy, 2)}) mil 处已安全避障放置并绑定 PAD_NET，"
+                f"但周围被异网走线/焊盘高密度封锁（无法满足 ≥{min_clearance_mil:g} mil 安全间距且无可用同网内层铺铜），"
+                f"为严防强行穿线撞短路，{joined_missing} 暂保留干净飞线，请在嘉立创EDA中手动推挤微调接通。"
+            )
+
+        tot_len = sum(
+            math.hypot(ln["end_x"] - ln["start_x"], ln["end_y"] - ln["start_y"])
+            for ln in auto_lines
+        )
+        return {
+            "pcb_x": round(float(cx), 4),
+            "pcb_y": round(float(cy), 4),
+            "angle": float(ang),
+            "layer_id": eff_layer,
+            "pad1_xy": p1_xy,
+            "pad2_xy": p2_xy,
+            "auto_lines": auto_lines,
+            "auto_vias": auto_vias,
+            "net_a_connected": net_a_connected,
+            "net_b_connected": net_b_connected,
+            "fully_connected": fully_conn,
+            "fallback_ratline_note": fallback_note,
+            "_score": (
+                2 if fully_conn else (1 if (net_a_connected or net_b_connected) else 0),
+                -round(tot_len, 2),
+                -len(auto_lines),
+                0 if ang in (0.0, 90.0) else -1,
+            ),
+        }
+
+    def _ordered_angles_toward(cx: float, cy: float, ax: float, ay: float) -> list[float]:
+        # Order (0, 90, 180, 270) so pad1 (-pad_cx * cos, -pad_cx * sin) faces closest to anchor (ax, ay)
+        angs = [0.0, 90.0, 180.0, 270.0]
+        angs.sort(
+            key=lambda a: (
+                round(
+                    math.hypot(
+                        (cx - 18.0 * math.cos(math.radians(a))) - ax,
+                        (cy - 18.0 * math.sin(math.radians(a))) - ay,
+                    ),
+                    1,
+                ),
+                0 if a in (0.0, 90.0) else 1,
+            )
+        )
+        return angs
+
+    best_partial: dict[str, Any] | None = None
+
+    # Priority 0: Explicit valid `preferred_xy`
+    if preferred_xy is not None:
+        px0, py0 = round(float(preferred_xy[0]), 2), round(float(preferred_xy[1]), 2)
+        ax0, ay0 = anchor_pts[0]
+        pref_hits: list[dict[str, Any]] = []
+        for ang in _ordered_angles_toward(px0, py0, ax0, ay0):
+            ev = _evaluate_candidate(px0, py0, ang)
+            if ev is not None:
+                pref_hits.append(ev)
+        if pref_hits:
+            pref_hits.sort(key=lambda d: d["_score"], reverse=True)
+            if pref_hits[0]["fully_connected"]:
+                top_res = dict(pref_hits[0])
+                top_res.pop("_score", None)
+                return top_res
+            best_partial = pref_hits[0]
+
+    # Step 1: Concentric ring search from close to far around anchor power pad(s)
+    search_radii = (48.0, 56.0, 68.0, 82.0, 98.0, 118.0, 145.0, 180.0, 220.0, 265.0)
+    tested_centers: set[tuple[int, int]] = set()
+
+    for r_mil in search_radii:
+        ring_full_hits: list[dict[str, Any]] = []
+        for ax, ay in anchor_pts:
+            for deg in range(0, 360, 15):
+                rad = math.radians(deg)
+                cx = round(ax + r_mil * math.cos(rad), 2)
+                cy = round(ay + r_mil * math.sin(rad), 2)
+                ckey = (int(round(cx * 2.0)), int(round(cy * 2.0)))
+                if ckey in tested_centers:
+                    continue
+                tested_centers.add(ckey)
+                if prepped_center_block is not None and prepped_center_block.contains(Point(cx, cy)):
+                    continue
+                for ang in _ordered_angles_toward(cx, cy, ax, ay):
+                    ev = _evaluate_candidate(cx, cy, ang)
+                    if ev is None:
+                        continue
+                    if ev["fully_connected"]:
+                        ring_full_hits.append(ev)
+                        break
+                    if best_partial is None or ev["_score"] > best_partial["_score"]:
+                        best_partial = ev
+        if ring_full_hits:
+            ring_full_hits.sort(key=lambda d: d["_score"], reverse=True)
+            top_res = dict(ring_full_hits[0])
+            top_res.pop("_score", None)
+            return top_res
+
+    if best_partial is not None:
+        top_res = dict(best_partial)
+        top_res.pop("_score", None)
+        return top_res
+
+    # Board-wide safe fallback scan if all 265-mil rings around anchor were 100% occupied
+    ax0, ay0 = anchor_pts[0]
+    if safe_board_comp is not None and not safe_board_comp.is_empty:
+        minx, miny, maxx, maxy = safe_board_comp.bounds
+    else:
+        minx, miny, maxx, maxy = ax0 - 450.0, ay0 - 450.0, ax0 + 450.0, ay0 + 450.0
+
+    grid_pts: list[tuple[float, float]] = []
+    gy = miny + 15.0
+    while gy <= maxy - 15.0:
+        gx = minx + 15.0
+        while gx <= maxx - 15.0:
+            grid_pts.append((round(gx, 2), round(gy, 2)))
+            gx += 45.0
+        gy += 45.0
+    grid_pts.sort(key=lambda pt: math.hypot(pt[0] - ax0, pt[1] - ay0))
+
+    for gx, gy in grid_pts:
+        if prepped_center_block is not None and prepped_center_block.contains(Point(gx, gy)):
+            continue
+        for ang in (0.0, 90.0):
+            ev = _evaluate_candidate(gx, gy, ang)
+            if ev is not None:
+                top_res = dict(ev)
+                top_res.pop("_score", None)
+                return top_res
+
+    # Ultimate fallback when board has zero free interior area: return anchor offset without auto_lines
+    fx = round(ax0 + 120.0, 4)
+    fy = round(ay0, 4)
+    p1_xy, p2_xy, _, _, _ = _compute_passive_footprint_geoms(fx, fy, 0.0, pkg_norm)
+    return {
+        "pcb_x": fx,
+        "pcb_y": fy,
+        "angle": 0.0,
+        "layer_id": eff_layer,
+        "pad1_xy": p1_xy,
+        "pad2_xy": p2_xy,
+        "auto_lines": [],
+        "auto_vias": [],
+        "net_a_connected": False,
+        "net_b_connected": False,
+        "fully_connected": False,
+        "fallback_ratline_note": (
+            f"整板可用净空极度受限，新 {pkg_norm} 电容暂置于 ({fx:.1f}, {fy:.1f}) mil 并绑定 PAD_NET 飞线，"
+            "未自动拉线打孔以防短路，请人工腾挪空间并连线。"
+        ),
+    }
+
+
+def plan_added_passive_auto_connections(
+    doc: PcbDocument,
+    *,
+    anchor_designator: str = "",
+    package: str = "0402",
+    layer_id: int = 1,
+    net_a: str = "3V3",
+    net_b: str = "GND",
+    preferred_xy: tuple[float, float] | None = None,
+    min_clearance_mil: float = 6.5,
+    trace_width_mil: float = 12.0,
+) -> dict[str, Any]:
+    """Deterministically plan collision-safe nearby SMD placement + last-centimeter net_a/net_b copper traces & vias."""
+    return _plan_passive_with_reservations(
+        doc,
+        anchor_designator=anchor_designator,
+        package=package,
+        layer_id=layer_id,
+        net_a=net_a,
+        net_b=net_b,
+        preferred_xy=preferred_xy,
+        min_clearance_mil=min_clearance_mil,
+        trace_width_mil=trace_width_mil,
+        prior_plans=None,
+    )
 
 
 def _pick_free_pcb_spot_near(
@@ -301,6 +1326,7 @@ def build_power_upgrade_reshape_items(
     # Track scheduled additions so duplicate MISSING_DECOUPLING_CAP on the same rail isn't added twice
     scheduled_new_cap_rails: set[tuple[str, str]] = set()  # (rail_upper, cap_kind)
     scheduled_pour_targets: set[tuple[str, int]] = set()
+    scheduled_pcb_plans: list[dict[str, Any]] = []
 
     for f in preflight_report.findings:
         des = f.designators[0] if f.designators else ""
@@ -510,21 +1536,72 @@ def build_power_upgrade_reshape_items(
                 "voltage_rating": "10V" if is_bulk else "16V",
             }
             sch_x, sch_y = _pick_free_sch_spot(sch_doc, anchor_des=des)
-            pcb_spot = (
-                _pick_free_pcb_spot_near(doc, comp.x, comp.y, layer_id=comp.layer_id)
-                if comp is not None
-                else None
+            chosen_pkg = str(top.get("package", pref_pkg))
+            comp_layer = comp.layer_id if (comp is not None and comp.layer_id in (1, 2)) else 1
+            if scheduled_pcb_plans:
+                auto_conn = _plan_passive_with_reservations(
+                    doc,
+                    anchor_designator=des,
+                    package=chosen_pkg,
+                    layer_id=comp_layer,
+                    net_a=rail,
+                    net_b="GND",
+                    min_clearance_mil=min_clearance_mil,
+                    trace_width_mil=12.0,
+                    prior_plans=scheduled_pcb_plans,
+                )
+            else:
+                auto_conn = plan_added_passive_auto_connections(
+                    doc,
+                    anchor_designator=des,
+                    package=chosen_pkg,
+                    layer_id=comp_layer,
+                    net_a=rail,
+                    net_b="GND",
+                    min_clearance_mil=min_clearance_mil,
+                    trace_width_mil=12.0,
+                )
+            scheduled_pcb_plans.append(
+                {
+                    **auto_conn,
+                    "package": chosen_pkg,
+                    "net_a": rail,
+                    "net_b": "GND",
+                }
             )
+            fully_conn = bool(auto_conn.get("fully_connected"))
+            n_auto_lines = len(auto_conn.get("auto_lines") or [])
+            n_auto_vias = len(auto_conn.get("auto_vias") or [])
+            if fully_conn:
+                summary_txt = (
+                    f"{des or '电源芯片'} 的供电轨 '{rail}' 缺少{'微法级储能稳压电容' if is_bulk else '100nF 高频退耦电容'}；"
+                    f"确认后将在原理图自动新增电容（接入 {rail} 与 GND），同步在 PCB ({auto_conn['pcb_x']:.1f}, {auto_conn['pcb_y']:.1f}) mil "
+                    f"就近防撞摆位并自动生成 {n_auto_lines} 段短铜线"
+                    + (f"与 {n_auto_vias} 颗 NORMAL 过孔" if n_auto_vias else "")
+                    + f"直连电源与地（消灭飞线，BOM 料号 {top['lcsc_id']}）。"
+                )
+                risk_txt = (
+                    f"新电容已通过 Shapely 全层防撞校验（异网净距 ≥{min_clearance_mil:g} mil），"
+                    f"自动生成最后一厘米短铜线"
+                    + ("与 NORMAL 过孔" if n_auto_vias else "")
+                    + "，重铺铜后零飞线连通。"
+                )
+            else:
+                summary_txt = (
+                    f"{des or '电源芯片'} 的供电轨 '{rail}' 缺少{'微法级储能稳压电容' if is_bulk else '100nF 高频退耦电容'}；"
+                    f"确认后将在原理图自动新增电容（接入 {rail} 与 GND），同步在 PCB 安全空白区放置封装焊盘与 BOM 条目（{top['lcsc_id']}），"
+                    "受异网密集走线阻挡的引脚将安全保留飞线（详见 ECO.md 提示）。"
+                )
+                risk_txt = str(auto_conn.get("fallback_ratline_note") or (
+                    "周围异网走线密集封锁，为避免强行穿线短路，未接通端仅安全放置焊盘与网络飞线 (PAD_NET)，请按 ECO.md 手动微调。"
+                ))
             tier = "P0_CRITICAL" if f.code == "DCDC_MISSING_HOT_LOOP_CAP" else "P1_RECOMMENDED"
             items.append(
                 {
                     "tier": tier,
                     "domain": "power_upgrade",
                     "title": f"在 '{rail}' 电源轨补增{'储能稳压' if is_bulk else '高频退耦'}电容 ({top['value']} {top['package']})",
-                    "plain_summary": (
-                        f"{des or '电源芯片'} 的供电轨 '{rail}' 缺少{'微法级储能稳压电容' if is_bulk else '100nF 高频退耦电容'}；"
-                        f"确认后将在原理图自动新增电容（接入 {rail} 与 GND），并同步在 PCB 空白安全区放置封装焊盘与 BOM 条目（{top['lcsc_id']}）。"
-                    ),
+                    "plain_summary": summary_txt,
                     "finding_codes": [f.code],
                     "designators": [des] if des else [],
                     "nets": [rail, "GND"],
@@ -536,7 +1613,7 @@ def build_power_upgrade_reshape_items(
                         "role": "capacitor",
                         "prefix": "C",
                         "value": top.get("value", target_val),
-                        "package": top.get("package", pref_pkg),
+                        "package": chosen_pkg,
                         "lcsc_id": top.get("lcsc_id", ""),
                         "mpn": top.get("mpn", ""),
                         "manufacturer": top.get("manufacturer", ""),
@@ -545,12 +1622,22 @@ def build_power_upgrade_reshape_items(
                         "net_b": "GND",
                         "sch_x": sch_x,
                         "sch_y": sch_y,
-                        "pcb_x": pcb_spot[0] if pcb_spot else None,
-                        "pcb_y": pcb_spot[1] if pcb_spot else None,
+                        "pcb_x": auto_conn["pcb_x"],
+                        "pcb_y": auto_conn["pcb_y"],
+                        "angle": auto_conn["angle"],
+                        "layer_id": auto_conn["layer_id"],
+                        "pad1_xy": list(auto_conn["pad1_xy"]),
+                        "pad2_xy": list(auto_conn["pad2_xy"]),
+                        "auto_lines": auto_conn["auto_lines"],
+                        "auto_vias": auto_conn["auto_vias"],
+                        "net_a_connected": auto_conn["net_a_connected"],
+                        "net_b_connected": auto_conn["net_b_connected"],
+                        "fully_connected": auto_conn["fully_connected"],
+                        "fallback_ratline_note": auto_conn["fallback_ratline_note"],
                         "anchor_designator": des,
                     },
                     "adjustable_fields": ["value", "package", "lcsc_id", "voltage_rating", "net_a", "net_b"],
-                    "risk_note": "新增器件在 PCB 端仅放置焊盘与网络飞线 (PAD_NET)，实板布线前需就近拉线打孔接通电源与地。",
+                    "risk_note": risk_txt,
                 }
             )
             continue
