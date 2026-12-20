@@ -1,6 +1,6 @@
 {
-  "git_commit": "ee14e9e",
-  "generated_at_utc": "2026-12-18 17:25:43 UTC",
+  "git_commit": "40e6c1b",
+  "generated_at_utc": "2026-12-20 14:16:15 UTC",
   "unique_passing_vendors": 1,
   "total_registered_vendors": 12,
   "executed_vendors": [
@@ -22,12 +22,12 @@
       "model_version": "gemini-antigravity-host",
       "access_channel": "宿主:Google Antigravity",
       "commits": [
-        "ee14e9e"
+        "40e6c1b"
       ],
       "same_current_commit": true,
       "all_3_passed": true,
       "counted_for_leaderboard": true,
-      "total_elapsed_sec": 0.2,
+      "total_elapsed_sec": 0.19,
       "total_tool_calls": 9,
       "cases": {
         "case1_esp32_2g4": {
@@ -36,13 +36,13 @@
           "agent_host": "Google Antigravity",
           "model_name": "gemini-antigravity-host",
           "model_version": "gemini-antigravity-host",
-          "git_commit": "ee14e9e",
+          "git_commit": "40e6c1b",
           "case_id": "case1_esp32_2g4",
           "expected_criteria": "Z0=50Ω±5%, 90°拐角=0, 缝合孔覆盖率>=90%, 写入天线净空 REGION, DRC=0",
           "command": "[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run esp32_2g4_4layer",
           "turns": 3,
           "tool_calls_executed": 3,
-          "elapsed_sec": 0.073,
+          "elapsed_sec": 0.067,
           "acceptance_passed": true,
           "last_fix_result": {
             "acceptance_passed": true,
@@ -155,13 +155,13 @@
           "agent_host": "Google Antigravity",
           "model_name": "gemini-antigravity-host",
           "model_version": "gemini-antigravity-host",
-          "git_commit": "ee14e9e",
+          "git_commit": "40e6c1b",
           "case_id": "case2_lora_split_gnd",
           "expected_criteria": "检出缺叠层/跨分割/串扰/Stub/并联电感；按 JLC04161H-7628 修至 50Ω±5%, Stub=0, 拐角=0, 覆盖>=90%, DRC=0",
           "command": "[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run lora_subg_split_gnd",
           "turns": 3,
           "tool_calls_executed": 3,
-          "elapsed_sec": 0.068,
+          "elapsed_sec": 0.066,
           "acceptance_passed": true,
           "last_fix_result": {
             "acceptance_passed": true,
@@ -307,13 +307,13 @@
           "agent_host": "Google Antigravity",
           "model_name": "gemini-antigravity-host",
           "model_version": "gemini-antigravity-host",
-          "git_commit": "ee14e9e",
+          "git_commit": "40e6c1b",
           "case_id": "case3_usb_diff_90r",
           "expected_criteria": "差分阻抗 Zdiff=90Ω±5%, 换层过孔漏伴随回流地孔=0, DRC=0",
           "command": "[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run usb_hs_diff_4layer",
           "turns": 3,
           "tool_calls_executed": 3,
-          "elapsed_sec": 0.063,
+          "elapsed_sec": 0.061,
           "acceptance_passed": true,
           "last_fix_result": {
             "acceptance_passed": true,
