@@ -1347,7 +1347,11 @@ class SafeEpcb2Patcher:
         payload.setdefault("zIndex", -1)
         self._pending_lines.append(self._format_record("COMPONENT", comp.id, self._alloc_ticket(), payload))
 
-        # Keep component silkscreen/designator child ATTR coordinates aligned with the moved body
+        # Update in-memory component & expanded world pad coordinates/rotations
+        rad_delta = math.radians(target_angle - old_angle)
+        ca, sa = math.cos(rad_delta), math.sin(rad_delta)
+
+        # Keep component silkscreen/designator child ATTR coordinates properly rotated & translated with the body
         for arec in self.doc.compacted_records.values():
             if (
                 arec.rec_type == "ATTR"
@@ -1357,14 +1361,13 @@ class SafeEpcb2Patcher:
                 and arec.data.get("y") is not None
             ):
                 na = dict(arec.data)
-                na["x"] = round(float(na["x"]) + dx, 4)
-                na["y"] = round(float(na["y"]) + dy, 4)
+                rx = float(na["x"]) - old_x
+                ry = float(na["y"]) - old_y
+                na["x"] = round(nx + rx * ca - ry * sa, 4)
+                na["y"] = round(ny + rx * sa + ry * ca, 4)
                 arec.data = na
                 self._pending_lines.append(self._format_record("ATTR", arec.rec_id, self._alloc_ticket(), na))
 
-        # Update in-memory component & expanded world pad coordinates/rotations
-        rad_delta = math.radians(target_angle - old_angle)
-        ca, sa = math.cos(rad_delta), math.sin(rad_delta)
         comp.x = nx
         comp.y = ny
         comp.angle = target_angle
@@ -1395,6 +1398,94 @@ class SafeEpcb2Patcher:
             "new_angle": target_angle,
             "moved_pads": moved_pads,
         }
+
+    def set_component_designator_pos(
+        self,
+        comp: ComponentPrimitive,
+        x: float,
+        y: float,
+        angle: float = 0.0,
+    ) -> bool:
+        """Explicitly position a component's silkscreen Designator ATTR cleanly inside the board."""
+        updated = False
+        for arec in self.doc.compacted_records.values():
+            if (
+                arec.rec_type == "ATTR"
+                and isinstance(arec.data, dict)
+                and str(arec.data.get("parentId") or "") == comp.id
+                and str(arec.data.get("key") or "") == "Designator"
+            ):
+                na = dict(arec.data)
+                na["x"] = round(float(x), 4)
+                na["y"] = round(float(y), 4)
+                na["angle"] = round(float(angle) % 360.0, 4)
+                arec.data = na
+                self._pending_lines.append(self._format_record("ATTR", arec.rec_id, self._alloc_ticket(), na))
+                updated = True
+        return updated
+
+    def set_board_outline_rect(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        *,
+        corner_radius_mil: float = 40.0,
+        width_mil: float = 10.0,
+    ) -> str:
+        """Replace PCB Board Outline with a native EasyEDA Pro V3 POLY (`polyType='BOARD_OUTLINE'`, `layerId=11`)."""
+        # Tombstone any existing L11 LINE or BOARD_OUTLINE POLY records
+        for (rtype, rid), rec in list(self.doc.compacted_records.items()):
+            if not isinstance(rec.data, dict):
+                continue
+            lid = int(rec.data.get("layerId", 0) or 0)
+            if rtype == "LINE" and lid == 11:
+                self.delete_line(rid)
+            elif rtype == "POLY" and (lid == 11 or str(rec.data.get("polyType") or "") == "BOARD_OUTLINE"):
+                self._pending_lines.append(self._format_record("POLY", rid, self._alloc_ticket(), None))
+        self.doc.board_outline.clear()
+
+        lx, rx = round(min(x0, x1), 4), round(max(x0, x1), 4)
+        by, ty = round(min(y0, y1), 4), round(max(y0, y1), 4)
+        w = round(rx - lx, 4)
+        h = round(ty - by, 4)
+        cr = round(max(0.0, min(float(corner_radius_mil), min(w, h) * 0.25)), 4)
+
+        rec_id = self._new_id()
+        t_val = self._alloc_ticket()
+        # EasyEDA V3 "R" rect uses top-left (lx, ty) in Y-up coordinates
+        payload = {
+            "partitionId": "",
+            "groupId": 0,
+            "netName": "",
+            "layerId": 11,
+            "width": round(float(width_mil), 4),
+            "path": ["R", lx, ty, w, h, 0, cr],
+            "locked": False,
+            "zIndex": -1,
+            "polyType": "BOARD_OUTLINE",
+        }
+        self._pending_lines.append(self._format_record("POLY", rec_id, t_val, payload))
+        # Update in-memory doc.board_outline so A* router & preflight immediately use the new boundary
+        pts = [(lx, by), (rx, by), (rx, ty), (lx, ty), (lx, by)]
+        for i in range(4):
+            self.doc.board_outline.append(
+                LinePrimitive(
+                    id=f"{rec_id}_p0_{i}",
+                    ticket=t_val,
+                    net_name="",
+                    layer_id=11,
+                    start_x=pts[i][0],
+                    start_y=pts[i][1],
+                    end_x=pts[i + 1][0],
+                    end_y=pts[i + 1][1],
+                    width=float(width_mil),
+                    locked=False,
+                    raw=payload,
+                )
+            )
+        return rec_id
 
     @staticmethod
     def _format_dochead(doc_type: str, doc_uuid: str, client: str = "rf_pilot") -> str:

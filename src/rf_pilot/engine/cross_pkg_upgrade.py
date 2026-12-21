@@ -365,7 +365,7 @@ def _build_esp32_pin_and_subsystem_plan(
         "added_components": added,
         "sch_specs": sch_specs,
         "pin_migration_table": pin_migration,
-        "recommended_board_mil": (1800.0, 2550.0),  # 45.7mm x 64.8mm 4-layer board
+        "recommended_board_mil": (1800.0, 2600.0),  # 45.7mm x 66.0mm 4-layer DevKitC-style board (encloses antenna & headers)
     }
 
 
@@ -860,13 +860,8 @@ def _layout_and_route_upgraded_4layer_pcb(
     board_w, board_h = plan["recommended_board_mil"]
     board_poly = Polygon([(0.0, 0.0), (board_w, 0.0), (board_w, board_h), (0.0, board_h), (0.0, 0.0)])
 
-    # Delete any leftover outline lines & draw clean expanded L11 board outline
-    for ol in list(doc.board_outline):
-        patcher.delete_line(ol.id)
-    doc.board_outline.clear()
-    outline_pts = [(0.0, 0.0), (board_w, 0.0), (board_w, board_h), (0.0, board_h), (0.0, 0.0)]
-    for i in range(4):
-        patcher.add_line("", 11, outline_pts[i][0], outline_pts[i][1], outline_pts[i + 1][0], outline_pts[i + 1][1], 10.0)
+    # Replace template outline with native EasyEDA Pro V3 POLY (`polyType='BOARD_OUTLINE'`, `layerId=11`, rounded corners)
+    patcher.set_board_outline_rect(0.0, 0.0, board_w, board_h, corner_radius_mil=40.0, width_mil=10.0)
 
     # Identify inner copper layers dynamically (e.g. L15=GND, L17=3V3)
     copper_lids = doc.copper_layer_ids()
@@ -877,11 +872,11 @@ def _layout_and_route_upgraded_4layer_pcb(
     role_by_des = {sp["des"].upper(): sp["role"] for sp in plan["sch_specs"]}
     comp_by_des = {c.designator.upper(): c for c in doc.components.values() if c.designator}
 
-    # 1. Place Primary MCU at Top-Center (antenna overhanging top edge if wireless module!)
+    # 1. Place Primary MCU at Top-Center (antenna enclosed inside top board outline with 4-layer PROHIBIT keepout!)
     mcu_des = plan["old_mcu_designator"].upper()
     mcu_comp = comp_by_des[mcu_des]
     mcu_cx = board_w / 2.0
-    mcu_cy = board_h - 680.0 if plan["is_wireless_module"] else board_h - 550.0
+    mcu_cy = 1870.0 if plan["is_wireless_module"] else board_h - 550.0
     patcher.move_component(mcu_comp, mcu_cx, mcu_cy, new_angle=0.0)
 
     # Compute exact antenna keepout zone above MCU's top pad row if wireless module
@@ -902,9 +897,25 @@ def _layout_and_route_upgraded_4layer_pcb(
             )
         antenna_keepout_poly = Polygon([(ant_x0, ant_y0), (ant_x1, ant_y0), (ant_x1, ant_y1), (ant_x0, ant_y1)])
 
-    # 2. Add solid inner GND & 3V3 plane pours (strictly recessed below antenna keepout line — 0% intrusion!)
+    # 2. Add solid inner GND & 3V3 plane pours (Full-board U-shape up to top edge, ONLY carving out center antenna bay!)
     pour_top_y = (round(mcu_bbox[3] - 14.0, 1) if plan["is_wireless_module"] else (board_h - 25.0))
-    plane_coords = [(25.0, 25.0), (board_w - 25.0, 25.0), (board_w - 25.0, pour_top_y), (25.0, pour_top_y), (25.0, 25.0)]
+    if plan["is_wireless_module"]:
+        wing_top_y = round(board_h - 20.0, 1)
+        wing_left_x = round(ant_x0 - 18.0, 1)
+        wing_right_x = round(ant_x1 + 18.0, 1)
+        plane_coords = [
+            (25.0, 25.0),
+            (board_w - 25.0, 25.0),
+            (board_w - 25.0, wing_top_y),
+            (wing_right_x, wing_top_y),
+            (wing_right_x, pour_top_y),
+            (wing_left_x, pour_top_y),
+            (wing_left_x, wing_top_y),
+            (25.0, wing_top_y),
+            (25.0, 25.0),
+        ]
+    else:
+        plane_coords = [(25.0, 25.0), (board_w - 25.0, 25.0), (board_w - 25.0, pour_top_y), (25.0, pour_top_y), (25.0, 25.0)]
     patcher.add_pour("GND", inner_gnd_layer, plane_coords, name="INNER_GND_PLANE", order=0, outline_inset_mil=15.0)
     patcher.add_pour("3V3", inner_pwr_layer, plane_coords, name="INNER_3V3_PLANE", order=0, outline_inset_mil=15.0)
 
@@ -918,8 +929,8 @@ def _layout_and_route_upgraded_4layer_pcb(
         ])
     ]
 
-    # 3. Orient & place Left/Right 20P Headers so Pin 1 is at TOP and Pin 20 at BOTTOM (zero crossing!)
-    for role, target_x in (("hdr_left", 110.0), ("hdr_right", board_w - 110.0)):
+    # 3. Orient & place Left/Right 20P Headers aligned with MCU (Pin 1 at TOP ~2230, Pin 20 ~330, 100% INSIDE board & copper!)
+    for role, target_x in (("hdr_left", 120.0), ("hdr_right", board_w - 120.0)):
         h_des = next((d for d, r in role_by_des.items() if r == role), None)
         if not h_des or h_des not in comp_by_des:
             continue
@@ -935,7 +946,7 @@ def _layout_and_route_upgraded_4layer_pcb(
                 best_ang = cand_ang
                 break
         patcher.move_component(hc, target_x, 1280.0, new_angle=best_ang)
-        # Center header vertically to span neatly from y ~ 2230 down to y ~ 330
+        # Center header vertically to span neatly from y ~ 2230 down to y ~ 330 (aligned with U3 & inside U-wing pours!)
         hb = _comp_pad_bbox(doc, hc)
         dy_align = 1280.0 - 0.5 * (hb[1] + hb[3])
         patcher.move_component(hc, target_x, 1280.0 + dy_align, new_angle=best_ang)
@@ -1002,6 +1013,29 @@ def _layout_and_route_upgraded_4layer_pcb(
             doc, patcher, comp, pref_xy, pref_ang, occupied, board_poly, antenna_keepout_poly
         )
         placed_coords[des] = final_xy
+
+    # 4b. Tidy ALL component silkscreen Designator labels cleanly outside pad bboxes & strictly inside board outline!
+    for sp in plan["sch_specs"]:
+        des = sp["des"].upper()
+        role = sp["role"]
+        comp = comp_by_des.get(des)
+        if comp is None:
+            continue
+        cb = _comp_pad_bbox(doc, comp)
+        if role == "mcu":
+            # Inside ESP32-S3 metal shield canopy (never colliding with antenna silkscreen or top edge!)
+            patcher.set_component_designator_pos(comp, round(0.5 * (cb[0] + cb[2]) - 35.0, 1), round(cb[3] - 180.0, 1), angle=0.0)
+        elif role == "hdr_left":
+            # Cleanly above Pin 1, strictly inside board outline
+            patcher.set_component_designator_pos(comp, round(cb[0], 1), round(min(board_h - 90.0, cb[3] + 55.0), 1), angle=0.0)
+        elif role == "hdr_right":
+            patcher.set_component_designator_pos(comp, round(cb[0] - 10.0, 1), round(min(board_h - 90.0, cb[3] + 55.0), 1), angle=0.0)
+        elif role == "usb":
+            patcher.set_component_designator_pos(comp, round(cb[0] + 20.0, 1), round(cb[3] + 35.0, 1), angle=0.0)
+        else:
+            dx_lbl = max(65.0, min(board_w - 150.0, round(0.5 * (cb[0] + cb[2]) - 35.0, 1)))
+            dy_lbl = max(55.0, min(board_h - 85.0, round(cb[3] + 26.0, 1)))
+            patcher.set_component_designator_pos(comp, dx_lbl, dy_lbl, angle=0.0)
 
     # 5. Build PhysicsAwareAStarRouter (standard JLCPCB 12/22 mil vias!) & attach SMD GND/3V3 plane vias FIRST!
     t0 = time.perf_counter()
@@ -1102,6 +1136,72 @@ def _layout_and_route_upgraded_4layer_pcb(
                 if r_main["routed"] and r_back["routed"]:
                     ripup_count += 1
 
+    # 7. Add Top (L1) & Bottom (L2) outer-layer GND copper pours (DevKitC U-shape: 0% in antenna bay, keepIsland=False!)
+    #    plus collision-safe perimeter & antenna-edge SUTURE GND stitching vias tying L1 <-> L15 <-> L2 together!
+    patcher.add_pour("GND", 1, plane_coords, name="TOP_GND_POUR", order=1, outline_inset_mil=18.0)
+    patcher.add_pour("GND", 2, plane_coords, name="BOTTOM_GND_POUR", order=1, outline_inset_mil=18.0)
+
+    stitch_vias_added = 0
+    stitch_candidates: list[tuple[float, float]] = []
+    # Antenna-edge ground fence just below U3's PCB antenna keepout line + top-left/top-right corner grounding vias!
+    if plan["is_wireless_module"]:
+        fy = round(pour_top_y - 32.0, 1)
+        for fx in range(int(ant_x0 + 40), int(ant_x1 - 30), 110):
+            stitch_candidates.append((float(fx), fy))
+        top_vy = round(board_h - 110.0, 1)
+        stitch_candidates.extend(
+            [
+                (120.0, top_vy),
+                (300.0, top_vy),
+                (round(board_w - 300.0, 1), top_vy),
+                (round(board_w - 120.0, 1), top_vy),
+            ]
+        )
+    # Board perimeter GND shielding fence (left/right/bottom/top-wings)
+    for py in range(180, int(pour_top_y) - 40, 220):
+        stitch_candidates.append((42.0, float(py)))
+        stitch_candidates.append((board_w - 42.0, float(py)))
+    for px in range(220, int(board_w) - 180, 220):
+        stitch_candidates.append((float(px), 42.0))
+
+    if stitch_candidates:
+        f_obs_stitch = [_build_foreign_obstacles(doc, {"GND"}, lid) for lid in (1, 2, inner_gnd_layer, inner_pwr_layer)]
+        all_pad_nogo = unary_union(
+            [
+                pad_to_geometry(p).buffer(11.0 + (15.0 if p.layer_id == 12 else 6.0))
+                for p in doc.pads.values()
+            ]
+        ) if doc.pads else Polygon()
+        slot_nogo = unary_union(
+            [
+                parse_complex_polygon(fl.path).buffer(25.0)
+                for fl in doc.fills.values()
+                if fl.layer_id == 12 and parse_complex_polygon(fl.path) is not None
+            ]
+        ) if any(fl.layer_id == 12 for fl in doc.fills.values()) else Polygon()
+        pour_poly = parse_complex_polygon(
+            next((p.path for p in doc.pours.values() if p.layer_id == 1 and p.net_name.upper() == "GND"), [])
+        )
+        pour_safe = pour_poly.buffer(-22.0) if (pour_poly is not None and not pour_poly.is_empty) else Polygon()
+
+        for sx, sy in stitch_candidates:
+            pt = Point(sx, sy)
+            if pour_safe.is_empty or not pour_safe.contains(pt):
+                continue
+            if antenna_keepout_poly is not None and pt.buffer(24.0).intersects(antenna_keepout_poly):
+                continue
+            if not all_pad_nogo.is_empty and pt.intersects(all_pad_nogo):
+                continue
+            if not slot_nogo.is_empty and pt.intersects(slot_nogo):
+                continue
+            vdisc = pt.buffer(11.0 + 9.0)
+            if any(not o.is_empty and vdisc.intersects(o) for o in f_obs_stitch):
+                continue
+            if any(math.hypot(sx - ev.center_x, sy - ev.center_y) < 36.0 for ev in doc.vias.values()):
+                continue
+            patcher.add_via(sx, sy, net_name="GND", hole_diameter=12.0, via_diameter=22.0, via_type="SUTURE")
+            stitch_vias_added += 1
+
     # Re-check any remaining orphaned GND pads after all routing
     rem_gnd_orphans = _find_orphaned_gnd_pads(doc, inner_gnd_layer)
     route_elapsed_s = round(time.perf_counter() - t0, 3)
@@ -1123,6 +1223,8 @@ def _layout_and_route_upgraded_4layer_pcb(
         "inner_pwr_layer": inner_pwr_layer,
         "gnd_plane_vias": gnd_attach["connected"],
         "v33_plane_vias": v33_attach["connected"],
+        "outer_gnd_pours_added": 2,
+        "stitching_vias_added": stitch_vias_added,
         "gnd_unconnected": gnd_attach["unconnected"],
         "v33_unconnected": v33_attach["unconnected"],
         "remaining_gnd_orphans": len(rem_gnd_orphans),

@@ -153,3 +153,23 @@ def test_cross_pkg_upgrade_live_e2e_esp32_s3(tmp_path: Path) -> None:
     for key in ("bom_csv", "board_pins_h", "eco_md", "report_html"):
         assert Path(res["deliverables"][key]).is_file()
     assert Path(res["output_eprj3"]).is_file()
+
+    # Verify native BOARD_OUTLINE POLY exists, ALL 4 copper layers have pours (L1/L2/L15/L17), & silkscreen stays inside!
+    final_doc = parse_epcb2(res["output_epcb2"])
+    pour_layers = {p.layer_id for p in final_doc.pours.values()}
+    assert {1, 2}.issubset(pour_layers), f"Expected Top/Bottom GND pours, got layers {pour_layers}"
+    assert len(pour_layers) >= 4
+    outline_polys = [
+        r.data
+        for r in final_doc.compacted_records.values()
+        if r.rec_type == "POLY" and isinstance(r.data, dict) and r.data.get("polyType") == "BOARD_OUTLINE"
+    ]
+    assert len(outline_polys) == 1
+    bw_mil = res["summary"]["new_board_mm"][0] / 0.0254
+    bh_mil = res["summary"]["new_board_mm"][1] / 0.0254
+    for r in final_doc.compacted_records.values():
+        if r.rec_type == "ATTR" and isinstance(r.data, dict) and r.data.get("key") == "Designator":
+            x_v, y_v = r.data.get("x"), r.data.get("y")
+            if x_v is not None and y_v is not None:
+                assert 0.0 <= float(x_v) <= bw_mil + 20.0, f"Designator out of X bounds: {r.data}"
+                assert 0.0 <= float(y_v) <= bh_mil + 20.0, f"Designator out of Y bounds: {r.data}"
