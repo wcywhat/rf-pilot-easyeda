@@ -20,6 +20,7 @@ Every finding explicitly labels `confidence`:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -30,6 +31,7 @@ from rf_pilot.eprj3.geometry import (
     arc_to_linestring,
     build_layer_copper_geometry,
     fill_to_geometry,
+    is_ground_net_name,
     line_to_geometry,
     pad_to_geometry,
     via_to_geometry,
@@ -710,6 +712,227 @@ def _check_boot_and_interfaces(doc: PcbDocument) -> list[PreflightFinding]:
     return findings
 
 
+_DIFF_PREFIX_RE = re.compile(
+    r"^(USB|MIPI|HDMI|LVDS|PCIE|ETH|MDI|CAN|RS485|DIFF|DSI|CSI|SGMII|SATA|DP\d|TX\d?|RX\d?|CLK)",
+    re.IGNORECASE,
+)
+_DIFF_SUFFIX_PAIRS: tuple[tuple[str, str], ...] = (
+    ("_D_P", "_D_N"),
+    ("_DP", "_DM"),
+    ("_D+", "_D-"),
+    ("_P", "_N"),
+    ("DP", "DM"),
+    ("+", "-"),
+)
+
+
+def discover_differential_pairs(doc: PcbDocument) -> list[tuple[str, str, float]]:
+    """Auto-discover routed high-speed differential pairs `(pos_net, neg_net, target_zdiff_ohm)` on `doc`."""
+    routed_nets: dict[str, str] = {}
+    for ln in doc.lines.values():
+        if ln.net_name and ln.layer_id != 11:
+            routed_nets.setdefault(ln.net_name.strip().upper(), ln.net_name.strip())
+    for ac in doc.arcs.values():
+        if ac.net_name and ac.layer_id != 11:
+            routed_nets.setdefault(ac.net_name.strip().upper(), ac.net_name.strip())
+
+    pairs: list[tuple[str, str, float]] = []
+    used: set[str] = set()
+    for u_name in sorted(routed_nets.keys()):
+        if u_name in used:
+            continue
+        if is_ground_net_name(u_name) or any(k in u_name for k in ("VCC", "VDD", "VBAT", "VBUS", "3V3", "5V", "12V", "LED", "SW")):
+            continue
+        for sp, sn in _DIFF_SUFFIX_PAIRS:
+            if not u_name.endswith(sp) or len(u_name) <= len(sp):
+                continue
+            prefix = u_name[: -len(sp)]
+            if sp in ("+", "-") and not _DIFF_PREFIX_RE.match(prefix):
+                continue
+            if sp == "DP" and prefix and not _DIFF_PREFIX_RE.match(prefix):
+                continue
+            if sp == "_P" and not _DIFF_PREFIX_RE.match(prefix):
+                continue
+            cand_n = prefix + sn
+            if cand_n in routed_nets and cand_n != u_name and cand_n not in used:
+                p_real, n_real = routed_nets[u_name], routed_nets[cand_n]
+                if "USB" in prefix or u_name.startswith("USB"):
+                    tz = 90.0
+                elif "CAN" in prefix or "RS485" in prefix:
+                    tz = 120.0
+                else:
+                    tz = 100.0
+                pairs.append((p_real, n_real, tz))
+                used.add(u_name)
+                used.add(cand_n)
+                break
+    return pairs
+
+
+def _check_differential_pairs(doc: PcbDocument) -> list[PreflightFinding]:
+    """Audit every auto-discovered differential pair for uncoupled routing, split layers, length skew, and Zdiff."""
+    from .diff_pair import analyze_diff_pair
+
+    findings: list[PreflightFinding] = []
+    pairs = discover_differential_pairs(doc)
+    for pos_net, neg_net, target_zdiff in pairs:
+        p_lines = [l for l in doc.lines.values() if l.net_name == pos_net]
+        n_lines = [l for l in doc.lines.values() if l.net_name == neg_net]
+        p_arcs = [a for a in doc.arcs.values() if a.net_name == pos_net]
+        n_arcs = [a for a in doc.arcs.values() if a.net_name == neg_net]
+        if (len(p_lines) + len(p_arcs)) == 0 or (len(n_lines) + len(n_arcs)) == 0:
+            continue
+
+        # 1. Layer-coupling & pointwise P-to-N edge spacing audit
+        p_len_by_layer: dict[int, float] = {}
+        n_len_by_layer: dict[int, float] = {}
+        for l in p_lines:
+            p_len_by_layer[l.layer_id] = p_len_by_layer.get(l.layer_id, 0.0) + math.hypot(l.end_x - l.start_x, l.end_y - l.start_y)
+        for a in p_arcs:
+            p_len_by_layer[a.layer_id] = p_len_by_layer.get(a.layer_id, 0.0) + a.length_mil
+        for l in n_lines:
+            n_len_by_layer[l.layer_id] = n_len_by_layer.get(l.layer_id, 0.0) + math.hypot(l.end_x - l.start_x, l.end_y - l.start_y)
+        for a in n_arcs:
+            n_len_by_layer[a.layer_id] = n_len_by_layer.get(a.layer_id, 0.0) + a.length_mil
+
+        tot_p = sum(p_len_by_layer.values())
+        tot_n = sum(n_len_by_layer.values())
+        if max(tot_p, tot_n) < 40.0:
+            continue
+
+        split_layer_len = sum(
+            abs(p_len_by_layer.get(lid, 0.0) - n_len_by_layer.get(lid, 0.0))
+            for lid in (set(p_len_by_layer) | set(n_len_by_layer))
+        )
+        split_layer_pct = 100.0 * split_layer_len / max(tot_p + tot_n, 1.0)
+
+        avg_w = sum(l.width for l in (p_lines + n_lines)) / max(len(p_lines) + len(n_lines), 1)
+        sep_limit = max(28.0, 3.5 * avg_w)
+        n_geoms_by_layer: dict[int, list[LineString]] = {}
+        for nl in n_lines:
+            n_geoms_by_layer.setdefault(nl.layer_id, []).append(LineString([(nl.start_x, nl.start_y), (nl.end_x, nl.end_y)]))
+
+        sample_edges: list[float] = []
+        uncoupled_len = 0.0
+        worst_pt: tuple[float, float] | None = None
+        worst_edge = -1.0
+        for pl in p_lines:
+            seg_len = math.hypot(pl.end_x - pl.start_x, pl.end_y - pl.start_y)
+            if seg_len < 1.0:
+                continue
+            same_n = n_geoms_by_layer.get(pl.layer_id) or []
+            p_ls = LineString([(pl.start_x, pl.start_y), (pl.end_x, pl.end_y)])
+            n_s = max(1, int(math.ceil(seg_len / 50.0)))
+            step_len = seg_len / n_s
+            for k in range(n_s):
+                pt = p_ls.interpolate((k + 0.5) / n_s, normalized=True)
+                if not same_n:
+                    d_edge = 999.0
+                else:
+                    d_ctr = min(pt.distance(ng) for ng in same_n)
+                    d_edge = max(0.0, d_ctr - avg_w)
+                if d_edge < 900.0:
+                    sample_edges.append(d_edge)
+                if d_edge > sep_limit:
+                    uncoupled_len += step_len
+                    if d_edge > worst_edge:
+                        worst_edge = d_edge
+                        worst_pt = (round(pt.x, 1), round(pt.y, 1))
+
+        uncoupled_pct = 100.0 * uncoupled_len / max(tot_p, 1.0)
+        avg_edge = round(sum(sample_edges) / len(sample_edges), 1) if sample_edges else 999.0
+        max_edge = round(max(sample_edges), 1) if sample_edges else 999.0
+
+        if uncoupled_pct >= 35.0 or (set(p_len_by_layer) != set(n_len_by_layer) and split_layer_pct >= 20.0):
+            sev = "CRITICAL" if (uncoupled_pct >= 60.0 or split_layer_pct >= 30.0) else "WARNING"
+            findings.append(
+                PreflightFinding(
+                    code="DIFF_PAIR_UNCOUPLED",
+                    severity=sev,
+                    confidence="CONFIRMED",
+                    category="high_speed_diff",
+                    message=(
+                        f"差分对 {pos_net}/{neg_net} 严重解耦分家或跨异层走线："
+                        f"同层沿程平均边间距 {avg_edge} mil（最大 {max_edge} mil，超 {sep_limit:.1f} mil 解耦比例 {uncoupled_pct:.0f}%），"
+                        f"层分布 P={sorted(p_len_by_layer)} vs N={sorted(n_len_by_layer)}（应同层紧耦合并行布线！）"
+                    ),
+                    net_name=f"{pos_net}/{neg_net}",
+                    location_mil=worst_pt,
+                    metrics={
+                        "pos_net": pos_net,
+                        "neg_net": neg_net,
+                        "avg_edge_spacing_mil": avg_edge,
+                        "max_edge_spacing_mil": max_edge,
+                        "uncoupled_pct": round(uncoupled_pct, 1),
+                        "pos_layers": sorted(p_len_by_layer),
+                        "neg_layers": sorted(n_len_by_layer),
+                    },
+                )
+            )
+
+        # 2. Intra-pair length skew audit (recommends 45° serpentine length matching!)
+        skew_mil = round(abs(tot_p - tot_n), 1)
+        if skew_mil > 50.0:
+            shorter = pos_net if tot_p < tot_n else neg_net
+            sev = "CRITICAL" if skew_mil > 150.0 else "WARNING"
+            findings.append(
+                PreflightFinding(
+                    code="DIFF_PAIR_LENGTH_SKEW",
+                    severity=sev,
+                    confidence="CONFIRMED",
+                    category="high_speed_diff",
+                    message=(
+                        f"差分对 {pos_net}/{neg_net} 长度严重失配 {skew_mil:.1f} mil ({skew_mil*0.0254:.2f} mm > 50 mil 红线)："
+                        f"{pos_net}={tot_p:.1f} mil, {neg_net}={tot_n:.1f} mil，需对较短线 {shorter} 补 45° 蛇形绕等长！"
+                    ),
+                    net_name=f"{pos_net}/{neg_net}",
+                    location_mil=worst_pt,
+                    metrics={
+                        "pos_net": pos_net,
+                        "neg_net": neg_net,
+                        "pos_length_mil": round(tot_p, 1),
+                        "neg_length_mil": round(tot_n, 1),
+                        "skew_mil": skew_mil,
+                        "shorter_net": shorter,
+                    },
+                )
+            )
+
+        # 3. Coupled differential impedance audit via Kirschning-Jansen solver
+        try:
+            dr = analyze_diff_pair(doc, pos_net, neg_net, target_zdiff_ohm=target_zdiff, freq_ghz=0.48)
+            if dr.z_diff_error_pct > 15.0 and (dr.stackup_source == "epcb2_layer_phys" or dr.z_diff_error_pct > 25.0):
+                sev = "CRITICAL" if dr.z_diff_error_pct > 25.0 else "WARNING"
+                findings.append(
+                    PreflightFinding(
+                        code="DIFF_PAIR_IMPEDANCE_MISMATCH",
+                        severity=sev,
+                        confidence="CONFIRMED",
+                        category="high_speed_diff",
+                        message=(
+                            f"差分对 {pos_net}/{neg_net} 实测差分阻抗 Zdiff={dr.z_diff_ohm:.1f}Ω "
+                            f"(目标 {target_zdiff:.0f}Ω，偏差 {dr.z_diff_error_pct:.1f}% > 15%，"
+                            f"推荐紧耦合线宽 {dr.recommended_width_mil:.2f} mil / 间距 {dr.recommended_spacing_mil:.2f} mil)"
+                        ),
+                        net_name=f"{pos_net}/{neg_net}",
+                        location_mil=worst_pt,
+                        metrics={
+                            "pos_net": pos_net,
+                            "neg_net": neg_net,
+                            "z_diff_ohm": dr.z_diff_ohm,
+                            "target_zdiff_ohm": target_zdiff,
+                            "error_pct": dr.z_diff_error_pct,
+                            "recommended_width_mil": dr.recommended_width_mil,
+                            "recommended_spacing_mil": dr.recommended_spacing_mil,
+                        },
+                    )
+                )
+        except Exception:
+            pass
+
+    return findings
+
+
 def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
     """Execute full deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit."""
     pad_to_comp = _match_pad_to_comp(doc)
@@ -800,6 +1023,9 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         )
         for rf in raw_rlc
     ]
+
+    diff_findings = _check_differential_pairs(doc)
+    pi_emc_findings.extend(diff_findings)
 
     all_findings = (
         conn_findings + pwr_findings + xtal_findings + boot_findings + mod_findings + pi_emc_findings + rlc_findings

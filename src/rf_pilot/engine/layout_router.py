@@ -564,6 +564,7 @@ class PhysicsAwareAStarRouter:
         trace_width_mil: float,
         *,
         high_speed: bool = False,
+        ignore_nets: set[str] | None = None,
     ) -> tuple[dict[int, np.ndarray], np.ndarray, dict[int, np.ndarray], dict[int, Any]]:
         half_w_clr = trace_width_mil / 2.0 + self.min_clearance_mil + 1.0
         via_rad_clr = self.via_dia_mil / 2.0 + self.min_clearance_mil + 1.5
@@ -585,7 +586,7 @@ class PhysicsAwareAStarRouter:
                     else:
                         keepouts_by_layer.setdefault(rg.layer_id, []).append(gp)
 
-        net_u = net_name.strip().upper()
+        ignore_u = {net_name.strip().upper()} | {n.strip().upper() for n in (ignore_nets or set()) if n}
         for lid in self.routing_layers:
             bmask = ~self.in_board.copy()
             xmask = np.zeros((self.ny, self.nx), dtype=bool)
@@ -595,7 +596,7 @@ class PhysicsAwareAStarRouter:
                 if pad.layer_id not in (lid, 12):
                     continue
                 pg = pad_to_geometry(pad)
-                if pad.net_name.strip().upper() == net_u:
+                if pad.net_name.strip().upper() in ignore_u:
                     # NEVER drop a transition via on top of ANY same-net pad (SMD: no via-in-pad; TH: no hole-to-hole!)
                     if pad.layer_id == 12:
                         self._rasterize_geom(pg, self.via_dia_mil / 2.0 + 15.0, via_blocked)
@@ -622,13 +623,13 @@ class PhysicsAwareAStarRouter:
 
             for via in self.doc.vias.values():
                 vg = via_to_geometry(via)
-                if via.net_name.strip().upper() != net_u:
+                if via.net_name.strip().upper() not in ignore_u:
                     f_geoms.append(vg)
                     self._rasterize_geom(vg, half_w_clr, bmask)
                 self._rasterize_geom(vg, via_rad_clr, via_blocked)
 
             for ln in self.doc.lines.values():
-                if ln.layer_id != lid or ln.net_name.strip().upper() == net_u:
+                if ln.layer_id != lid or ln.net_name.strip().upper() in ignore_u:
                     continue
                 lg = line_to_geometry(ln)
                 f_geoms.append(lg)
@@ -638,7 +639,7 @@ class PhysicsAwareAStarRouter:
                     self._rasterize_geom(lg, xtalk_rad, xmask)
 
             for ac in self.doc.arcs.values():
-                if ac.layer_id != lid or ac.net_name.strip().upper() == net_u:
+                if ac.layer_id != lid or ac.net_name.strip().upper() in ignore_u:
                     continue
                 ag = arc_to_linestring(ac).buffer(ac.width / 2.0)
                 f_geoms.append(ag)
@@ -718,6 +719,9 @@ class PhysicsAwareAStarRouter:
         high_speed: bool = False,
         allow_vias: bool = True,
         max_expansions: int = 120000,
+        ignore_nets: set[str] | None = None,
+        start_dir: tuple[float, float] | None = None,
+        end_dir: tuple[float, float] | None = None,
     ) -> dict[str, Any]:
         """Run 8-direction (45°) multi-layer A* from `(start_xy, start_layer)` to `(end_xy, end_layer)`."""
         t0 = time.perf_counter()
@@ -727,10 +731,27 @@ class PhysicsAwareAStarRouter:
             end_layer = self.routing_layers[0]
 
         blocked, via_blocked, xtalk, foreign_unions = self._build_layer_obstacles(
-            net_name, trace_width_mil, high_speed=high_speed
+            net_name, trace_width_mil, high_speed=high_speed, ignore_nets=ignore_nets
         )
         sx, sy = self._xy_to_grid(start_xy[0], start_xy[1])
         ex, ey = self._xy_to_grid(end_xy[0], end_xy[1])
+
+        # If outward launch directions are specified (e.g. coupled diff-pair cardinal stems), shield the back-side
+        # stem corridors so A* always exits `start` forward (<=90°) and enters `end` toward the pads (<=90°).
+        for lx, gx, gy, dvec in ((start_layer, sx, sy, start_dir), (end_layer, ex, ey, end_dir)):
+            if dvec is None:
+                continue
+            dx_b, dy_b = -float(dvec[0]), -float(dvec[1])
+            px_b, py_b = -dy_b, dx_b
+            bmask_l = blocked[lx]
+            steps_back = max(4, int(round(36.0 / max(self.grid_mil, 1.0))))
+            half_lat = max(1, int(round(10.0 / max(self.grid_mil, 1.0))))
+            for sb in range(1, steps_back + 1):
+                for lat in range(-half_lat, half_lat + 1):
+                    bx = int(round(gx + dx_b * sb + px_b * lat))
+                    by = int(round(gy + dy_b * sb + py_b * lat))
+                    if 0 <= bx < self.nx and 0 <= by < self.ny:
+                        bmask_l[by, bx] = True
 
         # Unblock exact pad-center start/end grid cells (and 1-cell escape if pad sits slightly off-grid)
         for lx, gx, gy in ((start_layer, sx, sy), (end_layer, ex, ey)):
@@ -775,6 +796,13 @@ class PhysicsAwareAStarRouter:
                 nx, ny = ix + ddx, iy + ddy
                 if not (0 <= nx < self.nx and 0 <= ny < self.ny) or bmask[ny, nx]:
                     continue
+                if start_dir is not None and li == s_li and ix == sx and iy == sy:
+                    if ddx * start_dir[0] + ddy * start_dir[1] < -1e-6:
+                        continue
+                if end_dir is not None and li == e_li and nx == ex and ny == ey:
+                    # Entering end_xy toward pads moves along `-end_dir`
+                    if ddx * (-end_dir[0]) + ddy * (-end_dir[1]) < -1e-6:
+                        continue
                 if ddx != 0 and ddy != 0 and (bmask[iy, nx] or bmask[ny, ix]):
                     continue
                 step_c = dmult * self.grid_mil
@@ -1046,6 +1074,725 @@ class PhysicsAwareAStarRouter:
             "elapsed_s": round(tot_t, 4),
             "failed_pairs": failed_pairs,
         }
+
+    def route_diff_pair_coupled(
+        self,
+        pos_net: str,
+        neg_net: str,
+        patcher: SafeEpcb2Patcher,
+        *,
+        target_zdiff_ohm: float = 90.0,
+        desired_gap_mil: float = 7.0,
+        freq_ghz: float = 0.48,
+        layer_id: int = 1,
+        max_skew_mil: float = 20.0,
+        allow_serpentine: bool = True,
+    ) -> dict[str, Any]:
+        """Route a tightly coupled 45° differential pair on a single layer over solid GND + 45° serpentine length-match."""
+        t0 = time.perf_counter()
+        w_mil, s_mil, est_zdiff = solve_coupled_diff_pair_width(
+            self.doc,
+            layer_id=layer_id,
+            target_zdiff_ohm=target_zdiff_ohm,
+            gap_mil=max(self.min_clearance_mil + 0.5, desired_gap_mil),
+            freq_ghz=freq_ghz,
+        )
+        pitch = round(w_mil + s_mil, 3)
+        half_off = pitch / 2.0
+        bundle_w = round(2.0 * w_mil + s_mil + 1.0, 3)
+
+        p_pads = [p for p in self.doc.pads.values() if p.net_name.strip().upper() == pos_net.strip().upper()]
+        n_pads = [p for p in self.doc.pads.values() if p.net_name.strip().upper() == neg_net.strip().upper()]
+        if len(p_pads) < 2 or len(n_pads) < 2:
+            return {"routed": False, "pos_net": pos_net, "neg_net": neg_net, "reason": "insufficient pads"}
+
+        def _comp_of(pad: PadPrimitive) -> str:
+            for c in self.doc.components.values():
+                if pad.id.startswith(c.id):
+                    return c.id
+            return pad.id
+
+        p_by_c: dict[str, list[PadPrimitive]] = {}
+        n_by_c: dict[str, list[PadPrimitive]] = {}
+        for p in p_pads:
+            p_by_c.setdefault(_comp_of(p), []).append(p)
+        for p in n_pads:
+            n_by_c.setdefault(_comp_of(p), []).append(p)
+
+        common_comps = [cid for cid in p_by_c if cid in n_by_c]
+        if len(common_comps) < 2:
+            return {"routed": False, "pos_net": pos_net, "neg_net": neg_net, "reason": "fewer than 2 shared endpoints"}
+
+        # Pick the 2 endpoints; on multi-pad connectors (e.g. Type-C A6/B6 & A7/B7), collect ALL closest adjacent P/N pairs
+        # so we can automatically choose the polarity combination with ZERO P/N crossing!
+        ep_candidates: list[list[tuple[str, PadPrimitive, PadPrimitive]]] = []
+        for cid in common_comps[:2]:
+            all_pairs = [
+                (math.hypot(pp.center_x - np_.center_x, pp.center_y - np_.center_y), pp, np_)
+                for pp in p_by_c[cid]
+                for np_ in n_by_c[cid]
+            ]
+            min_d = min(d for d, _, _ in all_pairs)
+            near_pairs = [(cid, pp, np_) for d, pp, np_ in sorted(all_pairs, key=lambda x: x[0]) if d <= min_d + 2.5]
+            ep_candidates.append(near_pairs[:4])
+
+        # Try endpoint pad pairs in order, preferring a combination with ZERO fan-out polarity twist
+        best_attempt: dict[str, Any] | None = None
+        last_reason = "coupled centerline blocked"
+
+        for (c0, p0, n0) in ep_candidates[0]:
+            for (c1, p1, n1) in ep_candidates[1]:
+                def _launch_candidates(
+                    cid: str, pa: PadPrimitive, nb: PadPrimitive, toward_xy: tuple[float, float]
+                ) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]]:
+                    mx, my = 0.5 * (pa.center_x + nb.center_x), 0.5 * (pa.center_y + nb.center_y)
+                    comp = self.doc.components.get(cid)
+                    cpads = [q for q in self.doc.pads.values() if q.id.startswith(cid)]
+                    if comp is not None and cpads:
+                        xs = [q.center_x for q in cpads]
+                        ys = [q.center_y for q in cpads]
+                        span_x, span_y = max(xs) - min(xs), max(ys) - min(ys)
+                        bcx, bcy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
+                        if span_x < 10.0 and span_y > 80.0:
+                            dx_t = toward_xy[0] - mx
+                            ux, uy = (1.0 if dx_t >= 0 else -1.0), 0.0
+                        elif span_y < 10.0 and span_x > 80.0:
+                            dy_t = toward_xy[1] - my
+                            ux, uy = 0.0, (1.0 if dy_t >= 0 else -1.0)
+                        else:
+                            dx_c, dy_c = mx - bcx, my - bcy
+                            if abs(dx_c) < 1.0 and abs(dy_c) < 1.0:
+                                dx_t, dy_t = toward_xy[0] - mx, toward_xy[1] - my
+                                if abs(dx_t) >= abs(dy_t):
+                                    ux, uy = (1.0 if dx_t >= 0 else -1.0), 0.0
+                                else:
+                                    ux, uy = 0.0, (1.0 if dy_t >= 0 else -1.0)
+                            elif abs(dx_c) >= abs(dy_c):
+                                ux, uy = (1.0 if dx_c >= 0 else -1.0), 0.0
+                            else:
+                                ux, uy = 0.0, (1.0 if dy_c >= 0 else -1.0)
+                    else:
+                        dx_t, dy_t = toward_xy[0] - mx, toward_xy[1] - my
+                        dist = max(1.0, math.hypot(dx_t, dy_t))
+                        ux, uy = dx_t / dist, dy_t / dist
+                    pad_span = max(
+                        float((pa.default_pad or {}).get("height", 24.0)),
+                        float((pa.default_pad or {}).get("width", 24.0)),
+                    )
+                    stem_d = max(30.0, pad_span * 0.5 + 16.0)
+                    g = self.grid_mil
+                    out_cands: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+                    for extra_d in (18.0, 28.0, 40.0):
+                        ld = stem_d + extra_d
+                        # Snap launch point directly onto routing grid so A* never appends a 0.5 mil hairpin reversal!
+                        lx = round(round((mx + ux * ld) / g) * g, 3)
+                        ly = round(round((my + uy * ld) / g) * g, 3)
+                        # Align stem along the exact same cardinal axis as launch_pt so stem -> launch is dead straight
+                        if abs(ux) >= abs(uy):
+                            sx = round(mx + ux * stem_d, 3)
+                            sy = ly
+                        else:
+                            sx = lx
+                            sy = round(my + uy * stem_d, 3)
+                        out_cands.append(((sx, sy), (lx, ly), (ux, uy)))
+                    return out_cands
+
+                m0 = (0.5 * (p0.center_x + n0.center_x), 0.5 * (p0.center_y + n0.center_y))
+                m1 = (0.5 * (p1.center_x + n1.center_x), 0.5 * (p1.center_y + n1.center_y))
+                cands0 = _launch_candidates(c0, p0, n0, m1)
+                cands1 = _launch_candidates(c1, p1, n1, m0)
+
+                res_c: dict[str, Any] = {"routed": False, "segments": []}
+                stem0, launch0, dir0 = cands0[0]
+                stem1, launch1, dir1 = cands1[0]
+                for (s0_c, l0_c, d0_c) in cands0:
+                    for (s1_c, l1_c, d1_c) in cands1:
+                        r_try = self.route_two_points(
+                            pos_net,
+                            l0_c,
+                            layer_id,
+                            l1_c,
+                            layer_id,
+                            trace_width_mil=bundle_w,
+                            high_speed=True,
+                            allow_vias=False,
+                            max_expansions=140000,
+                            ignore_nets={pos_net, neg_net},
+                            start_dir=d0_c,
+                            end_dir=d1_c,
+                        )
+                        if r_try["routed"] and r_try["segments"]:
+                            res_c = r_try
+                            stem0, launch0, dir0 = s0_c, l0_c, d0_c
+                            stem1, launch1, dir1 = s1_c, l1_c, d1_c
+                            break
+                    if res_c["routed"]:
+                        break
+
+                if not res_c["routed"] or not res_c["segments"]:
+                    last_reason = "coupled centerline blocked"
+                    continue
+
+                # Assemble clean centerline: keep cardinal launch stems `stem0 -> launch0 ... launch1 -> stem1`
+                raw_pts: list[tuple[float, float]] = [(res_c["segments"][0]["start_x"], res_c["segments"][0]["start_y"])]
+                for s in res_c["segments"]:
+                    ep = (s["end_x"], s["end_y"])
+                    if math.hypot(ep[0] - raw_pts[-1][0], ep[1] - raw_pts[-1][1]) > 1.5:
+                        raw_pts.append(ep)
+
+                c_pts = [stem0] + raw_pts + [stem1]
+
+                # Collapse any collinear intermediate vertices so GEOS offset_curve stays crisp
+                def _simplify_collinear(pts_in: list[tuple[float, float]]) -> list[tuple[float, float]]:
+                    if len(pts_in) <= 2:
+                        return list(pts_in)
+                    out_p = [pts_in[0]]
+                    for k in range(1, len(pts_in) - 1):
+                        ax, ay = out_p[-1]
+                        bx, by = pts_in[k]
+                        cx, cy = pts_in[k + 1]
+                        d1 = math.hypot(bx - ax, by - ay)
+                        d2 = math.hypot(cx - bx, cy - by)
+                        if d1 < 1.5 or d2 < 1.5:
+                            continue
+                        cross = abs((bx - ax) * (cy - by) - (by - ay) * (cx - bx)) / (d1 * d2)
+                        dot = ((bx - ax) * (cx - bx) + (by - ay) * (cy - by)) / (d1 * d2)
+                        if cross < 1e-3 and dot > 0.99:
+                            continue
+                        out_p.append((bx, by))
+                    if math.hypot(pts_in[-1][0] - out_p[-1][0], pts_in[-1][1] - out_p[-1][1]) > 1.0:
+                        out_p.append(pts_in[-1])
+                    return out_p
+
+                # Smooth any 90° bend in `c_pts` into a clean 45° chamfer (RF/HS best practice!)
+                def _chamfer_90_bends(pts_in: list[tuple[float, float]], ch_mil: float = 8.0) -> list[tuple[float, float]]:
+                    if len(pts_in) < 3:
+                        return list(pts_in)
+                    out_c = [pts_in[0]]
+                    for k in range(1, len(pts_in) - 1):
+                        ax, ay = out_c[-1]
+                        bx, by = pts_in[k]
+                        cx, cy = pts_in[k + 1]
+                        v1x, v1y = bx - ax, by - ay
+                        v2x, v2y = cx - bx, cy - by
+                        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+                        if l1 > 6.0 and l2 > 6.0:
+                            cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
+                            if abs(cos_a) < 0.25:  # ~90° bend
+                                c_d = min(ch_mil, 0.35 * l1, 0.35 * l2)
+                                if c_d >= 3.0:
+                                    out_c.append((round(bx - v1x / l1 * c_d, 3), round(by - v1y / l1 * c_d, 3)))
+                                    out_c.append((round(bx + v2x / l2 * c_d, 3), round(by + v2y / l2 * c_d, 3)))
+                                    continue
+                        out_c.append((bx, by))
+                    out_c.append(pts_in[-1])
+                    return out_c
+
+                c_pts = _chamfer_90_bends(_simplify_collinear(c_pts))
+
+                rail_l = _offset_mitered_polyline(c_pts, +half_off)
+                rail_r = _offset_mitered_polyline(c_pts, -half_off)
+
+                def _eval_assign(p_r: list[tuple[float, float]], n_r: list[tuple[float, float]]) -> tuple[int, float]:
+                    s_p0 = LineString([(p0.center_x, p0.center_y), p_r[0]])
+                    s_n0 = LineString([(n0.center_x, n0.center_y), n_r[0]])
+                    s_p1 = LineString([(p1.center_x, p1.center_y), p_r[-1]])
+                    s_n1 = LineString([(n1.center_x, n1.center_y), n_r[-1]])
+                    crosses = int(s_p0.intersects(s_n0)) + int(s_p1.intersects(s_n1))
+                    tot = s_p0.length + s_n0.length + s_p1.length + s_n1.length
+                    return (crosses, tot)
+
+                sc_lr = _eval_assign(rail_l, rail_r)
+                sc_rl = _eval_assign(rail_r, rail_l)
+                if sc_lr <= sc_rl:
+                    p_rail, n_rail, best_sc = rail_l, rail_r, sc_lr
+                else:
+                    p_rail, n_rail, best_sc = rail_r, rail_l, sc_rl
+
+                if best_sc[0] > 0:
+                    last_reason = "polarity twist at endpoints"
+                    continue
+
+                def _fanout_chain(pad_xy: tuple[float, float], rail_xy: tuple[float, float]) -> list[tuple[float, float]]:
+                    px, py = pad_xy
+                    rx, ry = rail_xy
+                    dx, dy = rx - px, ry - py
+                    if abs(dx) < 0.5 or abs(dy) < 0.5 or abs(abs(dx) - abs(dy)) < 1.0:
+                        return [pad_xy, rail_xy]
+                    adx, ady = abs(dx), abs(dy)
+                    diag = min(adx, ady)
+                    sx = 1.0 if dx >= 0 else -1.0
+                    sy = 1.0 if dy >= 0 else -1.0
+                    if ady >= adx:
+                        mid = (round(px, 3), round(ry - sy * diag, 3))
+                    else:
+                        mid = (round(rx - sx * diag, 3), round(py, 3))
+                    if math.hypot(mid[0] - px, mid[1] - py) < 1.0 or math.hypot(rx - mid[0], ry - mid[1]) < 1.0:
+                        return [pad_xy, rail_xy]
+                    return [pad_xy, mid, rail_xy]
+
+                p_full = _fanout_chain((p0.center_x, p0.center_y), p_rail[0])[:-1] + p_rail + _fanout_chain((p1.center_x, p1.center_y), p_rail[-1])[::-1][1:]
+                n_full = _fanout_chain((n0.center_x, n0.center_y), n_rail[0])[:-1] + n_rail + _fanout_chain((n1.center_x, n1.center_y), n_rail[-1])[::-1][1:]
+
+                # Check edge-to-edge clearance between P and N rails (using exact s_mil - 1.0 tolerance)
+                min_pn_dist = LineString(p_full).distance(LineString(n_full))
+                if min_pn_dist < w_mil + self.min_clearance_mil - 0.5:
+                    p_full = [(p0.center_x, p0.center_y)] + p_rail + [(p1.center_x, p1.center_y)]
+                    n_full = [(n0.center_x, n0.center_y)] + n_rail + [(n1.center_x, n1.center_y)]
+                    min_pn_dist = LineString(p_full).distance(LineString(n_full))
+                if min_pn_dist < w_mil + self.min_clearance_mil - 1.2:
+                    last_reason = f"fanout clearance tight ({min_pn_dist:.1f} mil)"
+                    continue
+
+                best_attempt = {
+                    "c0": c0, "p0": p0, "n0": n0,
+                    "c1": c1, "p1": p1, "n1": n1,
+                    "res_c": res_c, "p_full": p_full, "n_full": n_full,
+                }
+                break
+            if best_attempt is not None:
+                break
+
+        if best_attempt is None:
+            return {"routed": False, "pos_net": pos_net, "neg_net": neg_net, "reason": last_reason}
+
+        p0, n0 = best_attempt["p0"], best_attempt["n0"]
+        p1, n1 = best_attempt["p1"], best_attempt["n1"]
+        res_c = best_attempt["res_c"]
+        p_full, n_full = best_attempt["p_full"], best_attempt["n_full"]
+
+        def _pts_to_segs(net: str, pts: list[tuple[float, float]]) -> list[dict[str, Any]]:
+            out_s: list[dict[str, Any]] = []
+            for k in range(len(pts) - 1):
+                ax, ay = pts[k]
+                bx, by = pts[k + 1]
+                if math.hypot(bx - ax, by - ay) > 0.25:
+                    out_s.append(
+                        {
+                            "net": net,
+                            "layer": layer_id,
+                            "start_x": round(ax, 3),
+                            "start_y": round(ay, 3),
+                            "end_x": round(bx, 3),
+                            "end_y": round(by, 3),
+                            "width_mil": w_mil,
+                        }
+                    )
+            return out_s
+
+        p_segs = _pts_to_segs(pos_net, p_full)
+        n_segs = _pts_to_segs(neg_net, n_full)
+        p_lids, p_vids = commit_route_to_doc_and_patcher(self.doc, patcher, {"segments": p_segs, "vias": []})
+        n_lids, n_vids = commit_route_to_doc_and_patcher(self.doc, patcher, {"segments": n_segs, "vias": []})
+
+        # Connect any remaining secondary pads (e.g. Type-C mirror pads B6/B7!) cleanly via A* to the already-routed main rails
+        # Try planar L1 tie to nearest primary pad FIRST (zero vias, e.g. B6 -> A6 under A7), then L2 via-hop into open points along
+        # the already-committed main rail (works for alternating N-P-N-P USB-C connectors with 0 DRC!).
+        sec_ok = True
+        for net_cur, primary_ids, all_net_pads, seg_acc, lid_acc, vid_acc in (
+            (pos_net, {p0.id, p1.id}, p_pads, p_segs, p_lids, p_vids),
+            (neg_net, {n0.id, n1.id}, n_pads, n_segs, n_lids, n_vids),
+        ):
+            extra_pads = [q for q in all_net_pads if q.id not in primary_ids]
+            for ep in extra_pads:
+                ep_layer = 1 if ep.layer_id == 12 else ep.layer_id
+                # Build candidate target points on already-committed `net_cur`: primary pads + sampled points along committed segments
+                cand_targets: list[tuple[tuple[float, float], int]] = []
+                for q in all_net_pads:
+                    if q.id in primary_ids:
+                        cand_targets.append(((q.center_x, q.center_y), 1 if q.layer_id == 12 else q.layer_id))
+                for s_ex in seg_acc:
+                    sx_e, sy_e = float(s_ex["start_x"]), float(s_ex["start_y"])
+                    ex_e, ey_e = float(s_ex["end_x"]), float(s_ex["end_y"])
+                    slen = math.hypot(ex_e - sx_e, ey_e - sy_e)
+                    n_step = max(1, min(6, int(slen // 25.0)))
+                    for k_s in range(n_step + 1):
+                        t_s = k_s / float(n_step)
+                        cand_targets.append(
+                            ((round(sx_e + (ex_e - sx_e) * t_s, 2), round(sy_e + (ey_e - sy_e) * t_s, 2)), int(s_ex["layer"]))
+                        )
+                # Deduplicate and sort nearest to `ep`
+                uniq_targets: list[tuple[tuple[float, float], int]] = []
+                for txy, tlay in sorted(cand_targets, key=lambda it: math.hypot(it[0][0] - ep.center_x, it[0][1] - ep.center_y)):
+                    if all(math.hypot(txy[0] - ux[0], txy[1] - ux[1]) > 8.0 or tlay != ul for ux, ul in uniq_targets):
+                        uniq_targets.append((txy, tlay))
+
+                r_tie: dict[str, Any] = {"routed": False}
+                # Pass 1: planar single-layer tie (0 vias!) to nearest 4 targets
+                for txy, tlay in uniq_targets[:4]:
+                    if tlay != ep_layer:
+                        continue
+                    r_try = self.route_two_points(
+                        net_cur,
+                        (ep.center_x, ep.center_y),
+                        ep_layer,
+                        txy,
+                        tlay,
+                        trace_width_mil=min(w_mil, 6.0),
+                        high_speed=True,
+                        allow_vias=False,
+                        max_expansions=30000,
+                    )
+                    if r_try["routed"]:
+                        r_tie = r_try
+                        break
+
+                # Pass 2: multi-layer via-bridge to nearest 8 targets along the committed rail (required for N-P-N-P mirror pads)
+                if not r_tie["routed"]:
+                    for txy, tlay in uniq_targets[:8]:
+                        r_try = self.route_two_points(
+                            net_cur,
+                            (ep.center_x, ep.center_y),
+                            ep_layer,
+                            txy,
+                            tlay,
+                            trace_width_mil=min(w_mil, 6.0),
+                            high_speed=True,
+                            allow_vias=True,
+                            max_expansions=80000,
+                        )
+                        if r_try["routed"]:
+                            r_tie = r_try
+                            break
+
+                if not r_tie["routed"]:
+                    sec_ok = False
+                else:
+                    tl, tv = commit_route_to_doc_and_patcher(self.doc, patcher, r_tie)
+                    lid_acc.extend(tl)
+                    vid_acc.extend(tv)
+                    seg_acc.extend(r_tie["segments"])
+
+        if not sec_ok:
+            # Roll back cleanly so caller can retry or fall back
+            _rip_up_committed_net(self.doc, patcher, {"line_ids": p_lids, "via_ids": p_vids})
+            _rip_up_committed_net(self.doc, patcher, {"line_ids": n_lids, "via_ids": n_vids})
+            return {"routed": False, "pos_net": pos_net, "neg_net": neg_net, "reason": "secondary connector tie pad blocked"}
+
+        # Apply collision-safe 45° serpentine/trombone length matching if |L_P - L_N| > max_skew_mil!
+        serp_info: dict[str, Any] = {"applied": False, "waves_added": 0, "added_length_mil": 0.0}
+        if allow_serpentine:
+            serp_info = tune_diff_pair_length_serpentine(
+                self.doc,
+                patcher,
+                pos_net,
+                neg_net,
+                max_skew_mil=max_skew_mil,
+                min_clearance_mil=self.min_clearance_mil,
+                pair_gap_mil=s_mil,
+            )
+
+        # Re-read final committed line lists for accurate metrics
+        final_p = [l for l in self.doc.lines.values() if l.net_name.strip().upper() == pos_net.strip().upper()]
+        final_n = [l for l in self.doc.lines.values() if l.net_name.strip().upper() == neg_net.strip().upper()]
+        lp = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in final_p)
+        ln = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in final_n)
+
+        def _pack_net(net: str, lines: list[LinePrimitive], vids: list[str]) -> dict[str, Any]:
+            segs = [
+                {
+                    "net": l.net_name,
+                    "layer": l.layer_id,
+                    "start_x": l.start_x,
+                    "start_y": l.start_y,
+                    "end_x": l.end_x,
+                    "end_y": l.end_y,
+                    "width_mil": l.width,
+                }
+                for l in lines
+            ]
+            return {
+                "routed": True,
+                "net": net,
+                "width_mil": w_mil,
+                "high_speed": True,
+                "coupled_diff_pair": True,
+                "segments": segs,
+                "vias": [],
+                "return_gnd_vias": [],
+                "line_ids": [l.id for l in lines],
+                "via_ids": vids,
+                "layers_used": sorted({l.layer_id for l in lines}),
+                "gnd_coverage_pct": 100.0,
+                "total_length_mil": round(sum(math.hypot(s["end_x"] - s["start_x"], s["end_y"] - s["start_y"]) for s in segs), 2),
+                "expansions": res_c.get("expansions", 0),
+                "elapsed_s": round(time.perf_counter() - t0, 4),
+                "failed_pairs": [],
+            }
+
+        return {
+            "routed": True,
+            "pos_net": pos_net,
+            "neg_net": neg_net,
+            "width_mil": w_mil,
+            "spacing_mil": s_mil,
+            "est_zdiff_ohm": est_zdiff,
+            "pos_length_mil": round(lp, 2),
+            "neg_length_mil": round(ln, 2),
+            "skew_mil": round(abs(lp - ln), 2),
+            "serpentine": serp_info,
+            "pos_result": _pack_net(pos_net, final_p, p_vids),
+            "neg_result": _pack_net(neg_net, final_n, n_vids),
+            "elapsed_s": round(time.perf_counter() - t0, 4),
+        }
+
+
+def solve_coupled_diff_pair_width(
+    doc: PcbDocument,
+    *,
+    layer_id: int = 1,
+    target_zdiff_ohm: float = 90.0,
+    gap_mil: float = 7.0,
+    freq_ghz: float = 0.48,
+) -> tuple[float, float, float]:
+    """Binary-search exact coupled microstrip width `W` at edge-to-edge gap `S` for target `Zdiff` on `doc`'s stackup."""
+    from ..physics.impedance import coupled_microstrip_impedance_mil
+    from ..physics.stackups import resolve_adjacent_reference_and_local_stackup, resolve_stackup_with_source
+
+    res_stk = resolve_stackup_with_source(doc)
+    _, stk = resolve_adjacent_reference_and_local_stackup(doc, layer_id, res_stk.stackup)
+    s = max(6.2, float(gap_mil))
+    lo, hi = 4.5, 16.0
+    best_w, best_z = 7.0, target_zdiff_ohm
+    for _ in range(28):
+        mid = 0.5 * (lo + hi)
+        z = coupled_microstrip_impedance_mil(mid, s, stk, freq_ghz=freq_ghz).z_diff_ohm
+        best_w, best_z = mid, z
+        if z > target_zdiff_ohm:
+            lo = mid
+        else:
+            hi = mid
+    return (round(best_w, 2), round(s, 2), round(best_z, 2))
+
+
+def _offset_mitered_polyline(pts: list[tuple[float, float]], offset_mil: float) -> list[tuple[float, float]]:
+    """Offset a 45°-clean polyline by `offset_mil` using GEOS `offset_curve` (auto-trims micro-jog inversions!)."""
+    if len(pts) < 2:
+        return list(pts)
+    clean_pts = [pts[0]]
+    for p in pts[1:]:
+        if math.hypot(p[0] - clean_pts[-1][0], p[1] - clean_pts[-1][1]) > 0.25:
+            clean_pts.append(p)
+    if len(clean_pts) < 2:
+        return list(clean_pts)
+
+    ls = LineString(clean_pts)
+    try:
+        oc = ls.offset_curve(float(offset_mil), join_style="mitre", mitre_limit=2.0)
+        if oc is not None and not oc.is_empty:
+            if oc.geom_type == "MultiLineString":
+                # Pick longest continuous piece if GEOS split a degenerate loop
+                oc = max(oc.geoms, key=lambda g: g.length)
+            if oc.geom_type == "LineString" and len(oc.coords) >= 2:
+                coords = [(round(float(x), 3), round(float(y), 3)) for x, y in oc.coords]
+                # Ensure identical traversal direction as input `clean_pts`
+                d_fwd = math.hypot(coords[0][0] - clean_pts[0][0], coords[0][1] - clean_pts[0][1])
+                d_rev = math.hypot(coords[-1][0] - clean_pts[0][0], coords[-1][1] - clean_pts[0][1])
+                if d_rev < d_fwd:
+                    coords.reverse()
+                return coords
+    except Exception:
+        pass
+    return list(clean_pts)
+
+
+def tune_diff_pair_length_serpentine(
+    doc: PcbDocument,
+    patcher: SafeEpcb2Patcher,
+    pos_net: str,
+    neg_net: str,
+    *,
+    max_skew_mil: float = 20.0,
+    min_clearance_mil: float = 6.5,
+    pair_gap_mil: float = 7.0,
+) -> dict[str, Any]:
+    """Fold collision-safe 45°-chamfered serpentine trombones onto the shorter rail of a diff pair until `|L_P - L_N| <= max_skew_mil`."""
+    p_lines = [l for l in doc.lines.values() if l.net_name.strip().upper() == pos_net.strip().upper()]
+    n_lines = [l for l in doc.lines.values() if l.net_name.strip().upper() == neg_net.strip().upper()]
+    lp = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in p_lines)
+    ln = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in n_lines)
+    skew_before = abs(lp - ln)
+    if skew_before <= max_skew_mil:
+        return {
+            "applied": False,
+            "shorter_net": pos_net if lp < ln else neg_net,
+            "skew_before_mil": round(skew_before, 2),
+            "skew_after_mil": round(skew_before, 2),
+            "waves_added": 0,
+            "added_length_mil": 0.0,
+        }
+
+    short_net = pos_net if lp < ln else neg_net
+    long_net = neg_net if lp < ln else pos_net
+    short_lines = p_lines if lp < ln else n_lines
+    long_lines = n_lines if lp < ln else p_lines
+    need_mil = skew_before
+
+    bpoly = _board_bounds_polygon(doc)
+    safe_board = bpoly.buffer(-22.0) if (bpoly is not None and not bpoly.is_empty) else None
+
+    long_union_by_layer: dict[int, Any] = {}
+    for lid in {l.layer_id for l in long_lines}:
+        lgs = [line_to_geometry(l) for l in long_lines if l.layer_id == lid]
+        long_union_by_layer[lid] = unary_union(lgs) if lgs else Polygon()
+
+    # Sort straight segments on shorter net longest-first
+    candidates = sorted(
+        [l for l in short_lines if math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) >= 62.0],
+        key=lambda l: -math.hypot(l.end_x - l.start_x, l.end_y - l.start_y),
+    )
+
+    total_added = 0.0
+    total_waves = 0
+    for seg in candidates:
+        if need_mil <= max_skew_mil:
+            break
+        ax, ay = seg.start_x, seg.start_y
+        bx, by = seg.end_x, seg.end_y
+        seg_len = math.hypot(bx - ax, by - ay)
+        ux, uy = (bx - ax) / seg_len, (by - ay) / seg_len
+        nx, ny = -uy, ux  # left unit normal
+        mid_pt = Point(0.5 * (ax + bx), 0.5 * (ay + by))
+
+        # Determine outward side pointing AWAY from sibling rail `long_net`
+        long_u = long_union_by_layer.get(seg.layer_id, Polygon())
+        p_left = Point(mid_pt.x + nx * 20.0, mid_pt.y + ny * 20.0)
+        p_right = Point(mid_pt.x - nx * 20.0, mid_pt.y - ny * 20.0)
+        if not long_u.is_empty:
+            out_sign = 1.0 if p_left.distance(long_u) >= p_right.distance(long_u) else -1.0
+            sides = (out_sign, -out_sign)
+        else:
+            sides = (1.0, -1.0)
+
+        # Build foreign obstacles EXCLUDING sibling `long_net` (which sits at exact `pair_gap_mil` along the wave baseline!)
+        f_obs = _build_foreign_obstacles(doc, {short_net, long_net}, seg.layer_id)
+        extra_obs: list[Any] = [f_obs] if (f_obs is not None and not f_obs.is_empty) else []
+        for rg in doc.regions.values():
+            if (rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT") and rg.layer_id in (seg.layer_id, 0, 12):
+                g = parse_complex_polygon(rg.path)
+                if g is not None and not g.is_empty:
+                    extra_obs.append(g)
+        for fl in doc.fills.values():
+            if fl.layer_id == 12:
+                fg = parse_complex_polygon(fl.path)
+                if fg is not None and not fg.is_empty:
+                    extra_obs.append(fg.buffer(8.0))
+        # Also protect other segments of `short_net` (except `seg` itself!)
+        for oseg in doc.lines.values():
+            if oseg.id != seg.id and oseg.layer_id == seg.layer_id and oseg.net_name.strip().upper() == short_net.strip().upper():
+                if math.hypot(oseg.start_x - ax, oseg.start_y - ay) > 1.0 and math.hypot(oseg.end_x - ax, oseg.end_y - ay) > 1.0 and math.hypot(oseg.start_x - bx, oseg.start_y - by) > 1.0 and math.hypot(oseg.end_x - bx, oseg.end_y - by) > 1.0:
+                    extra_obs.append(line_to_geometry(oseg))
+        obs_u = unary_union(extra_obs) if extra_obs else Polygon()
+        clr_buf = seg.width / 2.0 + min_clearance_mil + 0.8
+        # Sibling rail clearance guard: must NEVER encroach closer than `pair_gap_mil - 0.35` (baseline foot is at `pair_gap_mil`!)
+        sib_buf = seg.width / 2.0 + max(min_clearance_mil, pair_gap_mil - 0.35)
+
+        # 45°-chamfered trombone wave geometry:
+        # Pitch `wb` >= 3.8 * W (ensures >= 2W self-spacing between vertical legs), chamfer `c = 5.5` mil.
+        # Each wave adds exactly: delta_w = 2*H - (8 - 4*sqrt(2))*c = 2*H - 2.343146*c
+        chamf = 5.5
+        wb = max(32.0, round(seg.width * 4.2, 1))
+        gap_between = max(14.0, round(seg.width * 2.0, 1))
+        end_margin = 12.0
+        usable = seg_len - 2.0 * end_margin
+        if usable < wb + 2.0:
+            continue
+        max_waves = max(1, int((usable + gap_between) // (wb + gap_between)))
+        c_loss = (8.0 - 4.0 * math.sqrt(2.0)) * chamf  # ~12.887 mil
+
+        placed_pts: list[tuple[float, float]] | None = None
+        placed_added = 0.0
+        placed_nw = 0
+
+        for side in sides:
+            vx, vy = nx * side, ny * side
+            for nw in range(1, max_waves + 1):
+                h_ideal = (need_mil / nw + c_loss) / 2.0
+                h_cands: list[float] = []
+                if 15.0 <= h_ideal <= 95.0:
+                    h_cands.append(round(h_ideal, 2))
+                for h_try in (70.0, 52.0, 38.0, 28.0, 20.0, 16.0):
+                    if h_try < h_ideal or not h_cands:
+                        h_cands.append(h_try)
+
+                for amp in h_cands:
+                    if amp < 2.0 * chamf + 2.0:
+                        continue
+                    wave_add = 2.0 * amp - c_loss
+                    if wave_add <= 3.0:
+                        continue
+                    tot_span = nw * wb + (nw - 1) * gap_between
+                    s_start = 0.5 * (seg_len - tot_span)
+                    pts: list[tuple[float, float]] = [(ax, ay)]
+                    for wi in range(nw):
+                        s0 = s_start + wi * (wb + gap_between)
+                        s_pts_local = [
+                            (s0, 0.0),
+                            (s0 + chamf, chamf),
+                            (s0 + chamf, amp - chamf),
+                            (s0 + 2.0 * chamf, amp),
+                            (s0 + wb - 2.0 * chamf, amp),
+                            (s0 + wb - chamf, amp - chamf),
+                            (s0 + wb - chamf, chamf),
+                            (s0 + wb, 0.0),
+                        ]
+                        for sl, hl in s_pts_local:
+                            pts.append((round(ax + ux * sl + vx * hl, 3), round(ay + uy * sl + vy * hl, 3)))
+                    pts.append((bx, by))
+
+                    meander_ls = LineString(pts[1:-1])
+                    if safe_board is not None and not safe_board.contains(meander_ls):
+                        continue
+                    if not obs_u.is_empty and meander_ls.buffer(clr_buf).intersects(obs_u):
+                        continue
+                    if not long_u.is_empty and meander_ls.buffer(sib_buf).intersects(long_u):
+                        continue
+
+                    placed_pts = pts
+                    placed_added = nw * wave_add
+                    placed_nw = nw
+                    break
+                if placed_pts is not None:
+                    break
+            if placed_pts is not None:
+                break
+
+        if placed_pts is not None:
+            # Atomically replace `seg` with its 45° serpentine segments
+            patcher.delete_line(seg.id)
+            doc.lines.pop(seg.id, None)
+            new_segs = []
+            for k in range(len(placed_pts) - 1):
+                p1x, p1y = placed_pts[k]
+                p2x, p2y = placed_pts[k + 1]
+                if math.hypot(p2x - p1x, p2y - p1y) > 0.25:
+                    new_segs.append(
+                        {
+                            "net": seg.net_name,
+                            "layer": seg.layer_id,
+                            "start_x": p1x,
+                            "start_y": p1y,
+                            "end_x": p2x,
+                            "end_y": p2y,
+                            "width_mil": seg.width,
+                        }
+                    )
+            commit_route_to_doc_and_patcher(doc, patcher, {"segments": new_segs, "vias": []})
+            total_added += placed_added
+            total_waves += placed_nw
+            need_mil = max(0.0, need_mil - placed_added)
+
+    # Measure final exact lengths
+    p_after = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in doc.lines.values() if l.net_name.strip().upper() == pos_net.strip().upper())
+    n_after = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in doc.lines.values() if l.net_name.strip().upper() == neg_net.strip().upper())
+    return {
+        "applied": total_waves > 0,
+        "shorter_net": short_net,
+        "skew_before_mil": round(skew_before, 2),
+        "skew_after_mil": round(abs(p_after - n_after), 2),
+        "waves_added": total_waves,
+        "added_length_mil": round(total_added, 2),
+    }
 
 
 def commit_route_to_doc_and_patcher(

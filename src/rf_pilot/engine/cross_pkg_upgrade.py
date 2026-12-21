@@ -1055,7 +1055,7 @@ def _layout_and_route_upgraded_4layer_pcb(
         doc, patcher, router, "3V3", inner_pwr_layer, via_hole_mil=12.0, via_dia_mil=22.0, stub_width_mil=12.0
     )
 
-    # 6. Collect all remaining non-GND/non-3V3 multi-pad nets & sort by physics priority
+    # 6. Collect all remaining non-GND/non-3V3 multi-pad nets & route differential pairs FIRST (coupled L1 + 45° serpentine!)
     all_nets = sorted({p.net_name for p in doc.pads.values() if p.net_name and p.net_name.upper() not in ("GND", "3V3")})
     net_specs: list[dict[str, Any]] = []
     for n in all_nets:
@@ -1067,7 +1067,7 @@ def _layout_and_route_upgraded_4layer_pcb(
         elif nu == "5V":
             net_specs.append({"net": n, "priority": 2, "width_mil": 18.0, "high_speed": False, "force_fine_grid": True})
         elif nu in ("USB_D_P", "USB_D_N"):
-            net_specs.append({"net": n, "priority": 2, "width_mil": 8.0, "high_speed": True})
+            net_specs.append({"net": n, "priority": 2, "width_mil": 7.0, "high_speed": True, "force_fine_grid": True})
         elif nu in ("EN", "IO0", "TXD0", "RXD0"):
             net_specs.append({"net": n, "priority": 3, "width_mil": 8.0, "high_speed": False})
         else:
@@ -1076,8 +1076,52 @@ def _layout_and_route_upgraded_4layer_pcb(
 
     committed: dict[str, dict[str, Any]] = {}
     spec_by_net = {s["net"]: s for s in net_specs}
-    fine_router: PhysicsAwareAStarRouter | None = None
+    fine_router: PhysicsAwareAStarRouter | None = PhysicsAwareAStarRouter(
+        doc,
+        grid_mil=5.0,
+        routing_layers=(1, 2),
+        ref_gnd_layer=inner_gnd_layer,
+        min_clearance_mil=6.0,
+        via_hole_mil=12.0,
+        via_dia_mil=22.0,
+    )
     ripup_count = 0
+    locked_coupled_nets: set[str] = set()
+    diff_pair_reports: list[dict[str, Any]] = []
+
+    # 6a. Route high-speed USB differential pairs tightly coupled on L1 (over solid L15 GND) + 45° serpentine length-match!
+    net_by_upper = {n.upper(): n for n in all_nets}
+    for dp_u, dn_u, tz in (("USB_P", "USB_N", 90.0), ("USB_D_P", "USB_D_N", 90.0)):
+        if dp_u in net_by_upper and dn_u in net_by_upper:
+            p_real, n_real = net_by_upper[dp_u], net_by_upper[dn_u]
+            dp_res = fine_router.route_diff_pair_coupled(
+                p_real,
+                n_real,
+                patcher,
+                target_zdiff_ohm=tz,
+                desired_gap_mil=7.0,
+                freq_ghz=0.48,
+                layer_id=1,
+                max_skew_mil=20.0,
+                allow_serpentine=True,
+            )
+            if dp_res.get("routed"):
+                committed[p_real] = dp_res["pos_result"]
+                committed[n_real] = dp_res["neg_result"]
+                locked_coupled_nets.add(p_real)
+                locked_coupled_nets.add(n_real)
+                diff_pair_reports.append(
+                    {
+                        "pair": f"{p_real}/{n_real}",
+                        "width_mil": dp_res["width_mil"],
+                        "spacing_mil": dp_res["spacing_mil"],
+                        "est_zdiff_ohm": dp_res["est_zdiff_ohm"],
+                        "pos_length_mil": dp_res["pos_length_mil"],
+                        "neg_length_mil": dp_res["neg_length_mil"],
+                        "skew_mil": dp_res["skew_mil"],
+                        "serpentine": dp_res["serpentine"],
+                    }
+                )
 
     def _route_with_adaptive_grid(spec: dict[str, Any]) -> dict[str, Any]:
         nonlocal fine_router
@@ -1115,6 +1159,8 @@ def _layout_and_route_upgraded_4layer_pcb(
         return res
 
     for spec in net_specs:
+        if spec["net"] in locked_coupled_nets:
+            continue
         res = _route_with_adaptive_grid(spec)
         if not res["routed"] and res.get("failed_pairs"):
             _rip_up_committed_net(doc, patcher, res)
@@ -1124,6 +1170,7 @@ def _layout_and_route_upgraded_4layer_pcb(
                 pn
                 for pn, pr in committed.items()
                 if pn != spec["net"]
+                and pn not in locked_coupled_nets
                 and pr.get("segments")
                 and any(LineString([(s["start_x"], s["start_y"]), (s["end_x"], s["end_y"])]).intersects(cu) for s in pr["segments"])
             ]
@@ -1225,6 +1272,7 @@ def _layout_and_route_upgraded_4layer_pcb(
         "v33_plane_vias": v33_attach["connected"],
         "outer_gnd_pours_added": 2,
         "stitching_vias_added": stitch_vias_added,
+        "diff_pairs": diff_pair_reports,
         "gnd_unconnected": gnd_attach["unconnected"],
         "v33_unconnected": v33_attach["unconnected"],
         "remaining_gnd_orphans": len(rem_gnd_orphans),
@@ -1648,6 +1696,7 @@ def upgrade_mcu_cross_package(
             "total_segments": pcb_res["total_segments"],
             "total_transition_vias": pcb_res["total_transition_vias"],
             "ripup_reroute_resolved": pcb_res["ripup_reroute_resolved"],
+            "diff_pairs": pcb_res.get("diff_pairs") or [],
             "routing_time_s": pcb_res["routing_time_s"],
         },
         "validation": validation,
