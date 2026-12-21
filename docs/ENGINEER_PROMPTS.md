@@ -7,7 +7,7 @@
 
 ## 一、核心工作流：60+ 项体检 → 分级重塑方案 → 勾选改参 → 确认执行
 
-系统内置 **73 条确定性排雷规则代码**（覆盖连通性、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/差分对、多域接地、SI/PI/EMC）、**21 个标准 MCP 工具**（含第 19 号 `ingest_mcu_datasheet`、第 20 号 `evaluate_mcu_swap` 与第 21 号自研 45° 多层 A\* 布局布线工具 `relocate_and_route_pcb`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
+系统内置 **79 条确定性排雷规则代码**（覆盖连通性、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC）、**28 个标准 MCP 工具**（含双向单片电源拓扑替换 `plan/execute_power_topology_swap`、接口扩展与内联 ESD `plan/execute_interface_expansion`、2L→4L 升层 `plan/execute_2layer_to_4layer_upgrade`、立创在线 PDF 数据手册解析 `ingest_mcu_datasheet`、自研 45° 多层 A\* 与耦合差分蛇形等长 `relocate_and_route_pcb` 与跨封装重绘 `upgrade_mcu_cross_package`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
 
 调用 `plan_board_reshape`（或 `rf-pilot reshape-plan`）后，所有问题与改版建议会按风险与边界分成四级：
 
@@ -99,9 +99,11 @@
    - `POWER_VIA_CURRENT_BOTTLENECK`：在安全净空区并联补打 `NORMAL` 标准电源过孔；
    - `pcb_pour_reshape`：自动裁切越出板框或撞入天线 `PROHIBIT` 区的电源 `POUR` 铺铜（并清除旧 `POURED` 缓存），或按需扩展/新增指定电源层铺铜，接入实机时自动执行重铺铜。
 
-### 🧱 真实能力边界：LDO 换开关 Buck（只给清单，不乱连芯片）
-如果你在需求里想把 **3 脚线性稳压器（如 `AMS1117 SOT-223`）换成 6 脚同步降压开关电源（如 `TPS54302DDCR`）**，这属于**跨封装、跨电路拓扑结构改版**（必须新增功率电感、BOOT 自举电容、FB 反馈分压电阻、重新控制 `SW` 高频热回路面积）。  
-系统**不会假装通过改 BOM 去强行乱连芯片引脚**，而是输出一条 `MANUAL_REVIEW` 人工重构清单（含完整原理图拓扑步骤、反馈电阻公式以及已验证立创商城参考料号：`TPS54302DDCR C8598` [**Extended Part 扩展库**] 及 4 颗配套 **Basic Part 基础库**阻容：`C15850`、`C307331`、`C45783`、`C25744`）。
+### 🚀 升级突破：通用双向单片 `LDO ↔ Buck/Boost DCDC` 拓扑替换（`plan_power_topology_swap` / `execute_power_topology_swap`）
+过去普通重塑工具只能把 **3 脚 LDO 换 6 脚 Buck** 标成 `MANUAL_REVIEW`；现在已通过零硬编码引脚语义抽象（`VIN/GND/VOUT/SW/FB/BST/EN`）升级为独立双向电源设计 Skill：
+- **正向（过热 LDO → 任意单片 Buck/Boost）**：自动算压差温升、推荐 `TPS54302DDCR` / `SY8089AAAC` / `MP1584EN` / `MT3608` 等立创料号、算精确 E24 反馈分压电阻与屏蔽电感（非同步芯片自动补 `SS34` 肖特基二极管），在 `confirmed=True` 后按引脚坐标合成低热回路单层宽铜 `SW` 电源岛（`dcdc_hot_loop_issues=0`）并同步原理图+PCB+BOM+原生 DRC；
+- **反向（轻载/低噪 DCDC → 任意单片 LDO）**：自动拆除多余功率电感、FB 分压电阻、自举电容与使能上拉，简化换回 `ME6211C33M5G` / `AMS1117-3.3` 低噪 LDO；
+- **真实安全底线**：未知 `Vref` 绝不瞎猜（强制返回 `NEEDS_VREF_CONFIRMATION`），多相控制器 / 多路 PMIC（`RK809`/`AXP`） / 强电隔离 AC-DC 诚实归入 `MANUAL_REVIEW_REQUIRED`。
 
 ### 📋 提示词模板 3：供电升规改版
 ```text
@@ -283,7 +285,7 @@
 
 ---
 
-## 七、真实能力边界对照表 & 22 工具速查
+## 七、真实能力边界对照表 & 28 工具速查
 
 ### 1. 真实能力边界对照表（100% 对齐当前代码实测行为）
 
@@ -291,20 +293,21 @@
 | :--- | :--- | :--- |
 | **人机协同门禁** | 只读出四级方案、`plan_hash`、工程指纹校验；交互式 HTML 勾选与参数微调 | 未传 `confirmed=True` 绝不生成改版工程或动客户端；源文件变更或窗口页签不匹配时直接拒执行 |
 | **基础库降本 (场景 A)** | 自动跳过 DNP；保留供电升规电容耐压要求；同封装扩展库阻容三端换为 Basic Part | 射频链路器件、`C0G/NP0`、`<100pF`、`≤1%` 精密电阻、`nH` 电感、以及需变更封装尺寸（如 0402→0603）的器件只进 `MANUAL_REVIEW` |
-| **供电升规 (场景 B)** | 电容耐压同封装升级；原理图+PCB 同步补增退耦/储能电容并自动就近生成 `auto_lines` 短铜线 + `NORMAL` `auto_vias` 回流过孔（无障碍场景实现 **0 飞线**）；电源主干防撞加粗；并联 `NORMAL` 电源过孔；越界电源 `POUR` 裁切/扩边与实机重铺铜 | 未知基准电压 `Vref` 且非贴反的 FB 分压不猜测阻值；新增电容被异网彻底封死时降级保留飞线并在 `eco_warnings` 如实提醒；**3 脚 LDO 换 6 脚开关 Buck（如 `TPS54302DDCR C8598` 扩展库芯片 + 基础库配套阻容）仅输出人工改版清单与参考料号**，不强行拆改主芯片电路 |
+| **供电升规与双向电源拓扑替换 (`plan/execute_power_topology_swap`)** | 电容耐压升级、补增退耦/储能电容自动短铜线+`NORMAL`地孔直连（0飞线）、电源干路加粗与铺铜重塑；**通用双向单片 `LDO ↔ Buck/Boost DCDC` 选型、E24 分压/电感/肖特基二极管合成、低热回路单层 SW 电源岛与反向拆 DCDC 换低噪 LDO（SCH+PCB+BOM 三端同步 + `DRC clearance=0`）** | 未知基准电压 `Vref` 的可调芯片强制返回 `NEEDS_VREF_CONFIRMATION` 绝不瞎猜；多相外置 MOS 控制器 / 多路 PMIC（如 RK809）/ 强电隔离 AC-DC 诚实转 `MANUAL_REVIEW_REQUIRED` |
+| **通信接口扩展、内联 ESD 与 2L→4L 升层** | 内联插装 `USBLC6-2SC6`/`SRV05-4`/`SM712`（零 T-Stub，`esd_order=0`）、一键扩出 `CAN`/`RS485` 收发器+`120Ω`终端+自动发现 `120Ω` 耦合差分对、授权 `swap_net_pair` 与 `ferrite_bead_to_0ohm`；**2 层板一键升 4 层板（`L15 GND + L17 PWR + JLC04161H-3313` + SMD GND 过孔 + 50Ω 瘦身 + 板边地孔 + `DRC=0`）** | 4 层及以上板自动触发 `ALREADY_MULTILAYER` 保护；未经 `confirmed=True` 零文件写入 |
 | **安全 GPIO 重映射 (场景 C)** | ESP32-S3/ESP32/STM32 全系列/RP2040 安全空闲脚识别（含 STM32 SWD/BOOT0/JTAG/PC13~15 防呆）；原理图剥离与重连；先清 PCB 旧焊盘走线再改 `PAD_NET`；尝试防撞折线拉线；生成 `board_pins.h` 与 `ECO.md` | 剩余 0 个安全空闲 GPIO 时绝不强占 Flash/PSRAM/Strapping/SWD/BOOT0/已占用脚；局部走线过密受阻时保留干净 `PAD_NET` 飞线并在 `ECO.md` 提醒人工拉线，不推挤全板其它信号总线 |
-| **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册或内置芯片库（带页码出处）；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔（`rf_single` 跳过天线禁空）+ `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔与 SCH/PCB 绑定 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
-| **主控换芯：跨架构 / 跨封装重绘 (`upgrade_mcu_cross_package` + `evaluate_mcu_swap`)** | 面向中小型开发板/最小系统板跨架构升级至无线模组（如 `STM32F103C8T6 → ESP32-S3-WROOM-1-N16R8 C2913202`），支持自动拆旧晶振、升规 1A LDO 与 25V 基础库储能电容、零交叉排针映射（跳过 PSRAM/Strapping 脚）、无头重绘原理图 (`ERC=0`)、`importChanges` 4层扩板+四层天线净空+内层电源地铺铜、自研 45° 多层 A\* 全板 `40/40 (100%)` 布线与官方 `DRC=0` 验签；对超大型复杂主控跨封装（如 100+ 脚异形 BGA/LQFP）继续由 `evaluate_mcu_swap` 诚实转入 `MANUAL_REVIEW` 并输出引脚迁移表与 `board_pins_draft.h` | 若 `allow_board_expand=False` 且原板物理宽度放不下新模组+天线净空则拒绝盲塞（`BOARD_TOO_SMALL_REQUIRES_EXPANSION`）；不吹嘘对 500 器件 8 层 DDR4/BGA 复杂主板一键跨封装自动重绘 |
-| **原理图与 PCB 协同** | 原理图追加 V3 记录与活体 API 新增阻容、加减改 `WIRE`/`LINE`/`ATTR(NET)`、重映射引脚；PCB 改线宽/过孔/禁布区/铺铜、精确坐标与焊盘朝向（`[0,90,180,270]`）校验、`bom_jlcpcb_smt.csv` 三端同步 | 不替代三维全波电磁仿真（HFSS/CST）；不擅自跨封装扩焊盘 |
-| **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件保护与小阻容推挤）；自研 45° 多层 Steiner A\* 重布（参考地跨分割自动绕行 `100%` 覆盖、3W 串扰排斥、自动 `L1↔L2` 换层与伴随高速回流地孔、Rip-up & Reroute、拥塞推挤、孤立 GND 自动补地孔）；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版与局部/中小板（数十网络级）物理感知布局与布线修正**，不是 500 器件 8 层 DDR4/BGA 工业全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
+| **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册、内置库或立创系统库在线抓取原厂 PDF；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔 + `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
+| **主控换芯：跨架构 / 跨封装重绘 (`upgrade_mcu_cross_package` + `evaluate_mcu_swap`)** | 面向中小型开发板/最小系统板跨架构升级至无线模组（如 `STM32F103C8T6 → ESP32-S3-WROOM-1-N16R8 C2913202`），由共享 `BoardConstraintSet` 驱动 + 全分支 3 阶段自检返工闭环（含耦合差分 45° 蛇形等长、`≤54mil` 伴随回流地孔、丝印自动避让、`POUR_COVERAGE_ANOMALY` 扩边、板边地孔、干路加粗与 `DRC > 0` 拆线重布），实现 `40/40 (100%)` 布通、`ERC=0`、`DRC=0` 与 79 项体检 `0 CRITICAL / 0 WARNING` | 若 `allow_board_expand=False` 且原板物理宽度放不下新模组+天线净空则拒绝盲塞（`BOARD_TOO_SMALL_REQUIRES_EXPANSION`）；对 500 器件 8 层 DDR4/BGA 复杂主板诚实转 `MANUAL_REVIEW` 输出迁移表与 `board_pins_draft.h` |
+| **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件保护与小阻容推挤）；自研 45° 多层 Steiner A\* 与耦合差分 45° 蛇形等长重布；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版与局部/中小板（数十网络级）物理感知布局与布线修正**，不是 500 器件 8 层 DDR4/BGA 工业全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
 | **实机闭环与验签** | 连接 `lceda-pro v4.1.70+`；`.epru` 备份；单源真值 `importChanges` 同步；`format validate`；`rebuildAllCopperRegions()`；原生 `ERC + DRC` 验签 | 无桌面客户端纯服务器环境不运行原生 ERC/DRC（自动回退至离线 Shapely DRC）；实机同步途中遇错立即中止且不调用 `save()` |
 
-### 2. 22 个标准 MCP 工具速查
+### 2. 28 个标准 MCP 工具速查
 
 - **体检与摘要（5）**：`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`
 - **射频/差分物理求解与防撞调优（5）**：`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`
 - **客户端实时巡检/高亮/选型/手术/三端同步（6）**：`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`validate_with_lceda`
-- **人机协同整板重塑、数据手册换芯、45° 多层布局布线与跨封装整板重绘（6）**：`plan_board_reshape`（支持 `target_mcu_datasheet`）、`execute_board_reshape`（含 `post_swap_verification`）、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）、`upgrade_mcu_cross_package`（#22）
+- **人机协同整板重塑、数据手册换芯、45° 多层布局布线与跨封装整板重绘（6）**：`plan_board_reshape`、`execute_board_reshape`、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）、`upgrade_mcu_cross_package`（#22）
+- **双向电源拓扑替换、接口扩展/内联 ESD 与 2L→4L 升层（6）**：`plan_power_topology_swap`（#23）、`execute_power_topology_swap`（#24）、`plan_interface_expansion`（#25）、`execute_interface_expansion`（#26）、`plan_2layer_to_4layer_upgrade`（#27）、`execute_2layer_to_4layer_upgrade`（#28）
 
 ---
 

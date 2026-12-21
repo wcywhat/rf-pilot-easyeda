@@ -31,7 +31,19 @@ from rf_pilot.engine.datasheet_ingest import ingest_mcu_datasheet, list_builtin_
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
 from rf_pilot.engine.layout_router import relocate_and_route_pcb as engine_relocate_and_route_pcb
+from rf_pilot.engine.layer_upgrade import (
+    execute_2layer_to_4layer_upgrade as engine_execute_2layer_to_4layer_upgrade,
+    plan_2layer_to_4layer_upgrade as engine_plan_2layer_to_4layer_upgrade,
+)
+from rf_pilot.engine.interface_expansion import (
+    execute_interface_expansion as engine_execute_interface_expansion,
+    plan_interface_expansion as engine_plan_interface_expansion,
+)
 from rf_pilot.engine.mcu_swap import evaluate_mcu_swap as engine_evaluate_mcu_swap
+from rf_pilot.engine.power_topology import (
+    execute_power_topology_swap as engine_execute_power_topology_swap,
+    plan_power_topology_swap as engine_plan_power_topology_swap,
+)
 from rf_pilot.engine.preflight import run_preflight_audit
 from rf_pilot.engine.rf_chain import discover_rf_chains
 from rf_pilot.physics.impedance import (
@@ -1383,6 +1395,272 @@ def mcp_upgrade_mcu_cross_package(
         validate_erc_drc=validate_erc_drc,
     )
     return _mcp_json_with_trace("upgrade_mcu_cross_package", kw, lambda: upgrade_mcu_cross_package_json(**kw))
+
+
+def plan_power_topology_swap_json(
+    project_path: str,
+    regulator_designator: str = "",
+    target_regulator: str = "",
+    vin_v: float | None = None,
+    vout_v: float | None = None,
+    load_current_ma: float | None = None,
+    low_noise_analog: bool = False,
+    vref_override: float | None = None,
+    allow_live_lcsc: bool = False,
+) -> dict[str, Any]:
+    """Read-only bidirectional LDO <-> Buck/Boost DCDC thermal/efficiency advisor & sub-circuit replacement planner."""
+    try:
+        return engine_plan_power_topology_swap(
+            project_path=project_path,
+            regulator_designator=regulator_designator,
+            target_regulator=target_regulator,
+            vin_v=vin_v,
+            vout_v=vout_v,
+            load_current_ma=load_current_ma,
+            low_noise_analog=low_noise_analog,
+            vref_override=vref_override,
+            allow_live_lcsc=allow_live_lcsc,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="plan_power_topology_swap")
+def mcp_plan_power_topology_swap(
+    project_path: str,
+    regulator_designator: str = "",
+    target_regulator: str = "",
+    vin_v: float | None = None,
+    vout_v: float | None = None,
+    load_current_ma: float | None = None,
+    low_noise_analog: bool = False,
+    vref_override: float | None = None,
+    allow_live_lcsc: bool = False,
+) -> str:
+    """Strictly read-only bidirectional power topology advisor (`LDO -> Buck/Boost DCDC` or `DCDC -> low-noise LDO`): detects regulator IC & Vin/Vout rails, computes thermal loss & junction temperature rise, ranks verified LCSC Basic/Extended candidates, solves exact E24 feedback divider & shielded power inductor, and enforces Vref/PMIC safety guards without modifying disk."""
+    kw = dict(
+        project_path=project_path,
+        regulator_designator=regulator_designator,
+        target_regulator=target_regulator,
+        vin_v=vin_v,
+        vout_v=vout_v,
+        load_current_ma=load_current_ma,
+        low_noise_analog=low_noise_analog,
+        vref_override=vref_override,
+        allow_live_lcsc=allow_live_lcsc,
+    )
+    return _mcp_json_with_trace("plan_power_topology_swap", kw, lambda: plan_power_topology_swap_json(**kw))
+
+
+def execute_power_topology_swap_json(
+    project_path: str,
+    output_dir: str = "output/power_topology_swap",
+    regulator_designator: str = "",
+    target_regulator: str = "",
+    vin_v: float | None = None,
+    vout_v: float | None = None,
+    load_current_ma: float | None = None,
+    low_noise_analog: bool = False,
+    vref_override: float | None = None,
+    allow_live_lcsc: bool = False,
+    confirmed: bool = False,
+    validate_erc_drc: bool = True,
+) -> dict[str, Any]:
+    """HITL confirmation-gated bidirectional `LDO <-> Buck/Boost DCDC` sub-circuit replacement across SCH + PCB + BOM."""
+    try:
+        return engine_execute_power_topology_swap(
+            project_path=project_path,
+            output_dir=output_dir,
+            regulator_designator=regulator_designator,
+            target_regulator=target_regulator,
+            vin_v=vin_v,
+            vout_v=vout_v,
+            load_current_ma=load_current_ma,
+            low_noise_analog=low_noise_analog,
+            vref_override=vref_override,
+            allow_live_lcsc=allow_live_lcsc,
+            confirmed=confirmed,
+            validate_erc_drc=validate_erc_drc,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="execute_power_topology_swap")
+def mcp_execute_power_topology_swap(
+    project_path: str,
+    output_dir: str = "output/power_topology_swap",
+    regulator_designator: str = "",
+    target_regulator: str = "",
+    vin_v: float | None = None,
+    vout_v: float | None = None,
+    load_current_ma: float | None = None,
+    low_noise_analog: bool = False,
+    vref_override: float | None = None,
+    allow_live_lcsc: bool = False,
+    confirmed: bool = False,
+    validate_erc_drc: bool = True,
+) -> str:
+    """Execute bidirectional `LDO <-> Buck/Boost DCDC` sub-circuit replacement (schematic + low-hot-loop PCB island + single-layer SW copper + E24 FB divider + shielded inductor + Schottky diode for async DCDC + JLCPCB BOM/ECO/HTML + official `lceda-pro` format validate & native DRC). Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        regulator_designator=regulator_designator,
+        target_regulator=target_regulator,
+        vin_v=vin_v,
+        vout_v=vout_v,
+        load_current_ma=load_current_ma,
+        low_noise_analog=low_noise_analog,
+        vref_override=vref_override,
+        allow_live_lcsc=allow_live_lcsc,
+        confirmed=confirmed,
+        validate_erc_drc=validate_erc_drc,
+    )
+    return _mcp_json_with_trace("execute_power_topology_swap", kw, lambda: execute_power_topology_swap_json(**kw))
+
+
+def plan_interface_expansion_json(
+    project_path: str,
+    actions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read-only planner for inline ESD/TVS insertion, RS485/CAN bus expansion, and approved interface surgeries."""
+    try:
+        return engine_plan_interface_expansion(project_path=project_path, actions=actions)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="plan_interface_expansion")
+def mcp_plan_interface_expansion(
+    project_path: str,
+    actions: list[dict[str, Any]] | None = None,
+) -> str:
+    """Strictly read-only planner for inline ESD/TVS protection (`USBLC6-2SC6`, `SRV05-4`, `SM712`), standard `RS485`/`CAN` bus expansion (`120Ω` coupled differential pair), `swap_net_pair` (`UART TX-TX` / `USB D+/D-`), and `ferrite_bead_to_0ohm` star-ground bridge upgrades."""
+    kw = dict(project_path=project_path, actions=actions)
+    return _mcp_json_with_trace("plan_interface_expansion", kw, lambda: plan_interface_expansion_json(**kw))
+
+
+def execute_interface_expansion_json(
+    project_path: str,
+    actions: list[dict[str, Any]],
+    output_dir: str = "output/interface_expansion",
+    confirmed: bool = False,
+    validate_erc_drc: bool = True,
+) -> dict[str, Any]:
+    """HITL confirmation-gated executor for inline ESD/TVS insertion, RS485/CAN bus expansion, and approved surgeries."""
+    try:
+        return engine_execute_interface_expansion(
+            project_path=project_path,
+            output_dir=output_dir,
+            actions=actions,
+            confirmed=confirmed,
+            validate_erc_drc=validate_erc_drc,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="execute_interface_expansion")
+def mcp_execute_interface_expansion(
+    project_path: str,
+    actions: list[dict[str, Any]],
+    output_dir: str = "output/interface_expansion",
+    confirmed: bool = False,
+    validate_erc_drc: bool = True,
+) -> str:
+    """Execute inline ESD/TVS protection (strict Connector -> TVS -> IC zero T-stub), `RS485`/`CAN` transceiver + `120Ω` termination + coupled differential pair routing via shared `BoardConstraintSet`, `swap_net_pair`, or `ferrite_bead_to_0ohm` across SCH + PCB + BOM with native DRC. Strictly read-only unless `confirmed=True`."""
+    kw = dict(
+        project_path=project_path,
+        actions=actions,
+        output_dir=output_dir,
+        confirmed=confirmed,
+        validate_erc_drc=validate_erc_drc,
+    )
+    return _mcp_json_with_trace("execute_interface_expansion", kw, lambda: execute_interface_expansion_json(**kw))
+
+
+def plan_2layer_to_4layer_upgrade_json(
+    project_path: str,
+    stackup_name: str = "JLC04161H-3313",
+    inner_pwr_net: str = "",
+) -> dict[str, Any]:
+    """Read-only 2-layer -> 4-layer stackup, reference-plane, and impedance upgrade planner."""
+    try:
+        return engine_plan_2layer_to_4layer_upgrade(
+            project_path=project_path,
+            stackup_name=stackup_name,
+            inner_pwr_net=inner_pwr_net,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="plan_2layer_to_4layer_upgrade")
+def mcp_plan_2layer_to_4layer_upgrade(
+    project_path: str,
+    stackup_name: str = "JLC04161H-3313",
+    inner_pwr_net: str = "",
+) -> str:
+    """Strictly read-only evaluator comparing current 2-layer board against 4-layer stackup (`JLC04161H-3313` / `7628`): reports 50Ω RF width slimming, HS reference-GND coverage gain, SMD GND pads to via-attach, and primary power net for `L17`."""
+    kw = dict(project_path=project_path, stackup_name=stackup_name, inner_pwr_net=inner_pwr_net)
+    return _mcp_json_with_trace("plan_2layer_to_4layer_upgrade", kw, lambda: plan_2layer_to_4layer_upgrade_json(**kw))
+
+
+def execute_2layer_to_4layer_upgrade_json(
+    project_path: str,
+    output_dir: str = "output/upgrade_2l_to_4l",
+    stackup_name: str = "JLC04161H-3313",
+    inner_pwr_net: str = "",
+    strip_redundant_outer_gnd_traces: bool = True,
+    retune_rf_and_diff_widths: bool = True,
+    add_edge_shield_vias: bool = True,
+    confirmed: bool = False,
+    validate_erc_drc: bool = True,
+) -> dict[str, Any]:
+    """HITL confirmation-gated 2-layer -> 4-layer stackup, inner plane, GND via, and impedance upgrade executor."""
+    try:
+        return engine_execute_2layer_to_4layer_upgrade(
+            project_path=project_path,
+            output_dir=output_dir,
+            stackup_name=stackup_name,
+            inner_pwr_net=inner_pwr_net,
+            strip_redundant_outer_gnd_traces=strip_redundant_outer_gnd_traces,
+            retune_rf_and_diff_widths=retune_rf_and_diff_widths,
+            add_edge_shield_vias=add_edge_shield_vias,
+            confirmed=confirmed,
+            validate_erc_drc=validate_erc_drc,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="execute_2layer_to_4layer_upgrade")
+def mcp_execute_2layer_to_4layer_upgrade(
+    project_path: str,
+    output_dir: str = "output/upgrade_2l_to_4l",
+    stackup_name: str = "JLC04161H-3313",
+    inner_pwr_net: str = "",
+    strip_redundant_outer_gnd_traces: bool = True,
+    retune_rf_and_diff_widths: bool = True,
+    add_edge_shield_vias: bool = True,
+    confirmed: bool = False,
+    validate_erc_drc: bool = True,
+) -> str:
+    """Upgrade a 2-layer EasyEDA Pro PCB to a 4-layer stackup (`L1 / L15 GND / L17 PWR / L2`, `JLC04161H-3313` `LAYER_PHYS`, full inner pours honoring `PROHIBIT` keepouts, collision-free SMD GND vias, safe outer GND trace stripping with 0 orphans, 50Ω/90Ω width slimming, perimeter `SUTURE` fence, and official `lceda-pro` format validate + repour + native DRC). Strictly read-only unless `confirmed=True`."""
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        stackup_name=stackup_name,
+        inner_pwr_net=inner_pwr_net,
+        strip_redundant_outer_gnd_traces=strip_redundant_outer_gnd_traces,
+        retune_rf_and_diff_widths=retune_rf_and_diff_widths,
+        add_edge_shield_vias=add_edge_shield_vias,
+        confirmed=confirmed,
+        validate_erc_drc=validate_erc_drc,
+    )
+    return _mcp_json_with_trace(
+        "execute_2layer_to_4layer_upgrade", kw, lambda: execute_2layer_to_4layer_upgrade_json(**kw)
+    )
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

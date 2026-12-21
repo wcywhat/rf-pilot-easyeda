@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（176 项测试覆盖，实机全绿）
+## 二、当前已完成的核心架构与功能（190 项测试覆盖，实机全绿）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -40,17 +40,23 @@
    - `evaluate_mcu_swap`：计算换芯后临界传输线长 $L_{\text{crit}} = (t_r \cdot v_p)/6$ 缩短导致的新晋高速敏感线、高频衰减（dB）、`5V` 非 FT 烧毁风险与 `VCAP` 需求；**同封装换芯**全自动闭环并触发第二轮 `post_swap_verification` 收敛复验；**跨异形封装换芯**自动输出一对一引脚迁移表与 `board_pins_draft.h` 并诚实归入 `MANUAL_REVIEW`。
 6. **物理约束 PCB 器件挪位 + 自研 45° 多层 A\* Steiner 与耦合差分 45° 蛇形等长布线引擎（`layout_router.py`）**
    - `relocate_and_route_pcb`（MCP 工具 #21 / CLI `rf-pilot layout-route`）：**不调用嘉立创自带 Beta 自动布线**，自研向量化 8 方向（45°）多层 A\* Steiner 路由器 + **耦合差分对与 45° 蛇形等长绕线引擎（`route_diff_pair_coupled` + `tune_diff_pair_length_serpentine`）**；按真实叠层反解 90Ω/100Ω 耦合线宽线距并行走线（支持 Type-C 翻转焊盘防撞桥接），并对较短线防撞自动绕 45° 倒角蛇形等长波（Skew 压至 `≤ 0.01 mil`）；同时支持指定坐标或按引脚贴近自动布局、板框/禁布区/锁定件保护与小阻容邻居推挤、封装多层定位槽孔（`layerId=12` NPTH/Slot Region）展开与避让、通孔防重叠钻孔保护、参考地跨分割自动绕行（`100%` 完整地覆盖）、3W 串扰排斥、自动 `L1↔L2` `NORMAL` 过孔换层 + 高速伴随回流地孔、Rip-up & Reroute 拆线重布、拥塞小阻容自愈推挤、共享地线拆除后的孤立 `GND` 焊盘全板检测与接地闭环、前后对比 `report_layout_route.html`、`confirmed=True` 安全门禁、`--live` 实机画布移位/画线同步及 `lceda-pro` 原生 `DRC = 0` 验签。
-7. **跨架构/跨封装主控升级整板重绘 + 3 阶段自检返工闭环（`cross_pkg_upgrade.py`）**
-   - `upgrade_mcu_cross_package`（MCP 工具 #22 / CLI `rf-pilot upgrade-mcu`）：由 `BoardConstraintSet` 统一驱动并内置 **3 阶段交卷前自检返工闭环（`self_heal_rounds`：阶段 1 摆件门禁 → 阶段 2 差分物理门禁含 `≤ 54 mil` 伴随回流地孔与 45° 蛇形 → `auto_place_clean_silkscreen` 在线避让 → 阶段 3 重铺铜 79 项体检 + 原生 `ERC/DRC` 最多 2 轮定向返工）**；已在真实 `STM32最小系统板子` 及开源 `Case 5` 两块不同源板上实测收敛：29 颗器件重绘原理图（`ERC=0`）、`importChanges` 导入 4 层圆角板框（`45.7×66.0 mm`、四层满铺铜仅挖中置天线窗 + 边角防孤岛 `SUTURE` 过孔）、自动发现双路 USB 90Ω 耦合 45° 蛇形等长（偏斜 `0.01 / 0.00 mil`，`MISSING_RETURN_VIA = 0`，`USB_D` 评分 `98/100`、`USB_P/N` 评分 `59→79/100`）、丝印 0 压盘 0 出框、**`40/40 (100.0%)` 全板布通**、`format=0`、四层重铺铜原生 **`DRC = 0`**、79 项体检 **`0 CRITICAL / 0 WARNING`**。
-8. **22 个标准 MCP 工具 + 5 个开源复现案例 + 实机 `ERC=0 & DRC=0` 闭环**
-   - `cases/` 内置 5 个完整案例：`esp32_2g4_4layer`、`lora_subg_split_gnd`、`usb_hs_diff_4layer`、`crowded_rf_self_heal_4layer`（7628 钳位 -> 自主切 3313 叠层多轮自纠）、**`full_board_reshape_4layer`（含完整 `.esch2` 原理图 + `.epcb2` 4层板的多域三端重塑与 0 飞线全绿样板）**，外加 `cases/datasheets/` 数据手册样本。
+7. **跨架构/跨封装主控升级整板重绘 + 全分支 3 阶段自检返工闭环（`cross_pkg_upgrade.py`）**
+   - `upgrade_mcu_cross_package`（MCP 工具 #22 / CLI `rf-pilot upgrade-mcu`）：由 `BoardConstraintSet` 统一驱动并内置 **完整 3 阶段交卷前自检返工闭环（`self_heal_rounds`：阶段 1 摆件/禁布区/退耦电容自动拉近门禁 → 阶段 2 差分物理门禁含 `≤ 54 mil` 伴随回流地孔与 45° 蛇形 → `auto_place_clean_silkscreen` 在线避让 → 阶段 3 重铺铜 79 项体检 + `POUR_COVERAGE_ANOMALY` 铺铜扩边 + `BOARD_EDGE_RADIATION` 板边屏蔽地孔 + `POWER_TRUNK_TOO_NARROW` IPC-2152 加粗 + 原生 `DRC > 0` 冲突走线 7.5mil 拆线重布）**；已在真实 `STM32最小系统板子` 及开源 `Case 5` 两块不同源板上实测收敛：29 颗器件重绘原理图（`ERC=0`）、`importChanges` 导入 4 层圆角板框（`45.7×66.0 mm`、四层满铺铜仅挖中置天线窗 + 边角防孤岛 `SUTURE` 过孔）、自动发现双路 USB 90Ω 耦合 45° 蛇形等长（偏斜 `0.01 / 0.00 mil`，`MISSING_RETURN_VIA = 0`，`USB_D` 评分 `98/100`、`USB_P/N` 评分 `59→79/100`）、丝印 0 压盘 0 出框、**`40/40 (100.0%)` 全板布通**、`format=0`、四层重铺铜原生 **`DRC = 0`**、79 项体检 **`0 CRITICAL / 0 WARNING`**。
+8. **通用双向单片 `LDO ↔ Buck/Boost DCDC` 电源拓扑顾问与子电路替换（`power_topology.py`，MCP #23/#24，CLI `rf-pilot power-swap`）**
+   - 零硬编码引脚语义抽象（`VIN/GND/VOUT/SW/FB/BST/EN/SS/COMP/NC`）+ 已验证立创目录/在线系统库与官方 PDF 解析；自动检测板载稳压器与输入/输出压差，计算热损耗与结温升并推荐 2~3 颗最优立创基础库/高频候选，自动求解精确 E24 反馈分压电阻（误差 `< 2.5%`）与屏蔽功率电感；严守未知 `Vref` 绝不瞎猜（`NEEDS_VREF_CONFIRMATION`）及多相/PMIC/强电隔离 `MANUAL_REVIEW_REQUIRED` 边界；`confirmed=True` 后按实际引脚坐标生成紧凑低热回路电源岛（`LDO → 同步/非同步 Buck/Boost`，非同步如 `MP1584EN` 自动补 `SS34` 肖特基二极管，`SW` 单层 L1 0 过孔且 `check_dcdc_sw_and_hot_loop == 0`），并支持反向 `DCDC → 低噪 LDO` 拆电感/分压简化，原理图+PCB+BOM 三端同步且实机双向往返 `format validate = 0`、`DRC clearance = 0`。
+9. **通信接口扩展、内联 ESD/TVS 防护与授权快修（`interface_expansion.py`，MCP #25/#26，CLI `rf-pilot expand-interface`）**
+   - 严格 HITL 门禁（`confirmed=True`）：支持① `insert_esd_tvs`（`USBLC6-2SC6 C7519` / `SRV05-4` / `SM712` 严格内联在连接器→TVS→芯片之间，零 T 型 Stub，`check_esd_tvs_routing_order == 0`）、② `expand_bus_interface`（一键扩出标准 `CAN TJA1050T` / `RS485 SIT3088E` + `120Ω` 终端 + `HDR_3P`，由共享 `BoardConstraintSet` 自动发现 `120Ω` 差分对耦合布线）、③ 授权快修 `swap_net_pair`（极性/TX-TX 对调重布）与 `ferrite_bead_to_0ohm`（分地磁珠改 `0R` 基础库桥接消除 `GROUND_SPLIT_FERRITE_BEAD_TRAP`），实机 `format=0`、`DRC clearance=0`。
+10. **2 层板一键升 4 层板重构引擎（`layer_upgrade.py`，MCP #27/#28，CLI `rf-pilot upgrade-4layer`）**
+   - 严格 HITL 门禁与 `ALREADY_MULTILAYER` 防误触保护；自动为 2 层板添加原生 V3 `L15 Inner1_GND` + `L17 Inner2_PWR` 内电层与 `JLC04161H-3313` `LAYER_PHYS` 叠层、全板内层铺铜（自动裁切 `PROHIBIT` 天线净空）、SMD `GND` 焊盘防撞打地孔、零孤立焊盘清理外层冗余地线、按 4 层叠层自动调细 50Ω 射频与差分线宽、补打板边 `SUTURE` 屏蔽地孔，并通过官方重铺铜 `format validate = 0` + 原生 `DRC clearance = 0` 验签。
+11. **28 个标准 MCP 工具 + 5 个开源复现案例 + 实机 `ERC=0 & DRC=0` 闭环**
+   - `cases/` 内置 5 个完整案例：`esp32_2g4_4layer`、`lora_subg_split_gnd`、`usb_hs_diff_4layer`、`crowded_rf_self_heal_4layer`（7628 钳位 -> 自主切 3313 叠层多轮自纠）、**`full_board_reshape_4layer`（含完整 `.esch2` 原理图 + `.epcb2` 4层板的多域三端重塑、双向电源替换、CAN 接口扩展与 2L→4L 升级复现样板）**，外加 `cases/datasheets/` 数据手册样本。
 
 ---
 
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 176 项自动化与实机测试
+# 1. 跑全套 190 项自动化与实机测试
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）

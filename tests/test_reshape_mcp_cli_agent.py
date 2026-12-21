@@ -243,7 +243,7 @@ def _build_m4_sample_project(proj_dir: Path) -> Path:
 
 def test_mcp_server_exposes_21_tools_and_enforces_confirmation_gate(tmp_path: Path, monkeypatch) -> None:
     tool_names = set(mcp._tool_manager._tools.keys())
-    expected_22 = {
+    expected_28 = {
         "inspect_project",
         "list_stackups",
         "calculate_impedance",
@@ -266,9 +266,15 @@ def test_mcp_server_exposes_21_tools_and_enforces_confirmation_gate(tmp_path: Pa
         "evaluate_mcu_swap",
         "relocate_and_route_pcb",
         "upgrade_mcu_cross_package",
+        "plan_power_topology_swap",
+        "execute_power_topology_swap",
+        "plan_interface_expansion",
+        "execute_interface_expansion",
+        "plan_2layer_to_4layer_upgrade",
+        "execute_2layer_to_4layer_upgrade",
     }
-    assert tool_names == expected_22
-    assert len(tool_names) == 22
+    assert tool_names == expected_28
+    assert len(tool_names) == 28
 
     trace_file = tmp_path / "mcp_m4_trace.jsonl"
     monkeypatch.setenv("RF_PILOT_MCP_TRACE_FILE", str(trace_file))
@@ -541,10 +547,10 @@ def test_agent_orchestrator_hitl_gate_and_tool_schemas(tmp_path: Path) -> None:
     assert "evaluate_mcu_swap" in schema_names
     assert "relocate_and_route_pcb" in schema_names
     assert "upgrade_mcu_cross_package" in schema_names
-    assert len(TOOL_SCHEMAS) == 22
+    assert len(TOOL_SCHEMAS) == 28
     dispatch = _default_tool_dispatch()
     assert set(dispatch.keys()) == schema_names
-    assert len(dispatch) == 22
+    assert len(dispatch) == 28
     plan_schema = next(t["function"] for t in TOOL_SCHEMAS if t["function"]["name"] == "plan_board_reshape")
     plan_props = plan_schema["parameters"]["properties"]
     assert {"target_mcu_datasheet", "current_mcu_datasheet", "mcu_designator"}.issubset(plan_props.keys())

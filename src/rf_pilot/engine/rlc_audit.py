@@ -594,6 +594,10 @@ def classify_component_role(
         return "led"
 
     # 9. Resistors, Capacitors, Ferrite Beads, Inductors, Diodes
+    # If an engineer replaces a ferrite bead footprint (FB*) with a 0Ω jumper resistor, respect the 0R part!
+    val_clean = re.sub(r"\s+", "", str(comp.attrs.get("Value") or comp.attrs.get("Name") or "")).upper()
+    if val_clean in ("0R", "0Ω", "0OHM", "0.0R", "000", "0R0", "0R00"):
+        return "resistor"
     if (
         "磁珠" in combined
         or "FERRITE" in combined

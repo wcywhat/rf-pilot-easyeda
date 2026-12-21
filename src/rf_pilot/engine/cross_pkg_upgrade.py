@@ -1117,13 +1117,39 @@ def _layout_and_route_upgraded_4layer_pcb(
             )
             placed_coords[bad_des.upper()] = new_xy
             s1_repairs.append(f"relocated {bad_des} -> {new_xy}")
+    # Auto-repair DECOUPLING_CAP_TOO_FAR: pull nearest decoupling capacitor on that power rail tight to IC pin!
+    for f_dec in s1_pwr:
+        rail_u = (f_dec.net_name or "").strip().upper()
+        loc_ic = f_dec.location_mil
+        if not rail_u or loc_ic is None:
+            continue
+        cap_cands = []
+        for c_obj in doc.components.values():
+            des_c = (c_obj.designator or "").upper()
+            if not des_c.startswith("C"):
+                continue
+            cp_nets = {p.net_name.strip().upper() for p in doc.pads.values() if p.id.startswith(c_obj.id) and p.net_name}
+            if rail_u in cp_nets and any(is_ground_net_name(n) for n in cp_nets):
+                cap_cands.append((math.hypot(c_obj.x - loc_ic[0], c_obj.y - loc_ic[1]), c_obj))
+        if cap_cands:
+            cap_cands.sort(key=lambda t: t[0])
+            cap_comp = cap_cands[0][1]
+            # Pull toward target IC supply pin while respecting board outline, antenna keepout, & occupied footprints
+            target_pull = (round(loc_ic[0] + (-95.0 if loc_ic[0] > 300.0 else 95.0), 1), round(loc_ic[1], 1))
+            new_xy = _place_component_collision_free(
+                doc, patcher, cap_comp, target_pull, cap_comp.angle, occupied, board_poly, antenna_keepout_poly
+            )
+            placed_coords[(cap_comp.designator or "").upper()] = new_xy
+            s1_repairs.append(f"pulled decoupling {cap_comp.designator} toward {f_dec.designators} -> {new_xy}")
+    s1_pwr_after = [f for f in _check_power_and_decoupling(doc, _match_pad_to_comp(doc)) if f.code == "DECOUPLING_CAP_TOO_FAR"]
     stage1_gate = {
         "stage": "stage1_placement_gate",
         "out_of_outline_initial": len(s1_out),
         "antenna_intrusion_initial": len(s1_ant_bad),
         "decoupling_far_initial": len(s1_pwr),
+        "decoupling_far_after": len(s1_pwr_after),
         "repairs_applied": s1_repairs,
-        "passed": (len(s1_out) == 0 and len(s1_ant_bad) == 0 and len(s1_pwr) == 0) or len(s1_repairs) > 0,
+        "passed": len(s1_pwr_after) == 0 and ((len(s1_out) == 0 and len(s1_ant_bad) == 0) or len(s1_repairs) > 0),
     }
 
     # Extract Single-Source-of-Truth `BoardConstraintSet` (auto-discovered diff pairs + IPC-2152 power widths + HS clocks!)
@@ -1830,7 +1856,10 @@ def upgrade_mcu_cross_package(
         "drc_by_category": {},
     }
 
+    last_drc_raw: Any = None
+
     def _run_lceda_validation() -> None:
+        nonlocal last_drc_raw
         if not validate_erc_drc:
             return
         cli = LcedaCli()
@@ -1846,6 +1875,7 @@ def upgrade_mcu_cross_package(
                 rebuild_copper=True,
                 save_after_rebuild=True,
             )
+            last_drc_raw = drc
             _sanitize_v3_schema_files(sch_file, pcb_file)
             validation.update(
                 {
@@ -1902,7 +1932,11 @@ def upgrade_mcu_cross_package(
             "SILKSCREEN_OUT_OF_BOARD",
             "SILKSCREEN_OVERLAP_PAD",
             "DIFF_PAIR_LENGTH_SKEW",
+            "POUR_COVERAGE_ANOMALY",
+            "BOARD_EDGE_RADIATION",
+            "POWER_TRUNK_TOO_NARROW",
         }
+        has_drc_errors = bool(validate_erc_drc and validation.get("drc_total", 0) > 0)
         missing_ret_pairs = [da for da in diff_pair_audit if da.get("missing_return_vias", 0) > 0]
         round_rec: dict[str, Any] = {
             "stage": f"stage3_post_repour_round_{s3_round}",
@@ -1910,12 +1944,16 @@ def upgrade_mcu_cross_package(
             "preflight_warning": warn_cnt,
             "drc_total": validation.get("drc_total", 0),
             "diff_pair_audit": diff_pair_audit,
-            "trigger_findings": sorted(fixable_codes) + ([f"MISSING_RETURN_VIA:{m['pair']}" for m in missing_ret_pairs]),
+            "trigger_findings": (
+                sorted(fixable_codes)
+                + [f"MISSING_RETURN_VIA:{m['pair']}" for m in missing_ret_pairs]
+                + (["NATIVE_DRC_ERRORS"] if has_drc_errors else [])
+            ),
             "repairs_applied": [],
-            "converged": (crit_cnt == 0 and warn_cnt == 0 and not missing_ret_pairs and (not validate_erc_drc or validation.get("drc_total", 0) == 0)),
+            "converged": (crit_cnt == 0 and warn_cnt == 0 and not missing_ret_pairs and not has_drc_errors),
         }
         self_heal_rounds.append(round_rec)
-        if round_rec["converged"] or s3_round >= 2 or (not fixable_codes and not missing_ret_pairs):
+        if round_rec["converged"] or s3_round >= 2 or (not fixable_codes and not missing_ret_pairs and not has_drc_errors):
             break
 
         # Perform targeted Round 2 self-healing on `final_doc` and re-validate cleanly
@@ -1925,6 +1963,127 @@ def upgrade_mcu_cross_package(
             s_fix = auto_place_clean_silkscreen(final_doc, heal_patcher, board_margin_mil=10.0, pad_margin_mil=4.0)
             if s_fix["relocated_count"] > 0:
                 repairs_here.append(f"relocated {s_fix['relocated_count']} silkscreen label(s)")
+
+        # Branch: POUR_COVERAGE_ANOMALY -> expand declared full-board pour contour to board inset minus PROHIBIT
+        if "POUR_COVERAGE_ANOMALY" in fixable_codes:
+            fb_poly = _board_bounds_polygon(final_doc)
+            if fb_poly is not None and not fb_poly.is_empty:
+                bx0, by0, bx1, by1 = fb_poly.bounds
+                full_rect = [(bx0 + 18.0, by0 + 18.0), (bx1 - 18.0, by0 + 18.0), (bx1 - 18.0, by1 - 18.0), (bx0 + 18.0, by1 - 18.0), (bx0 + 18.0, by0 + 18.0)]
+                bad_layers = {
+                    int((f.get("metrics") or {}).get("layer_id", 0))
+                    for f in pf_findings
+                    if f.get("code") == "POUR_COVERAGE_ANOMALY"
+                }
+                for pr in list(final_doc.pours.values()):
+                    if pr.layer_id in bad_layers:
+                        try:
+                            heal_patcher.reshape_pour(pr, full_rect, outline_inset_mil=18.0)
+                            repairs_here.append(f"expanded L{pr.layer_id} pour {pr.name or pr.id} to full board minus PROHIBIT")
+                        except Exception:
+                            pass
+
+        # Branch: BOARD_EDGE_RADIATION -> add collision-safe perimeter SUTURE GND shielding fence vias
+        if "BOARD_EDGE_RADIATION" in fixable_codes:
+            fb_poly = _board_bounds_polygon(final_doc)
+            if fb_poly is not None and not fb_poly.is_empty:
+                bx0, by0, bx1, by1 = fb_poly.bounds
+                edge_cands: list[tuple[float, float]] = []
+                for f in pf_findings:
+                    if f.get("code") == "BOARD_EDGE_RADIATION" and f.get("location_mil"):
+                        lx, ly = float(f["location_mil"][0]), float(f["location_mil"][1])
+                        # Sample along nearest board edge around the flagged trace
+                        for delta in (-140.0, -70.0, 0.0, 70.0, 140.0):
+                            if min(abs(lx - bx0), abs(lx - bx1)) <= min(abs(ly - by0), abs(ly - by1)):
+                                ex = bx0 + 38.0 if abs(lx - bx0) <= abs(lx - bx1) else bx1 - 38.0
+                                edge_cands.append((round(ex, 1), round(max(by0 + 40.0, min(by1 - 40.0, ly + delta)), 1)))
+                            else:
+                                ey = by0 + 38.0 if abs(ly - by0) <= abs(ly - by1) else by1 - 38.0
+                                edge_cands.append((round(max(bx0 + 40.0, min(bx1 - 40.0, lx + delta)), 1), round(ey, 1)))
+                f_obs_e = [_build_foreign_obstacles(final_doc, {"GND"}, lid) for lid in (1, 2, pcb_res["inner_gnd_layer"], pcb_res["inner_pwr_layer"])]
+                added_edge = 0
+                for ex, ey in edge_cands:
+                    pt = Point(ex, ey)
+                    vdisc = pt.buffer(11.0 + 9.0)
+                    if any(not o.is_empty and vdisc.intersects(o) for o in f_obs_e):
+                        continue
+                    if any(math.hypot(ex - ev.center_x, ey - ev.center_y) < 36.0 for ev in final_doc.vias.values()):
+                        continue
+                    heal_patcher.add_via(ex, ey, net_name="GND", hole_diameter=12.0, via_diameter=22.0, via_type="SUTURE")
+                    added_edge += 1
+                if added_edge > 0:
+                    repairs_here.append(f"added {added_edge} board-edge SUTURE GND shielding via(s)")
+
+        # Branch: POWER_TRUNK_TOO_NARROW -> collision-safe widen skinny power trunk segments to IPC-2152 constraint width
+        if "POWER_TRUNK_TOO_NARROW" in fixable_codes:
+            c_pwr = (pcb_res.get("constraints") or {}).get("power_min_widths_mil") or {}
+            widened_cnt = 0
+            for f in pf_findings:
+                if f.get("code") == "POWER_TRUNK_TOO_NARROW" and f.get("net_name"):
+                    pnet = str(f["net_name"])
+                    target_w = float(c_pwr.get(pnet) or 18.0)
+                    for ln in list(final_doc.lines.values()):
+                        if ln.net_name.upper() == pnet.upper() and ln.width < target_w - 0.5:
+                            f_obs_w = _build_foreign_obstacles(final_doc, {pnet}, ln.layer_id)
+                            ls = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+                            if f_obs_w is None or f_obs_w.is_empty or not ls.buffer(target_w / 2.0 + 6.5).intersects(f_obs_w):
+                                heal_patcher.update_line(ln, width=target_w)
+                                ln.width = target_w
+                                widened_cnt += 1
+            if widened_cnt > 0:
+                repairs_here.append(f"widened {widened_cnt} skinny power trunk segment(s) to IPC-2152 spec")
+
+        # Branch: Native DRC > 0 -> identify offending non-locked traces near DRC error locations & rip-up/reroute with 7.5mil clearance
+        if has_drc_errors and last_drc_raw is not None:
+            drc_pts: list[tuple[float, float]] = []
+            for err_it in (getattr(last_drc_raw, "sample_errors", None) or []):
+                if isinstance(err_it, dict) and err_it.get("x") is not None and err_it.get("y") is not None:
+                    drc_pts.append((float(err_it["x"]), float(err_it["y"])))
+            locked_diff_u = {
+                n.upper()
+                for dp_it in ((pcb_res.get("constraints") or {}).get("diff_pairs") or [])
+                for n in (dp_it["pos_net"], dp_it["neg_net"])
+            }
+            offending_nets: list[str] = []
+            for dx, dy in drc_pts[:4]:
+                pt_d = Point(dx, dy)
+                near_nets = sorted(
+                    {
+                        ln.net_name
+                        for ln in final_doc.lines.values()
+                        if ln.net_name
+                        and not is_ground_net_name(ln.net_name)
+                        and ln.net_name.upper() not in locked_diff_u
+                        and LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)]).distance(pt_d) < 40.0
+                    }
+                )
+                for nn in near_nets[:2]:
+                    if nn not in offending_nets:
+                        offending_nets.append(nn)
+            if offending_nets:
+                drc_router = PhysicsAwareAStarRouter(
+                    final_doc,
+                    grid_mil=5.0,
+                    routing_layers=(1, 2),
+                    ref_gnd_layer=pcb_res["inner_gnd_layer"],
+                    min_clearance_mil=7.5,
+                    via_hole_mil=12.0,
+                    via_dia_mil=22.0,
+                )
+                for onet in offending_nets:
+                    # Delete existing tracks/vias on offending net & reroute with tighter 7.5 mil clearance
+                    for lid, ln in list(final_doc.lines.items()):
+                        if ln.net_name == onet:
+                            heal_patcher.delete_line(lid)
+                            final_doc.lines.pop(lid, None)
+                    for vid, vv in list(final_doc.vias.items()):
+                        if vv.net_name == onet:
+                            heal_patcher.delete_via(vid)
+                            final_doc.vias.pop(vid, None)
+                    rr = drc_router.route_net_steiner(onet, heal_patcher, trace_width_mil=7.0, high_speed=False)
+                    if rr.get("routed"):
+                        repairs_here.append(f"DRC rip-up & rerouted offending net {onet} at 7.5mil clearance")
+
         if missing_ret_pairs or ("DIFF_PAIR_LENGTH_SKEW" in fixable_codes):
             heal_router = PhysicsAwareAStarRouter(
                 final_doc,

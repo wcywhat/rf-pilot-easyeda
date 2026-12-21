@@ -2107,6 +2107,358 @@ class SafeEpcb2Patcher:
             "pad_ids": pad_ids,
         }
 
+    def delete_component_pcb(self, comp: ComponentPrimitive) -> dict[str, Any]:
+        """Tombstone a PCB COMPONENT, its child ATTRs, and PAD_NETs, updating in-memory doc."""
+        removed_pads = 0
+        removed_attrs = 0
+        # Tombstone child ATTRs
+        for (rtype, rid), rec in list(self.doc.compacted_records.items()):
+            if rtype == "ATTR" and isinstance(rec.data, dict) and str(rec.data.get("parentId") or "") == comp.id:
+                self._pending_lines.append(self._format_record("ATTR", rid, self._alloc_ticket(), None))
+                del self.doc.compacted_records[(rtype, rid)]
+                removed_attrs += 1
+            elif rtype == "PAD_NET":
+                try:
+                    arr = json.loads(rid)
+                    if isinstance(arr, list) and len(arr) >= 2 and str(arr[1]) == comp.id:
+                        self._pending_lines.append(self._format_record("PAD_NET", rid, self._alloc_ticket(), None))
+                        del self.doc.compacted_records[(rtype, rid)]
+                except json.JSONDecodeError:
+                    pass
+        # Tombstone COMPONENT itself
+        self._pending_lines.append(self._format_record("COMPONENT", comp.id, self._alloc_ticket(), None))
+        self.doc.compacted_records.pop(("COMPONENT", comp.id), None)
+        self.doc.components.pop(comp.id, None)
+        self.doc.component_pin_nets.pop(comp.id, None)
+        self.doc.component_pin_meta.pop(comp.id, None)
+        for pid in [k for k in list(self.doc.pads.keys()) if k.startswith(comp.id)]:
+            self.doc.pads.pop(pid, None)
+            removed_pads += 1
+        for fid in [k for k in list(self.doc.fills.keys()) if k.startswith(comp.id)]:
+            self.doc.fills.pop(fid, None)
+        return {"component_id": comp.id, "designator": comp.designator, "removed_pads": removed_pads, "removed_attrs": removed_attrs}
+
+    def ensure_4layer_inner_layers(
+        self,
+        inner_gnd_name: str = "Inner1_GND",
+        inner_pwr_name: str = "Inner2_PWR",
+    ) -> tuple[int, int]:
+        """Upgrade a 2-layer PCB document to 4 copper layers by adding native V3 Inner1 (L15) & Inner2 (L17)."""
+        cu_ids = self.doc.copper_layer_ids()
+        inner_ids = [lid for lid in cu_ids if lid not in (1, 2)]
+        if len(inner_ids) >= 2:
+            return (inner_ids[0], inner_ids[1])
+        added: list[int] = list(inner_ids)
+        for lid, lname, col in ((15, inner_gnd_name, "#804000"), (17, inner_pwr_name, "#008040")):
+            if lid in added:
+                continue
+            self._pending_lines.append(
+                self._format_record(
+                    "LAYER",
+                    json.dumps(["LAYER", lid], separators=(",", ":")),
+                    self._alloc_ticket(),
+                    {
+                        "layerId": lid,
+                        "layerType": "SIGNAL",
+                        "layerName": lname,
+                        "use": True,
+                        "show": True,
+                        "locked": False,
+                        "activeColor": col,
+                        "activateTransparency": 1,
+                        "inactiveColor": "#402000",
+                        "inactiveTransparency": 1,
+                    },
+                )
+            )
+            self.doc.layers[lid] = LayerInfo(
+                layer_id=lid,
+                layer_type="SIGNAL",
+                layer_name=lname,
+                used=True,
+                order_index=len(self.doc.layers),
+            )
+            added.append(lid)
+        # Clear stale 2-layer zIndex entries so copper_layer_ids() sorts [1, 15, 17, 2] before LAYER_PHYS rewrite
+        self.doc.layer_phys.clear()
+        return (added[0], added[1])
+
+    @staticmethod
+    def _standard_ic_pad_layout(package: str, pin_count: int) -> tuple[list[tuple[str, float, float, float, float, float]], tuple[float, float]]:
+        """Return IPC-compliant `(pin_num, cx_mil, cy_mil, pad_w_mil, pad_h_mil, hole_mil)` list and `(body_w, body_h)`."""
+        u = (package or "").upper().replace(" ", "").replace("_", "-")
+        # Standard SMD power/interface packages (all in mil; 1mm = 39.3701 mil)
+        if "SOT-23-6" in u or "SOT23-6" in u or ("SOT-23" in u and pin_count == 6):
+            # 0.95mm pitch (37.4 mil), 2.4mm row spacing (94.5 mil -> +-47.25)
+            return ([
+                ("1", -37.4, -47.25, 22.0, 41.0, 0.0),
+                ("2", 0.0, -47.25, 22.0, 41.0, 0.0),
+                ("3", 37.4, -47.25, 22.0, 41.0, 0.0),
+                ("4", 37.4, 47.25, 22.0, 41.0, 0.0),
+                ("5", 0.0, 47.25, 22.0, 41.0, 0.0),
+                ("6", -37.4, 47.25, 22.0, 41.0, 0.0),
+            ], (115.0, 118.0))
+        if "SOT-23-5" in u or "SOT23-5" in u or ("SOT-23" in u and pin_count == 5):
+            return ([
+                ("1", -37.4, -47.25, 22.0, 41.0, 0.0),
+                ("2", 0.0, -47.25, 22.0, 41.0, 0.0),
+                ("3", 37.4, -47.25, 22.0, 41.0, 0.0),
+                ("4", 37.4, 47.25, 22.0, 41.0, 0.0),
+                ("5", -37.4, 47.25, 22.0, 41.0, 0.0),
+            ], (115.0, 118.0))
+        if "SOT-23-3" in u or "SOT-23" in u or "SOT23" in u:
+            return ([
+                ("1", -37.4, -43.3, 24.0, 39.0, 0.0),
+                ("2", 37.4, -43.3, 24.0, 39.0, 0.0),
+                ("3", 0.0, 43.3, 24.0, 39.0, 0.0),
+            ], (115.0, 110.0))
+        if "SOT-223" in u or "SOT223" in u:
+            return ([
+                ("1", -90.55, -124.0, 37.4, 78.7, 0.0),
+                ("2", 0.0, -124.0, 37.4, 78.7, 0.0),
+                ("3", 90.55, -124.0, 37.4, 78.7, 0.0),
+                ("4", 0.0, 124.0, 130.0, 78.7, 0.0),
+            ][: max(3, pin_count)], (260.0, 280.0))
+        if "SOT-89" in u or "SOT89" in u:
+            return ([
+                ("1", -59.0, -78.7, 30.0, 55.0, 0.0),
+                ("2", 0.0, -78.7, 35.0, 55.0, 0.0),
+                ("3", 59.0, -78.7, 30.0, 55.0, 0.0),
+            ], (180.0, 180.0))
+        if "SOIC-8" in u or "SOP-8" in u or "ESOP-8" in u or pin_count == 8:
+            # 1.27mm (50 mil) pitch, 5.4mm (212.6 mil) row span -> +-106.3
+            xs = (-75.0, -25.0, 25.0, 75.0)
+            pads = [(str(i + 1), xs[i], -106.3, 24.0, 68.0, 0.0) for i in range(4)]
+            pads += [(str(5 + i), xs[3 - i], 106.3, 24.0, 68.0, 0.0) for i in range(4)]
+            return (pads, (195.0, 240.0))
+        if "IND" in u or "CDRH" in u or "5040" in u or "4040" in u or "0520" in u or "0630" in u:
+            # Shielded power inductor ~5x5mm (197x197 mil)
+            return ([
+                ("1", -78.0, 0.0, 65.0, 155.0, 0.0),
+                ("2", 78.0, 0.0, 65.0, 155.0, 0.0),
+            ], (210.0, 195.0))
+        if "SMA" in u or "SMB" in u or "SOD-123" in u or "DO-214" in u:
+            return ([
+                ("1", -78.0, 0.0, 60.0, 82.0, 0.0),
+                ("2", 78.0, 0.0, 60.0, 82.0, 0.0),
+            ], (200.0, 110.0))
+        if "HDR" in u or "TERM" in u or "CON" in u or "KF" in u or "XH" in u:
+            # 2.54mm (100 mil) through-hole header/terminal block
+            n = max(2, pin_count)
+            x0 = -50.0 * (n - 1)
+            return ([(str(i + 1), round(x0 + 100.0 * i, 2), 0.0, 66.0, 66.0, 39.4) for i in range(n)], (100.0 * n + 20.0, 100.0))
+        # Generic dual-in-line SMD fallback for arbitrary pin_count
+        n = max(2, pin_count)
+        half = (n + 1) // 2
+        pitch = 50.0
+        x0 = -0.5 * pitch * (half - 1)
+        pads: list[tuple[str, float, float, float, float, float]] = []
+        for i in range(half):
+            pads.append((str(i + 1), round(x0 + i * pitch, 2), -85.0, 24.0, 56.0, 0.0))
+        for j in range(n - half):
+            pads.append((str(half + j + 1), round(x0 + (half - 1 - j) * pitch, 2), 85.0, 24.0, 56.0, 0.0))
+        return (pads, (max(120.0, half * pitch + 30.0), 210.0))
+
+    def add_ic_component_pcb(
+        self,
+        designator: str,
+        value: str,
+        package: str,
+        lcsc_id: str,
+        mpn: str,
+        x: float | None,
+        y: float | None,
+        pin_nets: dict[str, str],
+        *,
+        pin_specs: list[tuple[str, float, float, float, float, float]] | None = None,
+        unique_id: str = "",
+        angle: float = 0.0,
+        layer_id: int = 1,
+        manufacturer: str = "",
+    ) -> dict[str, Any]:
+        """Add an arbitrary multi-pin SMD/TH IC, inductor, diode, or connector with native V3 FOOTPRINT & DEVICE."""
+        pin_nums = sorted(pin_nets.keys(), key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
+        if pin_specs is None:
+            specs, (body_w, body_h) = self._standard_ic_pad_layout(package, len(pin_nums))
+            # Remap pin numbers if custom non-numeric pin keys were provided
+            if len(specs) == len(pin_nums):
+                specs = [(pin_nums[i], s[1], s[2], s[3], s[4], s[5]) for i, s in enumerate(specs)]
+        else:
+            specs = list(pin_specs)
+            xs = [s[1] for s in specs] or [0.0]
+            ys = [s[2] for s in specs] or [0.0]
+            body_w = max(100.0, (max(xs) - min(xs)) + 80.0)
+            body_h = max(100.0, (max(ys) - min(ys)) + 80.0)
+
+        px, py = (
+            (round(float(x), 4), round(float(y), 4))
+            if (x is not None and y is not None)
+            else self.find_free_placement(clearance_radius_mil=max(75.0, 0.5 * max(body_w, body_h) + 25.0), layer_id=layer_id)
+        )
+
+        # Build native V3 FOOTPRINT block (strict EasyEDA Pro v4.1 format validate compliance)
+        fp_uuid = self._new_id()
+        pkg_clean = re.sub(r"[^A-Za-z0-9_-]+", "_", package or "IC")
+        fp_title = f"FP_{pkg_clean}"
+        fp_layers = [
+            (1, "TOP", "Top Layer"), (2, "BOTTOM", "Bottom Layer"),
+            (3, "TOP_SILK", "Top Silkscreen Layer"), (4, "BOT_SILK", "Bottom Silkscreen Layer"),
+            (5, "TOP_SOLDER_MASK", "Top Solder Mask Layer"), (6, "BOT_SOLDER_MASK", "Bottom Solder Mask Layer"),
+            (7, "TOP_PASTE_MASK", "Top Paste Mask Layer"), (8, "BOT_PASTE_MASK", "Bottom Paste Mask Layer"),
+            (11, "OUTLINE", "Board Outline Layer"), (12, "MULTI", "Multi-Layer"),
+            (13, "DOCUMENT", "Document Layer"), (14, "MECHANICAL", "Mechanical Layer"),
+            (48, "COMPONENT_SHAPE", "Component Shape Layer"), (49, "COMPONENT_MARKING", "Component Marking Layer"),
+            (50, "PIN_SOLDERING", "Pin Soldering Layer"), (51, "PIN_FLOATING", "Pin Floating Layer"),
+            (52, "COMPONENT_MODEL", "Component Model Layer"),
+        ]
+        blk: list[str] = [
+            self._format_dochead("FOOTPRINT", fp_uuid, self.doc.client or "rf_pilot"),
+            self._format_record("META", "META", 1, {"title": fp_title, "description": package, "tags": [package], "source": ""}),
+        ]
+        tk = 2
+        for lid, ltype, lname in fp_layers:
+            blk.append(self._format_record("LAYER", json.dumps(["LAYER", lid], separators=(",", ":")), tk, {"layerType": ltype, "layerName": lname, "use": True, "show": True, "locked": False, "activeColor": "#FFFFFF", "activateTransparency": 1, "inactiveColor": "#7F7F7F", "inactiveTransparency": 1}))
+            tk += 1
+        blk.append(self._format_record("ACTIVE_LAYER", "ACTIVE_LAYER", tk, {"layerId": 1}))
+        tk += 1
+        blk.append(self._format_record("CANVAS", "CANVAS", tk, {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5, "snapXSize": 5, "snapYSize": 5, "gridType": "NONE", "multiGridType": "NONE", "highlightValue": 0.5, "layerBrightness": "NORMAL"}))
+        tk += 1
+
+        pad_meta: list[tuple[str, str, float, float, dict[str, Any], dict[str, Any] | None, int]] = []
+        for idx_p, (pnum, lcx, lcy, pw, ph, hole_d) in enumerate(specs, start=1):
+            peid = f"e{idx_p}"
+            is_th = hole_d > 0.5
+            plid = 12 if is_th else 1
+            dp = {"padType": "ELLIPSE" if is_th else "RECT", "width": round(pw, 3), "height": round(ph, 3), "radius": 0}
+            hole_obj = {"holeType": "ROUND", "width": round(hole_d, 3), "height": round(hole_d, 3)} if is_th else None
+            blk.append(
+                self._format_record(
+                    "PAD",
+                    peid,
+                    tk,
+                    {
+                        "groupId": 0, "netName": "", "layerId": plid, "num": str(pnum),
+                        "centerX": round(lcx, 3), "centerY": round(lcy, 3), "padAngle": 0,
+                        "hole": hole_obj, "defaultPad": dp, "specialPad": [],
+                        "padOffsetX": 0, "padOffsetY": 0, "relativeAngle": 0, "plated": True,
+                        "padType": "NORMAL", "topSolderExpansion": 2, "bottomSolderExpansion": 2,
+                        "topPasteExpansion": None, "bottomPasteExpansion": None,
+                        "locked": False, "zIndex": tk, "connectMode": None,
+                        "spokeSpace": None, "spokeWidth": None, "spokeAngle": None, "padLen": 0,
+                    },
+                )
+            )
+            pad_meta.append((peid, str(pnum), lcx, lcy, dp, hole_obj, plid))
+            tk += 1
+
+        hx, hy = round(body_w / 2.0, 3), round(body_h / 2.0, 3)
+        blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 48, "width": 2, "path": [-hx, -hy, "L", -hx, hy, hx, hy, hx, -hy, -hx, -hy], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
+        self._pending_lib_blocks.append(("FOOTPRINT", fp_uuid, blk))
+        self._added_lib_uuids.add(("FOOTPRINT", fp_uuid))
+        self.doc.footprint_uuids.add(fp_uuid)
+        self.doc.footprint_pad_eids[fp_uuid] = {pnum: peid for peid, pnum, *_ in pad_meta}
+        self.doc.footprint_body_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
+
+        # Build DEVICE block
+        dev_uuid = self._new_id()
+        dev_attrs = {
+            "Footprint": fp_uuid, "Value": value, "Supplier": "LCSC",
+            "Supplier Part": lcsc_id, "Supplier Footprint": package,
+            "Manufacturer Part": mpn or value, "Manufacturer": manufacturer,
+            "Add into BOM": "yes", "Convert to PCB": "yes",
+        }
+        dev_blk = [
+            self._format_dochead("DEVICE", dev_uuid, self.doc.client or "rf_pilot"),
+            self._format_record("META", "META", 1, {"title": mpn or value or designator, "tags": [package], "source": "", "images": [], "attributes": dev_attrs}),
+        ]
+        self._pending_lib_blocks.append(("DEVICE", dev_uuid, dev_blk))
+        self._added_lib_uuids.add(("DEVICE", dev_uuid))
+        self.doc.device_uuids.add(dev_uuid)
+
+        uid_val = unique_id or self._new_id()
+        comp_id = self._new_id()
+
+        # Emit PAD_NETs BEFORE COMPONENT (matching official EasyEDA Pro PCB1.epcb2 order)
+        for peid, pnum, *_ in pad_meta:
+            pnet = str(pin_nets.get(pnum, "") or "")
+            if pnet:
+                self._ensure_net_record(pnet)
+            pn_rec_id = json.dumps(["PAD_NET", comp_id, pnum, peid], separators=(",", ":"), ensure_ascii=False)
+            self._pending_lines.append(
+                self._format_record("PAD_NET", pn_rec_id, self._alloc_ticket(), {"partitionId": "", "padNet": pnet, "padLen": None, "propagationDelay": None, "attrsMap": {}})
+            )
+
+        comp_ticket = self._alloc_ticket()
+        comp_attrs: dict[str, Any] = {
+            "Designator": designator, "Value": value, "Footprint": fp_uuid,
+            "Device": dev_uuid,
+            "DeviceName": json.dumps({"name": mpn or value or designator, "source": "", "uuid": dev_uuid}, separators=(",", ":"), ensure_ascii=False),
+            "Unique ID": uid_val, "Supplier": "LCSC",
+            "Supplier Part": lcsc_id, "Manufacturer Part": mpn or value,
+            "Supplier Footprint": package, "Manufacturer": manufacturer,
+        }
+        comp_payload = {
+            "partitionId": "", "groupId": 0, "layerId": layer_id,
+            "x": px, "y": py, "angle": float(angle), "attrs": comp_attrs,
+            "locked": False, "zIndex": -1, "pinSwap": False,
+            "pinSwapInfo": {f"{comp_id}{peid}": {"pinClass": "", "differentialPairClass": ""} for peid, *_ in pad_meta},
+            "footprintPrimitives": True,
+        }
+        self._pending_lines.append(self._format_record("COMPONENT", comp_id, comp_ticket, comp_payload))
+
+        silk_layer = 3 if layer_id == 1 else 4
+        for idx_a, (akey, aval, ax, ay, vis) in enumerate(
+            [
+                ("Footprint", fp_uuid, None, None, False),
+                ("Designator", designator, round(px - 35.0, 2), round(py + hy + 18.0, 2), True),
+                ("Device", dev_uuid, None, None, False),
+                ("Value", value, None, None, False),
+            ],
+            start=1,
+        ):
+            aid = self._new_id()
+            apayload = {
+                "partitionId": "", "groupID": 0, "parentId": comp_id,
+                "layerId": silk_layer, "x": ax, "y": ay, "key": akey, "value": str(aval),
+                "keyVisible": False, "valueVisible": vis, "fontFamily": "default",
+                "fontSize": 45, "strokeWidth": 6, "bold": 0, "italic": 0,
+                "origin": "LEFT_BOTTOM", "angle": 0.0, "reverse": False,
+                "expansion": 0, "mirror": False, "locked": False, "zIndex": idx_a, "specialColor": None,
+            }
+            tk_a = self._alloc_ticket()
+            self._pending_lines.append(self._format_record("ATTR", aid, tk_a, apayload))
+            self.doc.compacted_records[("ATTR", aid)] = RawRecord(
+                "PCB", self.doc.doc_uuid, self.doc.client, "ATTR", aid, tk_a, apayload, -1
+            )
+
+        self.doc.components[comp_id] = ComponentPrimitive(
+            id=comp_id, ticket=comp_ticket, layer_id=layer_id, x=px, y=py,
+            angle=float(angle), designator=designator, attrs=dict(comp_attrs), raw=comp_payload,
+        )
+        self.doc.component_pin_nets[comp_id] = {pnum: str(pin_nets.get(pnum, "") or "") for _, pnum, *_ in pad_meta}
+
+        rad = math.radians(angle)
+        ca, sa = math.cos(rad), math.sin(rad)
+        pad_ids: list[str] = []
+        for peid, pnum, lcx, lcy, dp, hole_obj, plid in pad_meta:
+            wx = round(px + lcx * ca - lcy * sa, 4)
+            wy = round(py + lcx * sa + lcy * ca, 4)
+            wid = f"{comp_id}{peid}"
+            pnet = str(pin_nets.get(pnum, "") or "")
+            self.doc.pads[wid] = PadPrimitive(
+                id=wid, ticket=comp_ticket, net_name=pnet,
+                layer_id=12 if plid == 12 else layer_id, num=pnum,
+                center_x=wx, center_y=wy, pad_angle=float(angle),
+                default_pad=dp, hole=hole_obj,
+                raw={"num": pnum, "centerX": lcx, "centerY": lcy, "layerId": plid, "defaultPad": dp, "hole": hole_obj},
+            )
+            pad_ids.append(wid)
+
+        return {
+            "component_id": comp_id, "designator": designator, "unique_id": uid_val,
+            "footprint_uuid": fp_uuid, "device_uuid": dev_uuid, "x": px, "y": py, "pad_ids": pad_ids,
+        }
+
     def _clip_pour_polygon(
         self,
         coords: list[tuple[float, float]],

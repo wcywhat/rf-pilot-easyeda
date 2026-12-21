@@ -270,6 +270,51 @@ def main(argv: list[str] | None = None) -> int:
     p_umcu.add_argument("--no-erc-drc", action="store_true", help="Skip official lceda-pro ERC/DRC validation")
     p_umcu.add_argument("--out", default="output/mcu_cross_upgrade", help="Output directory for upgraded .eprj3, BOM, board_pins.h, ECO.md & HTML report")
 
+    p_pswap = sub.add_parser(
+        "power-swap",
+        help="Bidirectional LDO <-> Buck/Boost DCDC power topology advisor and sub-circuit replacement",
+    )
+    p_pswap.add_argument("project", help="Path to source .eprj3 / .epru / .epcb2 project")
+    p_pswap.add_argument("--regulator", default="", help="Optional source regulator designator (auto-detected if omitted)")
+    p_pswap.add_argument("--target", default="", help="Optional target regulator part/LCSC ID (auto-recommended if omitted)")
+    p_pswap.add_argument("--vin", type=float, default=None, help="Override input voltage Vin (V)")
+    p_pswap.add_argument("--vout", type=float, default=None, help="Override target output voltage Vout (V)")
+    p_pswap.add_argument("--load-ma", type=float, default=None, help="Expected load current in mA (default: 500)")
+    p_pswap.add_argument("--low-noise", action="store_true", help="Indicate low-noise analog/RF load (favors LDO)")
+    p_pswap.add_argument("--vref", type=float, default=None, help="Explicit feedback Vref (V) for unknown adjustable DCDC")
+    p_pswap.add_argument("--live-lcsc", action="store_true", help="Allow live EasyEDA System Library + PDF lookup")
+    p_pswap.add_argument("--confirm", action="store_true", help="Confirm execution (without --confirm runs read-only preview)")
+    p_pswap.add_argument("--no-erc-drc", action="store_true", help="Skip official lceda-pro format/DRC validation")
+    p_pswap.add_argument("--out", default="output/power_topology_swap", help="Output directory")
+
+    p_ifexp = sub.add_parser(
+        "expand-interface",
+        help="Inline ESD/TVS protection, RS485/CAN bus expansion (120Ω coupled diff pair), and approved surgeries",
+    )
+    p_ifexp.add_argument("project", help="Path to source .eprj3 / .epru / .epcb2 project")
+    p_ifexp.add_argument("--actions-json", default="", help="JSON list of action dicts (if omitted, auto-plans from board audit)")
+    p_ifexp.add_argument("--esd-nets", default="", help="Shortcut: comma-separated nets for inline ESD/TVS (e.g. USB_DP,USB_DM)")
+    p_ifexp.add_argument("--tvs-part", default="USBLC6-2SC6", help="ESD/TVS part number (default: USBLC6-2SC6)")
+    p_ifexp.add_argument("--bus", default="", choices=("", "CAN", "RS485"), help="Shortcut: add standard CAN or RS485 bus transceiver")
+    p_ifexp.add_argument("--fb-to-0r", default="", help="Shortcut: replace split-ground ferrite bead designator with 0R jumper")
+    p_ifexp.add_argument("--confirm", action="store_true", help="Confirm execution (without --confirm runs read-only preview)")
+    p_ifexp.add_argument("--no-erc-drc", action="store_true", help="Skip official lceda-pro format/DRC validation")
+    p_ifexp.add_argument("--out", default="output/interface_expansion", help="Output directory")
+
+    p_up4 = sub.add_parser(
+        "upgrade-4layer",
+        help="Upgrade 2-layer PCB to 4-layer stackup (L15 GND + L17 PWR + JLC04161H-3313 + 50Ω slimming + native DRC)",
+    )
+    p_up4.add_argument("project", help="Path to source 2-layer .eprj3 / .epru / .epcb2 project")
+    p_up4.add_argument("--stackup", default="JLC04161H-3313", help="Target 4-layer stackup preset (default: JLC04161H-3313)")
+    p_up4.add_argument("--inner-pwr-net", default="", help="Optional power net name for L17 plane (auto-detected if omitted)")
+    p_up4.add_argument("--keep-outer-gnd", action="store_true", help="Do not strip redundant outer-layer GND traces")
+    p_up4.add_argument("--no-retune-widths", action="store_true", help="Do not slim RF/diff trace widths to 4-layer targets")
+    p_up4.add_argument("--no-edge-vias", action="store_true", help="Do not add perimeter SUTURE GND shielding vias")
+    p_up4.add_argument("--confirm", action="store_true", help="Confirm execution (without --confirm runs read-only preview)")
+    p_up4.add_argument("--no-erc-drc", action="store_true", help="Skip official lceda-pro format/DRC validation")
+    p_up4.add_argument("--out", default="output/upgrade_2l_to_4l", help="Output directory")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "diagnose":
@@ -973,6 +1018,68 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res_u, indent=2, ensure_ascii=False))
         return 0 if res_u.get("ok") else 1
+
+    if args.cmd == "power-swap":
+        from rf_pilot.mcp_server import execute_power_topology_swap_json
+
+        res_p = execute_power_topology_swap_json(
+            project_path=args.project,
+            output_dir=args.out,
+            regulator_designator=args.regulator,
+            target_regulator=args.target,
+            vin_v=args.vin,
+            vout_v=args.vout,
+            load_current_ma=args.load_ma,
+            low_noise_analog=bool(args.low_noise),
+            vref_override=args.vref,
+            allow_live_lcsc=bool(args.live_lcsc),
+            confirmed=bool(args.confirm),
+            validate_erc_drc=not args.no_erc_drc,
+        )
+        print(json.dumps(res_p, indent=2, ensure_ascii=False))
+        return 0 if res_p.get("ok") else 1
+
+    if args.cmd == "expand-interface":
+        from rf_pilot.mcp_server import execute_interface_expansion_json, plan_interface_expansion_json
+
+        act_list: list[dict[str, Any]] = []
+        if args.actions_json:
+            act_list = json.loads(args.actions_json)
+        if args.esd_nets:
+            nets = [n.strip() for n in args.esd_nets.split(",") if n.strip()]
+            act_list.append({"type": "insert_esd_tvs", "tvs_part": args.tvs_part, "protected_nets": nets})
+        if args.bus:
+            act_list.append({"type": "expand_bus_interface", "bus": args.bus})
+        if args.fb_to_0r:
+            act_list.append({"type": "ferrite_bead_to_0ohm", "designator": args.fb_to_0r})
+        if not act_list:
+            act_list = plan_interface_expansion_json(args.project).get("planned_actions") or []
+        res_i = execute_interface_expansion_json(
+            project_path=args.project,
+            actions=act_list,
+            output_dir=args.out,
+            confirmed=bool(args.confirm),
+            validate_erc_drc=not args.no_erc_drc,
+        )
+        print(json.dumps(res_i, indent=2, ensure_ascii=False))
+        return 0 if res_i.get("ok") else 1
+
+    if args.cmd == "upgrade-4layer":
+        from rf_pilot.mcp_server import execute_2layer_to_4layer_upgrade_json
+
+        res_4 = execute_2layer_to_4layer_upgrade_json(
+            project_path=args.project,
+            output_dir=args.out,
+            stackup_name=args.stackup,
+            inner_pwr_net=args.inner_pwr_net,
+            strip_redundant_outer_gnd_traces=not args.keep_outer_gnd,
+            retune_rf_and_diff_widths=not args.no_retune_widths,
+            add_edge_shield_vias=not args.no_edge_vias,
+            confirmed=bool(args.confirm),
+            validate_erc_drc=not args.no_erc_drc,
+        )
+        print(json.dumps(res_4, indent=2, ensure_ascii=False))
+        return 0 if res_4.get("ok") else 1
 
     return 0
 

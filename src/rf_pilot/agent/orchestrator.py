@@ -17,14 +17,20 @@ from rf_pilot.mcp_server import (
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
     evaluate_mcu_swap_json,
+    execute_2layer_to_4layer_upgrade_json,
     execute_board_reshape_json,
+    execute_interface_expansion_json,
+    execute_power_topology_swap_json,
     extract_circuit_digest_json,
     highlight_in_easyeda_json,
     ingest_mcu_datasheet_json,
     inspect_active_easyeda_json,
     inspect_project_overview,
     list_stackups_and_materials,
+    plan_2layer_to_4layer_upgrade_json,
     plan_board_reshape_json,
+    plan_interface_expansion_json,
+    plan_power_topology_swap_json,
     preflight_check_json,
     relocate_and_route_pcb_json,
     search_lcsc_part_json,
@@ -64,7 +70,13 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
 8. 物理约束 PCB 布局调整与自研 45° 多层 A* 布线工作流（`relocate_and_route_pcb`）：
    - 当用户要求挪动器件位置（如把退耦电容拉近主控电源脚、给新元件腾位置）并对受影响网络执行 45° 物理感知重布线（避开参考地跨分割槽、3W 串扰排斥、自动换层过孔+高速回流地孔、拆线重布 Rip-up & Reroute、自动补全孤立 GND 焊盘接地）时，先调用 `relocate_and_route_pcb(..., confirmed=False)` 做纯内存零落盘预演，汇报移位坐标、布通率、换层孔与参考地覆盖率；待工程师确认后再调用 `confirmed=True` 写回 `.eprj3` 工程或实时同步至嘉立创EDA画布并触发原生 DRC 验签。
 9. 跨封装 / 跨架构整板主控升级重绘工作流（`upgrade_mcu_cross_package`）：
-   - 当用户要求将旧主控跨封装/跨架构升级（如 `STM32F103C8T6` → `ESP32-S3-WROOM-1-N16R8`）并允许重画原理图、自动扩板并重新布局布线时，先调用 `upgrade_mcu_cross_package(..., confirmed=False)` 输出只读架构变换方案（待删旧外围、电源 LDO/大电容升规、零交叉引脚映射表与扩板尺寸）；待工程师确认后再传入 `confirmed=True` 自动拉取立创官方符号/封装重建原理图（`ERC`）+ 导入 4 层 PCB + 顶部天线全层净空与内层 `GND/3V3` 铺铜 + 自研 45° 多层 A* 全板布线 + 原生 `ERC/DRC` 与 73 项体检复审，输出可直接打开的新 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_upgrade.html`。
+   - 当用户要求将旧主控跨封装/跨架构升级（如 `STM32F103C8T6` → `ESP32-S3-WROOM-1-N16R8`）并允许重画原理图、自动扩板并重新布局布线时，先调用 `upgrade_mcu_cross_package(..., confirmed=False)` 输出只读架构变换方案（待删旧外围、电源 LDO/大电容升规、零交叉引脚映射表与扩板尺寸）；待工程师确认后再传入 `confirmed=True` 自动拉取立创官方符号/封装重建原理图（`ERC`）+ 导入 4 层 PCB + 顶部天线全层净空与内层 `GND/3V3` 铺铜 + 自研 45° 多层 A* 全板布线 + 3 阶段自检返工闭环 + 原生 `ERC/DRC` 与 79 项体检复审，输出可直接打开的新 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_upgrade.html`。
+10. 双向电源拓扑替换工作流（`plan_power_topology_swap` / `execute_power_topology_swap` — 覆盖《电源设计 AI 助手》）：
+   - 支持任意单片 `LDO ↔ Buck/Boost DCDC` 双向选型与子电路重绘（如 `12V→3.3V` 过热 LDO 改 `TPS54302DDCR`/`MP1584EN` Buck、电池 `3.7V→5V` 改 `MT3608` Boost，或轻载低噪模拟电源把 DCDC 反向简化回 `ME6211C33M5G`/`AMS1117-3.3` LDO）；先调用只读 `plan_power_topology_swap` 计算热功耗、温升、精确 E24 分压电阻与屏蔽电感并严守 `Vref` 绝不瞎猜及多相/PMIC/强电 `MANUAL_REVIEW` 边界；待工程师确认后再执行 `execute_power_topology_swap(confirmed=True)` 完成三端替换、低热回路单层宽铜 SW 布线及热回路/原生 DRC 双验收。
+11. 接口扩展、内联 ESD 防护与授权快修工作流（`plan_interface_expansion` / `execute_interface_expansion`）：
+   - 支持在连接器与主控间严格内联插入 ESD/TVS（零 T 型 Stub）、一键扩展标准 `RS485`/`CAN` 收发器+`120Ω` 终端+自动发现 `120Ω` 耦合差分对布线，以及工程师批准的 `swap_net_pair`（极性/TX-TX 对调）与 `ferrite_bead_to_0ohm`（拆地磁珠改 0Ω 单点桥接）；先调用 `plan_interface_expansion` 预演，确认后再 `execute_interface_expansion(confirmed=True)`。
+12. 2 层板一键升 4 层板工作流（`plan_2layer_to_4layer_upgrade` / `execute_2layer_to_4layer_upgrade`）：
+   - 当 2 层板高速/射频缺完整参考地或布线拥挤时，先调用 `plan_2layer_to_4layer_upgrade` 对比 50Ω 线宽瘦身与参考地覆盖率增益；工程师确认后调用 `execute_2layer_to_4layer_upgrade(confirmed=True)` 自动添加原生 `L15 GND` / `L17 PWR` 内电层与 `JLC04161H-3313` 叠层、全板 SMD GND 焊盘打地孔、安全清理冗余外层地线（0 孤立焊盘）、自动调准 50Ω/90Ω 线宽并补打板边屏蔽地孔与原生 DRC 验签。
 """
 
 
@@ -515,6 +527,124 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_power_topology_swap",
+            "description": "只读双向电源拓扑选型与子电路替换评估工具（支持任意单片 LDO <-> Buck/Boost DCDC）：自动识别原板稳压器与输入输出压差，计算热损耗与结温升、推荐 2~3 颗立创基础库/高频候选芯片、求解精确 E24 反馈分压电阻与屏蔽电感，严守未知 Vref 拒猜与多相/PMIC/AC-DC 人工边界。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "regulator_designator": {"type": "string", "default": ""},
+                    "target_regulator": {"type": "string", "default": ""},
+                    "vin_v": {"type": "number"},
+                    "vout_v": {"type": "number"},
+                    "load_current_ma": {"type": "number"},
+                    "low_noise_analog": {"type": "boolean", "default": False},
+                    "vref_override": {"type": "number"},
+                    "allow_live_lcsc": {"type": "boolean", "default": False},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_power_topology_swap",
+            "description": "HITL 确认门控的双向电源拓扑替换执行器（LDO <-> Buck/Boost DCDC）：同步更新原理图、低热回路 PCB 电源岛（CIN 紧贴 VIN/GND、SW 单层 L1 宽铜 0 过孔、FB 远离 SW、非同步自动补肖特基二极管）、立创 BOM、ECO 与 HTML 报告，并闭环运行热回路检查与原生 DRC。默认 confirmed=false 仅预演。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_dir": {"type": "string", "default": "output/power_topology_swap"},
+                    "regulator_designator": {"type": "string", "default": ""},
+                    "target_regulator": {"type": "string", "default": ""},
+                    "vin_v": {"type": "number"},
+                    "vout_v": {"type": "number"},
+                    "load_current_ma": {"type": "number"},
+                    "low_noise_analog": {"type": "boolean", "default": False},
+                    "vref_override": {"type": "number"},
+                    "allow_live_lcsc": {"type": "boolean", "default": False},
+                    "confirmed": {"type": "boolean", "default": False},
+                    "validate_erc_drc": {"type": "boolean", "default": True},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_interface_expansion",
+            "description": "只读接口扩展、内联 ESD/TVS 静电防护与授权快修规划器：自动识别缺失 ESD 防护的差分接口、AGND/DGND 割地磁珠及极性反接风险，生成只读施工方案。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "actions": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_interface_expansion",
+            "description": "HITL 确认门控的接口扩展与防护执行器：支持内联 ESD/TVS（连接器->TVS->芯片零 T 型 Stub）、RS485/CAN 收发器+120Ω终端+120Ω耦合差分对自动发现布线、swap_net_pair 与 ferrite_bead_to_0ohm。默认 confirmed=false 仅预演。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "actions": {"type": "array", "items": {"type": "object"}},
+                    "output_dir": {"type": "string", "default": "output/interface_expansion"},
+                    "confirmed": {"type": "boolean", "default": False},
+                    "validate_erc_drc": {"type": "boolean", "default": True},
+                },
+                "required": ["project_path", "actions"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_2layer_to_4layer_upgrade",
+            "description": "只读 2 层板一键升 4 层板评估器：量化对比 2 层 FR4 与 4 层薄介质叠层（JLC04161H-3313）下的 50Ω 线宽瘦身、高速参考地覆盖率提升与待接内层地的 SMD GND 焊盘数量。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "stackup_name": {"type": "string", "default": "JLC04161H-3313"},
+                    "inner_pwr_net": {"type": "string", "default": ""},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_2layer_to_4layer_upgrade",
+            "description": "HITL 确认门控的 2 层板升 4 层板重构执行器：自动添加原生 L15 GND / L17 PWR 内电层与 LAYER_PHYS 叠层、全板 SMD GND 焊盘安全打地孔、零孤立清理外层冗余地线、调准 50Ω/90Ω 线宽、补打板边屏蔽地孔并通过官方重铺铜原生 DRC 验签。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_dir": {"type": "string", "default": "output/upgrade_2l_to_4l"},
+                    "stackup_name": {"type": "string", "default": "JLC04161H-3313"},
+                    "inner_pwr_net": {"type": "string", "default": ""},
+                    "strip_redundant_outer_gnd_traces": {"type": "boolean", "default": True},
+                    "retune_rf_and_diff_widths": {"type": "boolean", "default": True},
+                    "add_edge_shield_vias": {"type": "boolean", "default": True},
+                    "confirmed": {"type": "boolean", "default": False},
+                    "validate_erc_drc": {"type": "boolean", "default": True},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
 ]
 
 
@@ -542,6 +672,12 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "evaluate_mcu_swap": evaluate_mcu_swap_json,
         "relocate_and_route_pcb": relocate_and_route_pcb_json,
         "upgrade_mcu_cross_package": upgrade_mcu_cross_package_json,
+        "plan_power_topology_swap": plan_power_topology_swap_json,
+        "execute_power_topology_swap": execute_power_topology_swap_json,
+        "plan_interface_expansion": plan_interface_expansion_json,
+        "execute_interface_expansion": execute_interface_expansion_json,
+        "plan_2layer_to_4layer_upgrade": plan_2layer_to_4layer_upgrade_json,
+        "execute_2layer_to_4layer_upgrade": execute_2layer_to_4layer_upgrade_json,
     }
 
 

@@ -1114,6 +1114,9 @@ class SafeEschPatcher:
         elif role_norm.startswith("ind"):
             tags = ["电感/线圈/变压器", "功率电感"]
             des_tmpl = "L?"
+        elif role_norm == "ic":
+            tags = ["芯片", "集成电路"]
+            des_tmpl = "U?"
         else:
             tags = ["电容", "贴片电容(MLCC)"]
             des_tmpl = "C?"
@@ -1315,6 +1318,7 @@ class SafeEschPatcher:
         sym_uuid = self._ensure_passive_symbol(role, symbol_uuid=symbol_uuid)
         dev_uuid = device_uuid or self._new_id()
         uid_val = self._alloc_unique_id(unique_id)
+        embedded_fp_p = footprint_uuid if (footprint_uuid and footprint_uuid in getattr(self.doc, "footprint_meta", {})) else None
         self._ensure_device_block(
             device_uuid=dev_uuid,
             title=mpn or f"{value}_{package}",
@@ -1325,7 +1329,7 @@ class SafeEschPatcher:
             mpn=mpn,
             voltage_rating=voltage_rating,
             symbol_uuid=sym_uuid,
-            footprint_uuid=footprint_uuid,
+            footprint_uuid=embedded_fp_p,
             manufacturer=manufacturer,
         )
 
@@ -1359,8 +1363,8 @@ class SafeEschPatcher:
             ("Name", value or mpn or designator, round(float(x) - 10, 4), round(float(y) + 15, 4), True),
             ("Value", value, None, None, False),
         ]
-        if footprint_uuid:
-            attr_pairs.append(("Footprint", footprint_uuid, None, None, False))
+        if embedded_fp_p:
+            attr_pairs.append(("Footprint", embedded_fp_p, None, None, False))
         if lcsc_id:
             attr_pairs.append(("Supplier Part", lcsc_id, None, None, False))
             attr_pairs.append(("Supplier", "LCSC", None, None, False))
@@ -1425,6 +1429,264 @@ class SafeEschPatcher:
             "symbol_uuid": sym_uuid,
             "device_uuid": dev_uuid,
             "wire_ids": wire_ids,
+        }
+
+    def delete_component(self, comp_id_or_des: str) -> dict[str, Any]:
+        """Tombstone a schematic COMPONENT, its child ATTRs, and stub WIREs exclusively touching its pins."""
+        comp = self.doc.get_component(comp_id_or_des)
+        if comp is None:
+            return {"deleted": False, "target": comp_id_or_des}
+        pid = comp.page_uuid or self._default_page_uuid
+        # Collect pin endpoints of this component before deleting
+        pin_tips: list[tuple[float, float]] = []
+        for pnum in self.doc.symbol_pins.get(comp.symbol_uuid, {}):
+            _, tip = self.doc.get_component_pin_info(comp.id, self.doc.symbol_pins[comp.symbol_uuid][pnum].pin_number)
+            if tip is not None:
+                pin_tips.append(tip)
+        # Tombstone child ATTRs
+        for _, (aid, _, _) in list(comp.child_attrs.items()):
+            self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), None), pid)
+        for p_attrs in comp.pin_attrs.values():
+            for _, (aid, _, _) in p_attrs.items():
+                self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), None), pid)
+        self._queue_line(self._format_record("COMPONENT", comp.id, self._alloc_ticket(pid), None), pid)
+        self.doc.components.pop(comp.id, None)
+        # Delete short single-segment stub wires touching only this component's pins (not shared trunk wires)
+        removed_wires: list[str] = []
+        for wid, wg in list(self.doc.wires.items()):
+            if wg.page_uuid != pid or len(wg.segments) != 1:
+                continue
+            seg = wg.segments[0]
+            if math.hypot(seg.end_x - seg.start_x, seg.end_y - seg.start_y) > 35.0:
+                continue
+            if any(
+                math.hypot(seg.start_x - tx, seg.start_y - ty) < 2.5 or math.hypot(seg.end_x - tx, seg.end_y - ty) < 2.5
+                for tx, ty in pin_tips
+            ):
+                self.delete_wire(wid)
+                removed_wires.append(wid)
+        return {"deleted": True, "component_id": comp.id, "designator": comp.designator, "removed_wires": removed_wires}
+
+    def add_ic_component(
+        self,
+        designator: str,
+        value: str,
+        package: str,
+        lcsc_id: str,
+        mpn: str,
+        x: float,
+        y: float,
+        pin_defs: list[dict[str, str]],
+        *,
+        unique_id: str | None = None,
+        footprint_uuid: str | None = None,
+        manufacturer: str = "",
+        page_uuid: str | None = None,
+    ) -> dict[str, Any]:
+        """Append a native V3 multi-pin SYMBOL, DEVICE, COMPONENT, ATTRs, and connected NET stub WIREs.
+
+        `pin_defs`: list of `{"num": "1", "name": "VIN", "net": "12V", "side": "left"|"right"}` (side optional).
+        """
+        pid = self._target_page(page_uuid)
+        uid_val = unique_id or self._new_id()
+        sym_uuid = self._new_id()
+        part_id = "pid8a0e77bacb214e"
+        left_pins = [p for i, p in enumerate(pin_defs) if str(p.get("side") or ("left" if i < (len(pin_defs) + 1) // 2 else "right")).lower() == "left"]
+        right_pins = [p for i, p in enumerate(pin_defs) if str(p.get("side") or ("left" if i < (len(pin_defs) + 1) // 2 else "right")).lower() != "left"]
+        rows = max(len(left_pins), len(right_pins), 1)
+        half_h = max(20.0, rows * 10.0 + 10.0)
+        half_w = 35.0
+        title_str = mpn or value or designator
+
+        def _sym_attr(aid: str, tk_a: int, parent_pin: str, key: str, val: str, align: str) -> str:
+            return self._format_record(
+                "ATTR",
+                aid,
+                tk_a,
+                {
+                    "partId": part_id,
+                    "groupId": "",
+                    "locked": False,
+                    "zIndex": tk_a,
+                    "parentId": parent_pin,
+                    "key": key,
+                    "value": val,
+                    "keyVisible": False,
+                    "valueVisible": False,
+                    "x": None,
+                    "y": None,
+                    "rotation": 0,
+                    "color": None,
+                    "fillColor": None,
+                    "fontFamily": None,
+                    "fontSize": 9.72222,
+                    "strikeout": False,
+                    "underline": False,
+                    "italic": False,
+                    "fontWeight": False,
+                    "align": align,
+                },
+            )
+
+        sym_lines: list[str] = [
+            self._format_dochead("SYMBOL", sym_uuid, self.doc.client or "rf_pilot"),
+            self._format_record("META", "META", 1, {"title": title_str, "description": f"{value} {package}", "tags": [package], "docType": 2, "source": ""}),
+            self._format_record("CANVAS", "CANVAS", 2, {"originX": 0, "originY": 0}),
+            self._format_record("PART", part_id, 2, {"BBOX": [-half_w, -half_h, half_w, half_h], "title": ""}),
+            self._format_record(
+                "POLY",
+                "e_body",
+                3,
+                {
+                    "partId": part_id,
+                    "groupId": "",
+                    "locked": False,
+                    "zIndex": 3,
+                    "points": [
+                        {"x": -half_w, "y": -half_h},
+                        {"x": half_w, "y": -half_h},
+                        {"x": half_w, "y": half_h},
+                        {"x": -half_w, "y": half_h},
+                    ],
+                    "closed": True,
+                    "strokeColor": None,
+                    "strokeStyle": "SOLID",
+                    "fillColor": None,
+                    "strokeWidth": 1,
+                    "fillStyle": "NONE",
+                    "startShape": None,
+                    "endShape": None,
+                },
+            ),
+        ]
+        tk = 4
+        pins_map: dict[str, SchSymbolPin] = {}
+
+        def _emit_sym_pin(pdict: dict[str, str], px_loc: float, py_loc: float, rot: float, peid: str) -> None:
+            nonlocal tk
+            pnum = str(pdict.get("num") or peid)
+            pname = str(pdict.get("name") or pnum)
+            p_raw = {
+                "partId": part_id,
+                "groupId": "",
+                "locked": False,
+                "zIndex": tk,
+                "display": True,
+                "x": px_loc,
+                "y": py_loc,
+                "length": 15.0,
+                "rotation": rot,
+                "color": None,
+                "pinShape": "NONE",
+            }
+            sym_lines.append(self._format_record("PIN", peid, tk, p_raw))
+            tk += 1
+            align_name = "LEFT_BOTTOM" if rot == 0.0 else "RIGHT_BOTTOM"
+            align_num = "RIGHT_BOTTOM" if rot == 0.0 else "LEFT_BOTTOM"
+            sym_lines.append(_sym_attr(f"{peid}_name", tk, peid, "Pin Name", pname, align_name))
+            tk += 1
+            sym_lines.append(_sym_attr(f"{peid}_num", tk, peid, "Pin Number", pnum, align_num))
+            tk += 1
+            sym_lines.append(_sym_attr(f"{peid}_type", tk, peid, "Pin Type", "Undefined", "LEFT_BOTTOM"))
+            tk += 1
+            pins_map[peid] = SchSymbolPin(pin_id=peid, x=px_loc, y=py_loc, length=15.0, rotation=rot, pin_number=pnum, pin_name=pname, pin_type="Undefined", raw=p_raw)
+
+        idx_p = 1
+        for i, pd in enumerate(left_pins):
+            py_loc = round((rows - 1) * 10.0 - i * 20.0, 2)
+            _emit_sym_pin(pd, -half_w - 15.0, py_loc, 0.0, f"p{idx_p}")
+            idx_p += 1
+        for i, pd in enumerate(right_pins):
+            py_loc = round((rows - 1) * 10.0 - i * 20.0, 2)
+            _emit_sym_pin(pd, half_w + 15.0, py_loc, 180.0, f"p{idx_p}")
+            idx_p += 1
+        sym_lines.append(_sym_attr("e_sym_name", tk, "", "Name", title_str, "LEFT_BOTTOM"))
+        tk += 1
+        sym_lines.append(_sym_attr("e_sym_des", tk, "", "Designator", "U?", "LEFT_BOTTOM"))
+
+        self._pending_lib_blocks.append(("SYMBOL", sym_uuid, sym_lines))
+        self._added_lib_uuids.add(("SYMBOL", sym_uuid))
+        self.doc.symbol_pins[sym_uuid] = pins_map
+        self.doc.symbol_meta[sym_uuid] = {"title": title_str, "docType": 2}
+
+        embedded_fp = footprint_uuid if (footprint_uuid and footprint_uuid in getattr(self.doc, "footprint_meta", {})) else None
+        dev_uuid = self._ensure_device_block(
+            device_uuid=self._new_id(),
+            title=title_str,
+            role="ic",
+            value=value,
+            package=package,
+            lcsc_id=lcsc_id,
+            mpn=mpn,
+            voltage_rating="",
+            symbol_uuid=sym_uuid,
+            footprint_uuid=embedded_fp,
+            manufacturer=manufacturer,
+        )
+
+        comp_id = self._new_id()
+        comp_ticket = self._alloc_ticket(pid)
+        dev_name_json = json.dumps({"name": mpn or value or designator, "uuid": dev_uuid, "source": ""}, separators=(",", ":"), ensure_ascii=False)
+        comp_inner = {
+            "partId": "pid8a0e77bacb214e", "x": round(float(x), 4), "y": round(float(y), 4),
+            "rotation": 0.0, "isMirror": False,
+            "attrs": {"Footprints": "[]", "Devices": "[]", "DeviceName": dev_name_json, "FootprintName": None, "pinClass": {}, "differentialPairClass": {}, "Symbols": "[]"},
+            "zIndex": 10,
+        }
+        self._queue_line(self._format_record("COMPONENT", comp_id, comp_ticket, comp_inner), pid)
+
+        attr_pairs: list[tuple[str, str, float | None, float | None, bool]] = [
+            ("Symbol", sym_uuid, None, None, False),
+            ("Device", dev_uuid, None, None, False),
+            ("Unique ID", uid_val, None, None, False),
+            ("Designator", designator, round(float(x) - 20, 4), round(float(y) + half_h + 12, 4), True),
+            ("Name", mpn or value or designator, round(float(x) - 20, 4), round(float(y) - half_h - 16, 4), True),
+            ("Value", value, None, None, False),
+        ]
+        if embedded_fp:
+            attr_pairs.append(("Footprint", embedded_fp, None, None, False))
+        if lcsc_id:
+            attr_pairs.extend([("Supplier Part", lcsc_id, None, None, False), ("Supplier", "LCSC", None, None, False)])
+        if mpn:
+            attr_pairs.append(("Manufacturer Part", mpn, None, None, False))
+        if package:
+            attr_pairs.append(("Supplier Footprint", package, None, None, False))
+
+        child_attrs: dict[str, tuple[str, Any, dict[str, Any]]] = {}
+        merged_attrs: dict[str, Any] = dict(comp_inner["attrs"])
+        for z_off, (akey, aval, ax, ay, vis) in enumerate(attr_pairs, start=10):
+            aid = self._new_id()
+            ainner = self._make_attr_dict(comp_id, akey, str(aval), z_index=z_off, x=ax, y=ay, value_visible=vis)
+            self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), ainner), pid)
+            child_attrs[akey] = (aid, str(aval), ainner)
+            merged_attrs[akey] = str(aval)
+
+        self._allocated_designators.add(designator.strip().upper())
+        sch_comp = SchComponent(
+            id=comp_id, ticket=comp_ticket, part_id="pid8a0e77bacb214e",
+            x=round(float(x), 4), y=round(float(y), 4), rotation=0.0, is_mirror=False,
+            attrs=merged_attrs, child_attrs=child_attrs, designator=designator,
+            name=mpn or value or designator, value=value, unique_id=uid_val,
+            symbol_uuid=sym_uuid, device_uuid=dev_uuid, page_uuid=pid, raw=comp_inner,
+        )
+        self.doc.components[comp_id] = sch_comp
+
+        wire_ids: list[str] = []
+        for pd in pin_defs:
+            pnum = str(pd.get("num") or "")
+            net_val = str(pd.get("net") or "").strip()
+            if not pnum or not net_val:
+                continue
+            pin_obj, tip = self.doc.get_component_pin_info(comp_id, pnum)
+            if pin_obj is None or tip is None:
+                continue
+            dx = -1.0 if pin_obj.x < 0 else 1.0
+            end_pt = (round(tip[0] + dx * 20.0, 4), round(tip[1], 4))
+            wire_ids.append(self.add_wire([tip, end_pt], net_name=net_val, page_uuid=pid))
+
+        return {
+            "component_id": comp_id, "designator": designator, "unique_id": uid_val,
+            "symbol_uuid": sym_uuid, "device_uuid": dev_uuid, "wire_ids": wire_ids,
         }
 
     def update_component_attrs(self, comp_id_or_des: str, attr_updates: dict[str, Any]) -> str:

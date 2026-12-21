@@ -212,7 +212,7 @@ def test_ripup_and_reroute_resolves_corridor_blockage(tmp_path: Path) -> None:
 def test_mcp_tool_21_and_cli_layout_route(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     tool_names = [t.name for t in mcp._tool_manager.list_tools()]
     assert "relocate_and_route_pcb" in tool_names
-    assert len(tool_names) == 22
+    assert len(tool_names) == 28
     assert "relocate_and_route_pcb" in [s["function"]["name"] for s in TOOL_SCHEMAS]
     assert "relocate_and_route_pcb" in _default_tool_dispatch()
 
