@@ -2242,11 +2242,30 @@ class SafeEpcb2Patcher:
                 ("1", -78.0, 0.0, 60.0, 82.0, 0.0),
                 ("2", 78.0, 0.0, 60.0, 82.0, 0.0),
             ], (200.0, 110.0))
-        if "HDR" in u or "TERM" in u or "CON" in u or "KF" in u or "XH" in u:
-            # 2.54mm (100 mil) through-hole header/terminal block
+        if "HDR" in u or "TERM" in u or "CON" in u or "KF" in u or "XH" in u or "OLED" in u or "PIN" in u:
+            # 2.54mm (100 mil) through-hole header/terminal block (arbitrary N pins)
             n = max(2, pin_count)
             x0 = -50.0 * (n - 1)
             return ([(str(i + 1), round(x0 + 100.0 * i, 2), 0.0, 66.0, 66.0, 39.4) for i in range(n)], (100.0 * n + 20.0, 100.0))
+        if "SW" in u or "TACT" in u or "BTN" in u or "KEY" in u:
+            # Standard 4-pin or 2-pin SMD tactile switch (e.g. TS-1187A 5.1x5.1mm)
+            if pin_count <= 2:
+                return ([("1", -110.0, 0.0, 50.0, 48.0, 0.0), ("2", 110.0, 0.0, 50.0, 48.0, 0.0)], (270.0, 140.0))
+            return ([
+                ("1", -110.0, -70.0, 50.0, 48.0, 0.0),
+                ("2", 110.0, -70.0, 50.0, 48.0, 0.0),
+                ("3", -110.0, 70.0, 50.0, 48.0, 0.0),
+                ("4", 110.0, 70.0, 50.0, 48.0, 0.0),
+            ], (270.0, 200.0))
+        if "LED" in u or "0603" in u or "0805" in u or "0402" in u or "1206" in u:
+            # Standard 2-pin SMD passive / LED footprint (0402/0603/0805/1206)
+            if "0402" in u:
+                return ([("1", -20.0, 0.0, 22.0, 24.0, 0.0), ("2", 20.0, 0.0, 22.0, 24.0, 0.0)], (70.0, 40.0))
+            if "0805" in u:
+                return ([("1", -40.0, 0.0, 44.0, 52.0, 0.0), ("2", 40.0, 0.0, 44.0, 52.0, 0.0)], (130.0, 75.0))
+            if "1206" in u:
+                return ([("1", -60.0, 0.0, 52.0, 66.0, 0.0), ("2", 60.0, 0.0, 52.0, 66.0, 0.0)], (175.0, 90.0))
+            return ([("1", -30.0, 0.0, 34.0, 36.0, 0.0), ("2", 30.0, 0.0, 34.0, 36.0, 0.0)], (100.0, 55.0))
         # Generic dual-in-line SMD fallback for arbitrary pin_count
         n = max(2, pin_count)
         half = (n + 1) // 2
@@ -2946,7 +2965,7 @@ class SafeEpcb2Patcher:
         # Guard against source files whose final record before insertion omits closing `|` (or deletion `||` missing 3rd `|`)
         if insert_at > 0:
             prev_ln = raw_lines[insert_at - 1].rstrip()
-            if prev_ln.endswith("||") or (prev_ln and not prev_ln.endswith("|")):
+            if (prev_ln.endswith("||") and not prev_ln.endswith("|||")) or (prev_ln and not prev_ln.endswith("|")):
                 raw_lines[insert_at - 1] = prev_ln + "|"
         patched_lines = raw_lines[:insert_at] + self._pending_lines + raw_lines[insert_at:]
 
@@ -2969,7 +2988,7 @@ class SafeEpcb2Patcher:
                 lib_ins = min(self.doc.pcb_block_start_line, len(patched_lines))
                 if lib_ins > 0:
                     prev_ln = patched_lines[lib_ins - 1].rstrip()
-                    if prev_ln.endswith("||") or (prev_ln and not prev_ln.endswith("|")):
+                    if (prev_ln.endswith("||") and not prev_ln.endswith("|||")) or (prev_ln and not prev_ln.endswith("|")):
                         patched_lines[lib_ins - 1] = prev_ln + "|"
                 patched_lines = patched_lines[:lib_ins] + lib_lines + patched_lines[lib_ins:]
 

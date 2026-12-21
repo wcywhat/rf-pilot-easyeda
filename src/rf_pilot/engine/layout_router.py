@@ -2849,7 +2849,7 @@ def relocate_and_route_pcb(
             },
         }
 
-    # Confirmed execution: write patched project + optional lceda-pro validation + HTML report + ECO.md
+    # Confirmed execution: write patched project + global unified 79-rule & native DRC self-healing gate!
     out_root = Path(output_dir) if output_dir else (epcb2_path.parent.parent / "output" / "layout_route")
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj_dir = out_root / "routed_project"
@@ -2857,37 +2857,28 @@ def relocate_and_route_pcb(
     out_eprj3_list = sorted(patched_proj_dir.glob("*.eprj3"))
     out_eprj3 = out_eprj3_list[0] if out_eprj3_list else None
 
+    from .self_heal import verify_and_self_heal_pcb
+
+    heal_res = verify_and_self_heal_pcb(
+        patched_proj_dir,
+        validate_erc_drc=validate_erc_drc,
+        max_rounds=2,
+        inner_gnd_layer=router.ref_gnd_layer,
+    )
+    hv = heal_res["validation"]
     drc_summary: dict[str, Any] | None = None
     if validate_erc_drc:
-        cli = LcedaCli()
-        fv = cli.format_validate(out_epcb2)
         drc_summary = {
-            "format_validate_ok": fv.ok,
-            "format_errors": fv.error_count,
-            "format_warnings": fv.warning_count,
-            "format_by_code": fv.by_code,
-            "ran": False,
-            "passed": False,
-            "clearance_error_count": 0,
-            "total_leaf_errors": 0,
+            "format_validate_ok": hv["format_ok"],
+            "format_errors": hv["pcb_format_errors"],
+            "format_warnings": 0,
+            "format_by_code": {},
+            "ran": hv["drc_ran"],
+            "passed": hv["drc_passed"],
+            "clearance_error_count": hv["drc_clearance"],
+            "total_leaf_errors": hv["drc_total"],
             "by_category": {},
         }
-        if out_eprj3 is not None and fv.ok:
-            drc = cli.run_native_drc(
-                out_eprj3,
-                headless=True,
-                rebuild_copper=True,
-                save_after_rebuild=True,
-            )
-            drc_summary.update(
-                {
-                    "ran": drc.ran,
-                    "passed": drc.passed,
-                    "clearance_error_count": drc.clearance_error_count,
-                    "total_leaf_errors": drc.total_leaf_errors,
-                    "by_category": drc.by_category,
-                }
-            )
 
     live_result: dict[str, Any] | None = None
     if apply_to_live_easyeda:
@@ -2964,6 +2955,9 @@ def relocate_and_route_pcb(
             "reconnected": gnd_repair["reconnected"],
             "unconnected": gnd_repair["unconnected"],
         },
+        "self_heal_rounds": heal_res["self_heal_rounds"],
+        "preflight": heal_res["preflight"],
+        "remaining_findings": heal_res["remaining_findings"],
         "validation": drc_summary,
         "live_easyeda": live_result,
     }

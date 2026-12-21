@@ -1308,49 +1308,37 @@ def execute_power_topology_swap(
     # Online clean silkscreen auto-placement
     silk_res = auto_place_clean_silkscreen(doc, patcher)
 
-    # 6. Write patched project & run deterministic physics + official EasyEDA validation!
+    # 6. Write patched project & run global unified 79-rule + native DRC self-healing delivery gate!
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj = out_root / "patched_project"
     if patched_proj.exists():
         shutil.rmtree(patched_proj)
     out_epcb2 = patcher.write_to_project(patched_proj, sch_patchers=sch_patcher)
-    out_eprj3 = next(patched_proj.glob("*.eprj3"), None)
     out_esch2 = next(patched_proj.rglob("*.esch2"), None)
-    from .cross_pkg_upgrade import _sanitize_v3_schema_files
 
-    _sanitize_v3_schema_files(out_esch2 or Path("__none__"), out_epcb2)
+    from .self_heal import verify_and_self_heal_pcb
 
-    validation: dict[str, Any] = {
-        "format_ok": False, "sch_format_errors": 0, "pcb_format_errors": 0,
-        "drc_ran": False, "drc_passed": False, "drc_clearance": 0, "drc_total": 0,
-    }
-    if validate_erc_drc and detect_lceda_executable() is not None:
-        cli = LcedaCli()
-        fv_pcb = cli.format_validate(out_epcb2)
-        fv_sch = cli.format_validate(out_esch2) if out_esch2 else None
-        validation["pcb_format_errors"] = fv_pcb.error_count
-        validation["sch_format_errors"] = fv_sch.error_count if fv_sch else 0
-        validation["format_ok"] = fv_pcb.ok and (fv_sch.ok if fv_sch else True)
-        if fv_pcb.ok and out_eprj3 is not None:
-            drc = cli.run_native_drc(out_eprj3, headless=True, rebuild_copper=True, save_after_rebuild=True)
-            validation.update({
-                "drc_ran": drc.ran, "drc_passed": drc.passed,
-                "drc_clearance": drc.clearance_error_count, "drc_total": drc.total_leaf_errors,
-            })
+    heal_res = verify_and_self_heal_pcb(
+        patched_proj,
+        validate_erc_drc=validate_erc_drc,
+        max_rounds=2,
+        inner_gnd_layer=inner_gnd,
+        protected_nets={sw_net} if sw_net else None,
+    )
+    validation = heal_res["validation"]
 
     # Post-swap physics verification (DCDC hot-loop + RLC FB divider + full 79-rule preflight!)
-    final_doc = parse_epcb2(out_epcb2)
+    final_doc = parse_epcb2(next(patched_proj.rglob("*.epcb2")))
     dcdc_issues = check_dcdc_sw_and_hot_loop(final_doc, _match_pad_to_comp(final_doc))
     rlc_issues = run_rlc_parameter_audit(final_doc, _match_pad_to_comp(final_doc))
-    pf = run_preflight_audit(final_doc)
     post_checks = {
         "dcdc_hot_loop_issues": len(dcdc_issues),
         "dcdc_hot_loop_details": [i.message for i in dcdc_issues],
         "rlc_fb_issues": [r.message for r in rlc_issues if "FB" in r.code or "VOUT" in r.code],
         "fb_vout_actual_v": (sp.get("feedback_divider") or {}).get("vout_actual_v"),
-        "preflight_critical": pf.confirmed_critical_count,
-        "preflight_total": len(pf.findings),
+        "preflight_critical": heal_res["preflight"]["critical_count"],
+        "preflight_total": heal_res["preflight"]["total_findings"],
     }
 
     # Export BOM, ECO.md, and SVG report_power_swap.html
@@ -1371,8 +1359,8 @@ def execute_power_topology_swap(
         f"- **新稳压器**：`{reg_des}` `{tgt_spec.part_number}` (`{tgt_spec.lcsc_id}`, `{tgt_spec.package}`, `{tgt_spec.topology}`)",
         f"- **电压/电流**：`{vin_net} ({sp['vin_v']}V)` → `{vout_net} ({sp['vout_v']}V)` @ `{sp['load_current_a']*1000:.0f} mA`",
         f"- **拆除旧件**：{', '.join(sp['removed_components'])}",
-        f"- **新增器件数**：{len(placed_bom_rows)} 颗（含低热回路布局与丝印自动避让）",
-        f"- **验证结果**：`format_ok={validation['format_ok']}` | `drc_clearance={validation['drc_clearance']}` | `dcdc_hot_loop_issues={post_checks['dcdc_hot_loop_issues']}`",
+        f"- **新增器件数**：{len(placed_bom_rows)} 颗（含低热回路布局、丝印自动避让与 79 项统一自愈闭环）",
+        f"- **验证结果**：`format_ok={validation['format_ok']}` | `drc_clearance={validation['drc_clearance']}` | `dcdc_hot_loop_issues={post_checks['dcdc_hot_loop_issues']}` | 自检轮次=`{len(heal_res['self_heal_rounds'])}`",
     ]
     eco_path.write_text("\n".join(eco_lines) + "\n", encoding="utf-8")
 
@@ -1397,5 +1385,7 @@ def execute_power_topology_swap(
         "routed_nets": routed_summary,
         "silkscreen": {k: v for k, v in silk_res.items() if k != "relocated"},
         "post_checks": post_checks,
+        "self_heal_rounds": heal_res["self_heal_rounds"],
+        "remaining_findings": heal_res["remaining_findings"],
         "validation": validation,
     }

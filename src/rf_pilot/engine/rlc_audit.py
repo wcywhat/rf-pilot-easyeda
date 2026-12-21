@@ -589,8 +589,18 @@ def classify_component_role(
     if any(k in combined for k in ("TVS", "ESD", "静电")) or u_des.startswith(("TVS", "ESD")) or any(k in u_dev for k in TVS_KEYWORDS):
         return "tvs_esd"
 
-    # 8. LEDs
-    if any(k in combined for k in ("发光二极管", "LED0", "LED_", "LED-")) or u_des.startswith("LED"):
+    # 8. LEDs (exclude OLED displays / resistors / capacitors / connectors whose names contain 'OLED_' or 'LED_')
+    if (
+        u_des.startswith(("LED", "DS"))
+        or (
+            not u_des.startswith(("R", "C", "L", "J", "H", "P", "U", "CN", "CON"))
+            and (
+                "发光二极管" in combined
+                or bool(re.search(r"(?<![A-Z])LED(?:0|_|-|\b)", combined))
+            )
+            and "OLED" not in combined
+        )
+    ):
         return "led"
 
     # 9. Resistors, Capacitors, Ferrite Beads, Inductors, Diodes

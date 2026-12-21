@@ -306,33 +306,30 @@ def execute_2layer_to_4layer_upgrade(
             patcher.add_via(sx, sy, net_name="GND", hole_diameter=12.0, via_diameter=22.0, via_type="SUTURE")
             edge_vias_added += 1
 
-    # 6. Write patched 4-layer project & validate with official lceda-pro!
+    # 6. Write patched 4-layer project & pass through global unified 79-rule + native DRC self-healing gate!
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj = out_root / "patched_project"
     if patched_proj.exists():
         shutil.rmtree(patched_proj)
     out_epcb2 = patcher.write_to_project(patched_proj)
-    out_eprj3 = next(patched_proj.glob("*.eprj3"), None)
-    from .cross_pkg_upgrade import _sanitize_v3_schema_files
 
-    _sanitize_v3_schema_files(Path("__none__"), out_epcb2)
+    from .self_heal import verify_and_self_heal_pcb
 
-    validation: dict[str, Any] = {"format_ok": False, "pcb_format_errors": 0, "drc_ran": False, "drc_passed": False, "drc_clearance": 0, "drc_total": 0}
-    if validate_erc_drc and detect_lceda_executable() is not None:
-        cli = LcedaCli()
-        fv = cli.format_validate(out_epcb2)
-        validation["pcb_format_errors"] = fv.error_count
-        validation["format_ok"] = fv.ok
-        if fv.ok and out_eprj3 is not None:
-            drc = cli.run_native_drc(out_eprj3, headless=True, rebuild_copper=True, save_after_rebuild=True)
-            validation.update({"drc_ran": drc.ran, "drc_passed": drc.passed, "drc_clearance": drc.clearance_error_count, "drc_total": drc.total_leaf_errors})
+    heal_res = verify_and_self_heal_pcb(
+        patched_proj,
+        validate_erc_drc=validate_erc_drc,
+        max_rounds=2,
+        inner_gnd_layer=l_gnd,
+        inner_pwr_layer=l_pwr,
+        auto_heal_pour=True,
+    )
+    validation = heal_res["validation"]
 
-    final_doc = parse_epcb2(out_epcb2)
+    final_doc = parse_epcb2(next(patched_proj.rglob("*.epcb2")))
     cset_final = extract_board_constraints(final_doc)
     hs_upper = {h.upper() for h in cset_final.high_speed_nets} | cset_final.diff_net_names_upper()
     ref_cov_after = _measure_hs_gnd_ref_coverage(final_doc, hs_upper)
-    pf_after = run_preflight_audit(final_doc)
 
     eco_path = out_root / "ECO.md"
     eco_path.write_text(
@@ -341,7 +338,7 @@ def execute_2layer_to_4layer_upgrade(
         f"- **50Ω 射频线宽瘦身**：`{up['rf_50ohm_width_2l_mil']} mil` → `{up['rf_50ohm_width_4l_mil']} mil`\n"
         f"- **参考地覆盖率**：`{up['hs_ref_gnd_coverage_before_pct']}%` → **`{ref_cov_after}%`**\n"
         f"- **施工统计**：新增内层 GND 过孔 `{gnd_vias_added}`、清理外层冗余地线 `{stripped_gnd_lines}`、调准阻抗线段 `{retuned_segments}`、板边屏蔽地孔 `{edge_vias_added}`\n"
-        f"- **官方校验**：`format_ok={validation['format_ok']}` | `drc_clearance={validation['drc_clearance']}` | `drc_total={validation['drc_total']}`\n",
+        f"- **官方校验**：`format_ok={validation['format_ok']}` | `drc_clearance={validation['drc_clearance']}` | `drc_total={validation['drc_total']}` | 自检轮次=`{len(heal_res['self_heal_rounds'])}`\n",
         encoding="utf-8",
     )
 
@@ -380,7 +377,9 @@ def execute_2layer_to_4layer_upgrade(
             "outer_gnd_tracks_stripped": stripped_gnd_lines,
             "impedance_segments_retuned": retuned_segments,
             "edge_shield_vias_added": edge_vias_added,
-            "preflight_critical_after": pf_after.confirmed_critical_count,
+            "preflight_critical_after": heal_res["preflight"]["critical_count"],
         },
+        "self_heal_rounds": heal_res["self_heal_rounds"],
+        "remaining_findings": heal_res["remaining_findings"],
         "validation": validation,
     }

@@ -1535,7 +1535,7 @@ def mcp_plan_interface_expansion(
     project_path: str,
     actions: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Strictly read-only planner for inline ESD/TVS protection (`USBLC6-2SC6`, `SRV05-4`, `SM712`), standard `RS485`/`CAN` bus expansion (`120Ω` coupled differential pair), `swap_net_pair` (`UART TX-TX` / `USB D+/D-`), and `ferrite_bead_to_0ohm` star-ground bridge upgrades."""
+    """Strictly read-only planner for UNIVERSAL declarative sub-circuit expansion (`add_subcircuit` for ANY peripheral: I2C OLED, LED + current-limiting resistor, tactile button, buzzer driver, sensor, SD card, CAN, RS485, etc.), inline ESD/TVS (`USBLC6-2SC6`, `SRV05-4`, `SM712`), `swap_net_pair`, and `ferrite_bead_to_0ohm`. Reports detected power rails, primary MCU, safe idle & breakout-tap GPIO counts without modifying disk."""
     kw = dict(project_path=project_path, actions=actions)
     return _mcp_json_with_trace("plan_interface_expansion", kw, lambda: plan_interface_expansion_json(**kw))
 
@@ -1568,7 +1568,7 @@ def mcp_execute_interface_expansion(
     confirmed: bool = False,
     validate_erc_drc: bool = True,
 ) -> str:
-    """Execute inline ESD/TVS protection (strict Connector -> TVS -> IC zero T-stub), `RS485`/`CAN` transceiver + `120Ω` termination + coupled differential pair routing via shared `BoardConstraintSet`, `swap_net_pair`, or `ferrite_bead_to_0ohm` across SCH + PCB + BOM with native DRC. Strictly read-only unless `confirmed=True`."""
+    """HITL-gated UNIVERSAL declarative sub-circuit synthesizer (`{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{...}}]}` — supports ANY peripheral: OLED, LED, button, sensor, buzzer, SD card, CAN, RS485...), plus inline ESD/TVS, `swap_net_pair`, and `ferrite_bead_to_0ohm`. Automatically allocates safe MCU GPIOs (never stealing Flash/PSRAM/Strapping/SWD/USB), updates SCH + PCB + BOM + `board_pins.h`, routes via shared `BoardConstraintSet` + 45° A*, and runs the global unified 79-rule + native DRC self-healing delivery gate (`self_heal_rounds`). Strictly read-only unless `confirmed=True`."""
     kw = dict(
         project_path=project_path,
         actions=actions,

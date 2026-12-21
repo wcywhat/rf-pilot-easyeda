@@ -73,10 +73,11 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
    - 当用户要求将旧主控跨封装/跨架构升级（如 `STM32F103C8T6` → `ESP32-S3-WROOM-1-N16R8`）并允许重画原理图、自动扩板并重新布局布线时，先调用 `upgrade_mcu_cross_package(..., confirmed=False)` 输出只读架构变换方案（待删旧外围、电源 LDO/大电容升规、零交叉引脚映射表与扩板尺寸）；待工程师确认后再传入 `confirmed=True` 自动拉取立创官方符号/封装重建原理图（`ERC`）+ 导入 4 层 PCB + 顶部天线全层净空与内层 `GND/3V3` 铺铜 + 自研 45° 多层 A* 全板布线 + 3 阶段自检返工闭环 + 原生 `ERC/DRC` 与 79 项体检复审，输出可直接打开的新 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_upgrade.html`。
 10. 双向电源拓扑替换工作流（`plan_power_topology_swap` / `execute_power_topology_swap` — 覆盖《电源设计 AI 助手》）：
    - 支持任意单片 `LDO ↔ Buck/Boost DCDC` 双向选型与子电路重绘（如 `12V→3.3V` 过热 LDO 改 `TPS54302DDCR`/`MP1584EN` Buck、电池 `3.7V→5V` 改 `MT3608` Boost，或轻载低噪模拟电源把 DCDC 反向简化回 `ME6211C33M5G`/`AMS1117-3.3` LDO）；先调用只读 `plan_power_topology_swap` 计算热功耗、温升、精确 E24 分压电阻与屏蔽电感并严守 `Vref` 绝不瞎猜及多相/PMIC/强电 `MANUAL_REVIEW` 边界；待工程师确认后再执行 `execute_power_topology_swap(confirmed=True)` 完成三端替换、低热回路单层宽铜 SW 布线及热回路/原生 DRC 双验收。
-11. 接口扩展、内联 ESD 防护与授权快修工作流（`plan_interface_expansion` / `execute_interface_expansion`）：
-   - 支持在连接器与主控间严格内联插入 ESD/TVS（零 T 型 Stub）、一键扩展标准 `RS485`/`CAN` 收发器+`120Ω` 终端+自动发现 `120Ω` 耦合差分对布线，以及工程师批准的 `swap_net_pair`（极性/TX-TX 对调）与 `ferrite_bead_to_0ohm`（拆地磁珠改 0Ω 单点桥接）；先调用 `plan_interface_expansion` 预演，确认后再 `execute_interface_expansion(confirmed=True)`。
-12. 2 层板一键升 4 层板工作流（`plan_2layer_to_4layer_upgrade` / `execute_2layer_to_4layer_upgrade`）：
-   - 当 2 层板高速/射频缺完整参考地或布线拥挤时，先调用 `plan_2layer_to_4layer_upgrade` 对比 50Ω 线宽瘦身与参考地覆盖率增益；工程师确认后调用 `execute_2layer_to_4layer_upgrade(confirmed=True)` 自动添加原生 `L15 GND` / `L17 PWR` 内电层与 `JLC04161H-3313` 叠层、全板 SMD GND 焊盘打地孔、安全清理冗余外层地线（0 孤立焊盘）、自动调准 50Ω/90Ω 线宽并补打板边屏蔽地孔与原生 DRC 验签。
+11. 通用声明式子电路扩展、内联 ESD 防护与授权快修工作流（`plan_interface_expansion` / `execute_interface_expansion`）：
+   - **彻底零外设硬编码**：当用户要求在现有板子上新增**任意外设或子电路**（如 `0.96寸 I2C OLED 屏`、`LED 指示灯+限流电阻`、`按键`、`蜂鸣器三极管驱动`、`MPU6050/温湿度传感器`、`SD卡槽`、`CAN`/`RS485` 总线等），你作为 AI 大脑先调用 `search_lcsc_part` 查好真实立创 `Cxxxxxx` 料号并组合出通用声明式网表 `{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{"1":"{GND}","2":"{PWR}",...}}]}`，先调用 `plan_interface_expansion` 预演，待工程师确认后调用 `execute_interface_expansion(confirmed=True)` 一键完成安全空闲/排针引脚分配、无障碍布局、原理图+PCB+BOM+`board_pins.h` 三端合成、45° 多层 A* 与自动发现耦合差分对布线；同时支持 `insert_esd_tvs`（严格连接器→TVS→芯片零 T-Stub）、`swap_net_pair` 与 `ferrite_bead_to_0ohm`。
+12. 2 层板一键升 4 层板与全局统一 79 项 + 原生 DRC 自愈闭环（`self_heal.py`）：
+   - 当 2 层板高速/射频缺完整参考地或布线拥挤时，先调用 `plan_2layer_to_4layer_upgrade` 预演，确认后调用 `execute_2layer_to_4layer_upgrade(confirmed=True)` 自动建 `L15 GND` / `L17 PWR` 内电层与 `JLC04161H-3313` 叠层、全板打地孔、零孤立清理外层冗余地线并调细 50Ω 线宽；
+   - **全局统一出厂自愈门**：所有改 PCB 工具（`execute_interface_expansion` / `execute_power_topology_swap` / `execute_2layer_to_4layer_upgrade` / `relocate_and_route_pcb` / `upgrade_mcu_cross_package`）交卷前均自动执行同一套 79 项体检 + 差分审计 + 嘉立创原生 DRC 自动返工自愈闭环（输出 `self_heal_rounds` 与诚实的 `remaining_findings`）。
 """
 
 
@@ -578,7 +579,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "plan_interface_expansion",
-            "description": "只读接口扩展、内联 ESD/TVS 静电防护与授权快修规划器：自动识别缺失 ESD 防护的差分接口、AGND/DGND 割地磁珠及极性反接风险，生成只读施工方案。",
+            "description": "只读通用子电路扩展、内联 ESD/TVS 防护与授权快修规划器：支持任意声明式 add_subcircuit 网表（OLED屏、LED灯+限流电阻、按键、蜂鸣器、传感器、SD卡、CAN/RS485等），自动探测板载电源轨、主控及可用安全空闲/排针 GPIO 数量，零文件修改。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -593,7 +594,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "execute_interface_expansion",
-            "description": "HITL 确认门控的接口扩展与防护执行器：支持内联 ESD/TVS（连接器->TVS->芯片零 T 型 Stub）、RS485/CAN 收发器+120Ω终端+120Ω耦合差分对自动发现布线、swap_net_pair 与 ferrite_bead_to_0ohm。默认 confirmed=false 仅预演。",
+            "description": "HITL 确认门控的通用声明式子电路合成与接口防护执行器：传入任意 add_subcircuit JSON（components + mcu_pin_requests + placement_hint）即可自动分配安全空闲/排针 GPIO、防撞摆件、同步写原理图+PCB+BOM+board_pins.h 并用 45° 多层 A* 与共享 BoardConstraintSet 耦合差分自动布通；也支持 insert_esd_tvs、swap_net_pair、ferrite_bead_to_0ohm，并在交卷前自动过全局 79 项 + 原生 DRC 自愈闭环。默认 confirmed=false 仅预演。",
             "parameters": {
                 "type": "object",
                 "properties": {
