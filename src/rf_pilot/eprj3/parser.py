@@ -1405,6 +1405,7 @@ class SafeEpcb2Patcher:
         x: float,
         y: float,
         angle: float = 0.0,
+        origin: str | None = "LEFT_BOTTOM",
     ) -> bool:
         """Explicitly position a component's silkscreen Designator ATTR cleanly inside the board."""
         updated = False
@@ -1419,6 +1420,8 @@ class SafeEpcb2Patcher:
                 na["x"] = round(float(x), 4)
                 na["y"] = round(float(y), 4)
                 na["angle"] = round(float(angle) % 360.0, 4)
+                if origin:
+                    na["origin"] = origin
                 arec.data = na
                 self._pending_lines.append(self._format_record("ATTR", arec.rec_id, self._alloc_ticket(), na))
                 updated = True
@@ -2297,6 +2300,8 @@ class SafeEpcb2Patcher:
             round(x, 4),
             round(y, 4),
         ]
+        t_val = self._alloc_ticket()
+        ptypes = list(prohibit_types or ["TRACK", "COPPER", "PLANE"])
         payload = {
             "partitionId": "",
             "groupId": 0,
@@ -2304,11 +2309,21 @@ class SafeEpcb2Patcher:
             "layerId": layer_id,
             "width": 1,
             "regionType": "PROHIBIT",
-            "prohibitType": prohibit_types or ["TRACK", "COPPER", "PLANE"],
+            "prohibitType": ptypes,
             "path": [poly],
             "name": name,
         }
-        self._pending_lines.append(self._format_record("REGION", rec_id, self._alloc_ticket(), payload))
+        self._pending_lines.append(self._format_record("REGION", rec_id, t_val, payload))
+        self.doc.regions[rec_id] = RegionPrimitive(
+            id=rec_id,
+            ticket=t_val,
+            layer_id=layer_id,
+            prohibit_types=ptypes,
+            path=[poly],
+            region_type="PROHIBIT",
+            name=name,
+            raw=payload,
+        )
         return rec_id
 
     def add_keepout_polygon(
@@ -2326,6 +2341,8 @@ class SafeEpcb2Patcher:
         poly: list[Any] = [round(pts[0][0], 4), round(pts[0][1], 4), "L"]
         for px, py in pts[1:]:
             poly.extend([round(px, 4), round(py, 4)])
+        t_val = self._alloc_ticket()
+        ptypes = list(prohibit_types or ["TRACK", "COPPER", "PLANE"])
         payload = {
             "partitionId": "",
             "groupId": 0,
@@ -2333,11 +2350,21 @@ class SafeEpcb2Patcher:
             "layerId": layer_id,
             "width": 1,
             "regionType": "PROHIBIT",
-            "prohibitType": prohibit_types or ["TRACK", "COPPER", "PLANE"],
+            "prohibitType": ptypes,
             "path": [poly],
             "name": name,
         }
-        self._pending_lines.append(self._format_record("REGION", rec_id, self._alloc_ticket(), payload))
+        self._pending_lines.append(self._format_record("REGION", rec_id, t_val, payload))
+        self.doc.regions[rec_id] = RegionPrimitive(
+            id=rec_id,
+            ticket=t_val,
+            layer_id=layer_id,
+            prohibit_types=ptypes,
+            path=[poly],
+            region_type="PROHIBIT",
+            name=name,
+            raw=payload,
+        )
         return rec_id
 
     def update_component_attrs(self, comp: ComponentPrimitive, attr_updates: dict[str, Any]) -> str:

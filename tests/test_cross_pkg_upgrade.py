@@ -150,12 +150,23 @@ def test_cross_pkg_upgrade_live_e2e_esp32_s3(tmp_path: Path) -> None:
     assert res["validation"]["drc_total"] == 0
     assert res["preflight"]["critical_count"] == 0
     assert res["preflight"]["warning_count"] == 0
-    # Verify BOTH differential pairs were tightly coupled at ~90Ω and length-matched via 45° serpentine!
+    # Verify BOTH differential pairs were auto-discovered via BoardConstraintSet, tightly coupled at ~90Ω,
+    # length-matched via 45° serpentine, had 0 missing return GND vias, clean silkscreen, & auditable self-heal rounds!
     diff_pairs = res["summary"].get("diff_pairs") or []
     assert len(diff_pairs) == 2, f"Expected 2 coupled diff pairs, got {diff_pairs}"
     for dp in diff_pairs:
         assert 85.0 <= dp["est_zdiff_ohm"] <= 95.0, f"Unexpected Zdiff: {dp}"
         assert dp["skew_mil"] <= 20.0, f"Diff pair skew too high after serpentine: {dp}"
+    diff_audit = res["summary"].get("diff_pair_audit") or []
+    assert len(diff_audit) == 2, f"Expected 2 diff_pair_audit entries, got {diff_audit}"
+    for da in diff_audit:
+        assert da["missing_return_vias"] == 0, f"Diff pair still missing return GND via: {da}"
+        assert da["skew_mil"] <= 20.0, f"Post-repour diff skew too high: {da}"
+    silk = res["summary"].get("silkscreen") or {}
+    assert silk.get("remaining_pad_overlaps") == 0, f"Silkscreen still overlaps pads: {silk}"
+    assert silk.get("remaining_out_of_board") == 0, f"Silkscreen out of board: {silk}"
+    assert len(res.get("self_heal_rounds") or []) >= 3
+    assert len((res["summary"].get("constraints") or {}).get("diff_pairs") or []) == 2
     for key in ("bom_csv", "board_pins_h", "eco_md", "report_html"):
         assert Path(res["deliverables"][key]).is_file()
     assert Path(res["output_eprj3"]).is_file()

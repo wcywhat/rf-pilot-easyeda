@@ -24,7 +24,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, Point, Polygon
 
 from rf_pilot.eprj3.geometry import (
     arc_to_geometry,
@@ -721,13 +721,24 @@ _DIFF_SUFFIX_PAIRS: tuple[tuple[str, str], ...] = (
     ("_DP", "_DM"),
     ("_D+", "_D-"),
     ("_P", "_N"),
+    ("_H", "_L"),
+    ("_A", "_B"),
     ("DP", "DM"),
+    ("H", "L"),
     ("+", "-"),
 )
 
 
-def discover_differential_pairs(doc: PcbDocument) -> list[tuple[str, str, float]]:
-    """Auto-discover routed high-speed differential pairs `(pos_net, neg_net, target_zdiff_ohm)` on `doc`."""
+def discover_differential_pairs(
+    doc: PcbDocument,
+    *,
+    include_unrouted_pads: bool = False,
+) -> list[tuple[str, str, float]]:
+    """Auto-discover high-speed differential pairs `(pos_net, neg_net, target_zdiff_ohm)` on `doc`.
+
+    When `include_unrouted_pads=False` (default, used during post-routing audits), only scans routed `LINE`/`ARC` nets.
+    When `include_unrouted_pads=True` (used by `BoardConstraintSet` before routing), also scans all multi-pad nets in `doc.pads`.
+    """
     routed_nets: dict[str, str] = {}
     for ln in doc.lines.values():
         if ln.net_name and ln.layer_id != 11:
@@ -735,6 +746,17 @@ def discover_differential_pairs(doc: PcbDocument) -> list[tuple[str, str, float]
     for ac in doc.arcs.values():
         if ac.net_name and ac.layer_id != 11:
             routed_nets.setdefault(ac.net_name.strip().upper(), ac.net_name.strip())
+    if include_unrouted_pads:
+        pad_counts: dict[str, int] = {}
+        pad_disp: dict[str, str] = {}
+        for pad in doc.pads.values():
+            if pad.net_name:
+                uk = pad.net_name.strip().upper()
+                pad_counts[uk] = pad_counts.get(uk, 0) + 1
+                pad_disp.setdefault(uk, pad.net_name.strip())
+        for uk, cnt in pad_counts.items():
+            if cnt >= 2:
+                routed_nets.setdefault(uk, pad_disp[uk])
 
     pairs: list[tuple[str, str, float]] = []
     used: set[str] = set()
@@ -747,18 +769,24 @@ def discover_differential_pairs(doc: PcbDocument) -> list[tuple[str, str, float]
             if not u_name.endswith(sp) or len(u_name) <= len(sp):
                 continue
             prefix = u_name[: -len(sp)]
-            if sp in ("+", "-") and not _DIFF_PREFIX_RE.match(prefix):
+            if sp in ("_H", "H"):
+                if not re.match(r"^(CAN\d*|RS485\d*|LIN\d*)$", prefix):
+                    continue
+            elif sp == "_A":
+                if not re.match(r"^(RS485\d*|MODBUS\d*)$", prefix):
+                    continue
+            elif sp in ("+", "-") and not _DIFF_PREFIX_RE.match(prefix):
                 continue
-            if sp == "DP" and prefix and not _DIFF_PREFIX_RE.match(prefix):
+            elif sp == "DP" and prefix and not _DIFF_PREFIX_RE.match(prefix):
                 continue
-            if sp == "_P" and not _DIFF_PREFIX_RE.match(prefix):
+            elif sp == "_P" and not _DIFF_PREFIX_RE.match(prefix):
                 continue
             cand_n = prefix + sn
             if cand_n in routed_nets and cand_n != u_name and cand_n not in used:
                 p_real, n_real = routed_nets[u_name], routed_nets[cand_n]
                 if "USB" in prefix or u_name.startswith("USB"):
                     tz = 90.0
-                elif "CAN" in prefix or "RS485" in prefix:
+                elif "CAN" in prefix or "RS485" in prefix or "MODBUS" in prefix:
                     tz = 120.0
                 else:
                     tz = 100.0
@@ -933,6 +961,199 @@ def _check_differential_pairs(doc: PcbDocument) -> list[PreflightFinding]:
     return findings
 
 
+def designator_text_polygon(attr_data: dict[str, Any]) -> Polygon | None:
+    """Compute approximate world-space bounding polygon (mil) of an EasyEDA Pro silkscreen Designator ATTR."""
+    if not isinstance(attr_data, dict):
+        return None
+    val = str(attr_data.get("value") or "").strip()
+    if not val:
+        return None
+    xv, yv = attr_data.get("x"), attr_data.get("y")
+    if xv is None or yv is None:
+        return None
+    try:
+        x = float(xv)
+        y = float(yv)
+        fs = max(20.0, float(attr_data.get("fontSize") or 45.0))
+        ang = float(attr_data.get("angle") or 0.0)
+    except (TypeError, ValueError):
+        return None
+
+    w = max(fs * 0.65, len(val) * fs * 0.60)
+    h = fs * 0.92
+    origin = str(attr_data.get("origin") or "LEFT_BOTTOM").upper()
+    if "CENTER" in origin and "LEFT" not in origin and "RIGHT" not in origin:
+        lx0, lx1 = -0.5 * w, 0.5 * w
+    elif "RIGHT" in origin:
+        lx0, lx1 = -w, 0.0
+    else:
+        lx0, lx1 = 0.0, w
+    if "TOP" in origin:
+        ly0, ly1 = -h, 0.0
+    elif "MIDDLE" in origin or origin == "CENTER":
+        ly0, ly1 = -0.5 * h, 0.5 * h
+    else:
+        ly0, ly1 = 0.0, h
+
+    rad = math.radians(ang)
+    ca, sa = math.cos(rad), math.sin(rad)
+    corners = []
+    for lx, ly in ((lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)):
+        wx = x + lx * ca - ly * sa
+        wy = y + lx * sa + ly * ca
+        corners.append((wx, wy))
+    poly = Polygon(corners)
+    return poly if (not poly.is_empty and poly.is_valid) else None
+
+
+def _check_silkscreen_and_pour_layout(
+    doc: PcbDocument,
+    out_of_outline_cids: set[str] | None = None,
+) -> list[PreflightFinding]:
+    """Deterministic visual/DFM layout referee rules (#77-#79):
+    77. SILKSCREEN_OUT_OF_BOARD: visible Designator silkscreen extending outside board outline;
+    78. SILKSCREEN_OVERLAP_PAD: visible Designator silkscreen overlapping exposed copper pads;
+    79. POUR_COVERAGE_ANOMALY: full-board copper pour missing large pourable regions outside PROHIBIT zones.
+    """
+    from shapely.ops import unary_union
+    from .fixer import _board_bounds_polygon
+    from ..eprj3.geometry import pad_to_geometry, parse_complex_polygon
+
+    findings: list[PreflightFinding] = []
+    skip_cids = out_of_outline_cids or set()
+    board_poly = _board_bounds_polygon(doc)
+    board_ok_zone = board_poly.buffer(5.0) if (board_poly is not None and not board_poly.is_empty) else None
+
+    top_pads = [pad_to_geometry(p) for p in doc.pads.values() if p.layer_id in (1, 12)]
+    bot_pads = [pad_to_geometry(p) for p in doc.pads.values() if p.layer_id in (2, 12)]
+    top_pad_u = unary_union(top_pads) if top_pads else Polygon()
+    bot_pad_u = unary_union(bot_pads) if bot_pads else Polygon()
+
+    for rec in doc.compacted_records.values():
+        if rec.rec_type != "ATTR" or not isinstance(rec.data, dict):
+            continue
+        ad = rec.data
+        if str(ad.get("key") or "") != "Designator":
+            continue
+        if ad.get("valueVisible") is False:
+            continue
+        pid = str(ad.get("parentId") or "")
+        if pid in skip_cids:
+            continue
+        des = str(ad.get("value") or "").strip()
+        tpoly = designator_text_polygon(ad)
+        if tpoly is None:
+            continue
+        tc = tpoly.centroid
+        loc = (round(tc.x, 1), round(tc.y, 1))
+
+        # Rule #77: SILKSCREEN_OUT_OF_BOARD
+        if board_ok_zone is not None and not board_ok_zone.contains(tpoly):
+            outside_part = tpoly.difference(board_ok_zone)
+            if outside_part.area >= 20.0:
+                ax, ay = float(ad["x"]), float(ad["y"])
+                anchor_far = not board_poly.buffer(25.0).contains(Point(ax, ay))
+                sev = "CRITICAL" if anchor_far else "WARNING"
+                findings.append(
+                    PreflightFinding(
+                        code="SILKSCREEN_OUT_OF_BOARD",
+                        severity=sev,
+                        confidence="CONFIRMED",
+                        category="layout_silkscreen",
+                        message=(
+                            f"器件 {des} 可见位号丝印位于 ({loc[0]}, {loc[1]}) mil，已越出板框外 "
+                            f"({outside_part.area:.0f} mil²)，制板切边会被截断丢失"
+                        ),
+                        designators=[des],
+                        location_mil=loc,
+                        metrics={"designator": des, "outside_area_mil2": round(outside_part.area, 1)},
+                    )
+                )
+
+        # Rule #78: SILKSCREEN_OVERLAP_PAD
+        comp_obj = doc.components.get(pid)
+        lid_attr = int(ad.get("layerId") or (4 if (comp_obj and comp_obj.layer_id == 2) else 3))
+        if lid_attr == 3:
+            pad_u = top_pad_u
+        elif lid_attr == 4:
+            pad_u = bot_pad_u
+        else:
+            continue
+        if not pad_u.is_empty and tpoly.intersects(pad_u):
+            ov_area = tpoly.intersection(pad_u).area
+            if ov_area >= 15.0:
+                findings.append(
+                    PreflightFinding(
+                        code="SILKSCREEN_OVERLAP_PAD",
+                        severity="WARNING",
+                        confidence="CONFIRMED",
+                        category="layout_silkscreen",
+                        message=(
+                            f"器件 {des} 位号丝印 ({loc[0]}, {loc[1]}) mil 压盖裸铜焊盘 "
+                            f"(重叠面积 {ov_area:.0f} mil²)，阻焊开窗会导致丝印残缺不可读"
+                        ),
+                        designators=[des],
+                        location_mil=loc,
+                        metrics={"designator": des, "overlap_area_mil2": round(ov_area, 1), "layer_id": lid_attr},
+                    )
+                )
+
+    # Rule #79: POUR_COVERAGE_ANOMALY
+    if board_poly is not None and not board_poly.is_empty and board_poly.area > 200000.0 and doc.pours:
+        inset_board = board_poly.buffer(-22.0)
+        if not inset_board.is_empty and inset_board.area > 100000.0:
+            pours_by_layer: dict[int, list[Any]] = {}
+            for pr in doc.pours.values():
+                if pr.layer_id in (1, 2, 15, 17):
+                    pg = parse_complex_polygon(pr.path)
+                    if pg is not None and not pg.is_empty:
+                        pours_by_layer.setdefault(pr.layer_id, []).append(pg)
+
+            for lid, pgeoms in sorted(pours_by_layer.items()):
+                declared_u = unary_union(pgeoms)
+                if declared_u.area / max(inset_board.area, 1.0) < 0.35:
+                    continue
+                prohibits = []
+                for rg in doc.regions.values():
+                    if (rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT") and rg.layer_id in (lid, 0, 12):
+                        kg = parse_complex_polygon(rg.path)
+                        if kg is not None and not kg.is_empty:
+                            prohibits.append(kg.buffer(20.0))
+                pourable = inset_board.difference(unary_union(prohibits)) if prohibits else inset_board
+                if pourable.is_empty or pourable.area < 50000.0:
+                    continue
+                uncovered = pourable.difference(declared_u.buffer(12.0))
+                if uncovered.is_empty:
+                    continue
+                uncov_pct = 100.0 * uncovered.area / max(pourable.area, 1.0)
+                pieces = list(uncovered.geoms) if hasattr(uncovered, "geoms") else [uncovered]
+                biggest = max(pieces, key=lambda g: g.area)
+                if biggest.area >= 60000.0 and uncov_pct >= 10.0:
+                    bc = biggest.centroid
+                    miss_mm2 = round(uncovered.area * (0.0254 ** 2), 1)
+                    findings.append(
+                        PreflightFinding(
+                            code="POUR_COVERAGE_ANOMALY",
+                            severity="WARNING",
+                            confidence="CONFIRMED",
+                            category="layout_silkscreen",
+                            message=(
+                                f"L{lid} 全板铺铜边界在禁布区之外异常留白 {uncov_pct:.1f}% ({miss_mm2} mm²)，"
+                                f"最大缺铜区中心 ({bc.x:.1f}, {bc.y:.1f}) mil，建议扩充铺铜至整板边缘仅挖空禁布窗"
+                            ),
+                            location_mil=(round(bc.x, 1), round(bc.y, 1)),
+                            metrics={
+                                "layer_id": lid,
+                                "uncovered_pct": round(uncov_pct, 1),
+                                "uncovered_mm2": miss_mm2,
+                                "largest_void_mil2": round(biggest.area, 1),
+                            },
+                        )
+                    )
+
+    return findings
+
+
 def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
     """Execute full deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit."""
     pad_to_comp = _match_pad_to_comp(doc)
@@ -1026,6 +1247,8 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
 
     diff_findings = _check_differential_pairs(doc)
     pi_emc_findings.extend(diff_findings)
+    layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
+    pi_emc_findings.extend(layout_findings)
 
     all_findings = (
         conn_findings + pwr_findings + xtal_findings + boot_findings + mod_findings + pi_emc_findings + rlc_findings

@@ -910,16 +910,42 @@ class PhysicsAwareAStarRouter:
         self,
         patcher: SafeEpcb2Patcher,
         via_xy: tuple[float, float],
+        *,
+        max_dist_mil: float = 54.0,
     ) -> dict[str, Any] | None:
-        """Place a collision-free NORMAL GND return-path via near a high-speed layer-transition via."""
+        """Place a collision-free NORMAL GND return-path via near a high-speed layer-transition via.
+
+        Prioritizes distances strictly within `<= max_dist_mil` (default 54 mil, matching `diff_pair.py`'s 55 mil rule)
+        while strictly protecting SMD pads, through-hole drills, Multi-Layer NPTH/Slot FILLs, and PROHIBIT regions.
+        """
         if not self.has_solid_gnd_plane:
             return None
         vx0, vy0 = float(via_xy[0]), float(via_xy[1])
         obs_layers = sorted(set(self.routing_layers) | {self.ref_gnd_layer, 17})
         f_obs_all = [_build_foreign_obstacles(self.doc, {"GND"}, lid) for lid in obs_layers]
         safe_b = self.board_poly.buffer(-20.0)
-        for dist in (38.0, 48.0, 60.0, 74.0):
-            for deg in range(0, 360, 30):
+
+        # Protect ALL SMD pads (no via-in-pad), ALL TH pads (hole-to-hole >= 15 mil), Slot FILLs, & PROHIBIT regions
+        extra_nogo: list[Any] = []
+        for p in self.doc.pads.values():
+            buf = (self.via_dia_mil / 2.0 + 15.0) if p.layer_id == 12 else (self.via_dia_mil / 2.0 + 5.0)
+            extra_nogo.append(pad_to_geometry(p).buffer(buf))
+        for fl in self.doc.fills.values():
+            if fl.layer_id == 12:
+                fg = parse_complex_polygon(fl.path)
+                if fg is not None and not fg.is_empty:
+                    extra_nogo.append(fg.buffer(self.via_dia_mil / 2.0 + 14.0))
+        for rg in self.doc.regions.values():
+            if rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT":
+                kg = parse_complex_polygon(rg.path)
+                if kg is not None and not kg.is_empty:
+                    extra_nogo.append(kg.buffer(self.via_dia_mil / 2.0 + 6.0))
+        extra_nogo_u = unary_union(extra_nogo) if extra_nogo else Polygon()
+
+        # Check dense angles strictly within `<= max_dist_mil` first, then fallback slightly wider if blocked
+        dists = [d for d in (34.0, 38.0, 44.0, 50.0, 53.5) if d <= max_dist_mil + 0.1] + [60.0, 72.0]
+        for dist in dists:
+            for deg in range(0, 360, 15):
                 rx = round(vx0 + dist * math.cos(math.radians(deg)), 2)
                 ry = round(vy0 + dist * math.sin(math.radians(deg)), 2)
                 pt = Point(rx, ry)
@@ -928,10 +954,12 @@ class PhysicsAwareAStarRouter:
                 gx, gy = self._xy_to_grid(rx, ry)
                 if not self.gnd_solid[gy, gx]:
                     continue
+                if not extra_nogo_u.is_empty and pt.intersects(extra_nogo_u):
+                    continue
                 vdisc = pt.buffer(self.via_dia_mil / 2.0 + self.min_clearance_mil + 1.0)
                 if any(not o.is_empty and vdisc.intersects(o) for o in f_obs_all):
                     continue
-                if any(math.hypot(rx - ev.center_x, ry - ev.center_y) < self.via_dia_mil + 10.0 for ev in self.doc.vias.values()):
+                if any(math.hypot(rx - ev.center_x, ry - ev.center_y) < self.via_dia_mil + 12.0 for ev in self.doc.vias.values()):
                     continue
                 vid = patcher.add_via(
                     rx,
@@ -948,6 +976,7 @@ class PhysicsAwareAStarRouter:
                     "y": ry,
                     "hole_mil": self.via_hole_mil,
                     "diameter_mil": self.via_dia_mil,
+                    "distance_mil": round(dist, 2),
                     "suture": False,
                     "purpose": "hs_return_path_via",
                     "near_signal_via": [round(vx0, 2), round(vy0, 2)],
@@ -1388,10 +1417,13 @@ class PhysicsAwareAStarRouter:
         # Connect any remaining secondary pads (e.g. Type-C mirror pads B6/B7!) cleanly via A* to the already-routed main rails
         # Try planar L1 tie to nearest primary pad FIRST (zero vias, e.g. B6 -> A6 under A7), then L2 via-hop into open points along
         # the already-committed main rail (works for alternating N-P-N-P USB-C connectors with 0 DRC!).
+        # Automatically place collision-free companion GND return-path vias (<= 55 mil) beside every signal transition via!
         sec_ok = True
-        for net_cur, primary_ids, all_net_pads, seg_acc, lid_acc, vid_acc in (
-            (pos_net, {p0.id, p1.id}, p_pads, p_segs, p_lids, p_vids),
-            (neg_net, {n0.id, n1.id}, n_pads, n_segs, n_lids, n_vids),
+        p_ret_vias: list[dict[str, Any]] = []
+        n_ret_vias: list[dict[str, Any]] = []
+        for net_cur, primary_ids, all_net_pads, seg_acc, lid_acc, vid_acc, ret_acc in (
+            (pos_net, {p0.id, p1.id}, p_pads, p_segs, p_lids, p_vids, p_ret_vias),
+            (neg_net, {n0.id, n1.id}, n_pads, n_segs, n_lids, n_vids, n_ret_vias),
         ):
             extra_pads = [q for q in all_net_pads if q.id not in primary_ids]
             for ep in extra_pads:
@@ -1462,6 +1494,21 @@ class PhysicsAwareAStarRouter:
                     lid_acc.extend(tl)
                     vid_acc.extend(tv)
                     seg_acc.extend(r_tie["segments"])
+                    # Place companion GND return-path via <= 54 mil next to EVERY signal transition via!
+                    for v_sig in r_tie.get("vias") or []:
+                        # Check if a GND via already sits within 54 mil first
+                        already_has_gnd = any(
+                            is_ground_net_name(ev.net_name)
+                            and math.hypot(ev.center_x - float(v_sig["x"]), ev.center_y - float(v_sig["y"])) <= 54.0
+                            for ev in self.doc.vias.values()
+                        )
+                        if not already_has_gnd:
+                            rv = self.place_companion_return_gnd_via(
+                                patcher, (float(v_sig["x"]), float(v_sig["y"])), max_dist_mil=54.0
+                            )
+                            if rv is not None:
+                                ret_acc.append(rv)
+                                vid_acc.append(rv["id"])
 
         if not sec_ok:
             # Roll back cleanly so caller can retry or fall back
@@ -1488,7 +1535,7 @@ class PhysicsAwareAStarRouter:
         lp = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in final_p)
         ln = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in final_n)
 
-        def _pack_net(net: str, lines: list[LinePrimitive], vids: list[str]) -> dict[str, Any]:
+        def _pack_net(net: str, lines: list[LinePrimitive], vids: list[str], ret_vias: list[dict[str, Any]]) -> dict[str, Any]:
             segs = [
                 {
                     "net": l.net_name,
@@ -1509,7 +1556,7 @@ class PhysicsAwareAStarRouter:
                 "coupled_diff_pair": True,
                 "segments": segs,
                 "vias": [],
-                "return_gnd_vias": [],
+                "return_gnd_vias": ret_vias,
                 "line_ids": [l.id for l in lines],
                 "via_ids": vids,
                 "layers_used": sorted({l.layer_id for l in lines}),
@@ -1531,8 +1578,9 @@ class PhysicsAwareAStarRouter:
             "neg_length_mil": round(ln, 2),
             "skew_mil": round(abs(lp - ln), 2),
             "serpentine": serp_info,
-            "pos_result": _pack_net(pos_net, final_p, p_vids),
-            "neg_result": _pack_net(neg_net, final_n, n_vids),
+            "return_gnd_vias_added": len(p_ret_vias) + len(n_ret_vias),
+            "pos_result": _pack_net(pos_net, final_p, p_vids, p_ret_vias),
+            "neg_result": _pack_net(neg_net, final_n, n_vids, n_ret_vias),
             "elapsed_s": round(time.perf_counter() - t0, 4),
         }
 
@@ -1792,6 +1840,192 @@ def tune_diff_pair_length_serpentine(
         "skew_after_mil": round(abs(p_after - n_after), 2),
         "waves_added": total_waves,
         "added_length_mil": round(total_added, 2),
+    }
+
+
+def auto_place_clean_silkscreen(
+    doc: PcbDocument,
+    patcher: SafeEpcb2Patcher,
+    *,
+    board_margin_mil: float = 10.0,
+    pad_margin_mil: float = 4.0,
+    label_gap_mil: float = 4.0,
+) -> dict[str, Any]:
+    """Online silkscreen collision-avoidance placer: guarantees visible Designator labels stay
+    strictly inside `BOARD_OUTLINE`, never overlap exposed copper pads, and avoid vias & sibling labels.
+
+    Shares the EXACT `designator_text_polygon` geometry used by the `preflight.py` referee!
+    """
+    from .preflight import designator_text_polygon
+
+    bpoly = _board_bounds_polygon(doc)
+    safe_board = bpoly.buffer(-board_margin_mil) if (bpoly is not None and not bpoly.is_empty) else None
+    if safe_board is not None and safe_board.is_empty:
+        safe_board = bpoly
+
+    top_pads = [pad_to_geometry(p) for p in doc.pads.values() if p.layer_id in (1, 12)]
+    bot_pads = [pad_to_geometry(p) for p in doc.pads.values() if p.layer_id in (2, 12)]
+    pad_raw_by_side = {
+        3: unary_union(top_pads) if top_pads else Polygon(),
+        4: unary_union(bot_pads) if bot_pads else Polygon(),
+    }
+    pad_buf_by_side = {
+        3: pad_raw_by_side[3].buffer(pad_margin_mil) if not pad_raw_by_side[3].is_empty else Polygon(),
+        4: pad_raw_by_side[4].buffer(pad_margin_mil) if not pad_raw_by_side[4].is_empty else Polygon(),
+    }
+    via_u = unary_union([via_to_geometry(v).buffer(3.0) for v in doc.vias.values()]) if doc.vias else Polygon()
+
+    # Collect visible Designator ATTR records tied to components
+    des_entries: list[tuple[ComponentPrimitive, dict[str, Any], int]] = []
+    for rec in doc.compacted_records.values():
+        if rec.rec_type != "ATTR" or not isinstance(rec.data, dict):
+            continue
+        ad = rec.data
+        if str(ad.get("key") or "") != "Designator":
+            continue
+        if ad.get("valueVisible") is False:
+            continue
+        pid = str(ad.get("parentId") or "")
+        comp = doc.components.get(pid)
+        if comp is None:
+            continue
+        lid_attr = int(ad.get("layerId") or (4 if comp.layer_id == 2 else 3))
+        if lid_attr not in (3, 4):
+            continue
+        des_entries.append((comp, ad, lid_attr))
+
+    # Process larger components first (MCU/headers/USB), then small passives so small labels nest around big bodies
+    def _pad_bbox_of(comp: ComponentPrimitive) -> tuple[float, float, float, float]:
+        cp = [p for p in doc.pads.values() if p.id.startswith(comp.id)]
+        if not cp:
+            return (comp.x - 25.0, comp.y - 25.0, comp.x + 25.0, comp.y + 25.0)
+        return unary_union([pad_to_geometry(p) for p in cp]).bounds
+
+    des_entries.sort(
+        key=lambda it: (
+            -(_pad_bbox_of(it[0])[2] - _pad_bbox_of(it[0])[0]) * (_pad_bbox_of(it[0])[3] - _pad_bbox_of(it[0])[1]),
+            it[0].designator or it[0].id,
+        )
+    )
+
+    placed_label_polys: dict[int, list[Polygon]] = {3: [], 4: []}
+    already_clean = 0
+    relocated: list[dict[str, Any]] = []
+    remaining_pad_overlaps = 0
+    remaining_out_of_board = 0
+
+    for comp, ad, side in des_entries:
+        des = str(ad.get("value") or comp.designator or comp.id).strip()
+        pad_u_raw = pad_raw_by_side[side]
+        pad_u_buf = pad_buf_by_side[side]
+        sib_u = unary_union([g.buffer(label_gap_mil) for g in placed_label_polys[side]]) if placed_label_polys[side] else Polygon()
+
+        cur_poly = designator_text_polygon(ad)
+
+        def _is_clean(poly: Polygon | None, *, strict_buf: bool = True, check_vias: bool = True) -> bool:
+            if poly is None or poly.is_empty:
+                return False
+            if safe_board is not None and not safe_board.contains(poly):
+                return False
+            pu = pad_u_buf if strict_buf else pad_u_raw
+            if not pu.is_empty and poly.intersects(pu):
+                if strict_buf or poly.intersection(pu).area >= 1.0:
+                    return False
+            if not sib_u.is_empty and poly.intersects(sib_u):
+                return False
+            if check_vias and not via_u.is_empty and poly.intersects(via_u):
+                return False
+            return True
+
+        if _is_clean(cur_poly, strict_buf=True, check_vias=True):
+            already_clean += 1
+            if cur_poly is not None:
+                placed_label_polys[side].append(cur_poly)
+            continue
+
+        cb = _pad_bbox_of(comp)
+        cx, cy = 0.5 * (cb[0] + cb[2]), 0.5 * (cb[1] + cb[3])
+        bw_c, bh_c = cb[2] - cb[0], cb[3] - cb[1]
+        fs = max(20.0, float(ad.get("fontSize") or 45.0))
+        tw = max(fs * 0.65, len(des) * fs * 0.60)
+        th = fs * 0.92
+
+        # Build prioritized candidate (x, y, angle) anchors (assuming LEFT_BOTTOM or matching existing origin)
+        cands: list[tuple[float, float, float]] = []
+        # For large wireless modules/shields (> 500x500 mil), try clean center-upper interior first!
+        if bw_c > 500.0 and bh_c > 500.0:
+            for dy_in in (-160.0, -240.0, -90.0, -320.0):
+                for dx_in in (0.0, -100.0, 100.0):
+                    cands.append((round(cx - 0.5 * tw + dx_in, 1), round(cb[3] + dy_in, 1), 0.0))
+
+        # 8-direction exterior search rings at angle=0 (readable horizontal) and fallback angle=90
+        for ring in (14.0, 26.0, 42.0, 62.0, 88.0, 120.0, 155.0):
+            # Top, Bottom, Left, Right, Top-Left, Top-Right, Bottom-Left, Bottom-Right
+            ring_pts = [
+                (cx - 0.5 * tw, cb[3] + ring),
+                (cx - 0.5 * tw, cb[1] - ring - th),
+                (cb[0] - ring - tw, cy - 0.5 * th),
+                (cb[2] + ring, cy - 0.5 * th),
+                (cb[0] - ring * 0.6, cb[3] + ring),
+                (cb[2] - tw + ring * 0.6, cb[3] + ring),
+                (cb[0] - ring * 0.6, cb[1] - ring - th),
+                (cb[2] - tw + ring * 0.6, cb[1] - ring - th),
+            ]
+            for px, py in ring_pts:
+                cands.append((round(px, 1), round(py, 1), 0.0))
+        for ring in (18.0, 36.0, 60.0, 95.0):
+            cands.append((round(cb[0] - ring, 1), round(cy - 0.5 * tw, 1), 90.0))
+            cands.append((round(cb[2] + ring + th, 1), round(cy - 0.5 * tw, 1), 90.0))
+
+        # Evaluate candidates across 3 progressive tiers:
+        # Tier 0: strict pad margin + 0 via overlap + 0 sibling overlap + inside safe_board
+        # Tier 1: strict pad margin + 0 sibling overlap + inside safe_board (allow minor via touch if vias are dense)
+        # Tier 2: raw 0 pad overlap (<1 mil²) + inside board (still 0 SILKSCREEN_OVERLAP_PAD & 0 SILKSCREEN_OUT_OF_BOARD!)
+        chosen: tuple[float, float, float, Polygon] | None = None
+        for strict_b, chk_v in ((True, True), (True, False), (False, False)):
+            best_score: tuple[float, float] | None = None
+            for px, py, ang in cands:
+                probe = dict(ad)
+                probe["x"] = px
+                probe["y"] = py
+                probe["angle"] = ang
+                probe["origin"] = "LEFT_BOTTOM"
+                poly = designator_text_polygon(probe)
+                if not _is_clean(poly, strict_buf=strict_b, check_vias=chk_v):
+                    continue
+                assert poly is not None
+                pc = poly.centroid
+                via_pen = poly.intersection(via_u).area if (not via_u.is_empty and poly.intersects(via_u)) else 0.0
+                dist_c = math.hypot(pc.x - cx, pc.y - cy) + (40.0 if ang != 0.0 else 0.0)
+                sc = (round(via_pen, 1), round(dist_c, 2))
+                if best_score is None or sc < best_score:
+                    best_score = sc
+                    chosen = (px, py, ang, poly)
+            if chosen is not None:
+                break
+
+        if chosen is not None:
+            bx, by, bang, bpoly_lbl = chosen
+            old_xy = (ad.get("x"), ad.get("y"))
+            patcher.set_component_designator_pos(comp, bx, by, angle=bang)
+            placed_label_polys[side].append(bpoly_lbl)
+            relocated.append({"designator": des, "from": old_xy, "to": [bx, by], "angle": bang})
+        else:
+            # Verify whether original still fails referee thresholds
+            if cur_poly is not None:
+                placed_label_polys[side].append(cur_poly)
+                if not pad_u_raw.is_empty and cur_poly.intersection(pad_u_raw).area >= 15.0:
+                    remaining_pad_overlaps += 1
+                if bpoly is not None and not bpoly.buffer(5.0).contains(cur_poly) and cur_poly.difference(bpoly.buffer(5.0)).area >= 20.0:
+                    remaining_out_of_board += 1
+
+    return {
+        "total_checked": len(des_entries),
+        "already_clean": already_clean,
+        "relocated_count": len(relocated),
+        "relocated": relocated,
+        "remaining_pad_overlaps": remaining_pad_overlaps,
+        "remaining_out_of_board": remaining_out_of_board,
     }
 
 

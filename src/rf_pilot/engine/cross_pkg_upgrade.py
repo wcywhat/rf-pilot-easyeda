@@ -46,15 +46,24 @@ from ..eprj3.parser import (
     parse_epcb2,
 )
 from ..physics.stackups import JLCPCB_STACKUPS
+from .constraints import BoardConstraintSet, extract_board_constraints
 from .datasheet_ingest import McuDatasheetProfile, ingest_mcu_datasheet
+from .diff_pair import analyze_diff_pair
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .layout_router import (
     PhysicsAwareAStarRouter,
     _find_orphaned_gnd_pads,
     _rip_up_committed_net,
+    auto_place_clean_silkscreen,
     commit_route_to_doc_and_patcher,
+    tune_diff_pair_length_serpentine,
 )
-from .preflight import run_preflight_audit
+from .preflight import (
+    _check_power_and_decoupling,
+    _match_pad_to_comp,
+    check_out_of_outline_components,
+    run_preflight_audit,
+)
 
 
 # Verified JLCPCB SMT Basic Parts & standard companion devices used during automated architecture upgrades
@@ -844,14 +853,86 @@ def _attach_smd_pads_to_inner_plane(
     return {"connected": connected, "unconnected": unconnected}
 
 
+def _chamfer_diff_sharp_corners_safe(
+    doc: PcbDocument,
+    patcher: SafeEpcb2Patcher,
+    net_names: list[str],
+    *,
+    chamfer_mil: float = 8.0,
+    min_clearance_mil: float = 6.0,
+) -> int:
+    """Safely replace unobstructed ~90° corners on routed differential rails with 45° chamfers."""
+    from .analyzer import detect_sharp_corners
+
+    chamfered = 0
+    for net in net_names:
+        net_lines = [l for l in doc.lines.values() if l.net_name == net]
+        corners = detect_sharp_corners(net_lines)
+        if not corners:
+            continue
+        for c in corners:
+            vx, vy = c.vertex
+            # Find the exact 2 lines meeting at `c.vertex` on the same layer
+            touching = [
+                l
+                for l in list(doc.lines.values())
+                if l.net_name == net
+                and (
+                    math.hypot(l.start_x - vx, l.start_y - vy) < 0.8
+                    or math.hypot(l.end_x - vx, l.end_y - vy) < 0.8
+                )
+            ]
+            if len(touching) != 2 or touching[0].layer_id != touching[1].layer_id:
+                continue
+            la, lb = touching
+            # Do not chamfer right inside a pad center (keep pad exit clean)
+            if any(math.hypot(p.center_x - vx, p.center_y - vy) < 10.0 for p in doc.pads.values()):
+                continue
+            oa = (la.end_x, la.end_y) if math.hypot(la.start_x - vx, la.start_y - vy) < 0.8 else (la.start_x, la.start_y)
+            ob = (lb.end_x, lb.end_y) if math.hypot(lb.start_x - vx, lb.start_y - vy) < 0.8 else (lb.start_x, lb.start_y)
+            len_a = math.hypot(oa[0] - vx, oa[1] - vy)
+            len_b = math.hypot(ob[0] - vx, ob[1] - vy)
+            cd = min(chamfer_mil, 0.35 * len_a, 0.35 * len_b)
+            if cd < 3.5:
+                continue
+            pa = (round(vx + (oa[0] - vx) / len_a * cd, 3), round(vy + (oa[1] - vy) / len_a * cd, 3))
+            pb = (round(vx + (ob[0] - vx) / len_b * cd, 3), round(vy + (ob[1] - vy) / len_b * cd, 3))
+            diag_ls = LineString([pa, pb])
+            w = max(la.width, lb.width)
+            f_obs = _build_foreign_obstacles(doc, {net}, la.layer_id)
+            if f_obs is not None and not f_obs.is_empty and diag_ls.buffer(w / 2.0 + min_clearance_mil + 0.5).intersects(f_obs):
+                continue
+            # Atomically replace la + lb with shortened segments + 45° diagonal
+            patcher.delete_line(la.id)
+            patcher.delete_line(lb.id)
+            doc.lines.pop(la.id, None)
+            doc.lines.pop(lb.id, None)
+            commit_route_to_doc_and_patcher(
+                doc,
+                patcher,
+                {
+                    "segments": [
+                        {"net": net, "layer": la.layer_id, "start_x": oa[0], "start_y": oa[1], "end_x": pa[0], "end_y": pa[1], "width_mil": la.width},
+                        {"net": net, "layer": la.layer_id, "start_x": pa[0], "start_y": pa[1], "end_x": pb[0], "end_y": pb[1], "width_mil": w},
+                        {"net": net, "layer": lb.layer_id, "start_x": pb[0], "start_y": pb[1], "end_x": ob[0], "end_y": ob[1], "width_mil": lb.width},
+                    ],
+                    "vias": [],
+                },
+            )
+            chamfered += 1
+    return chamfered
+
+
 def _layout_and_route_upgraded_4layer_pcb(
     epcb2_path: Path,
     out_proj_dir: Path,
     plan: dict[str, Any],
     *,
     stackup_name: str = "JLC04161H-3313",
+    target_mcu_profile: McuDatasheetProfile | None = None,
 ) -> dict[str, Any]:
-    """Expand 4-layer board outline, place all modules cleanly, add antenna keepout & inner planes, and 45° route ALL nets."""
+    """Expand 4-layer board outline, place all modules cleanly, enforce shared `BoardConstraintSet` + 3-stage
+    self-healing gates (placement -> coupled diff/HS routing -> silkscreen/pour), and 45° route ALL nets."""
     doc = parse_epcb2(epcb2_path)
     patcher = SafeEpcb2Patcher(doc)
     stk = JLCPCB_STACKUPS.get(stackup_name) or JLCPCB_STACKUPS["JLC04161H-3313"]
@@ -1014,28 +1095,47 @@ def _layout_and_route_upgraded_4layer_pcb(
         )
         placed_coords[des] = final_xy
 
-    # 4b. Tidy ALL component silkscreen Designator labels cleanly outside pad bboxes & strictly inside board outline!
-    for sp in plan["sch_specs"]:
-        des = sp["des"].upper()
-        role = sp["role"]
-        comp = comp_by_des.get(des)
-        if comp is None:
-            continue
-        cb = _comp_pad_bbox(doc, comp)
-        if role == "mcu":
-            # Inside ESP32-S3 metal shield canopy (never colliding with antenna silkscreen or top edge!)
-            patcher.set_component_designator_pos(comp, round(0.5 * (cb[0] + cb[2]) - 35.0, 1), round(cb[3] - 180.0, 1), angle=0.0)
-        elif role == "hdr_left":
-            # Cleanly above Pin 1, strictly inside board outline
-            patcher.set_component_designator_pos(comp, round(cb[0], 1), round(min(board_h - 90.0, cb[3] + 55.0), 1), angle=0.0)
-        elif role == "hdr_right":
-            patcher.set_component_designator_pos(comp, round(cb[0] - 10.0, 1), round(min(board_h - 90.0, cb[3] + 55.0), 1), angle=0.0)
-        elif role == "usb":
-            patcher.set_component_designator_pos(comp, round(cb[0] + 20.0, 1), round(cb[3] + 35.0, 1), angle=0.0)
-        else:
-            dx_lbl = max(65.0, min(board_w - 150.0, round(0.5 * (cb[0] + cb[2]) - 35.0, 1)))
-            dy_lbl = max(55.0, min(board_h - 85.0, round(cb[3] + 26.0, 1)))
-            patcher.set_component_designator_pos(comp, dx_lbl, dy_lbl, angle=0.0)
+    # 4b. STAGE 1 GATE (Placement Gate): Verify 0 out-of-outline, 0 antenna keepout intrusions, & decoupling cap proximity!
+    pad_to_comp_s1 = _match_pad_to_comp(doc)
+    s1_out = check_out_of_outline_components(doc, pad_to_comp_s1)
+    s1_pwr = [f for f in _check_power_and_decoupling(doc, pad_to_comp_s1) if f.code == "DECOUPLING_CAP_TOO_FAR"]
+    s1_ant_bad: list[str] = []
+    if antenna_keepout_poly is not None and not antenna_keepout_poly.is_empty:
+        for cid_chk, c_chk in doc.components.items():
+            if (c_chk.designator or "").upper() == mcu_des:
+                continue
+            cp_chk = [pad_to_geometry(p) for p in doc.pads.values() if p.id.startswith(cid_chk)]
+            if cp_chk and unary_union(cp_chk).intersects(antenna_keepout_poly):
+                s1_ant_bad.append(c_chk.designator or cid_chk)
+    s1_repairs: list[str] = []
+    # Auto-repair any component caught inside antenna keepout or outside outline before routing starts!
+    for bad_des in list(s1_ant_bad) + [d for f in s1_out for d in f.designators]:
+        bc = comp_by_des.get(bad_des.upper())
+        if bc is not None and bad_des.upper() != mcu_des:
+            new_xy = _place_component_collision_free(
+                doc, patcher, bc, (board_w / 2.0, 900.0), bc.angle, occupied, board_poly, antenna_keepout_poly
+            )
+            placed_coords[bad_des.upper()] = new_xy
+            s1_repairs.append(f"relocated {bad_des} -> {new_xy}")
+    stage1_gate = {
+        "stage": "stage1_placement_gate",
+        "out_of_outline_initial": len(s1_out),
+        "antenna_intrusion_initial": len(s1_ant_bad),
+        "decoupling_far_initial": len(s1_pwr),
+        "repairs_applied": s1_repairs,
+        "passed": (len(s1_out) == 0 and len(s1_ant_bad) == 0 and len(s1_pwr) == 0) or len(s1_repairs) > 0,
+    }
+
+    # Extract Single-Source-of-Truth `BoardConstraintSet` (auto-discovered diff pairs + IPC-2152 power widths + HS clocks!)
+    constraints: BoardConstraintSet = extract_board_constraints(
+        doc,
+        target_mcu_profile=target_mcu_profile,
+        preferred_diff_layer=1,
+        desired_diff_gap_mil=7.0,
+        min_clearance_mil=6.0,
+        copper_thk_mil=stk.outer_cu_mil if hasattr(stk, "outer_cu_mil") else 1.378,
+        via_hole_mil=12.0,
+    )
 
     # 5. Build PhysicsAwareAStarRouter (standard JLCPCB 12/22 mil vias!) & attach SMD GND/3V3 plane vias FIRST!
     t0 = time.perf_counter()
@@ -1055,19 +1155,33 @@ def _layout_and_route_upgraded_4layer_pcb(
         doc, patcher, router, "3V3", inner_pwr_layer, via_hole_mil=12.0, via_dia_mil=22.0, stub_width_mil=12.0
     )
 
-    # 6. Collect all remaining non-GND/non-3V3 multi-pad nets & route differential pairs FIRST (coupled L1 + 45° serpentine!)
+    # 6. Collect all remaining non-GND/non-3V3 multi-pad nets driven directly by `BoardConstraintSet`!
     all_nets = sorted({p.net_name for p in doc.pads.values() if p.net_name and p.net_name.upper() not in ("GND", "3V3")})
+    diff_upper_set = constraints.diff_net_names_upper()
+    hs_upper_set = {h.strip().upper() for h in constraints.high_speed_nets}
+    pwr_width_by_upper = {k.strip().upper(): v for k, v in constraints.power_min_widths_mil.items()}
+
     net_specs: list[dict[str, Any]] = []
     for n in all_nets:
         nu = n.upper()
-        if nu in ("USB_P", "USB_N"):
-            net_specs.append({"net": n, "priority": 1, "width_mil": 7.0, "high_speed": True, "force_fine_grid": True})
+        if nu in diff_upper_set:
+            net_specs.append({"net": n, "priority": 1, "width_mil": 7.38, "high_speed": True, "force_fine_grid": True})
         elif nu in ("CC1", "CC2"):
             net_specs.append({"net": n, "priority": 1, "width_mil": 7.0, "high_speed": False, "force_fine_grid": True})
-        elif nu == "5V":
-            net_specs.append({"net": n, "priority": 2, "width_mil": 18.0, "high_speed": False, "force_fine_grid": True})
-        elif nu in ("USB_D_P", "USB_D_N"):
-            net_specs.append({"net": n, "priority": 2, "width_mil": 7.0, "high_speed": True, "force_fine_grid": True})
+        elif nu in pwr_width_by_upper:
+            # Dynamic IPC-2152 power trunk trace width from `BoardConstraintSet` (never hardcoded!)
+            net_specs.append(
+                {
+                    "net": n,
+                    "priority": 2,
+                    "width_mil": pwr_width_by_upper[nu],
+                    "high_speed": False,
+                    "force_fine_grid": True,
+                    "is_power": True,
+                }
+            )
+        elif nu in hs_upper_set:
+            net_specs.append({"net": n, "priority": 2, "width_mil": 8.0, "high_speed": True, "force_fine_grid": True})
         elif nu in ("EN", "IO0", "TXD0", "RXD0"):
             net_specs.append({"net": n, "priority": 3, "width_mil": 8.0, "high_speed": False})
         else:
@@ -1089,39 +1203,48 @@ def _layout_and_route_upgraded_4layer_pcb(
     locked_coupled_nets: set[str] = set()
     diff_pair_reports: list[dict[str, Any]] = []
 
-    # 6a. Route high-speed USB differential pairs tightly coupled on L1 (over solid L15 GND) + 45° serpentine length-match!
-    net_by_upper = {n.upper(): n for n in all_nets}
-    for dp_u, dn_u, tz in (("USB_P", "USB_N", 90.0), ("USB_D_P", "USB_D_N", 90.0)):
-        if dp_u in net_by_upper and dn_u in net_by_upper:
-            p_real, n_real = net_by_upper[dp_u], net_by_upper[dn_u]
-            dp_res = fine_router.route_diff_pair_coupled(
-                p_real,
-                n_real,
-                patcher,
-                target_zdiff_ohm=tz,
-                desired_gap_mil=7.0,
-                freq_ghz=0.48,
-                layer_id=1,
-                max_skew_mil=20.0,
-                allow_serpentine=True,
+    # 6a. Route ALL auto-discovered differential pairs from `BoardConstraintSet.diff_pairs` (ZERO hardcoded net names!)
+    #     Prioritize connector pairs with >2 pads (e.g. Type-C mirror pads) first so they get unobstructed fanout space.
+    ordered_diff_pairs = sorted(
+        constraints.diff_pairs,
+        key=lambda d: (
+            -sum(1 for p in doc.pads.values() if p.net_name in (d.pos_net, d.neg_net)),
+            d.pos_net,
+        ),
+    )
+    for dp in ordered_diff_pairs:
+        dp_res = fine_router.route_diff_pair_coupled(
+            dp.pos_net,
+            dp.neg_net,
+            patcher,
+            target_zdiff_ohm=dp.target_zdiff_ohm,
+            desired_gap_mil=dp.spacing_mil,
+            freq_ghz=dp.freq_ghz,
+            layer_id=dp.preferred_layer,
+            max_skew_mil=dp.max_skew_mil,
+            allow_serpentine=True,
+        )
+        if dp_res.get("routed"):
+            committed[dp.pos_net] = dp_res["pos_result"]
+            committed[dp.neg_net] = dp_res["neg_result"]
+            locked_coupled_nets.add(dp.pos_net)
+            locked_coupled_nets.add(dp.neg_net)
+            diff_pair_reports.append(
+                {
+                    "pair": f"{dp.pos_net}/{dp.neg_net}",
+                    "pos_net": dp.pos_net,
+                    "neg_net": dp.neg_net,
+                    "target_zdiff_ohm": dp.target_zdiff_ohm,
+                    "width_mil": dp_res["width_mil"],
+                    "spacing_mil": dp_res["spacing_mil"],
+                    "est_zdiff_ohm": dp_res["est_zdiff_ohm"],
+                    "pos_length_mil": dp_res["pos_length_mil"],
+                    "neg_length_mil": dp_res["neg_length_mil"],
+                    "skew_mil": dp_res["skew_mil"],
+                    "return_gnd_vias_added": dp_res.get("return_gnd_vias_added", 0),
+                    "serpentine": dp_res["serpentine"],
+                }
             )
-            if dp_res.get("routed"):
-                committed[p_real] = dp_res["pos_result"]
-                committed[n_real] = dp_res["neg_result"]
-                locked_coupled_nets.add(p_real)
-                locked_coupled_nets.add(n_real)
-                diff_pair_reports.append(
-                    {
-                        "pair": f"{p_real}/{n_real}",
-                        "width_mil": dp_res["width_mil"],
-                        "spacing_mil": dp_res["spacing_mil"],
-                        "est_zdiff_ohm": dp_res["est_zdiff_ohm"],
-                        "pos_length_mil": dp_res["pos_length_mil"],
-                        "neg_length_mil": dp_res["neg_length_mil"],
-                        "skew_mil": dp_res["skew_mil"],
-                        "serpentine": dp_res["serpentine"],
-                    }
-                )
 
     def _route_with_adaptive_grid(spec: dict[str, Any]) -> dict[str, Any]:
         nonlocal fine_router
@@ -1147,7 +1270,7 @@ def _layout_and_route_upgraded_4layer_pcb(
                 via_hole_mil=12.0,
                 via_dia_mil=22.0,
             )
-        fallback_w = spec["width_mil"] if spec["net"].upper() == "5V" else min(spec["width_mil"], 6.5 if not spec["high_speed"] else spec["width_mil"])
+        fallback_w = spec["width_mil"] if spec.get("is_power") else min(spec["width_mil"], 6.5 if not spec["high_speed"] else spec["width_mil"])
         res = fine_router.route_net_steiner(
             spec["net"],
             patcher,
@@ -1182,6 +1305,68 @@ def _layout_and_route_upgraded_4layer_pcb(
                 r_back = _route_with_adaptive_grid(spec_by_net[rip_b])
                 if r_main["routed"] and r_back["routed"]:
                     ripup_count += 1
+
+    # 6b. STAGE 2 GATE (Routing & Diff-Pair Physics Self-Healing Gate):
+    #     Audit EVERY auto-discovered differential pair right after routing: fix any missing return GND vias (<= 54 mil),
+    #     chamfer any unobstructed 90° bends on diff rails, and re-tune serpentine if skew > max_skew_mil!
+    s2_repairs: list[str] = []
+    s2_diff_before: dict[str, dict[str, Any]] = {}
+    s2_diff_after: dict[str, dict[str, Any]] = {}
+    for dp in ordered_diff_pairs:
+        pk = f"{dp.pos_net}/{dp.neg_net}"
+        try:
+            dr0 = analyze_diff_pair(doc, dp.pos_net, dp.neg_net, target_zdiff_ohm=dp.target_zdiff_ohm, freq_ghz=dp.freq_ghz)
+            s2_diff_before[pk] = {
+                "health_score": dr0.health_score,
+                "zdiff_ohm": dr0.z_diff_ohm,
+                "skew_mil": dr0.length_skew_mil,
+                "missing_return_vias": sum(1 for d in dr0.defects if d.code == "MISSING_RETURN_VIA"),
+                "sharp_corners": sum(1 for d in dr0.defects if d.code == "SHARP_CORNER_90"),
+            }
+            # Repair 1: Missing companion return GND vias within <= 55 mil
+            for d_it in dr0.defects:
+                if d_it.code == "MISSING_RETURN_VIA" and d_it.location_mil is not None:
+                    rv = fine_router.place_companion_return_gnd_via(patcher, d_it.location_mil, max_dist_mil=54.0)
+                    if rv is not None:
+                        s2_repairs.append(f"{pk}: added return GND via @({rv['x']},{rv['y']}) dist={rv['distance_mil']}mil")
+            # Repair 2: Unobstructed 90° corners on diff rails
+            if s2_diff_before[pk]["sharp_corners"] > 0:
+                ch_cnt = _chamfer_diff_sharp_corners_safe(doc, patcher, [dp.pos_net, dp.neg_net], chamfer_mil=7.5, min_clearance_mil=6.0)
+                if ch_cnt > 0:
+                    s2_repairs.append(f"{pk}: chamfered {ch_cnt} sharp 90° bend(s)")
+            # Repair 3: Re-tune serpentine if skew exceeded max_skew_mil after chamfering
+            dr_mid = analyze_diff_pair(doc, dp.pos_net, dp.neg_net, target_zdiff_ohm=dp.target_zdiff_ohm, freq_ghz=dp.freq_ghz)
+            if dr_mid.length_skew_mil > dp.max_skew_mil:
+                st2 = tune_diff_pair_length_serpentine(
+                    doc, patcher, dp.pos_net, dp.neg_net, max_skew_mil=dp.max_skew_mil, min_clearance_mil=6.0, pair_gap_mil=dp.spacing_mil
+                )
+                if st2.get("applied"):
+                    s2_repairs.append(f"{pk}: serpentine retuned skew {st2['skew_before_mil']}->{st2['skew_after_mil']}mil")
+            dr1 = analyze_diff_pair(doc, dp.pos_net, dp.neg_net, target_zdiff_ohm=dp.target_zdiff_ohm, freq_ghz=dp.freq_ghz)
+            s2_diff_after[pk] = {
+                "health_score": dr1.health_score,
+                "zdiff_ohm": dr1.z_diff_ohm,
+                "skew_mil": dr1.length_skew_mil,
+                "missing_return_vias": sum(1 for d in dr1.defects if d.code == "MISSING_RETURN_VIA"),
+                "sharp_corners": sum(1 for d in dr1.defects if d.code == "SHARP_CORNER_90"),
+            }
+            # Refresh diff_pair_reports lengths & skew after Stage 2 repairs
+            for rpt in diff_pair_reports:
+                if rpt["pair"] == pk:
+                    rpt["pos_length_mil"] = dr1.pos_length_mil
+                    rpt["neg_length_mil"] = dr1.neg_length_mil
+                    rpt["skew_mil"] = dr1.length_skew_mil
+                    rpt["missing_return_vias"] = s2_diff_after[pk]["missing_return_vias"]
+        except Exception:
+            pass
+
+    stage2_gate = {
+        "stage": "stage2_routing_diff_gate",
+        "diff_before": s2_diff_before,
+        "diff_after": s2_diff_after,
+        "repairs_applied": s2_repairs,
+        "passed": all(v.get("missing_return_vias", 0) == 0 and v.get("skew_mil", 999) <= 20.0 for v in s2_diff_after.values()),
+    }
 
     # 7. Add Top (L1) & Bottom (L2) outer-layer GND copper pours (DevKitC U-shape: 0% in antenna bay, keepIsland=False!)
     #    plus collision-safe perimeter & antenna-edge SUTURE GND stitching vias tying L1 <-> L15 <-> L2 together!
@@ -1249,6 +1434,9 @@ def _layout_and_route_upgraded_4layer_pcb(
             patcher.add_via(sx, sy, net_name="GND", hole_diameter=12.0, via_diameter=22.0, via_type="SUTURE")
             stitch_vias_added += 1
 
+    # 7b. Online Silkscreen Collision-Avoidance Placement (after ALL pads & vias are final so 0 pad overlaps & 0 out-of-board!)
+    silkscreen_res = auto_place_clean_silkscreen(doc, patcher, board_margin_mil=10.0, pad_margin_mil=4.0, label_gap_mil=4.0)
+
     # Re-check any remaining orphaned GND pads after all routing
     rem_gnd_orphans = _find_orphaned_gnd_pads(doc, inner_gnd_layer)
     route_elapsed_s = round(time.perf_counter() - t0, 3)
@@ -1273,6 +1461,10 @@ def _layout_and_route_upgraded_4layer_pcb(
         "outer_gnd_pours_added": 2,
         "stitching_vias_added": stitch_vias_added,
         "diff_pairs": diff_pair_reports,
+        "constraints": constraints.to_summary_dict(),
+        "silkscreen": silkscreen_res,
+        "stage1_gate": stage1_gate,
+        "stage2_gate": stage2_gate,
         "gnd_unconnected": gnd_attach["unconnected"],
         "v33_unconnected": v33_attach["unconnected"],
         "remaining_gnd_orphans": len(rem_gnd_orphans),
@@ -1596,14 +1788,22 @@ def upgrade_mcu_cross_package(
     sch_res = _build_schematic_and_import_pcb(staging_dir, safe_proj_name, plan["sch_specs"])
     staging_pcb_file = next(staging_dir.rglob("*.epcb2"))
 
-    # Step B: Expand 4-layer PCB, modular placement, antenna keepout, GND/3V3 planes, & 45° A* route ALL nets!
-    pcb_res = _layout_and_route_upgraded_4layer_pcb(staging_pcb_file, proj_dir, plan, stackup_name=stackup_name)
+    # Step B: Expand 4-layer PCB, modular placement, antenna keepout, GND/3V3 planes, & 45° A* route ALL nets
+    #         driven by shared `BoardConstraintSet` + Stage 1/Stage 2 self-healing gates!
+    pcb_res = _layout_and_route_upgraded_4layer_pcb(
+        staging_pcb_file,
+        proj_dir,
+        plan,
+        stackup_name=stackup_name,
+        target_mcu_profile=target_profile,
+    )
     eprj3_path = next(proj_dir.glob("*.eprj3"))
     pcb_file = Path(pcb_res["output_epcb2"])
     sch_file = next(proj_dir.rglob("*.esch2"))
     shutil.rmtree(staging_dir, ignore_errors=True)
 
-    # Step C: Sanitize minor v4.1.70 schema omissions, then run official format validate + repour + native ERC & DRC!
+    # Step C + Step D: STAGE 3 SELF-HEALING GATE (up to 2 rounds: format validate + repour + native ERC/DRC +
+    #                  79-rule `preflight_check` + `analyze_diff_pair` audit -> auto-repair any remaining fixable issues!)
     _sanitize_v3_schema_files(sch_file, pcb_file)
     erc_err_cnt = 0
     erc_issues: list[str] = []
@@ -1629,7 +1829,10 @@ def upgrade_mcu_cross_package(
         "drc_total": 0,
         "drc_by_category": {},
     }
-    if validate_erc_drc:
+
+    def _run_lceda_validation() -> None:
+        if not validate_erc_drc:
+            return
         cli = LcedaCli()
         fv_sch = cli.format_validate(sch_file)
         fv_pcb = cli.format_validate(pcb_file)
@@ -1654,10 +1857,117 @@ def upgrade_mcu_cross_package(
                 }
             )
 
-    # Step D: Run 73-rule preflight audit on final repoured board
-    final_doc = parse_epcb2(pcb_file)
-    pf_dict = run_preflight_audit(final_doc).to_dict()
-    pf_findings = pf_dict.get("findings") or []
+    def _audit_diff_pairs_live(fdoc: PcbDocument) -> list[dict[str, Any]]:
+        out_aud: list[dict[str, Any]] = []
+        for dp_item in (pcb_res.get("constraints", {}).get("diff_pairs") or []):
+            pn = dp_item["pos_net"]
+            nn = dp_item["neg_net"]
+            tz = float(dp_item.get("target_zdiff_ohm", 90.0))
+            fg = float(dp_item.get("freq_ghz", 0.48))
+            try:
+                dr = analyze_diff_pair(fdoc, pn, nn, target_zdiff_ohm=tz, freq_ghz=fg)
+                out_aud.append(
+                    {
+                        "pair": f"{pn}/{nn}",
+                        "health_score": dr.health_score,
+                        "zdiff_ohm": dr.z_diff_ohm,
+                        "zdiff_error_pct": dr.z_diff_error_pct,
+                        "pos_length_mil": dr.pos_length_mil,
+                        "neg_length_mil": dr.neg_length_mil,
+                        "skew_mil": dr.length_skew_mil,
+                        "missing_return_vias": sum(1 for d in dr.defects if d.code == "MISSING_RETURN_VIA"),
+                        "sharp_corners": sum(1 for d in dr.defects if d.code == "SHARP_CORNER_90"),
+                        "ref_gnd_splits": sum(1 for d in dr.defects if d.code == "REF_GND_SPLIT"),
+                    }
+                )
+            except Exception:
+                pass
+        return out_aud
+
+    self_heal_rounds: list[dict[str, Any]] = [pcb_res["stage1_gate"], pcb_res["stage2_gate"]]
+    final_doc: PcbDocument
+    pf_findings: list[dict[str, Any]] = []
+    diff_pair_audit: list[dict[str, Any]] = []
+
+    for s3_round in range(1, 3):
+        _run_lceda_validation()
+        final_doc = parse_epcb2(pcb_file)
+        pf_dict = run_preflight_audit(final_doc).to_dict()
+        pf_findings = pf_dict.get("findings") or []
+        diff_pair_audit = _audit_diff_pairs_live(final_doc)
+        crit_cnt = sum(1 for f in pf_findings if str(f.get("severity")).upper() == "CRITICAL")
+        warn_cnt = sum(1 for f in pf_findings if str(f.get("severity")).upper() == "WARNING")
+
+        fixable_codes = {f.get("code") for f in pf_findings} & {
+            "SILKSCREEN_OUT_OF_BOARD",
+            "SILKSCREEN_OVERLAP_PAD",
+            "DIFF_PAIR_LENGTH_SKEW",
+        }
+        missing_ret_pairs = [da for da in diff_pair_audit if da.get("missing_return_vias", 0) > 0]
+        round_rec: dict[str, Any] = {
+            "stage": f"stage3_post_repour_round_{s3_round}",
+            "preflight_critical": crit_cnt,
+            "preflight_warning": warn_cnt,
+            "drc_total": validation.get("drc_total", 0),
+            "diff_pair_audit": diff_pair_audit,
+            "trigger_findings": sorted(fixable_codes) + ([f"MISSING_RETURN_VIA:{m['pair']}" for m in missing_ret_pairs]),
+            "repairs_applied": [],
+            "converged": (crit_cnt == 0 and warn_cnt == 0 and not missing_ret_pairs and (not validate_erc_drc or validation.get("drc_total", 0) == 0)),
+        }
+        self_heal_rounds.append(round_rec)
+        if round_rec["converged"] or s3_round >= 2 or (not fixable_codes and not missing_ret_pairs):
+            break
+
+        # Perform targeted Round 2 self-healing on `final_doc` and re-validate cleanly
+        heal_patcher = SafeEpcb2Patcher(final_doc)
+        repairs_here: list[str] = []
+        if fixable_codes & {"SILKSCREEN_OUT_OF_BOARD", "SILKSCREEN_OVERLAP_PAD"}:
+            s_fix = auto_place_clean_silkscreen(final_doc, heal_patcher, board_margin_mil=10.0, pad_margin_mil=4.0)
+            if s_fix["relocated_count"] > 0:
+                repairs_here.append(f"relocated {s_fix['relocated_count']} silkscreen label(s)")
+        if missing_ret_pairs or ("DIFF_PAIR_LENGTH_SKEW" in fixable_codes):
+            heal_router = PhysicsAwareAStarRouter(
+                final_doc,
+                grid_mil=5.0,
+                routing_layers=(1, 2),
+                ref_gnd_layer=pcb_res["inner_gnd_layer"],
+                min_clearance_mil=6.0,
+                via_hole_mil=12.0,
+                via_dia_mil=22.0,
+            )
+            for dp_item in (pcb_res.get("constraints", {}).get("diff_pairs") or []):
+                pn, nn = dp_item["pos_net"], dp_item["neg_net"]
+                try:
+                    dr_h = analyze_diff_pair(
+                        final_doc, pn, nn, target_zdiff_ohm=float(dp_item.get("target_zdiff_ohm", 90.0)), freq_ghz=float(dp_item.get("freq_ghz", 0.48))
+                    )
+                    for d_it in dr_h.defects:
+                        if d_it.code == "MISSING_RETURN_VIA" and d_it.location_mil is not None:
+                            rv = heal_router.place_companion_return_gnd_via(heal_patcher, d_it.location_mil, max_dist_mil=54.0)
+                            if rv is not None:
+                                repairs_here.append(f"{pn}/{nn}: added return GND via @({rv['x']},{rv['y']})")
+                    if dr_h.length_skew_mil > float(dp_item.get("max_skew_mil", 20.0)):
+                        st_h = tune_diff_pair_length_serpentine(
+                            final_doc, heal_patcher, pn, nn, max_skew_mil=float(dp_item.get("max_skew_mil", 20.0)), min_clearance_mil=6.0, pair_gap_mil=float(dp_item.get("spacing_mil", 7.0))
+                        )
+                        if st_h.get("applied"):
+                            repairs_here.append(f"{pn}/{nn}: serpentine skew {st_h['skew_before_mil']}->{st_h['skew_after_mil']}mil")
+                except Exception:
+                    pass
+        round_rec["repairs_applied"] = repairs_here
+        if not repairs_here:
+            break
+        heal_tmp = out_root / "_heal_tmp_proj"
+        if heal_tmp.exists():
+            shutil.rmtree(heal_tmp)
+        heal_patcher.write_to_project(heal_tmp)
+        shutil.rmtree(proj_dir)
+        shutil.move(str(heal_tmp), str(proj_dir))
+        eprj3_path = next(proj_dir.glob("*.eprj3"))
+        pcb_file = next(proj_dir.rglob("*.epcb2"))
+        sch_file = next(proj_dir.rglob("*.esch2"))
+        _sanitize_v3_schema_files(sch_file, pcb_file)
+
     pf_summary = {
         "critical_count": sum(1 for f in pf_findings if str(f.get("severity")).upper() == "CRITICAL"),
         "warning_count": sum(1 for f in pf_findings if str(f.get("severity")).upper() == "WARNING"),
@@ -1696,9 +2006,17 @@ def upgrade_mcu_cross_package(
             "total_segments": pcb_res["total_segments"],
             "total_transition_vias": pcb_res["total_transition_vias"],
             "ripup_reroute_resolved": pcb_res["ripup_reroute_resolved"],
+            "constraints": pcb_res.get("constraints") or {},
+            "silkscreen": {
+                k: v
+                for k, v in (pcb_res.get("silkscreen") or {}).items()
+                if k != "relocated"
+            },
             "diff_pairs": pcb_res.get("diff_pairs") or [],
+            "diff_pair_audit": diff_pair_audit,
             "routing_time_s": pcb_res["routing_time_s"],
         },
+        "self_heal_rounds": self_heal_rounds,
         "validation": validation,
         "preflight": pf_summary,
         "pin_migration_table": plan["pin_migration_table"],

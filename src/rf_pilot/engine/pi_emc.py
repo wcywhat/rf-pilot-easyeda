@@ -162,6 +162,20 @@ def ipc2152_trace_current_amp(width_mil: float, copper_thk_mil: float = 1.378, i
     return k * (delta_t_c ** 0.44) * (area_mil2 ** 0.725)
 
 
+def ipc2152_min_trace_width_mil(
+    current_amp: float,
+    copper_thk_mil: float = 1.378,
+    is_internal: bool = False,
+    delta_t_c: float = 10.0,
+) -> float:
+    """Exact inverse of `ipc2152_trace_current_amp`: minimum trace width (mil) carrying `current_amp` at `delta_t_c`."""
+    cur = max(float(current_amp), 0.05)
+    k = 0.024 if is_internal else 0.048
+    denom = k * (max(float(delta_t_c), 1.0) ** 0.44)
+    area_mil2 = (cur / denom) ** (1.0 / 0.725)
+    return round(area_mil2 / max(float(copper_thk_mil), 0.35), 2)
+
+
 def ipc_via_current_amp(hole_dia_mil: float, plating_thk_mil: float = 0.7, delta_t_c: float = 10.0) -> float:
     """Conservative plated-through-hole via current capacity (Amps) assuming ~18um (0.7 mil) barrel copper."""
     area_mil2 = math.pi * max(hole_dia_mil, 4.0) * plating_thk_mil
