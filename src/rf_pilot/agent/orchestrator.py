@@ -30,6 +30,7 @@ from rf_pilot.mcp_server import (
     search_lcsc_part_json,
     sync_bom_and_run_erc_json,
     trace_rf_chain_json,
+    upgrade_mcu_cross_package_json,
     validate_with_lceda_json,
 )
 from .providers import LLMProvider
@@ -62,6 +63,8 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
    - 在工程师明确回复确认之前，**严禁擅自调用 `execute_board_reshape(confirmed=True)`**，绝不越权改板！仅当工程师明确确认后，才按其勾选的 `approved_item_ids` / `rejected_item_ids` / `item_overrides` 调用 `execute_board_reshape(confirmed=True, ...)` 执行；若方案包含 `mcu_swap` 域，需检查返回的 `post_swap_verification` 是否已收敛（`converged=true`）并如实汇报残留边界项。
 8. 物理约束 PCB 布局调整与自研 45° 多层 A* 布线工作流（`relocate_and_route_pcb`）：
    - 当用户要求挪动器件位置（如把退耦电容拉近主控电源脚、给新元件腾位置）并对受影响网络执行 45° 物理感知重布线（避开参考地跨分割槽、3W 串扰排斥、自动换层过孔+高速回流地孔、拆线重布 Rip-up & Reroute、自动补全孤立 GND 焊盘接地）时，先调用 `relocate_and_route_pcb(..., confirmed=False)` 做纯内存零落盘预演，汇报移位坐标、布通率、换层孔与参考地覆盖率；待工程师确认后再调用 `confirmed=True` 写回 `.eprj3` 工程或实时同步至嘉立创EDA画布并触发原生 DRC 验签。
+9. 跨封装 / 跨架构整板主控升级重绘工作流（`upgrade_mcu_cross_package`）：
+   - 当用户要求将旧主控跨封装/跨架构升级（如 `STM32F103C8T6` → `ESP32-S3-WROOM-1-N16R8`）并允许重画原理图、自动扩板并重新布局布线时，先调用 `upgrade_mcu_cross_package(..., confirmed=False)` 输出只读架构变换方案（待删旧外围、电源 LDO/大电容升规、零交叉引脚映射表与扩板尺寸）；待工程师确认后再传入 `confirmed=True` 自动拉取立创官方符号/封装重建原理图（`ERC`）+ 导入 4 层 PCB + 顶部天线全层净空与内层 `GND/3V3` 铺铜 + 自研 45° 多层 A* 全板布线 + 原生 `ERC/DRC` 与 73 项体检复审，输出可直接打开的新 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_upgrade.html`。
 """
 
 
@@ -491,6 +494,27 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "upgrade_mcu_cross_package",
+            "description": "可复用的跨封装/跨架构主控整板升级重绘引擎（如 STM32F103C8T6 -> ESP32-S3-WROOM-1-N16R8）：自动分析原板外设、移除过时晶振、升规大电流 LDO(AMS1117-3.3 1A) 与 22uF 25V 储能电容、生成零交叉引脚映射，在工程师确认(confirmed=true)后重建可编辑原理图(ERC=0)、导入真实立创封装至 4 层扩板 PCB（含顶部天线全层挖空与 L15 GND / 内层 3V3 铺铜）、调用自研 45° 多层 A* 全板重布并执行原生 ERC/DRC 与 73 项体检复审。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "target_mcu": {"type": "string", "description": "目标新主控型号或立创 C 编号，如 ESP32-S3-WROOM-1-N16R8"},
+                    "output_dir": {"type": "string", "default": "output/mcu_cross_upgrade"},
+                    "mcu_designator": {"type": "string", "default": ""},
+                    "allow_board_expand": {"type": "boolean", "default": True},
+                    "stackup_name": {"type": "string", "default": "JLC04161H-3313"},
+                    "confirmed": {"type": "boolean", "default": False},
+                    "validate_erc_drc": {"type": "boolean", "default": True},
+                },
+                "required": ["project_path", "target_mcu"],
+            },
+        },
+    },
 ]
 
 
@@ -517,6 +541,7 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "ingest_mcu_datasheet": ingest_mcu_datasheet_json,
         "evaluate_mcu_swap": evaluate_mcu_swap_json,
         "relocate_and_route_pcb": relocate_and_route_pcb_json,
+        "upgrade_mcu_cross_package": upgrade_mcu_cross_package_json,
     }
 
 

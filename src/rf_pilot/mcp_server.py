@@ -26,6 +26,7 @@ from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
 from rf_pilot.eprj3.sch_parser import find_esch2_files, parse_esch2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
 from rf_pilot.engine.circuit_digest import extract_circuit_digest
+from rf_pilot.engine.cross_pkg_upgrade import upgrade_mcu_cross_package as engine_upgrade_mcu_cross_package
 from rf_pilot.engine.datasheet_ingest import ingest_mcu_datasheet, list_builtin_mcu_profiles
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
@@ -1331,6 +1332,57 @@ def mcp_relocate_and_route_pcb(
         save_live_after=save_live_after,
     )
     return _mcp_json_with_trace("relocate_and_route_pcb", kw, lambda: relocate_and_route_pcb_json(**kw))
+
+
+def upgrade_mcu_cross_package_json(
+    project_path: str,
+    target_mcu: str,
+    output_dir: str = "output/mcu_cross_upgrade",
+    mcu_designator: str = "",
+    allow_board_expand: bool = True,
+    stackup_name: str = "JLC04161H-3313",
+    confirmed: bool = False,
+    validate_erc_drc: bool = True,
+) -> dict[str, Any]:
+    """Cross-package / cross-architecture MCU upgrade (Schematic rebuild + 4-layer board expansion + modular placement + custom 45° multi-layer A* routing + native ERC/DRC)."""
+    try:
+        return engine_upgrade_mcu_cross_package(
+            project_path=project_path,
+            target_mcu=target_mcu,
+            output_dir=output_dir,
+            mcu_designator=mcu_designator,
+            allow_board_expand=allow_board_expand,
+            stackup_name=stackup_name,
+            confirmed=confirmed,
+            validate_erc_drc=validate_erc_drc,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="upgrade_mcu_cross_package")
+def mcp_upgrade_mcu_cross_package(
+    project_path: str,
+    target_mcu: str,
+    output_dir: str = "output/mcu_cross_upgrade",
+    mcu_designator: str = "",
+    allow_board_expand: bool = True,
+    stackup_name: str = "JLC04161H-3313",
+    confirmed: bool = False,
+    validate_erc_drc: bool = True,
+) -> str:
+    """Reusable cross-package / cross-architecture MCU upgrade engine (e.g. STM32F103C8T6 -> ESP32-S3-WROOM-1-N16R8): analyzes source peripherals, removes obsolete support parts, upgrades undersized LDO/bulk caps, maps headers with zero crossing, rebuilds editable Schematic (ERC=0), imports real LCSC footprints to 4-layer PCB, expands outline with all-layer antenna keepout + inner GND/3V3 planes, routes all nets via custom 45° multi-layer A* router, and runs native EasyEDA ERC/DRC + 73-rule preflight. Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
+    kw = dict(
+        project_path=project_path,
+        target_mcu=target_mcu,
+        output_dir=output_dir,
+        mcu_designator=mcu_designator,
+        allow_board_expand=allow_board_expand,
+        stackup_name=stackup_name,
+        confirmed=confirmed,
+        validate_erc_drc=validate_erc_drc,
+    )
+    return _mcp_json_with_trace("upgrade_mcu_cross_package", kw, lambda: upgrade_mcu_cross_package_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

@@ -433,6 +433,7 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     companion_lines = _discover_companion_lines(path)
 
     footprint_pad_records: dict[str, dict[str, RawRecord]] = {}
+    footprint_slot_records: dict[str, dict[str, RawRecord]] = {}
     footprint_body_pts: dict[str, list[tuple[float, float]]] = {}
     footprint_titles: dict[str, str] = {}
     footprint_uuids_seen: set[str] = set()
@@ -477,6 +478,14 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
 
         if doc_type == "FOOTPRINT" and rec_type in ("POLY", "LINE", "FILL") and isinstance(inner, dict):
             lid = int(inner.get("layerId", 0))
+            if rec_type == "FILL" and lid == 12:
+                ticket = int(outer.get("ticket", 0))
+                rec_id = str(outer.get("id", ""))
+                sb = footprint_slot_records.setdefault(doc_uuid, {})
+                prev_s = sb.get(rec_id)
+                cand_s = RawRecord(doc_type, doc_uuid, doc_client, rec_type, rec_id, ticket, inner, line_idx)
+                if prev_s is None or cand_s.ticket >= prev_s.ticket:
+                    sb[rec_id] = cand_s
             if lid in (3, 13, 14, 49):
                 pts = footprint_body_pts.setdefault(doc_uuid, [])
                 if rec_type == "LINE":
@@ -1093,7 +1102,87 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                     raw=pd,
                 )
 
+        # Also expand footprint Multi-Layer (layerId=12) NPTH/Slot FILLs (e.g. Type-C locating peg holes)
+        for slot_rec in (footprint_slot_records.get(fp_uuid) or {}).values():
+            sd = slot_rec.data
+            if not isinstance(sd, dict):
+                continue
+            wpath = _transform_v3_path(sd.get("path") or [], comp.x, comp.y, comp.angle, on_bottom)
+            world_fid = f"{comp.id}{slot_rec.rec_id}"
+            if wpath and world_fid not in doc.fills:
+                doc.fills[world_fid] = FillPrimitive(
+                    id=world_fid,
+                    ticket=comp.ticket,
+                    net_name=str(sd.get("netName") or ""),
+                    layer_id=12,
+                    width=float(sd.get("width", 0.0) or 0.0),
+                    fill_style=0,
+                    path=wpath,
+                    locked=bool(sd.get("locked", False)),
+                    raw=sd,
+                )
+
     return doc
+
+
+def _transform_v3_path(
+    path: list[Any],
+    tx: float,
+    ty: float,
+    angle_deg: float,
+    mirror_y: bool = False,
+) -> list[Any]:
+    """Transform an EasyEDA V3 path (`CIRCLE`, `R`, or coordinate stream) by `(tx, ty, angle_deg)`."""
+    if not path:
+        return []
+    rad = math.radians(angle_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    def _xform_pt(lx: float, ly: float) -> tuple[float, float]:
+        if mirror_y:
+            ly = -ly
+        return (round(tx + lx * ca - ly * sa, 4), round(ty + lx * sa + ly * ca, 4))
+
+    def _xform_single(toks: list[Any]) -> list[Any]:
+        if not toks:
+            return []
+        head = toks[0]
+        if head == "CIRCLE" and len(toks) >= 4:
+            wx, wy = _xform_pt(float(toks[1]), float(toks[2]))
+            return ["CIRCLE", wx, wy, float(toks[3])]
+        if head == "R" and len(toks) >= 5:
+            wx, wy = _xform_pt(float(toks[1]), float(toks[2]))
+            rot = (float(toks[5]) if len(toks) >= 6 else 0.0) + angle_deg
+            out_r: list[Any] = ["R", wx, wy, float(toks[3]), float(toks[4]), round(rot, 4)]
+            if len(toks) >= 7:
+                out_r.append(toks[6])
+            return out_r
+        out_t: list[Any] = []
+        i = 0
+        n = len(toks)
+        while i < n:
+            t = toks[i]
+            if isinstance(t, str):
+                out_t.append(t)
+                i += 1
+                if t.upper() in ("ARC", "CARC") and i + 2 < n:
+                    out_t.append(toks[i])
+                    wx, wy = _xform_pt(float(toks[i + 1]), float(toks[i + 2]))
+                    out_t.extend([wx, wy])
+                    i += 3
+                continue
+            if i + 1 < n and not isinstance(toks[i + 1], str):
+                wx, wy = _xform_pt(float(t), float(toks[i + 1]))
+                out_t.extend([wx, wy])
+                i += 2
+            else:
+                out_t.append(t)
+                i += 1
+        return out_t
+
+    if isinstance(path[0], list):
+        return [_xform_single(sub) for sub in path if isinstance(sub, list)]
+    return _xform_single(path)
 
 
 class SafeEpcb2Patcher:
@@ -1289,6 +1378,11 @@ class SafeEpcb2Patcher:
                 pad.center_y = round(ny + rx * sa + ry * ca, 4)
                 pad.pad_angle = round((pad.pad_angle + (target_angle - old_angle)) % 360.0, 4)
                 moved_pads += 1
+
+        # Keep expanded footprint Multi-Layer slot/NPTH FILL coordinates aligned with moved component
+        for fl in self.doc.fills.values():
+            if fl.id.startswith(comp.id) and fl.layer_id == 12 and isinstance(fl.raw, dict) and fl.raw.get("path"):
+                fl.path = _transform_v3_path(fl.raw.get("path") or [], nx, ny, target_angle, comp.layer_id == 2)
 
         return {
             "component_id": comp.id,

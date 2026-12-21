@@ -257,6 +257,19 @@ def main(argv: list[str] | None = None) -> int:
     p_lroute.add_argument("--save-live", action="store_true", help="Save the active EasyEDA document after live update")
     p_lroute.add_argument("--out", default="output/layout_route", help="Output directory for routed_project, report_layout_route.html & ECO.md")
 
+    p_umcu = sub.add_parser(
+        "upgrade-mcu",
+        help="Reusable cross-package / cross-architecture MCU upgrade (rebuild Schematic + 4-layer PCB + 45° A* routing + native ERC/DRC)",
+    )
+    p_umcu.add_argument("project", help="Path to source .eprj3 / .epru / .epcb2 project (never mutated)")
+    p_umcu.add_argument("--target", required=True, help="Target MCU part number or LCSC ID (e.g. ESP32-S3-WROOM-1-N16R8)")
+    p_umcu.add_argument("--mcu-des", default="", help="Optional source MCU designator (auto-detected if omitted)")
+    p_umcu.add_argument("--no-expand", action="store_true", help="Disallow automatic board outline expansion")
+    p_umcu.add_argument("--stackup", default="JLC04161H-3313", help="Target 4-layer stackup preset (default: JLC04161H-3313)")
+    p_umcu.add_argument("--confirm", action="store_true", help="Confirm execution (without --confirm runs read-only plan preview)")
+    p_umcu.add_argument("--no-erc-drc", action="store_true", help="Skip official lceda-pro ERC/DRC validation")
+    p_umcu.add_argument("--out", default="output/mcu_cross_upgrade", help="Output directory for upgraded .eprj3, BOM, board_pins.h, ECO.md & HTML report")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "diagnose":
@@ -944,6 +957,22 @@ def main(argv: list[str] | None = None) -> int:
         if not res_lr.get("ok"):
             return 1
         return 0
+
+    if args.cmd == "upgrade-mcu":
+        from rf_pilot.mcp_server import upgrade_mcu_cross_package_json
+
+        res_u = upgrade_mcu_cross_package_json(
+            project_path=args.project,
+            target_mcu=args.target,
+            output_dir=args.out,
+            mcu_designator=args.mcu_des,
+            allow_board_expand=not args.no_expand,
+            stackup_name=args.stackup,
+            confirmed=bool(args.confirm),
+            validate_erc_drc=not args.no_erc_drc,
+        )
+        print(json.dumps(res_u, indent=2, ensure_ascii=False))
+        return 0 if res_u.get("ok") else 1
 
     return 0
 

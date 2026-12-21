@@ -596,13 +596,29 @@ class PhysicsAwareAStarRouter:
                     continue
                 pg = pad_to_geometry(pad)
                 if pad.net_name.strip().upper() == net_u:
-                    # Avoid dropping transition vias directly on top of same-net SMD pads (no via-in-pad)
-                    if pad.layer_id != 12:
+                    # NEVER drop a transition via on top of ANY same-net pad (SMD: no via-in-pad; TH: no hole-to-hole!)
+                    if pad.layer_id == 12:
+                        self._rasterize_geom(pg, self.via_dia_mil / 2.0 + 15.0, via_blocked)
+                    else:
                         self._rasterize_geom(pg, self.via_dia_mil / 2.0 + 4.0, via_blocked)
                     continue
                 f_geoms.append(pg)
                 self._rasterize_geom(pg, half_w_clr, bmask)
-                self._rasterize_geom(pg, via_rad_clr, via_blocked)
+                pad_via_clr = max(via_rad_clr, self.via_dia_mil / 2.0 + 14.0) if pad.layer_id == 12 else via_rad_clr
+                self._rasterize_geom(pg, pad_via_clr, via_blocked)
+
+            # Avoid Multi-Layer Slot Regions / NPTH locating holes (e.g. Type-C plastic pegs, >=11.8 mil rule!)
+            for fl in self.doc.fills.values():
+                if fl.layer_id != 12:
+                    continue
+                fg = parse_complex_polygon(fl.path)
+                if fg is None or fg.is_empty:
+                    continue
+                slot_trk_clr = max(half_w_clr, trace_width_mil / 2.0 + 14.0)
+                slot_via_clr = max(via_rad_clr, self.via_dia_mil / 2.0 + 14.0)
+                f_geoms.append(fg.buffer(max(0.0, 13.5 - self.min_clearance_mil)))
+                self._rasterize_geom(fg, slot_trk_clr, bmask)
+                self._rasterize_geom(fg, slot_via_clr, via_blocked)
 
             for via in self.doc.vias.values():
                 vg = via_to_geometry(via)

@@ -255,7 +255,35 @@
 
 ---
 
-## 七、真实能力边界对照表 & 21 工具速查
+### 📋 提示词模板 8：跨架构 / 跨封装主控升级整板重绘（原理图 + 4 层 PCB + 自研 45° A\* 全板布线 + 0 ERC / 0 DRC）
+
+**第 1 轮（只读架构拆解与扩板方案预演，零文件修改）：**
+```text
+我想把 `<原工程路径，例如 STM32最小系统板子.epru>` 的主控从 STM32F103 跨架构升级成 `ESP32-S3-WROOM-1-N16R8`（支持 Wi-Fi/BLE），允许自动扩板并保持 4 层板（JLC04161H-3313）。
+第一步请调用 `upgrade_mcu_cross_package(project_path=..., target_mcu="ESP32-S3-WROOM-1-N16R8", allow_board_expand=true, confirmed=false)` 做只读拓扑拆解与方案预演，把：
+1) 需要拆除的旧晶振/电阻与升级的 1A 电源 LDO + 25V 基础库储能电容清单；
+2) 避开 Octal PSRAM (GPIO35~37) 和 Strapping 脚的零交叉左右排针映射表；
+3) 扩板尺寸与新版 `board_pins.h` 草案；
+用大白话发给我审核，先不要生成或改动文件。
+```
+
+**第 2 轮（确认后执行全自动原理图重绘 + 4 层板布线 + 官方 ERC/DRC 终审）：**
+```text
+方案确认无误，请携带 `confirmed=true` 执行 `upgrade_mcu_cross_package`，自动重绘可编辑原理图、导入 4 层板并加四层天线净空区与 L15 地 / L17 电源内层、用自研 45° 多层 A* 引擎全板布通，跑完嘉立创官方 `format validate` + 重铺铜原生 `ERC / DRC` + 73 项体检复审，把新版可编辑 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 和 `report_upgrade.html` 路径与实测指标发给我。
+```
+
+**对应 CLI 命令：**
+```powershell
+# 1. 只读预演（CONFIRMATION_REQUIRED，零落盘）
+.venv\Scripts\python.exe -m rf_pilot.cli upgrade-mcu <原工程路径> --target ESP32-S3-WROOM-1-N16R8 --out output/esp32_s3_upgrade
+
+# 2. 确认后执行整板重绘 + 官方 ERC/DRC 终审
+.venv\Scripts\python.exe -m rf_pilot.cli upgrade-mcu <原工程路径> --target ESP32-S3-WROOM-1-N16R8 --confirm --out output/esp32_s3_upgrade
+```
+
+---
+
+## 七、真实能力边界对照表 & 22 工具速查
 
 ### 1. 真实能力边界对照表（100% 对齐当前代码实测行为）
 
@@ -266,17 +294,17 @@
 | **供电升规 (场景 B)** | 电容耐压同封装升级；原理图+PCB 同步补增退耦/储能电容并自动就近生成 `auto_lines` 短铜线 + `NORMAL` `auto_vias` 回流过孔（无障碍场景实现 **0 飞线**）；电源主干防撞加粗；并联 `NORMAL` 电源过孔；越界电源 `POUR` 裁切/扩边与实机重铺铜 | 未知基准电压 `Vref` 且非贴反的 FB 分压不猜测阻值；新增电容被异网彻底封死时降级保留飞线并在 `eco_warnings` 如实提醒；**3 脚 LDO 换 6 脚开关 Buck（如 `TPS54302DDCR C8598` 扩展库芯片 + 基础库配套阻容）仅输出人工改版清单与参考料号**，不强行拆改主芯片电路 |
 | **安全 GPIO 重映射 (场景 C)** | ESP32-S3/ESP32/STM32 全系列/RP2040 安全空闲脚识别（含 STM32 SWD/BOOT0/JTAG/PC13~15 防呆）；原理图剥离与重连；先清 PCB 旧焊盘走线再改 `PAD_NET`；尝试防撞折线拉线；生成 `board_pins.h` 与 `ECO.md` | 剩余 0 个安全空闲 GPIO 时绝不强占 Flash/PSRAM/Strapping/SWD/BOOT0/已占用脚；局部走线过密受阻时保留干净 `PAD_NET` 飞线并在 `ECO.md` 提醒人工拉线，不推挤全板其它信号总线 |
 | **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册或内置芯片库（带页码出处）；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔（`rf_single` 跳过天线禁空）+ `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔与 SCH/PCB 绑定 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
-| **主控换芯：跨异形封装 (`package_compatible=False`)** | 自动识别跨封装（如 `LQFP-48 → LQFP-100` / 异形封装），输出完整引脚迁移对照表 `pin_migration_table`、高速物理敏感度与风险报告、以及新版固件头文件草案 `board_pins_draft.h` | **绝不强行拆毁 PCB 封装焊盘或自动重排异形主控周边扇出**，全部安全转入 `MANUAL_REVIEW`（`MCU_SWAP_CROSS_PACKAGE_MANUAL_LAYOUT`）供工程师人工重绘封装布局 |
+| **主控换芯：跨架构 / 跨封装重绘 (`upgrade_mcu_cross_package` + `evaluate_mcu_swap`)** | 面向中小型开发板/最小系统板跨架构升级至无线模组（如 `STM32F103C8T6 → ESP32-S3-WROOM-1-N16R8 C2913202`），支持自动拆旧晶振、升规 1A LDO 与 25V 基础库储能电容、零交叉排针映射（跳过 PSRAM/Strapping 脚）、无头重绘原理图 (`ERC=0`)、`importChanges` 4层扩板+四层天线净空+内层电源地铺铜、自研 45° 多层 A\* 全板 `40/40 (100%)` 布线与官方 `DRC=0` 验签；对超大型复杂主控跨封装（如 100+ 脚异形 BGA/LQFP）继续由 `evaluate_mcu_swap` 诚实转入 `MANUAL_REVIEW` 并输出引脚迁移表与 `board_pins_draft.h` | 若 `allow_board_expand=False` 且原板物理宽度放不下新模组+天线净空则拒绝盲塞（`BOARD_TOO_SMALL_REQUIRES_EXPANSION`）；不吹嘘对 500 器件 8 层 DDR4/BGA 复杂主板一键跨封装自动重绘 |
 | **原理图与 PCB 协同** | 原理图追加 V3 记录与活体 API 新增阻容、加减改 `WIRE`/`LINE`/`ATTR(NET)`、重映射引脚；PCB 改线宽/过孔/禁布区/铺铜、精确坐标与焊盘朝向（`[0,90,180,270]`）校验、`bom_jlcpcb_smt.csv` 三端同步 | 不替代三维全波电磁仿真（HFSS/CST）；不擅自跨封装扩焊盘 |
 | **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件保护与小阻容推挤）；自研 45° 多层 Steiner A\* 重布（参考地跨分割自动绕行 `100%` 覆盖、3W 串扰排斥、自动 `L1↔L2` 换层与伴随高速回流地孔、Rip-up & Reroute、拥塞推挤、孤立 GND 自动补地孔）；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版与局部/中小板（数十网络级）物理感知布局与布线修正**，不是 500 器件 8 层 DDR4/BGA 工业全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
 | **实机闭环与验签** | 连接 `lceda-pro v4.1.70+`；`.epru` 备份；单源真值 `importChanges` 同步；`format validate`；`rebuildAllCopperRegions()`；原生 `ERC + DRC` 验签 | 无桌面客户端纯服务器环境不运行原生 ERC/DRC（自动回退至离线 Shapely DRC）；实机同步途中遇错立即中止且不调用 `save()` |
 
-### 2. 21 个标准 MCP 工具速查
+### 2. 22 个标准 MCP 工具速查
 
 - **体检与摘要（5）**：`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`
 - **射频/差分物理求解与防撞调优（5）**：`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`
 - **客户端实时巡检/高亮/选型/手术/三端同步（6）**：`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`validate_with_lceda`
-- **人机协同整板重塑、数据手册换芯与 45° 多层布局布线（5）**：`plan_board_reshape`（支持 `target_mcu_datasheet`）、`execute_board_reshape`（含 `post_swap_verification`）、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）
+- **人机协同整板重塑、数据手册换芯、45° 多层布局布线与跨封装整板重绘（6）**：`plan_board_reshape`（支持 `target_mcu_datasheet`）、`execute_board_reshape`（含 `post_swap_verification`）、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）、`upgrade_mcu_cross_package`（#22）
 
 ---
 

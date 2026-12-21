@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（166 / 166 测试全绿）
+## 二、当前已完成的核心架构与功能（171 项测试覆盖，实机全绿）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -38,8 +38,10 @@
    - `ingest_mcu_datasheet`：支持①直接报立创商城任意型号/`C` 编号（如 `STM32F407VET6`、`C28730`、`ESP32-C3`、`C5137636`）通过嘉立创官方 `eda.lib_Device.search` + `eda.lib_Symbol.getDocumentSource` + `eda.sys_ClientUrl.request` 自动提取全引脚表并下载缓存原厂官方 PDF 融合解析；②纯 Python 确定性提取本地 PDF（真实 `/Pages /Kids` 树形页码）/MD 数据手册引脚表、`FT` 5V 耐受、`VCAP` 内核电容、最快上升沿 $t_r$、最大插损预算（dB）（带页码出处）；
    - `evaluate_mcu_swap`：计算换芯后临界传输线长 $L_{\text{crit}} = (t_r \cdot v_p)/6$ 缩短导致的新晋高速敏感线、高频衰减（dB）、`5V` 非 FT 烧毁风险与 `VCAP` 需求；**同封装换芯**全自动闭环并触发第二轮 `post_swap_verification` 收敛复验；**跨异形封装换芯**自动输出一对一引脚迁移表与 `board_pins_draft.h` 并诚实归入 `MANUAL_REVIEW`。
 6. **物理约束 PCB 器件挪位 + 自研 45° 多层 A\* Steiner 布线引擎（`layout_router.py`）**
-   - `relocate_and_route_pcb`（MCP 工具 #21 / CLI `rf-pilot layout-route`）：**不调用嘉立创自带 Beta 自动布线**，自研向量化 8 方向（45°）多层 A\* Steiner 路由器；支持指定坐标或按引脚贴近自动布局、板框/禁布区/锁定件保护与小阻容邻居推挤、参考地跨分割自动绕行（`100%` 完整地覆盖）、3W 串扰排斥、自动 `L1↔L2` `NORMAL` 过孔换层 + 高速伴随回流地孔、Rip-up & Reroute 拆线重布、拥塞小阻容自愈推挤、共享地线拆除后的孤立 `GND` 焊盘全板检测与接地闭环、前后对比 `report_layout_route.html`、`confirmed=True` 安全门禁、`--live` 实机画布移位/画线同步及 `lceda-pro` 原生 `DRC = 0` 验签。
-7. **21 个标准 MCP 工具 + 5 个开源复现案例 + 实机 `ERC=0 & DRC=0` 闭环**
+   - `relocate_and_route_pcb`（MCP 工具 #21 / CLI `rf-pilot layout-route`）：**不调用嘉立创自带 Beta 自动布线**，自研向量化 8 方向（45°）多层 A\* Steiner 路由器；支持指定坐标或按引脚贴近自动布局、板框/禁布区/锁定件保护与小阻容邻居推挤、封装多层定位槽孔（`layerId=12` NPTH/Slot Region）展开与避让、通孔防重叠钻孔保护、参考地跨分割自动绕行（`100%` 完整地覆盖）、3W 串扰排斥、自动 `L1↔L2` `NORMAL` 过孔换层 + 高速伴随回流地孔、Rip-up & Reroute 拆线重布、拥塞小阻容自愈推挤、共享地线拆除后的孤立 `GND` 焊盘全板检测与接地闭环、前后对比 `report_layout_route.html`、`confirmed=True` 安全门禁、`--live` 实机画布移位/画线同步及 `lceda-pro` 原生 `DRC = 0` 验签。
+7. **跨架构/跨封装主控升级整板重绘引擎（`cross_pkg_upgrade.py`）**
+   - `upgrade_mcu_cross_package`（MCP 工具 #22 / CLI `rf-pilot upgrade-mcu`）：可复用的中小型开发板跨架构整板重绘流水线（已在真实 `STM32最小系统板子` 及开源 `Case 5` 两块不同源板上实测通关）：自动识别源板外设与位号防撞分配、拆旧外部晶振、升规 1A `AMS1117-3.3 (C6186)` 基础库 + `22uF 25V (C45783)` 基础库电容、生成 `EN`/`IO0` 下载电路与 `CH340X` 交叉串口、零交叉排针映射（严格避开 `GPIO35~37` Octal PSRAM 与 `GPIO45/46` Strapping 陷阱）；`confirmed=True` 后自动通过无头 `lceda-pro` 重绘可编辑原理图（`ERC=0`）、`importChanges(schUuid, true)` 导入 4 层扩板（`45.7×64.8 mm` + 四层天线全净空 `PROHIBIT` + `L15 GND` & `L17 3V3` 电源地内层）、自研 45° 多层 A\* 实现 **`40/40 (100.0%)` 布通**、官方 `format validate (0 错)` + 重铺铜原生 **`DRC = 0`（0 间距、0 物理、0 飞线）** + 73 项体检 **`0 CRITICAL / 0 WARNING`**，完整交付可编辑 `.eprj3`、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_upgrade.html`。
+8. **22 个标准 MCP 工具 + 5 个开源复现案例 + 实机 `ERC=0 & DRC=0` 闭环**
    - `cases/` 内置 5 个完整案例：`esp32_2g4_4layer`、`lora_subg_split_gnd`、`usb_hs_diff_4layer`、`crowded_rf_self_heal_4layer`（7628 钳位 -> 自主切 3313 叠层多轮自纠）、**`full_board_reshape_4layer`（含完整 `.esch2` 原理图 + `.epcb2` 4层板的多域三端重塑与 0 飞线全绿样板）**，外加 `cases/datasheets/` 数据手册样本。
 
 ---
@@ -47,7 +49,7 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 166 项自动化与实机测试
+# 1. 跑全套 171 项自动化与实机测试
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）
