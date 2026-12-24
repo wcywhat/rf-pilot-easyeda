@@ -221,6 +221,7 @@ class PcbDocument:
     component_pin_meta: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
     footprint_pad_bboxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
     footprint_body_bboxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
+    footprint_shape_bboxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)  # layer 48: physical part body only
     board_outline: list[LinePrimitive] = field(default_factory=list)
     compacted_records: dict[tuple[str, str], RawRecord] = field(default_factory=dict)
     pcb_block_start_line: int = 0
@@ -435,6 +436,7 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     footprint_pad_records: dict[str, dict[str, RawRecord]] = {}
     footprint_slot_records: dict[str, dict[str, RawRecord]] = {}
     footprint_body_pts: dict[str, list[tuple[float, float]]] = {}
+    footprint_shape_pts: dict[str, list[tuple[float, float]]] = {}
     footprint_titles: dict[str, str] = {}
     footprint_uuids_seen: set[str] = set()
     device_uuids_seen: set[str] = set()
@@ -486,8 +488,8 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 cand_s = RawRecord(doc_type, doc_uuid, doc_client, rec_type, rec_id, ticket, inner, line_idx)
                 if prev_s is None or cand_s.ticket >= prev_s.ticket:
                     sb[rec_id] = cand_s
-            if lid in (3, 13, 14, 49):
-                pts = footprint_body_pts.setdefault(doc_uuid, [])
+            if lid in (3, 13, 14, 48, 49):
+                pts = (footprint_shape_pts if lid == 48 else footprint_body_pts).setdefault(doc_uuid, [])
                 if rec_type == "LINE":
                     pts.append((float(inner.get("startX", 0.0)), float(inner.get("startY", 0.0))))
                     pts.append((float(inner.get("endX", 0.0)), float(inner.get("endY", 0.0))))
@@ -995,11 +997,12 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             doc.footprint_pad_eids[fp_uuid] = eid_map
         if pxs and pys:
             doc.footprint_pad_bboxes[fp_uuid] = (min(pxs), min(pys), max(pxs), max(pys))
-    for fp_uuid, bpts in footprint_body_pts.items():
-        if bpts:
-            bxs = [p[0] for p in bpts]
-            bys = [p[1] for p in bpts]
-            doc.footprint_body_bboxes[fp_uuid] = (min(bxs), min(bys), max(bxs), max(bys))
+    for pts_map, bbox_map in ((footprint_body_pts, doc.footprint_body_bboxes), (footprint_shape_pts, doc.footprint_shape_bboxes)):
+        for fp_uuid, bpts in pts_map.items():
+            if bpts:
+                bxs = [p[0] for p in bpts]
+                bys = [p[1] for p in bpts]
+                bbox_map[fp_uuid] = (min(bxs), min(bys), max(bxs), max(bys))
 
     # Populate component_pin_meta from embedded SYMBOL pin tables + PAD_NET
     sym_num_to_meta: dict[str, dict[str, dict[str, str]]] = {}
@@ -1807,6 +1810,7 @@ class SafeEpcb2Patcher:
             self.doc.footprint_pad_eids[fp_uuid] = {"1": "e1", "2": "e2"}
             self.doc.footprint_pad_bboxes[fp_uuid] = (-pad_cx, 0.0, pad_cx, 0.0)
             self.doc.footprint_body_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
+            self.doc.footprint_shape_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
             if footprint_uuid is None:
                 self._std_fp_uuids[pkg_norm] = fp_uuid
 
@@ -2377,6 +2381,7 @@ class SafeEpcb2Patcher:
         self.doc.footprint_uuids.add(fp_uuid)
         self.doc.footprint_pad_eids[fp_uuid] = {pnum: peid for peid, pnum, *_ in pad_meta}
         self.doc.footprint_body_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
+        self.doc.footprint_shape_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
 
         # Build DEVICE block
         dev_uuid = self._new_id()

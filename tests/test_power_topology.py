@@ -162,7 +162,9 @@ def test_async_buck_synthesizes_schottky_diode_offline(tmp_path: Path) -> None:
     assert res["post_checks"]["dcdc_hot_loop_issues"] == 0
     assert Path(res["deliverables"]["bom_csv"]).exists()
     assert Path(res["deliverables"]["eco_md"]).exists()
-    assert Path(res["deliverables"]["report_html"]).exists()
+    report = Path(res["deliverables"]["report_html"]).read_text(encoding="utf-8")
+    assert report.count("<svg") >= 2  # before + after panes
+    assert "MP1584EN" in report
 
 
 @pytest.mark.skipif(detect_lceda_executable() is None, reason="EasyEDA Pro CLI not installed")
@@ -217,8 +219,8 @@ def test_live_bidirectional_roundtrip_ldo_to_buck_to_ldo_with_drc(tmp_path: Path
     assert res_ldo["validation"]["drc_clearance"] == 0
 
 
-def test_new_6_mcp_tools_agent_and_cli_wiring(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Verify Tools #23-#28 wiring across FastMCP (28 tools total), Agent Orchestrator, and CLI HITL dry-runs."""
+def test_new_7_mcp_tools_agent_and_cli_wiring(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify Tools #23-#29 wiring across FastMCP (29 tools total), Agent Orchestrator, and CLI HITL dry-runs."""
     import json
     from rf_pilot.agent.orchestrator import SYSTEM_PROMPT, TOOL_SCHEMAS, _default_tool_dispatch
     from rf_pilot.cli import main as cli_main
@@ -231,9 +233,10 @@ def test_new_6_mcp_tools_agent_and_cli_wiring(tmp_path: Path, capsys: pytest.Cap
         "execute_interface_expansion",
         "plan_2layer_to_4layer_upgrade",
         "execute_2layer_to_4layer_upgrade",
+        "export_manufacturing_pack",
     ]
     tool_names = [t.name for t in mcp._tool_manager.list_tools()]
-    assert len(tool_names) == 28
+    assert len(tool_names) == 29
     schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
     dispatch = _default_tool_dispatch()
     for name in new_tools:
@@ -259,3 +262,12 @@ def test_new_6_mcp_tools_agent_and_cli_wiring(tmp_path: Path, capsys: pytest.Cap
     rc = cli_main(["upgrade-4layer", str(CASE5_PROJ), "--out", str(tmp_path / "cli_4l")])
     assert rc == 1
     assert json.loads(capsys.readouterr().out)["status"] == "ALREADY_MULTILAYER"
+
+    # export-mfg --offline: writes BOM/CPL/fab notes and never claims a Gerber export
+    out_m = tmp_path / "cli_m"
+    rc = cli_main(["export-mfg", str(CASE5_PROJ), "--offline", "--out", str(out_m)])
+    assert rc == 0
+    res_m = json.loads(capsys.readouterr().out)
+    assert res_m["status"] == "EXPORTED_OFFLINE"
+    assert res_m["gerber_exported"] is False
+    assert (out_m / "bom_jlcpcb_smt.csv").is_file()

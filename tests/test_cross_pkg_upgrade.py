@@ -61,7 +61,7 @@ def test_cross_pkg_upgrade_mcp_cli_agent_wiring(tmp_path: Path, capsys: pytest.C
     """Verify Tool #22 wiring across FastMCP, Agent Orchestrator, and CLI dry-run."""
     tool_names = [t.name for t in mcp._tool_manager.list_tools()]
     assert "upgrade_mcu_cross_package" in tool_names
-    assert len(tool_names) == 28
+    assert len(tool_names) == 29
     assert "upgrade_mcu_cross_package" in [s["function"]["name"] for s in TOOL_SCHEMAS]
     assert "upgrade_mcu_cross_package" in _default_tool_dispatch()
     assert "upgrade_mcu_cross_package" in SYSTEM_PROMPT

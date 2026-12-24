@@ -43,6 +43,7 @@ from .grounding_si import (
     audit_multi_domain_grounding,
     check_out_of_outline_components,
 )
+from .ir_drop import check_power_ir_drop
 from .pi_emc import (
     check_board_edge_radiation,
     check_dcdc_sw_and_hot_loop,
@@ -1208,6 +1209,7 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
 
     raw_pi_emc = (
         check_power_trunk_capacity(doc, pad_to_comp)
+        + check_power_ir_drop(doc, pad_to_comp)
         + check_dcdc_sw_and_hot_loop(doc, pad_to_comp)
         + check_esd_tvs_routing_order(doc, pad_to_comp)
         + check_board_edge_radiation(doc)

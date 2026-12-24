@@ -1,6 +1,6 @@
 """Unit and live EasyEDA Pro E2E tests for:
 1. Universal Declarative Sub-Circuit Synthesizer (`add_subcircuit` — zero per-peripheral hardcoding);
-2. Global Unified 79-Rule + Native DRC Self-Healing Delivery Gate (`self_heal.py`) wired into all PCB engines.
+2. Global Unified 80-Rule + Native DRC Self-Healing Delivery Gate (`self_heal.py`) wired into all PCB engines.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def _oled_and_led_actions() -> list[dict]:
             "components": [
                 {
                     "role": "connector", "prefix": "J", "value": "OLED_I2C_4P", "package": "HDR_4P",
-                    "lcsc_id": "C124377", "mpn": "HDR_1x4_2.54mm", "part_class": "Basic Part",
+                    "lcsc_id": "C42391438", "mpn": "FG-PZ2.54-01-04P", "part_class": "Basic Part",
                     "pins": {"1": "{GND}", "2": "{3V3}", "3": "OLED_SCL", "4": "OLED_SDA"},
                     "pin_names": {"1": "GND", "2": "VCC", "3": "SCL", "4": "SDA"},
                 },
@@ -194,7 +194,7 @@ def test_live_universal_oled_and_led_on_case5_with_drc_and_self_heal(tmp_path: P
     )
     assert res["ok"] is True
     assert len(res["mcu_pin_allocations"]) == 3  # OLED_SCL, OLED_SDA, LED_STATUS_CTRL
-    # Verify NO I2C pull-up or LED current errors in 79-rule remaining_findings!
+    # Verify NO I2C pull-up or LED current errors in 80-rule remaining_findings!
     bad_codes = {f["code"] for f in res["remaining_findings"]}
     assert "I2C_PULLUP_MISSING" not in bad_codes
     assert "LED_CURRENT_TOO_HIGH" not in bad_codes
@@ -210,6 +210,19 @@ def test_live_universal_oled_and_led_on_case5_with_drc_and_self_heal(tmp_path: P
     assert "BOARD_OLED_SCL_GPIO" in pins_h
     assert "BOARD_OLED_SDA_GPIO" in pins_h
     assert "BOARD_LED_STATUS_CTRL_GPIO" in pins_h
+
+
+def test_sanitizer_adds_missing_strikeout_only_to_page_text(tmp_path: Path) -> None:
+    """EasyEDA Pro 4.1.140 omits the required TEXT.strikeout on page text; symbol TEXT (partId) is left untouched."""
+    from rf_pilot.engine.self_heal import sanitize_v3_schema_files
+
+    sch = tmp_path / "P1.esch2"
+    sym = '{"type":"TEXT","ticket":1,"id":"a"}||{"x":1,"value":"SYM","partId":"p"}|'
+    sch.write_text(sym + "\n" + '{"type":"TEXT","ticket":2,"id":"b"}||{"x":1,"value":"// 模块"}', encoding="utf-8", newline="\n")
+    sanitize_v3_schema_files(sch, None)
+    out = sch.read_text(encoding="utf-8").splitlines()
+    assert out[0] == sym
+    assert out[1].endswith('"strikeout":false}') and "// 模块" in out[1]  # last record keeps its missing `|`
 
 
 def test_oled_label_not_misclassified_as_led_and_tombstone_no_quad_pipe(tmp_path: Path) -> None:
@@ -249,3 +262,39 @@ def test_oled_label_not_misclassified_as_led_and_tombstone_no_quad_pipe(tmp_path
         assert not ln.endswith("||||"), f"Corrupted 4-pipe tombstone emitted: {ln}"
         parse_epcb2_line(ln)
 
+
+
+def test_subcircuit_never_placed_under_module_body(tmp_path: Path) -> None:
+    """Regression: DRC only sees copper, so an LED once landed in the pad-free area UNDER the ESP32 module body."""
+    from shapely.geometry import box
+
+    from rf_pilot.eprj3.geometry import component_body_box
+
+    res = execute_interface_expansion(
+        CASE5_PROJ, output_dir=tmp_path / "body", actions=_oled_and_led_actions(), confirmed=True, validate_erc_drc=False
+    )
+    assert res["ok"] is True
+    doc = parse_epcb2(res["output_epcb2"])
+    new_des = {c["designator"] for a in res["actions_executed"] for c in a["components_placed"]}
+    comps = list(doc.components.values())
+    for a in (c for c in comps if c.designator in new_des):
+        for b in comps:
+            if a.id != b.id and a.layer_id == b.layer_id:
+                assert not box(*component_body_box(doc, a)).intersects(box(*component_body_box(doc, b))), (a.designator, b.designator)
+
+
+def test_cluster_site_avoids_pad_free_module_interior() -> None:
+    """A big module with pads only on its rim is one solid obstacle: its empty interior is not a free pocket."""
+    from rf_pilot.engine.interface_expansion import _find_cluster_site
+    from rf_pilot.eprj3.parser import ComponentPrimitive, PadPrimitive
+    from shapely.geometry import box
+
+    doc = parse_epcb2(CASE5_PROJ.parent / "pcb" / "PCB1.epcb2")
+    doc.components, doc.pads, doc.lines, doc.vias, doc.regions = {}, {}, {}, {}, {}
+    doc.components["mod"] = ComponentPrimitive(id="mod", ticket=1, layer_id=1, x=500.0, y=500.0, angle=0.0, designator="U3", attrs={"Footprint": "fpmod"})
+    for i, (px, py) in enumerate(((200.0, 200.0), (800.0, 200.0), (200.0, 800.0), (800.0, 800.0))):
+        doc.pads[f"mod{i}"] = PadPrimitive(id=f"mod{i}", ticket=1, net_name=f"N{i}", layer_id=1, num=str(i), center_x=px, center_y=py, pad_angle=0.0, default_pad=["RECT", 20, 20], hole=None, raw={})
+    doc.footprint_shape_bboxes["fpmod"] = (-350.0, -310.0, 350.0, 310.0)
+    site = _find_cluster_site(doc, box(0, 0, 1600, 1000), [{"package": "0603", "pins": {"1": "A", "2": "B"}}], anchor_target_xy=(500.0, 500.0), comp_wh_overrides=[(90.0, 35.0)])
+    assert site is not None
+    assert not box(150.0, 190.0, 850.0, 810.0).intersects(box(site[0][0] - 17, site[0][1] - 17, site[0][0] + 17, site[0][1] + 17))

@@ -10,7 +10,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from .parser import ArcPrimitive, FillPrimitive, LinePrimitive, PadPrimitive, PcbDocument, ViaPrimitive
+from .parser import ArcPrimitive, ComponentPrimitive, FillPrimitive, LinePrimitive, PadPrimitive, PcbDocument, ViaPrimitive
 
 
 def _sample_arc(
@@ -141,6 +141,23 @@ def arc_to_geometry(arc: ArcPrimitive, segments: int = 12) -> BaseGeometry:
 
 def via_to_geometry(via: ViaPrimitive) -> BaseGeometry:
     return Point(via.center_x, via.center_y).buffer(max(via.via_diameter / 2.0, 0.5))
+
+
+def component_body_box(doc: PcbDocument, comp: ComponentPrimitive) -> tuple[float, float, float, float]:
+    """World bbox of the physical part: all its pads plus the footprint's component-shape (layer 48) outline.
+
+    DRC only checks copper, so placement must use this to avoid putting parts under a module or on another part.
+    """
+    pads = [pad_to_geometry(p) for p in doc.pads.values() if p.id.startswith(comp.id)]
+    geoms: list[BaseGeometry] = pads or [box(comp.x - 40.0, comp.y - 25.0, comp.x + 40.0, comp.y + 25.0)]
+    shape = doc.footprint_shape_bboxes.get(str(comp.attrs.get("Footprint") or ""))
+    if shape is not None:
+        body = box(*shape)
+        if comp.layer_id == 2:
+            body = affinity.scale(body, yfact=-1.0, origin=(0, 0))
+        body = affinity.rotate(body, comp.angle, origin=(0, 0))
+        geoms = geoms + [affinity.translate(body, comp.x, comp.y)]
+    return tuple(float(v) for v in unary_union(geoms).bounds)  # type: ignore[return-value]
 
 
 def pad_to_geometry(pad: PadPrimitive) -> BaseGeometry:

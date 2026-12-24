@@ -1829,7 +1829,7 @@ def upgrade_mcu_cross_package(
     shutil.rmtree(staging_dir, ignore_errors=True)
 
     # Step C + Step D: STAGE 3 SELF-HEALING GATE (up to 2 rounds: format validate + repour + native ERC/DRC +
-    #                  79-rule `preflight_check` + `analyze_diff_pair` audit -> auto-repair any remaining fixable issues!)
+    #                  80-rule `preflight_check` + `analyze_diff_pair` audit -> auto-repair any remaining fixable issues!)
     _sanitize_v3_schema_files(sch_file, pcb_file)
     erc_err_cnt = 0
     erc_issues: list[str] = []

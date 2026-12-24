@@ -306,7 +306,7 @@ def execute_2layer_to_4layer_upgrade(
             patcher.add_via(sx, sy, net_name="GND", hole_diameter=12.0, via_diameter=22.0, via_type="SUTURE")
             edge_vias_added += 1
 
-    # 6. Write patched 4-layer project & pass through global unified 79-rule + native DRC self-healing gate!
+    # 6. Write patched 4-layer project & pass through global unified 80-rule + native DRC self-healing gate!
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj = out_root / "patched_project"

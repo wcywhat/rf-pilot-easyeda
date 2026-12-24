@@ -39,6 +39,7 @@ from rf_pilot.engine.interface_expansion import (
     execute_interface_expansion as engine_execute_interface_expansion,
     plan_interface_expansion as engine_plan_interface_expansion,
 )
+from rf_pilot.engine.manufacturing import export_manufacturing_pack as engine_export_manufacturing_pack
 from rf_pilot.engine.mcu_swap import evaluate_mcu_swap as engine_evaluate_mcu_swap
 from rf_pilot.engine.power_topology import (
     execute_power_topology_swap as engine_execute_power_topology_swap,
@@ -1568,7 +1569,7 @@ def mcp_execute_interface_expansion(
     confirmed: bool = False,
     validate_erc_drc: bool = True,
 ) -> str:
-    """HITL-gated UNIVERSAL declarative sub-circuit synthesizer (`{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{...}}]}` — supports ANY peripheral: OLED, LED, button, sensor, buzzer, SD card, CAN, RS485...), plus inline ESD/TVS, `swap_net_pair`, and `ferrite_bead_to_0ohm`. Automatically allocates safe MCU GPIOs (never stealing Flash/PSRAM/Strapping/SWD/USB), updates SCH + PCB + BOM + `board_pins.h`, routes via shared `BoardConstraintSet` + 45° A*, and runs the global unified 79-rule + native DRC self-healing delivery gate (`self_heal_rounds`). Strictly read-only unless `confirmed=True`."""
+    """HITL-gated UNIVERSAL declarative sub-circuit synthesizer (`{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{...}}]}` — supports ANY peripheral: OLED, LED, button, sensor, buzzer, SD card, CAN, RS485...), plus inline ESD/TVS, `swap_net_pair`, and `ferrite_bead_to_0ohm`. Automatically allocates safe MCU GPIOs (never stealing Flash/PSRAM/Strapping/SWD/USB), updates SCH + PCB + BOM + `board_pins.h`, routes via shared `BoardConstraintSet` + 45° A*, and runs the global unified 80-rule + native DRC self-healing delivery gate (`self_heal_rounds`). Strictly read-only unless `confirmed=True`."""
     kw = dict(
         project_path=project_path,
         actions=actions,
@@ -1661,6 +1662,45 @@ def mcp_execute_2layer_to_4layer_upgrade(
     return _mcp_json_with_trace(
         "execute_2layer_to_4layer_upgrade", kw, lambda: execute_2layer_to_4layer_upgrade_json(**kw)
     )
+
+
+def export_manufacturing_pack_json(
+    project_path: str,
+    output_dir: str = "output/manufacturing_pack",
+    force: bool = False,
+    run_lceda_export: bool = True,
+    include_3d_step: bool = False,
+) -> dict[str, Any]:
+    """DRC-gated one-click JLCPCB manufacturing pack exporter."""
+    try:
+        return engine_export_manufacturing_pack(
+            project_path=project_path,
+            output_dir=output_dir,
+            force=force,
+            run_lceda_export=run_lceda_export,
+            include_3d_step=include_3d_step,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="export_manufacturing_pack")
+def mcp_export_manufacturing_pack(
+    project_path: str,
+    output_dir: str = "output/manufacturing_pack",
+    force: bool = False,
+    run_lceda_export: bool = True,
+    include_3d_step: bool = False,
+) -> str:
+    """Export a JLCPCB manufacturing pack (official Gerber ZIP + drill, SMT BOM, CPL, `fab_notes.md`, optional 3D STEP) from an `.eprj3` project without modifying it. Safety gate: returns `BLOCKED_BY_DRC` and writes nothing when format validation fails, clearance errors exist, or the native DRC could not run. Set `force=True` ONLY after the engineer explicitly accepts the reported blocking reasons."""
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        force=force,
+        run_lceda_export=run_lceda_export,
+        include_3d_step=include_3d_step,
+    )
+    return _mcp_json_with_trace("export_manufacturing_pack", kw, lambda: export_manufacturing_pack_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

@@ -1,4 +1,4 @@
-"""Global Unified Post-Edit 79-Rule + Native DRC Self-Healing Quality Gate.
+"""Global Unified Post-Edit 80-Rule + Native DRC Self-Healing Quality Gate.
 
 Single source of truth middleware invoked at the delivery gate of EVERY PCB-mutating engine
 (`add_subcircuit` / `interface_expansion`, `power_topology`, `layer_upgrade`, `layout_router`,
@@ -7,7 +7,7 @@ and `cross_pkg_upgrade`):
 1. Sanitizes EasyEDA Pro v4.1 serializer quirks (`PRIMITIVE.display`, `NO_CONNECT`, LF newlines);
 2. Runs official `lceda-pro` `format validate` + headless repour + native `DRC` (and optional `ERC`)
    or offline Shapely exact clearance audit when offline;
-3. Runs all 79 deterministic `preflight_check` rules + auto-discovered differential-pair physics audit;
+3. Runs all 80 deterministic `preflight_check` rules + auto-discovered differential-pair physics audit;
 4. Automatically self-heals every deterministically fixable defect (up to `max_rounds=2`, zero infinite loops):
    - `SILKSCREEN_OUT_OF_BOARD` / `SILKSCREEN_OVERLAP_PAD` -> `auto_place_clean_silkscreen`
    - `POUR_COVERAGE_ANOMALY` -> expand declared pour contour to board inset minus `PROHIBIT`
@@ -65,23 +65,29 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
         raw_bytes = sch_file.read_bytes()
         changed = b"\r\n" in raw_bytes
         for raw in raw_bytes.decode("utf-8").splitlines():
-            if "||" in raw and '"NO_CONNECT"' in raw:
+            if "||" in raw and ('"NO_CONNECT"' in raw or '"type":"TEXT"' in raw):
                 h, rest = raw.split("||", 1)
-                if rest.endswith("|") and rest != "|":
-                    try:
-                        hd = json.loads(h)
-                        body = json.loads(rest[:-1])
-                        if hd.get("type") == "ATTR" and isinstance(body, dict) and body.get("key") == "NO_CONNECT":
-                            body.setdefault("keyVisible", False)
-                            body.setdefault("valueVisible", False)
-                            body.setdefault("rotation", 0)
-                            for nullable_k in ("align", "color", "fillColor", "fontFamily", "fontSize", "fontWeight", "italic", "underline"):
-                                body.setdefault(nullable_k, None)
-                            out_sch.append(f"{h}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}|")
-                            changed = True
-                            continue
-                    except Exception:
-                        pass
+                tail = "|" if rest.endswith("|") else ""  # the last record of a file has no trailing `|`
+                try:
+                    hd = json.loads(h)
+                    body = json.loads(rest.removesuffix("|"))
+                    is_nc = hd.get("type") == "ATTR" and isinstance(body, dict) and body.get("key") == "NO_CONNECT"
+                    # Page-level TEXT saved by v4.1.140 lacks the required `strikeout` (symbol TEXT has partId)
+                    is_page_text = hd.get("type") == "TEXT" and isinstance(body, dict) and "partId" not in body and "strikeout" not in body
+                    if is_nc:
+                        body.setdefault("keyVisible", False)
+                        body.setdefault("valueVisible", False)
+                        body.setdefault("rotation", 0)
+                        for nullable_k in ("align", "color", "fillColor", "fontFamily", "fontSize", "fontWeight", "italic", "underline"):
+                            body.setdefault(nullable_k, None)
+                    if is_page_text:
+                        body["strikeout"] = False
+                    if is_nc or is_page_text:
+                        out_sch.append(f"{h}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}{tail}")
+                        changed = True
+                        continue
+                except Exception:
+                    pass
             out_sch.append(raw)
         if changed:
             sch_file.write_bytes(("\n".join(out_sch) + "\n").encode("utf-8"))
@@ -224,7 +230,7 @@ def verify_and_self_heal_pcb(
     auto_heal_decoupling: bool = True,
     auto_heal_drc_clearance: bool = True,
 ) -> dict[str, Any]:
-    """Universal post-edit 79-rule + native DRC verification & automatic self-healing delivery gate."""
+    """Universal post-edit 80-rule + native DRC verification & automatic self-healing delivery gate."""
     proj_dir = Path(project_dir)
     eprj3_path = next(proj_dir.glob("*.eprj3"), None)
     pcb_file = next(proj_dir.rglob("*.epcb2"), None)
@@ -325,7 +331,7 @@ def verify_and_self_heal_pcb(
                 skp = []
             return d, eg, ep, cs, pff, cc, wc, dpa, mrp, skp, och, fc
 
-        # Fast offline 79-rule + diff-pair + Shapely audit FIRST (<0.2s) before invoking heavy lceda-pro!
+        # Fast offline 80-rule + diff-pair + Shapely audit FIRST (<0.2s) before invoking heavy lceda-pro!
         doc, eff_gnd_l, eff_pwr_l, cset, pf_findings, crit_cnt, warn_cnt, diff_pair_audit, missing_ret_pairs, skew_pairs, offline_clr_hits, fixable_codes = _audit_offline()
         validation["offline_clearance_count"] = len(offline_clr_hits)
         offline_needs_heal = bool(

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import html
 import json
 import math
 import re
@@ -28,7 +27,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 from ..eda.lceda_cli import LcedaCli, detect_lceda_executable
-from ..eprj3.geometry import is_ground_net_name, line_to_geometry, pad_to_geometry
+from ..eprj3.geometry import component_body_box, is_ground_net_name, line_to_geometry, pad_to_geometry
 from ..eprj3.parser import (
     ComponentPrimitive,
     PcbDocument,
@@ -36,6 +35,7 @@ from ..eprj3.parser import (
     parse_epcb2,
 )
 from ..eprj3.sch_parser import SafeEschPatcher, parse_esch2
+from ..report.subcircuit_report import render_power_swap_svg_html
 from .datasheet_ingest import ingest_mcu_datasheet
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .layout_router import (
@@ -812,40 +812,6 @@ def _next_unique_des(doc: PcbDocument, prefix: str, allocated: set[str]) -> str:
     return des
 
 
-def _render_power_swap_html(
-    plan: dict[str, Any],
-    thermal: dict[str, Any],
-    post_checks: dict[str, Any],
-    validation: dict[str, Any],
-) -> str:
-    sp = plan
-    rows_html = "".join(
-        f"<tr><td>{html.escape(str(p.get('role')))}</td><td>{html.escape(str(p.get('designator', '-')))}</td>"
-        f"<td>{html.escape(str(p.get('value')))}</td><td>{html.escape(str(p.get('package')))}</td>"
-        f"<td><code>{html.escape(str(p.get('lcsc_id')))}</code></td><td>{html.escape(str(p.get('part_class', '')))}</td></tr>"
-        for p in sp.get("added_components") or []
-    )
-    return f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>RF-Pilot Power Topology Swap Report</title>
-<style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px}}
-.card{{background:#1e293b;border-radius:10px;padding:18px;margin-bottom:16px;border:1px solid #334155}}
-table{{width:100%;border-collapse:collapse;margin-top:8px}}th,td{{border:1px solid #334155;padding:8px;text-align:left}}
-th{{background:#0f172a}}.ok{{color:#4ade80}}.warn{{color:#fbbf24}}</style></head><body>
-<h1>RF-Pilot 双向电源拓扑替换报告 ({html.escape(sp['direction'])})</h1>
-<div class="card"><h2>一、热功耗评估与方案概要</h2>
-<p><b>原稳压器</b>: {html.escape(sp['source_regulator'])} ({html.escape(sp['source_topology'])}) → <b>新稳压器</b>: {html.escape(sp['target_regulator'])} ({html.escape(sp['target_topology'])})</p>
-<p><b>输入/输出</b>: {sp['vin_net']} ({sp['vin_v']}V) → {sp['vout_net']} ({sp['vout_v']}V) @ {sp['load_current_a']*1000:.0f}mA</p>
-<p><b>物理建议</b>: {html.escape(thermal.get('reason', ''))}</p>
-<p><b>拆除旧件</b>: {html.escape(', '.join(sp.get('removed_components') or []))}</p></div>
-<div class="card"><h2>二、新增器件与立创料号清单</h2>
-<table><tr><th>角色</th><th>位号</th><th>参数</th><th>封装</th><th>立创料号</th><th>库别</th></tr>{rows_html}</table></div>
-<div class="card"><h2>三、物理与官方 ERC/DRC 验收</h2>
-<p>DCDC SW/热回路检查问题数: <b class="{'ok' if post_checks.get('dcdc_hot_loop_issues',0)==0 else 'warn'}">{post_checks.get('dcdc_hot_loop_issues',0)}</b> |
-FB 分压输出实测: <b>{html.escape(str(post_checks.get('fb_vout_actual_v', 'N/A')))}V</b> |
-Format Validate: <b>{validation.get('format_ok')}</b> | Native DRC Clearance: <b>{validation.get('drc_clearance', 0)}</b></p></div>
-</body></html>"""
-
-
 def execute_power_topology_swap(
     project_path: str | Path,
     output_dir: str | Path = "output/power_topology_swap",
@@ -892,6 +858,7 @@ def execute_power_topology_swap(
         }
 
     epcb2 = _resolve_input_epcb2(project_path)
+    before_doc = parse_epcb2(epcb2)  # untouched copy: the patcher mutates `doc` in place
     doc = parse_epcb2(epcb2)
     patcher = SafeEpcb2Patcher(doc)
 
@@ -954,9 +921,10 @@ def execute_power_topology_swap(
     else:
         env_l, env_r, env_b, env_t = 185.0, 210.0, 110.0, 110.0
 
-    pad_geoms = [pad_to_geometry(p).buffer(18.0) for p in doc.pads.values()]
+    bodies = [shapely_box(*component_body_box(doc, c)) for c in doc.components.values() if c.layer_id != 2]
+    pad_geoms = [pad_to_geometry(p).buffer(18.0) for p in doc.pads.values()] + bodies
     pad_only_u = unary_union(pad_geoms) if pad_geoms else Polygon()
-    other_geoms = [pad_to_geometry(p).buffer(20.0) for p in doc.pads.values()]
+    other_geoms = [pad_to_geometry(p).buffer(20.0) for p in doc.pads.values()] + bodies
     other_geoms += [Point(v.center_x, v.center_y).buffer(v.via_diameter / 2.0 + 18.0) for v in doc.vias.values()]
     other_geoms += [
         line_to_geometry(l).buffer(16.0)
@@ -1308,7 +1276,7 @@ def execute_power_topology_swap(
     # Online clean silkscreen auto-placement
     silk_res = auto_place_clean_silkscreen(doc, patcher)
 
-    # 6. Write patched project & run global unified 79-rule + native DRC self-healing delivery gate!
+    # 6. Write patched project & run global unified 80-rule + native DRC self-healing delivery gate!
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj = out_root / "patched_project"
@@ -1328,7 +1296,7 @@ def execute_power_topology_swap(
     )
     validation = heal_res["validation"]
 
-    # Post-swap physics verification (DCDC hot-loop + RLC FB divider + full 79-rule preflight!)
+    # Post-swap physics verification (DCDC hot-loop + RLC FB divider + full 80-rule preflight!)
     final_doc = parse_epcb2(next(patched_proj.rglob("*.epcb2")))
     dcdc_issues = check_dcdc_sw_and_hot_loop(final_doc, _match_pad_to_comp(final_doc))
     rlc_issues = run_rlc_parameter_audit(final_doc, _match_pad_to_comp(final_doc))
@@ -1359,15 +1327,13 @@ def execute_power_topology_swap(
         f"- **新稳压器**：`{reg_des}` `{tgt_spec.part_number}` (`{tgt_spec.lcsc_id}`, `{tgt_spec.package}`, `{tgt_spec.topology}`)",
         f"- **电压/电流**：`{vin_net} ({sp['vin_v']}V)` → `{vout_net} ({sp['vout_v']}V)` @ `{sp['load_current_a']*1000:.0f} mA`",
         f"- **拆除旧件**：{', '.join(sp['removed_components'])}",
-        f"- **新增器件数**：{len(placed_bom_rows)} 颗（含低热回路布局、丝印自动避让与 79 项统一自愈闭环）",
+        f"- **新增器件数**：{len(placed_bom_rows)} 颗（含低热回路布局、丝印自动避让与 80 项统一自愈闭环）",
         f"- **验证结果**：`format_ok={validation['format_ok']}` | `drc_clearance={validation['drc_clearance']}` | `dcdc_hot_loop_issues={post_checks['dcdc_hot_loop_issues']}` | 自检轮次=`{len(heal_res['self_heal_rounds'])}`",
     ]
     eco_path.write_text("\n".join(eco_lines) + "\n", encoding="utf-8")
 
     report_path = out_root / "report_power_swap.html"
-    report_path.write_text(_render_power_swap_html(sp_final, plan_res["thermal_evaluation"], post_checks, validation), encoding="utf-8")
-
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "status": "APPLIED",
         "applied": True,
@@ -1381,6 +1347,7 @@ def execute_power_topology_swap(
             "eco_md": str(eco_path),
             "report_html": str(report_path),
         },
+        "thermal_evaluation": plan_res["thermal_evaluation"],
         "swap_plan": sp_final,
         "routed_nets": routed_summary,
         "silkscreen": {k: v for k, v in silk_res.items() if k != "relocated"},
@@ -1389,3 +1356,5 @@ def execute_power_topology_swap(
         "remaining_findings": heal_res["remaining_findings"],
         "validation": validation,
     }
+    report_path.write_text(render_power_swap_svg_html(before_doc, final_doc, result), encoding="utf-8")
+    return result

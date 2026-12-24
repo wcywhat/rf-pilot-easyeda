@@ -2019,6 +2019,213 @@ class SafeEschPatcher:
         comp.pin_attrs.setdefault(pin.pin_id, {})["NET"] = (aid, new_net, new_inner)
         return aid
 
+    def add_module_frame(
+        self,
+        x: float,
+        y: float,
+        width: float,
+        height: float,
+        title: str,
+        *,
+        stroke_color: str = "#386796",
+        title_color: str = "#1e3a5f",
+        stroke_style: str = "DASH",
+        page_uuid: str | None = None,
+    ) -> dict[str, Any]:
+        """Draw a clean EasyEDA Pro V3 schematic graphic bounding box (RECT) + readable module title (TEXT).
+
+        Uses strictly schema-validated `RECT` and `TEXT` records (`lceda-pro format validate` = 0 errors, 0 warnings).
+        """
+        pid = self._target_page(page_uuid)
+        x1 = round(min(float(x), float(x) + float(width)), 4)
+        x2 = round(max(float(x), float(x) + float(width)), 4)
+        y1 = round(min(float(y), float(y) + float(height)), 4)
+        y2 = round(max(float(y), float(y) + float(height)), 4)
+        if abs(x2 - x1) < 1.0:
+            x2 = round(x1 + 100.0, 4)
+        if abs(y2 - y1) < 1.0:
+            y2 = round(y1 + 80.0, 4)
+
+        raw_title = str(title or "").strip() or "MODULE"
+        label_text = raw_title if raw_title.startswith("//") else f"// {raw_title}"
+
+        rect_id = self._new_id()
+        rect_inner = {
+            "groupId": "",
+            "locked": False,
+            "zIndex": 2,
+            "dotX1": x1,
+            "dotY1": y1,
+            "dotX2": x2,
+            "dotY2": y2,
+            "radiusX": 4,
+            "radiusY": 4,
+            "rotation": 0,
+            "strokeColor": stroke_color,
+            "strokeStyle": stroke_style,
+            "fillColor": None,
+            "strokeWidth": 1,
+            "fillStyle": "NONE",
+        }
+        self._queue_line(self._format_record("RECT", rect_id, self._alloc_ticket(pid), rect_inner), pid)
+
+        title_id = self._new_id()
+        title_x = round(x1 + 8.0, 4)
+        title_y = round(y2 + 6.0, 4)
+        text_inner = {
+            "groupId": "",
+            "locked": False,
+            "zIndex": 3,
+            "x": title_x,
+            "y": title_y,
+            "rotation": 0,
+            "color": title_color,
+            "fillColor": None,
+            "fontFamily": None,
+            "fontSize": 12,
+            "strikeout": False,
+            "underline": False,
+            "italic": False,
+            "fontWeight": True,
+            "align": "LEFT_BOTTOM",
+            "value": label_text,
+        }
+        self._queue_line(self._format_record("TEXT", title_id, self._alloc_ticket(pid), text_inner), pid)
+
+        return {
+            "frame_id": rect_id,
+            "title_id": title_id,
+            "title": label_text,
+            "bbox": [x1, y1, x2, y2],
+            "page_uuid": pid,
+            "record_ids": [rect_id, title_id],
+        }
+
+    def add_power_rail_flag(
+        self,
+        x: float,
+        y: float,
+        net_name: str,
+        is_gnd: bool = False,
+        *,
+        page_uuid: str | None = None,
+    ) -> dict[str, Any]:
+        """Draw an engineer-grade power rail T-bar (VCC/3V3) or inverted 3-bar GND graphic on a wire tip + NET label.
+
+        Emits strictly schema-valid `WIRE` + `LINE` + `ATTR(NET)` + `POLY` graphic bar(s) so both
+        electrical connectivity (`resolve_net_at_point`) and `lceda-pro format validate` (= 0) pass cleanly.
+        """
+        pid = self._target_page(page_uuid)
+        x0 = round(float(x), 4)
+        y0 = round(float(y), 4)
+        net_clean = str(net_name or "").strip() or ("GND" if is_gnd else "VCC")
+        stem_len = 10.0
+        tip_y = round(y0 - stem_len, 4) if is_gnd else round(y0 + stem_len, 4)
+        stroke_color = "#15803d" if is_gnd else "#cc0000"
+
+        wire_id = self._new_id()
+        w_ticket = self._alloc_ticket(pid)
+        w_inner = {"zIndex": 15}
+        self._queue_line(self._format_record("WIRE", wire_id, w_ticket, w_inner), pid)
+
+        line_id = self._new_id()
+        l_ticket = self._alloc_ticket(pid)
+        l_inner = {
+            "fillColor": None,
+            "fillStyle": None,
+            "strokeColor": None,
+            "strokeStyle": None,
+            "strokeWidth": None,
+            "startX": x0,
+            "startY": y0,
+            "endX": x0,
+            "endY": tip_y,
+            "lineGroup": wire_id,
+        }
+        self._queue_line(self._format_record("LINE", line_id, l_ticket, l_inner), pid)
+
+        net_aid = self._new_id()
+        label_y = round(tip_y - 12.0, 4) if is_gnd else round(tip_y + 4.0, 4)
+        net_inner = {
+            "x": x0,
+            "y": label_y,
+            "rotation": 0,
+            "color": stroke_color,
+            "fontFamily": None,
+            "fontSize": None,
+            "fontWeight": None,
+            "italic": None,
+            "underline": None,
+            "align": "CENTER_TOP" if is_gnd else "CENTER_BOTTOM",
+            "value": net_clean,
+            "keyVisible": False,
+            "valueVisible": True,
+            "key": "NET",
+            "fillColor": None,
+            "parentId": wire_id,
+            "zIndex": 16,
+        }
+        self._queue_line(self._format_record("ATTR", net_aid, self._alloc_ticket(pid), net_inner), pid)
+
+        graphic_ids: list[str] = []
+        if is_gnd:
+            # Inverted 3-bar GND symbol below wire tip
+            bars = [
+                (10.0, tip_y),
+                (6.0, round(tip_y - 4.0, 4)),
+                (2.5, round(tip_y - 8.0, 4)),
+            ]
+        else:
+            # Crisp horizontal T-bar at top of power rail stem
+            bars = [(8.0, tip_y)]
+
+        for half_w, by in bars:
+            gid = self._new_id()
+            poly_inner = {
+                "groupId": "",
+                "locked": False,
+                "zIndex": 17,
+                "points": [
+                    {"x": round(x0 - half_w, 4), "y": by},
+                    {"x": round(x0 + half_w, 4), "y": by},
+                ],
+                "closed": False,
+                "strokeColor": stroke_color,
+                "strokeStyle": "SOLID",
+                "fillColor": None,
+                "strokeWidth": 1.5,
+                "fillStyle": "NONE",
+                "startShape": None,
+                "endShape": None,
+            }
+            self._queue_line(self._format_record("POLY", gid, self._alloc_ticket(pid), poly_inner), pid)
+            graphic_ids.append(gid)
+
+        seg = SchWireSegment(line_id, l_ticket, wire_id, x0, y0, x0, tip_y, page_uuid=pid, raw=l_inner)
+        self.doc.wires[wire_id] = SchWireGroup(
+            id=wire_id,
+            ticket=w_ticket,
+            net_name=net_clean,
+            net_attr_id=net_aid,
+            net_attr_raw=net_inner,
+            segments=[seg],
+            resolved_net=net_clean,
+            page_uuid=pid,
+            raw=w_inner,
+        )
+
+        return {
+            "wire_id": wire_id,
+            "line_id": line_id,
+            "net_attr_id": net_aid,
+            "net_name": net_clean,
+            "is_gnd": bool(is_gnd),
+            "origin": (x0, y0),
+            "tip": (x0, tip_y),
+            "graphic_ids": graphic_ids,
+            "page_uuid": pid,
+        }
+
     @property
     def pending_count(self) -> int:
         lib_lines = sum(len(blk[2]) for blk in self._pending_lib_blocks)

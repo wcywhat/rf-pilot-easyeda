@@ -315,6 +315,16 @@ def main(argv: list[str] | None = None) -> int:
     p_up4.add_argument("--no-erc-drc", action="store_true", help="Skip official lceda-pro format/DRC validation")
     p_up4.add_argument("--out", default="output/upgrade_2l_to_4l", help="Output directory")
 
+    p_mfg = sub.add_parser(
+        "export-mfg",
+        help="Export DRC-gated JLCPCB manufacturing pack (Gerber ZIP + BOM + CPL + fab notes, optional 3D STEP)",
+    )
+    p_mfg.add_argument("project", help="Path to source .eprj3 / .epcb2 project")
+    p_mfg.add_argument("--force", action="store_true", help="Export even when the pre-fab safety gate blocks")
+    p_mfg.add_argument("--offline", action="store_true", help="Skip lceda-pro (BOM + CPL + fab notes only, no Gerber)")
+    p_mfg.add_argument("--step", action="store_true", help="Also export the 3D STEP model")
+    p_mfg.add_argument("--out", default="output/manufacturing_pack", help="Output directory")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "diagnose":
@@ -1080,6 +1090,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res_4, indent=2, ensure_ascii=False))
         return 0 if res_4.get("ok") else 1
+
+    if args.cmd == "export-mfg":
+        from rf_pilot.mcp_server import export_manufacturing_pack_json
+
+        res_m = export_manufacturing_pack_json(
+            project_path=args.project,
+            output_dir=args.out,
+            force=bool(args.force),
+            run_lceda_export=not args.offline,
+            include_3d_step=bool(args.step),
+        )
+        print(json.dumps(res_m, indent=2, ensure_ascii=False))
+        return 0 if res_m.get("ok") else 1
 
     return 0
 
