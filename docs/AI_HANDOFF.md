@@ -74,7 +74,7 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 ## 四、2026-12-24 收尾记录（换机完成，`lceda-pro 4.1.140`）
 
 - **实机结果**：在备份 `STM32_to_ESP32-S3-WROOM-1-N16R8.eprj3` 上同时加 OLED（`C42391438`）与蓝光 LED（`C72041`），`real_lcsc_sync=True`、`format=0`、`ERC=0`、原生 `DRC total=0`；随后真实导出 Gerber ZIP（17 个文件）与 STEP。
-- **全仓 `pytest`（含实机，约 16 分钟）**：215 项中 212 通过、1 跳过（需打开客户端窗口）、2 失败（仅因缺 `output/user_labs/LAB5`）。
+- **全仓 `pytest`（含实机，约 16 分钟）**：215 项中 212 通过、1 跳过（需打开客户端窗口）、2 失败（当时缺 `output/user_labs/LAB5`）；补齐文件后单独补跑相关两个测试文件 28/28 通过，合计 214 通过、1 跳过。
 - **`LEADERBOARD.md` 未刷新**：现有成绩是 Antigravity 宿主在 `47a0a60` 上跑的，代码已变，需在该宿主重新跑 Cases 1–3 后归档，不能沿用或代跑。
 - **修掉的真实缺陷**：
   1. 摆件只避焊盘、不避器件本体，曾把 LED 放到 ESP32 模组底下而 DRC 仍为 0。现在用封装 48 层外形（`footprint_shape_bboxes` / `component_body_box`）避障，电源岛选址同步处理；
