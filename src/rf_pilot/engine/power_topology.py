@@ -1276,7 +1276,7 @@ def execute_power_topology_swap(
     # Online clean silkscreen auto-placement
     silk_res = auto_place_clean_silkscreen(doc, patcher)
 
-    # 6. Write patched project & run global unified 80-rule + native DRC self-healing delivery gate!
+    # 6. Write patched project & run global unified 81-rule + native DRC self-healing delivery gate!
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj = out_root / "patched_project"
@@ -1296,7 +1296,7 @@ def execute_power_topology_swap(
     )
     validation = heal_res["validation"]
 
-    # Post-swap physics verification (DCDC hot-loop + RLC FB divider + full 80-rule preflight!)
+    # Post-swap physics verification (DCDC hot-loop + RLC FB divider + full 81-rule preflight!)
     final_doc = parse_epcb2(next(patched_proj.rglob("*.epcb2")))
     dcdc_issues = check_dcdc_sw_and_hot_loop(final_doc, _match_pad_to_comp(final_doc))
     rlc_issues = run_rlc_parameter_audit(final_doc, _match_pad_to_comp(final_doc))
@@ -1327,7 +1327,7 @@ def execute_power_topology_swap(
         f"- **新稳压器**：`{reg_des}` `{tgt_spec.part_number}` (`{tgt_spec.lcsc_id}`, `{tgt_spec.package}`, `{tgt_spec.topology}`)",
         f"- **电压/电流**：`{vin_net} ({sp['vin_v']}V)` → `{vout_net} ({sp['vout_v']}V)` @ `{sp['load_current_a']*1000:.0f} mA`",
         f"- **拆除旧件**：{', '.join(sp['removed_components'])}",
-        f"- **新增器件数**：{len(placed_bom_rows)} 颗（含低热回路布局、丝印自动避让与 80 项统一自愈闭环）",
+        f"- **新增器件数**：{len(placed_bom_rows)} 颗（含低热回路布局、丝印自动避让与 81 项统一自愈闭环）",
         f"- **验证结果**：`format_ok={validation['format_ok']}` | `drc_clearance={validation['drc_clearance']}` | `dcdc_hot_loop_issues={post_checks['dcdc_hot_loop_issues']}` | 自检轮次=`{len(heal_res['self_heal_rounds'])}`",
     ]
     eco_path.write_text("\n".join(eco_lines) + "\n", encoding="utf-8")

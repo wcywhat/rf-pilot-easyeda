@@ -2849,7 +2849,7 @@ def relocate_and_route_pcb(
             },
         }
 
-    # Confirmed execution: write patched project + global unified 80-rule & native DRC self-healing gate!
+    # Confirmed execution: write patched project + global unified 81-rule & native DRC self-healing gate!
     out_root = Path(output_dir) if output_dir else (epcb2_path.parent.parent / "output" / "layout_route")
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj_dir = out_root / "routed_project"

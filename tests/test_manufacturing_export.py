@@ -14,6 +14,7 @@ import pytest
 from rf_pilot.eda.lceda_cli import FormatValidationResult, NativeDrcResult, detect_lceda_executable
 from rf_pilot.engine import manufacturing as mfg_mod
 from rf_pilot.engine.manufacturing import export_manufacturing_pack
+from rf_pilot.engine.preflight import PreflightFinding
 
 
 def _rec(rec_type: str, rec_id: str, ticket: int, inner: dict[str, Any]) -> str:
@@ -514,6 +515,16 @@ def test_prefab_safety_gate_native_drc_and_format_blocking_and_graceful_beta_qui
     assert "simulated DRC timeout" in res_nr["reason"]
     assert not out_nr.exists()
 
+    # Unconnected nets block as well
+    class _FakeCliUnconnected(_FakeCliClearanceFail):
+        def run_native_drc(self, eprj3_file, **kwargs):
+            return NativeDrcResult(ran=True, passed=False, summary="", clearance_error_count=0, total_leaf_errors=1, by_category={"Connection Error": 1})
+
+    monkeypatch.setattr(mfg_mod, "LcedaCli", _FakeCliUnconnected)
+    res_uc = export_manufacturing_pack(proj_dir, tmp_path / "unconnected", force=False, run_lceda_export=True)
+    assert res_uc["status"] == "BLOCKED_BY_DRC"
+    assert "unconnected" in res_uc["reason"]
+
     # Case B: PCB format validation error -> must block when force=False
     class _FakeCliFormatFail(_FakeCliClearanceFail):
         def format_validate(self, source_file):
@@ -538,6 +549,7 @@ def test_live_lceda_export_manufacturing_pack_full_board_reshape_4layer(tmp_path
     case_dir = tmp_path / "full_board_reshape_4layer"
     shutil.copytree(case_src, case_dir)
 
+    before = {str(f.relative_to(case_dir)): f.read_bytes() for f in case_dir.rglob("*") if f.is_file()}
     out_dir = tmp_path / "mfg_live_4layer"
     res = export_manufacturing_pack(
         case_dir,
@@ -568,7 +580,11 @@ def test_live_lceda_export_manufacturing_pack_full_board_reshape_4layer(tmp_path
     with zipfile.ZipFile(gerber_zip, "r") as zf:
         assert zf.testzip() is None
         names = zf.namelist()
+        inner_gnd = zf.read(next(n for n in names if n.upper().endswith(".G1")))
     assert names == res["gerber_files"]
+    # The case ships with unfilled pours; without a repour the fab would receive a board with no ground plane
+    assert b"G36" in inner_gnd, "Inner GND layer has no filled copper region"
+    assert {str(f.relative_to(case_dir)): f.read_bytes() for f in case_dir.rglob("*") if f.is_file()} == before, "Source project was modified"
     assert len(names) >= 5
     upper_names = [n.upper() for n in names]
     assert any(n.endswith(".GTL") for n in upper_names), f"Missing Top copper Gerber in {names}"
@@ -595,3 +611,19 @@ def test_live_lceda_export_manufacturing_pack_full_board_reshape_4layer(tmp_path
     assert "R2" in res["bom_summary"]["skipped_dnp_designators"]
     assert "LIVE EasyEDA Pro Official Export" in fab_md.read_text(encoding="utf-8")
     assert "Gerber_full_board_reshape_4layer.zip" in fab_md.read_text(encoding="utf-8")
+
+
+def test_gate_blocks_component_body_overlap_even_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pcb = _write_synthetic_4layer_pcb(tmp_path / "b.epcb2")
+    real = mfg_mod.run_preflight_audit
+
+    def _with_overlap(doc):
+        rep = real(doc)
+        rep.findings.append(PreflightFinding(code="COMPONENT_BODY_OVERLAP", severity="CRITICAL", confidence="CONFIRMED", category="layout_assembly", message="", designators=["U3", "LED3"]))
+        return rep
+
+    monkeypatch.setattr(mfg_mod, "run_preflight_audit", _with_overlap)
+    res = export_manufacturing_pack(pcb, tmp_path / "o", run_lceda_export=False)
+    assert res["status"] == "BLOCKED_BY_DRC"
+    assert "U3/LED3" in res["reason"]
+    assert not (tmp_path / "o").exists()

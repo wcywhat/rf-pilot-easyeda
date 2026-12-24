@@ -1155,6 +1155,36 @@ def _check_silkscreen_and_pour_layout(
     return findings
 
 
+def _check_component_body_overlap(doc: PcbDocument) -> list[PreflightFinding]:
+    """Rule #81 COMPONENT_BODY_OVERLAP: two parts on one side occupy the same space (native DRC only checks copper)."""
+    from ..eprj3.geometry import component_shape_polygon
+
+    bodies = [(c, g) for c in doc.components.values() if (g := component_shape_polygon(doc, c)) is not None and g.area > 0]
+    findings: list[PreflightFinding] = []
+    for i, (a, ga) in enumerate(bodies):
+        for b, gb in bodies[i + 1 :]:
+            if a.layer_id != b.layer_id or not ga.intersects(gb):
+                continue
+            inter = ga.intersection(gb)
+            pct = 100.0 * inter.area / min(ga.area, gb.area)
+            if pct < 5.0:  # touching outlines / silkscreen-width tolerance
+                continue
+            da, db = a.designator or a.id, b.designator or b.id
+            findings.append(
+                PreflightFinding(
+                    code="COMPONENT_BODY_OVERLAP",
+                    severity="CRITICAL",
+                    confidence="CONFIRMED",
+                    category="layout_assembly",
+                    message=f"器件 {da} 与 {db} 的本体重叠（占较小器件的 {pct:.0f}%），无法同时焊接；原生 DRC 只查铜皮，不会报告此问题",
+                    designators=[da, db],
+                    location_mil=(round(inter.centroid.x, 1), round(inter.centroid.y, 1)),
+                    metrics={"overlap_pct_of_smaller": round(pct, 1)},
+                )
+            )
+    return findings
+
+
 def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
     """Execute full deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit."""
     pad_to_comp = _match_pad_to_comp(doc)
@@ -1251,6 +1281,7 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
     pi_emc_findings.extend(diff_findings)
     layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
     pi_emc_findings.extend(layout_findings)
+    pi_emc_findings.extend(_check_component_body_overlap(doc))
 
     all_findings = (
         conn_findings + pwr_findings + xtal_findings + boot_findings + mod_findings + pi_emc_findings + rlc_findings

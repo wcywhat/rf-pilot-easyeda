@@ -14,7 +14,7 @@ Zero-hardcoding architecture separating the AI Agent's circuit knowledge from de
 2. `expand_bus_interface`: Thin convenience wrapper lowering standard `CAN` / `RS485` specs into `add_subcircuit`;
 3. `insert_esd_tvs`: Strict inline ESD array insertion (`Connector -> TVS -> IC`, zero T-stub);
 4. Approved surgeries: `swap_net_pair` (`UART TX-TX` / `USB D+/D-`) and `ferrite_bead_to_0ohm`;
-5. Global Delivery Gate: Every execution passes through unified `verify_and_self_heal_pcb` (80 rules + native DRC + auto self-healing)!
+5. Global Delivery Gate: Every execution passes through unified `verify_and_self_heal_pcb` (81 rules + native DRC + auto self-healing)!
 """
 
 from __future__ import annotations
@@ -813,7 +813,7 @@ def execute_interface_expansion(
     validate_erc_drc: bool = True,
 ) -> dict[str, Any]:
     """HITL confirmation-gated executor for universal `add_subcircuit`, inline ESD/TVS, CAN/RS485,
-    and approved surgeries — closed by the global 80-rule + native DRC self-healing gate."""
+    and approved surgeries — closed by the global 81-rule + native DRC self-healing gate."""
     plan_res = plan_interface_expansion(project_path, actions=actions)
     if confirmed is not True:
         return {
@@ -1566,8 +1566,31 @@ def execute_interface_expansion(
             cy_c = sum(p.center_y for p in conn_pads) / len(conn_pads)
             cx_i = sum(p.center_x for p in ic_pads) / len(ic_pads)
             cy_i = sum(p.center_y for p in ic_pads) / len(ic_pads)
-            tx = round(cx_c + 0.30 * (cx_i - cx_c), 1)
-            ty = round(cy_c + 0.30 * (cy_i - cy_c), 1)
+            # Pick the spot BEFORE ripping up any trace. Prefer the connector -> IC line, then step sideways off it.
+            obstacles = [pad_to_geometry(p) for p in doc.pads.values()]
+            obstacles += [shapely_box(*component_body_box(doc, c)) for c in doc.components.values() if c.layer_id != 2]
+            for reg in doc.regions.values():
+                rp = parse_complex_polygon(reg.path) if reg.region_type == "PROHIBIT" else None
+                if rp is not None and not rp.is_empty:
+                    obstacles.append(rp)
+            other_u = unary_union(obstacles) if obstacles else Polygon()
+            span = math.hypot(cx_i - cx_c, cy_i - cy_c) or 1.0
+            nx_t, ny_t = -(cy_i - cy_c) / span, (cx_i - cx_c) / span
+            tvs_xy = next(
+                (
+                    (x, y)
+                    for off in (0.0, 60.0, -60.0, 120.0, -120.0, 180.0, -180.0)
+                    for frac in (0.30, 0.35, 0.25, 0.42, 0.20, 0.50)
+                    for x, y in [(round(cx_c + frac * (cx_i - cx_c) + off * nx_t, 1), round(cy_c + frac * (cy_i - cy_c) + off * ny_t, 1))]
+                    if not Point(x, y).buffer(70.0).intersects(other_u)
+                    and (bpoly is None or bpoly.is_empty or bpoly.contains(Point(x, y).buffer(70.0)))
+                ),
+                None,
+            )
+            if tvs_xy is None:
+                action_logs.append({"type": atype, "ok": False, "status": "SPACE_EXHAUSTED", "error": f"连接器与芯片之间没有放得下 {tvs_spec['mpn']} 的空位（已避开焊盘、器件本体与禁布区）"})
+                continue
+            tx, ty = tvs_xy
 
             prot_upper = {n.upper() for n in prot_nets[:2]}
             for lid, ln in list(doc.lines.items()):
@@ -1592,15 +1615,6 @@ def execute_interface_expansion(
                 tvs_sch_pins.append({"num": p_in, "name": f"IO{idx_n+1}_IN", "net": pn, "side": "left"})
                 if p_out != p_in:
                     tvs_sch_pins.append({"num": p_out, "name": f"IO{idx_n+1}_OUT", "net": pn, "side": "right"})
-
-            other_u = unary_union([pad_to_geometry(p) for p in doc.pads.values()]) if doc.pads else Polygon()
-            if not other_u.is_empty and Point(tx, ty).buffer(75.0).intersects(other_u):
-                for frac in (0.35, 0.25, 0.42, 0.20, 0.50):
-                    cand_x = round(cx_c + frac * (cx_i - cx_c), 1)
-                    cand_y = round(cy_c + frac * (cy_i - cy_c), 1)
-                    if not Point(cand_x, cand_y).buffer(70.0).intersects(other_u):
-                        tx, ty = cand_x, cand_y
-                        break
 
             tvs_angle = 0.0
             if abs(cx_i - cx_c) >= abs(cy_i - cy_c):
@@ -1728,6 +1742,21 @@ def execute_interface_expansion(
         else:
             action_logs.append({"type": atype or "unknown", "ok": False, "error": f"不支持的动作类型: {atype or '<empty>'}"})
 
+    # All-or-nothing: an entry with `error` was never placed, and the schematic sync has already imported its
+    # parts off-board, so writing the project now would hand over a half-finished board.
+    not_applied = [a for a in action_logs if a.get("error")]
+    if not_applied:
+        shutil.rmtree(out_root / "_sch_sync_stage", ignore_errors=True)
+        return {
+            "ok": False,
+            "status": "NOT_APPLIED",
+            "applied": False,
+            "needs_confirmation": False,
+            "error": "；".join(str(a["error"]) for a in not_applied),
+            "message": "有动作无法完成，本次未输出任何改版工程，源工程未改动。请按 error 调整料号、外设数量或板框后重试。",
+            "actions_executed": action_logs,
+        }
+
     silk_res = auto_place_clean_silkscreen(doc, patcher)
 
     patched_proj = out_root / "patched_project"
@@ -1739,7 +1768,7 @@ def execute_interface_expansion(
     if stage_cleanup.exists():
         shutil.rmtree(stage_cleanup, ignore_errors=True)
 
-    # Global Unified 80-Rule + Native DRC Self-Healing Delivery Gate!
+    # Global Unified 81-Rule + Native DRC Self-Healing Delivery Gate!
     heal_res = verify_and_self_heal_pcb(
         patched_proj,
         validate_erc_drc=validate_erc_drc,

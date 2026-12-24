@@ -1,5 +1,5 @@
 """Publication-grade Before/After Dual-Pane SVG Visual HTML Reports for:
-1. Universal Sub-Circuit Expansion & 80-Rule Self-Healing Gate (`render_subcircuit_expansion_html`)
+1. Universal Sub-Circuit Expansion & 81-Rule Self-Healing Gate (`render_subcircuit_expansion_html`)
 2. Bidirectional Power Topology Swap & Hot-Loop Verification (`render_power_swap_svg_html`)
 
 Zero external JS/CSS dependencies, crisp vector SVG aligned 1:1 across Before/After panes,
@@ -706,7 +706,7 @@ def _render_self_heal_and_findings_section(
             )
 
     if not remaining_findings:
-        rem_html = '<div class="clean-banner">残余告警清零：80 项体检后无 CRITICAL / WARNING 遗留项。</div>'
+        rem_html = '<div class="clean-banner">残余告警清零：81 项体检后无 CRITICAL / WARNING 遗留项。</div>'
     else:
         rem_rows = []
         for idx, f in enumerate(remaining_findings, start=1):
@@ -769,14 +769,14 @@ def _synthesize_board_pins_h(pin_allocs: list[dict[str, Any]], board_name: str) 
 
 
 # ---------------------------------------------------------------------------
-# 1. Universal Sub-Circuit Expansion & 80-Rule Self-Healing Visual Report
+# 1. Universal Sub-Circuit Expansion & 81-Rule Self-Healing Visual Report
 # ---------------------------------------------------------------------------
 def render_subcircuit_expansion_html(
     before_doc: PcbDocument,
     after_doc: PcbDocument,
     result: dict[str, Any],
     *,
-    title: str = "RF-Pilot 通用子电路扩展与 80 项自愈验收报告",
+    title: str = "RF-Pilot 通用子电路扩展与 81 项自愈验收报告",
 ) -> str:
     """Render publication-grade Before/After dual-pane SVG HTML report for universal sub-circuit expansion."""
     actions = list(result.get("actions_executed") or result.get("actions") or [])
@@ -1072,7 +1072,7 @@ def render_subcircuit_expansion_html(
       <div class="kpi-sub">{routed_nets_ok} / {total_nets} 条目标网络 · +{len(new_line_ids)} 段走线</div>
     </div>
     <div class="kpi {'kpi-ok' if crit_cnt == 0 else 'kpi-bad'}">
-      <div class="kpi-label">80 项体检告警 (CRIT / WARN)</div>
+      <div class="kpi-label">81 项体检告警 (CRIT / WARN)</div>
       <div class="kpi-val">{crit_cnt} / {warn_cnt}</div>
       <div class="kpi-sub">CRITICAL={crit_cnt} · WARNING={warn_cnt}</div>
     </div>

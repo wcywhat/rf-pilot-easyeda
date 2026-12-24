@@ -1,4 +1,4 @@
-"""Global Unified Post-Edit 80-Rule + Native DRC Self-Healing Quality Gate.
+"""Global Unified Post-Edit 81-Rule + Native DRC Self-Healing Quality Gate.
 
 Single source of truth middleware invoked at the delivery gate of EVERY PCB-mutating engine
 (`add_subcircuit` / `interface_expansion`, `power_topology`, `layer_upgrade`, `layout_router`,
@@ -7,7 +7,7 @@ and `cross_pkg_upgrade`):
 1. Sanitizes EasyEDA Pro v4.1 serializer quirks (`PRIMITIVE.display`, `NO_CONNECT`, LF newlines);
 2. Runs official `lceda-pro` `format validate` + headless repour + native `DRC` (and optional `ERC`)
    or offline Shapely exact clearance audit when offline;
-3. Runs all 80 deterministic `preflight_check` rules + auto-discovered differential-pair physics audit;
+3. Runs all 81 deterministic `preflight_check` rules + auto-discovered differential-pair physics audit;
 4. Automatically self-heals every deterministically fixable defect (up to `max_rounds=2`, zero infinite loops):
    - `SILKSCREEN_OUT_OF_BOARD` / `SILKSCREEN_OVERLAP_PAD` -> `auto_place_clean_silkscreen`
    - `POUR_COVERAGE_ANOMALY` -> expand declared pour contour to board inset minus `PROHIBIT`
@@ -230,7 +230,7 @@ def verify_and_self_heal_pcb(
     auto_heal_decoupling: bool = True,
     auto_heal_drc_clearance: bool = True,
 ) -> dict[str, Any]:
-    """Universal post-edit 80-rule + native DRC verification & automatic self-healing delivery gate."""
+    """Universal post-edit 81-rule + native DRC verification & automatic self-healing delivery gate."""
     proj_dir = Path(project_dir)
     eprj3_path = next(proj_dir.glob("*.eprj3"), None)
     pcb_file = next(proj_dir.rglob("*.epcb2"), None)
@@ -331,7 +331,7 @@ def verify_and_self_heal_pcb(
                 skp = []
             return d, eg, ep, cs, pff, cc, wc, dpa, mrp, skp, och, fc
 
-        # Fast offline 80-rule + diff-pair + Shapely audit FIRST (<0.2s) before invoking heavy lceda-pro!
+        # Fast offline 81-rule + diff-pair + Shapely audit FIRST (<0.2s) before invoking heavy lceda-pro!
         doc, eff_gnd_l, eff_pwr_l, cset, pf_findings, crit_cnt, warn_cnt, diff_pair_audit, missing_ret_pairs, skew_pairs, offline_clr_hits, fixable_codes = _audit_offline()
         validation["offline_clearance_count"] = len(offline_clr_hits)
         offline_needs_heal = bool(

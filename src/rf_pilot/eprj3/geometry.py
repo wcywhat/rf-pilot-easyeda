@@ -143,6 +143,17 @@ def via_to_geometry(via: ViaPrimitive) -> BaseGeometry:
     return Point(via.center_x, via.center_y).buffer(max(via.via_diameter / 2.0, 0.5))
 
 
+def component_shape_polygon(doc: PcbDocument, comp: ComponentPrimitive) -> BaseGeometry | None:
+    """World outline of the physical part from its footprint's component-shape layer (48); None when not provided."""
+    shape = doc.footprint_shape_bboxes.get(str(comp.attrs.get("Footprint") or ""))
+    if shape is None:
+        return None
+    body = box(*shape)
+    if comp.layer_id == 2:
+        body = affinity.scale(body, yfact=-1.0, origin=(0, 0))
+    return affinity.translate(affinity.rotate(body, comp.angle, origin=(0, 0)), comp.x, comp.y)
+
+
 def component_body_box(doc: PcbDocument, comp: ComponentPrimitive) -> tuple[float, float, float, float]:
     """World bbox of the physical part: all its pads plus the footprint's component-shape (layer 48) outline.
 
@@ -150,13 +161,9 @@ def component_body_box(doc: PcbDocument, comp: ComponentPrimitive) -> tuple[floa
     """
     pads = [pad_to_geometry(p) for p in doc.pads.values() if p.id.startswith(comp.id)]
     geoms: list[BaseGeometry] = pads or [box(comp.x - 40.0, comp.y - 25.0, comp.x + 40.0, comp.y + 25.0)]
-    shape = doc.footprint_shape_bboxes.get(str(comp.attrs.get("Footprint") or ""))
-    if shape is not None:
-        body = box(*shape)
-        if comp.layer_id == 2:
-            body = affinity.scale(body, yfact=-1.0, origin=(0, 0))
-        body = affinity.rotate(body, comp.angle, origin=(0, 0))
-        geoms = geoms + [affinity.translate(body, comp.x, comp.y)]
+    body = component_shape_polygon(doc, comp)
+    if body is not None:
+        geoms = geoms + [body]
     return tuple(float(v) for v in unary_union(geoms).bounds)  # type: ignore[return-value]
 
 

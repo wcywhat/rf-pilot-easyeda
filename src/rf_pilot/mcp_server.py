@@ -1569,7 +1569,7 @@ def mcp_execute_interface_expansion(
     confirmed: bool = False,
     validate_erc_drc: bool = True,
 ) -> str:
-    """HITL-gated UNIVERSAL declarative sub-circuit synthesizer (`{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{...}}]}` — supports ANY peripheral: OLED, LED, button, sensor, buzzer, SD card, CAN, RS485...), plus inline ESD/TVS, `swap_net_pair`, and `ferrite_bead_to_0ohm`. Automatically allocates safe MCU GPIOs (never stealing Flash/PSRAM/Strapping/SWD/USB), updates SCH + PCB + BOM + `board_pins.h`, routes via shared `BoardConstraintSet` + 45° A*, and runs the global unified 80-rule + native DRC self-healing delivery gate (`self_heal_rounds`). Strictly read-only unless `confirmed=True`."""
+    """HITL-gated UNIVERSAL declarative sub-circuit synthesizer (`{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{...}}]}` — supports ANY peripheral: OLED, LED, button, sensor, buzzer, SD card, CAN, RS485...), plus inline ESD/TVS, `swap_net_pair`, and `ferrite_bead_to_0ohm`. Automatically allocates safe MCU GPIOs (never stealing Flash/PSRAM/Strapping/SWD/USB), updates SCH + PCB + BOM + `board_pins.h`, routes via shared `BoardConstraintSet` + 45° A*, and runs the global unified 81-rule + native DRC self-healing delivery gate (`self_heal_rounds`). Strictly read-only unless `confirmed=True`."""
     kw = dict(
         project_path=project_path,
         actions=actions,

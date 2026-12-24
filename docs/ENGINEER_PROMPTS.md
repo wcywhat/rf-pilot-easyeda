@@ -7,7 +7,7 @@
 
 ## 一、核心工作流：60+ 项体检 → 分级重塑方案 → 勾选改参 → 确认执行
 
-系统内置 **80 条确定性排雷规则代码**（覆盖连通性、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC）、**29 个标准 MCP 工具**（含双向单片电源拓扑替换 `plan/execute_power_topology_swap`、接口扩展与内联 ESD `plan/execute_interface_expansion`、2L→4L 升层 `plan/execute_2layer_to_4layer_upgrade`、立创在线 PDF 数据手册解析 `ingest_mcu_datasheet`、自研 45° 多层 A\* 与耦合差分蛇形等长 `relocate_and_route_pcb` 与跨封装重绘 `upgrade_mcu_cross_package`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
+系统内置 **81 条确定性排雷规则代码**（覆盖连通性、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC）、**29 个标准 MCP 工具**（含双向单片电源拓扑替换 `plan/execute_power_topology_swap`、接口扩展与内联 ESD `plan/execute_interface_expansion`、2L→4L 升层 `plan/execute_2layer_to_4layer_upgrade`、立创在线 PDF 数据手册解析 `ingest_mcu_datasheet`、自研 45° 多层 A\* 与耦合差分蛇形等长 `relocate_and_route_pcb` 与跨封装重绘 `upgrade_mcu_cross_package`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
 
 调用 `plan_board_reshape`（或 `rf-pilot reshape-plan`）后，所有问题与改版建议会按风险与边界分成四级：
 
@@ -285,9 +285,9 @@
 
 ---
 
-### 📋 提示词模板 9：通用声明式任意外设扩展（以给 ESP32-S3 板加 0.96 寸 I2C OLED 屏 + 状态 LED 为例，全局 80 项体检自动自愈）
+### 📋 提示词模板 9：通用声明式任意外设扩展（以给 ESP32-S3 板加 0.96 寸 I2C OLED 屏 + 状态 LED 为例，全局 81 项体检自动自愈）
 
-> 原理：**零外设硬编码**！无论是 OLED 屏、LED 指示灯、独立按键、蜂鸣器三极管驱动、温湿度/IMU 传感器、SD 卡槽还是 CAN/RS485，都走同一套通用声明式 `add_subcircuit` 引擎，并且改完自动过全局 80 项体检 + 嘉立创原生 DRC 自愈交卷门（`self_heal.py`）。
+> 原理：**零外设硬编码**！无论是 OLED 屏、LED 指示灯、独立按键、蜂鸣器三极管驱动、温湿度/IMU 传感器、SD 卡槽还是 CAN/RS485，都走同一套通用声明式 `add_subcircuit` 引擎，并且改完自动过全局 81 项体检 + 嘉立创原生 DRC 自愈交卷门（`self_heal.py`）。
 
 **第 1 轮（AI 自主查立创基础库料号 + 组合声明式网表做只读预演，零文件修改）：**
 ```text
@@ -297,9 +297,9 @@
 第一步请先调用 `search_lcsc_part` 核对真实立创基础库 `Cxxxxxx` 料号，再用 `plan_interface_expansion`（动作类型 `add_subcircuit`）做只读预演，把分配的安全 GPIO 引脚（避开 Flash/PSRAM/Strapping/USB）、器件 BOM 清单和 `plan_hash` 用大白话汇报给我，先不要改文件。
 ```
 
-**第 2 轮（确认后执行三端合成 + 自动布线 + 全局 80 项体检与原生 DRC 自愈）：**
+**第 2 轮（确认后执行三端合成 + 自动布线 + 全局 81 项体检与原生 DRC 自愈）：**
 ```text
-方案确认无误，请调用 `execute_interface_expansion(..., confirmed=true, validate_erc_drc=true)` 执行原理图+PCB+BOM+`board_pins.h` 三端合成、无碰撞布局与 45° 多层 A* 自动布线，跑完全局 80 项体检与嘉立创原生 DRC 自愈闭环后，把最终分配的 `board_pins.h` 宏定义、每轮自愈日志 `self_heal_rounds`、原生 DRC 结果和改版工程路径发给我。
+方案确认无误，请调用 `execute_interface_expansion(..., confirmed=true, validate_erc_drc=true)` 执行原理图+PCB+BOM+`board_pins.h` 三端合成、无碰撞布局与 45° 多层 A* 自动布线，跑完全局 81 项体检与嘉立创原生 DRC 自愈闭环后，把最终分配的 `board_pins.h` 宏定义、每轮自愈日志 `self_heal_rounds`、原生 DRC 结果和改版工程路径发给我。
 ```
 
 ### 📋 提示词模板 10：一键导出嘉立创生产包
@@ -308,7 +308,7 @@
 请对 `<工程路径>` 调用 `export_manufacturing_pack(include_3d_step=true)` 导出生产包。如果返回 `BLOCKED_BY_DRC`，把拦截原因用大白话告诉我并停下来，不要自己加 `force=true`。成功后告诉我 Gerber ZIP 路径、`drc_total`、BOM/坐标器件数，以及还有哪些需要人工核对。
 ```
 
-> 下单前仍需人工核对：Gerber 预览、器件旋转方向（以嘉立创下单页预览为准）、板厚与表面工艺。DRC 为 0 只代表铜皮间距和连接没问题，不代表装配一定没问题。
+> 下单前仍需人工核对：Gerber 预览、器件旋转方向（以嘉立创下单页预览为准）、板厚与表面工艺。DRC 为 0 只代表铜皮间距和连接没问题；器件本体重叠由第 81 项体检另外检查，但高度干涉、插拔空间等仍要人工看。
 
 ---
 
@@ -321,11 +321,11 @@
 | **人机协同门禁** | 只读出四级方案、`plan_hash`、工程指纹校验；交互式 HTML 勾选与参数微调 | 未传 `confirmed=True` 绝不生成改版工程或动客户端；源文件变更或窗口页签不匹配时直接拒执行 |
 | **基础库降本 (场景 A)** | 自动跳过 DNP；保留供电升规电容耐压要求；同封装扩展库阻容三端换为 Basic Part | 射频链路器件、`C0G/NP0`、`<100pF`、`≤1%` 精密电阻、`nH` 电感、以及需变更封装尺寸（如 0402→0603）的器件只进 `MANUAL_REVIEW` |
 | **供电升规与双向电源拓扑替换 (`plan/execute_power_topology_swap`)** | 电容耐压升级、补增退耦/储能电容自动短铜线+`NORMAL`地孔直连（0飞线）、电源干路加粗与铺铜重塑；**通用双向单片 `LDO ↔ Buck/Boost DCDC` 选型、E24 分压/电感/肖特基二极管合成、低热回路单层 SW 电源岛与反向拆 DCDC 换低噪 LDO（SCH+PCB+BOM 三端同步 + `DRC clearance=0`）** | 未知基准电压 `Vref` 的可调芯片强制返回 `NEEDS_VREF_CONFIRMATION` 绝不瞎猜；多相外置 MOS 控制器 / 多路 PMIC（如 RK809）/ 强电隔离 AC-DC 诚实转 `MANUAL_REVIEW_REQUIRED` |
-| **通用声明式任意外设扩展 (`add_subcircuit`)、内联 ESD 与 2L→4L 升层** | **零外设硬编码**：AI 组合任意网表（OLED/LED/按键/蜂鸣器/传感器/SD/CAN/RS485 等）→ 自动两级安全 GPIO 分配（空闲脚→开发板排针安全分接）+ Phase A/B 防撞摆件 + 三端合成 + `board_pins.h` + 45° 多层 A\* 与自动发现耦合差分对布线；内联插装 `USBLC6-2SC6`/`SRV05-4`/`SM712`（零 T-Stub，`esd_order=0`）；授权 `swap_net_pair` 与 `ferrite_bead_to_0ohm`；**2 层板一键升 4 层板（`L15 GND + L17 PWR + JLC04161H-3313` + SMD GND 过孔 + 50Ω 瘦身 + 板边地孔）**；全部强制过全局 80 项 + 原生 DRC 自愈门（`self_heal.py`） | 板面无足够净空时诚实返回 `SPACE_EXHAUSTED`、主控无安全可用 GPIO 时返回 `NO_SAFE_IDLE_GPIO`（绝不硬塞撞焊盘或盗用 PSRAM/Flash/Strapping 脚）；4 层及以上板自动触发 `ALREADY_MULTILAYER` 保护；未经 `confirmed=True` 零文件写入 |
-| **一键生产包 (`export_manufacturing_pack`)** | 官方 Gerber ZIP（含钻孔）、官方与自产 BOM/坐标、`fab_notes.md`、可选 3D STEP；不修改工程 | 格式错误、间距错误或原生 DRC 没跑成时拒绝导出（`BLOCKED_BY_DRC`）；`Connection Error` 等其他 DRC 项目前只在 `drc_total` 中报告，不会自动拦截；不代替下单 |
+| **通用声明式任意外设扩展 (`add_subcircuit`)、内联 ESD 与 2L→4L 升层** | **零外设硬编码**：AI 组合任意网表（OLED/LED/按键/蜂鸣器/传感器/SD/CAN/RS485 等）→ 自动两级安全 GPIO 分配（空闲脚→开发板排针安全分接）+ Phase A/B 防撞摆件 + 三端合成 + `board_pins.h` + 45° 多层 A\* 与自动发现耦合差分对布线；内联插装 `USBLC6-2SC6`/`SRV05-4`/`SM712`（零 T-Stub，`esd_order=0`）；授权 `swap_net_pair` 与 `ferrite_bead_to_0ohm`；**2 层板一键升 4 层板（`L15 GND + L17 PWR + JLC04161H-3313` + SMD GND 过孔 + 50Ω 瘦身 + 板边地孔）**；全部强制过全局 81 项 + 原生 DRC 自愈门（`self_heal.py`） | 有任何一项放不下就整体返回 `NOT_APPLIED`，不输出半成品工程；板面无足够净空时说明 `SPACE_EXHAUSTED`、主控无安全可用 GPIO 时返回 `NO_SAFE_IDLE_GPIO`（绝不硬塞撞焊盘或盗用 PSRAM/Flash/Strapping 脚）；4 层及以上板自动触发 `ALREADY_MULTILAYER` 保护；未经 `confirmed=True` 零文件写入 |
+| **一键生产包 (`export_manufacturing_pack`)** | 官方 Gerber ZIP（含钻孔）、官方与自产 BOM/坐标、`fab_notes.md`、可选 3D STEP；在临时副本里重新铺铜后导出，不修改源工程 | 格式错误、间距错误、未连通、器件本体重叠或原生 DRC 没跑成时拒绝导出（`BLOCKED_BY_DRC`）；其余 DRC 类别只在 `drc_total` 中报告；不代替下单 |
 | **安全 GPIO 重映射 (场景 C)** | ESP32-S3/ESP32/STM32 全系列/RP2040 安全空闲脚识别（含 STM32 SWD/BOOT0/JTAG/PC13~15 防呆）；原理图剥离与重连；先清 PCB 旧焊盘走线再改 `PAD_NET`；尝试防撞折线拉线；生成 `board_pins.h` 与 `ECO.md` | 剩余 0 个安全空闲 GPIO 时绝不强占 Flash/PSRAM/Strapping/SWD/BOOT0/已占用脚；局部走线过密受阻时保留干净 `PAD_NET` 飞线并在 `ECO.md` 提醒人工拉线，不推挤全板其它信号总线 |
 | **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册、内置库或立创系统库在线抓取原厂 PDF；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔 + `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
-| **主控换芯：跨架构 / 跨封装重绘 (`upgrade_mcu_cross_package` + `evaluate_mcu_swap`)** | 面向中小型开发板/最小系统板跨架构升级至无线模组（如 `STM32F103C8T6 → ESP32-S3-WROOM-1-N16R8 C2913202`），由共享 `BoardConstraintSet` 驱动 + 全分支 3 阶段自检返工闭环（含耦合差分 45° 蛇形等长、`≤54mil` 伴随回流地孔、丝印自动避让、`POUR_COVERAGE_ANOMALY` 扩边、板边地孔、干路加粗与 `DRC > 0` 拆线重布），实现 `40/40 (100%)` 布通、`ERC=0`、`DRC=0` 与 80 项体检 `0 CRITICAL / 0 WARNING` | 若 `allow_board_expand=False` 且原板物理宽度放不下新模组+天线净空则拒绝盲塞（`BOARD_TOO_SMALL_REQUIRES_EXPANSION`）；对 500 器件 8 层 DDR4/BGA 复杂主板诚实转 `MANUAL_REVIEW` 输出迁移表与 `board_pins_draft.h` |
+| **主控换芯：跨架构 / 跨封装重绘 (`upgrade_mcu_cross_package` + `evaluate_mcu_swap`)** | 面向中小型开发板/最小系统板跨架构升级至无线模组（如 `STM32F103C8T6 → ESP32-S3-WROOM-1-N16R8 C2913202`），由共享 `BoardConstraintSet` 驱动 + 全分支 3 阶段自检返工闭环（含耦合差分 45° 蛇形等长、`≤54mil` 伴随回流地孔、丝印自动避让、`POUR_COVERAGE_ANOMALY` 扩边、板边地孔、干路加粗与 `DRC > 0` 拆线重布），实现 `40/40 (100%)` 布通、`ERC=0`、`DRC=0` 与 81 项体检 `0 CRITICAL / 0 WARNING` | 若 `allow_board_expand=False` 且原板物理宽度放不下新模组+天线净空则拒绝盲塞（`BOARD_TOO_SMALL_REQUIRES_EXPANSION`）；对 500 器件 8 层 DDR4/BGA 复杂主板诚实转 `MANUAL_REVIEW` 输出迁移表与 `board_pins_draft.h` |
 | **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件保护与小阻容推挤）；自研 45° 多层 Steiner A\* 与耦合差分 45° 蛇形等长重布；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版与局部/中小板（数十网络级）物理感知布局与布线修正**，不是 500 器件 8 层 DDR4/BGA 工业全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
 | **实机闭环与验签** | 连接 `lceda-pro v4.1.70+`；`.epru` 备份；单源真值 `importChanges` 同步；`format validate`；`rebuildAllCopperRegions()`；原生 `ERC + DRC` 验签 | 无桌面客户端纯服务器环境不运行原生 ERC/DRC（自动回退至离线 Shapely DRC）；实机同步途中遇错立即中止且不调用 `save()` |
 

@@ -2,13 +2,14 @@
 
 Provides a production-grade pre-fabrication safety gate and manufacturing bundle exporter:
 1. Pre-Fab Safety Gate:
-   - Runs 80-rule deterministic `run_preflight_audit(doc)` and offline Shapely foreign-copper
+   - Runs 81-rule deterministic `run_preflight_audit(doc)` and offline Shapely foreign-copper
      clearance audit (`_offline_clearance_violation_points`).
    - When `run_lceda_export=True` and EasyEDA Pro (`lceda-pro`) is installed, runs official
      `format validate` on `.epcb2` (and `.esch2` if present) plus native headless DRC
-     (`run_native_drc(..., rebuild_copper=False, save_after_rebuild=False)`).
+     (`run_native_drc`, copper pours rebuilt and saved in a temporary copy; source untouched).
    - Blocks fab export (`status="BLOCKED_BY_DRC"`, writing zero outputs) unless `force=True`
-     whenever PCB format errors > 0, native DRC clearance errors > 0, native DRC was attempted
+     whenever PCB format errors > 0, native DRC clearance or connection errors > 0,
+     component bodies overlap (rule #81), native DRC was attempted
      but did not complete, or (when native DRC did not run) offline Shapely clearance
      violations > 0.
 2. Deterministic Offline Production Deliverables (always generated when gate passes or `force=True`):
@@ -32,9 +33,11 @@ import gzip
 import io
 import json
 import re
+import shutil
+import tempfile
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -58,7 +61,7 @@ from .fixer import _board_bounds_polygon
 from .preflight import PreflightReport, run_preflight_audit
 from .rf_chain import _build_comp_net_maps, _extract_device_name
 from .rlc_audit import classify_component_role, is_component_dnp
-from .self_heal import _offline_clearance_violation_points
+from .self_heal import _offline_clearance_violation_points, sanitize_v3_schema_files
 
 
 _CATALOG_BY_LCSC: dict[str, dict[str, Any]] = {
@@ -835,7 +838,7 @@ def _write_fab_notes_md(
             f"| EasyEDA `.esch2` Format Validate | {sch_fmt_status} | errors={gate_summary['sch_format_errors']} |",
             f"| EasyEDA Pro Native DRC | {drc_status} | clearance={gate_summary['drc_clearance']}, total={gate_summary['drc_total']} |",
             f"| Offline Shapely Clearance Audit | {off_clr_status} | foreign-copper threshold=5.8 mil |",
-            f"| 80-Rule Deterministic Pre-Flight | {pf_status} | total_findings={gate_summary['preflight_total_findings']} |",
+            f"| 81-Rule Deterministic Pre-Flight | {pf_status} | total_findings={gate_summary['preflight_total_findings']} |",
             "",
             "## 7. Exported Deliverables",
             "",
@@ -1074,9 +1077,43 @@ def export_manufacturing_pack(
     run_lceda_export: bool = True,
     include_3d_step: bool = False,
 ) -> dict[str, Any]:
-    """Run Pre-Fab Safety Gate and export a complete JLCPCB manufacturing pack."""
+    """Run Pre-Fab Safety Gate and export a complete JLCPCB manufacturing pack.
+
+    EasyEDA works on a temporary copy whose copper pours are rebuilt first: a project saved with unfilled pours
+    would otherwise yield Gerbers WITHOUT its ground planes. The source project is never modified.
+    """
     resolved = _resolve_project_paths(project_path)
-    out_dir = Path(output_dir)
+    live = resolved
+    with tempfile.TemporaryDirectory(prefix="rfpilot_mfg_", ignore_cleanup_errors=True) as tmp:
+        if run_lceda_export and detect_lceda_executable() is not None and resolved.eprj3_path and resolved.project_dir:
+            root, work = resolved.project_dir, Path(tmp) / (resolved.project_dir.resolve().name or "project")
+            shutil.copytree(root, work)
+            live = replace(
+                resolved,
+                project_dir=work,
+                eprj3_path=work / resolved.eprj3_path.relative_to(root),
+                pcb_file=work / resolved.pcb_file.relative_to(root),
+                sch_files=[work / sf.relative_to(root) for sf in resolved.sch_files],
+            )
+            sanitize_v3_schema_files(None, live.pcb_file)
+            for sf in live.sch_files:
+                sanitize_v3_schema_files(sf, None)
+        return _export_pack(
+            project_path, resolved, live, Path(output_dir), force=force, run_lceda_export=run_lceda_export, include_3d_step=include_3d_step
+        )
+
+
+def _export_pack(
+    project_path: str | Path,
+    resolved: _ResolvedProjectPaths,
+    live: _ResolvedProjectPaths,
+    out_dir: Path,
+    *,
+    force: bool,
+    run_lceda_export: bool,
+    include_3d_step: bool,
+) -> dict[str, Any]:
+    """Gate + export; `live` is the scratch copy EasyEDA may rewrite, `resolved` the untouched source."""
 
     doc = parse_epcb2(resolved.pcb_file)
     pf_report: PreflightReport = run_preflight_audit(doc)
@@ -1101,7 +1138,7 @@ def export_manufacturing_pack(
 
     if cli is not None:
         try:
-            fv_pcb = cli.format_validate(resolved.pcb_file)
+            fv_pcb = cli.format_validate(live.pcb_file)
             pcb_format_ok = bool(fv_pcb.ok)
             pcb_format_errors = int(fv_pcb.error_count)
         except Exception as exc:
@@ -1109,9 +1146,9 @@ def export_manufacturing_pack(
             pcb_format_errors = 1
             gate_errors["pcb_format_validate"] = f"{type(exc).__name__}: {exc}"
 
-        if resolved.sch_files:
+        if live.sch_files:
             sch_ok_all = True
-            for sf in resolved.sch_files:
+            for sf in live.sch_files:
                 try:
                     fv_sch = cli.format_validate(sf)
                     sch_format_errors += int(fv_sch.error_count)
@@ -1123,13 +1160,13 @@ def export_manufacturing_pack(
                     gate_errors[f"sch_format_validate:{sf.name}"] = f"{type(exc).__name__}: {exc}"
             sch_format_ok = sch_ok_all
 
-        if resolved.eprj3_path is not None and pcb_format_errors == 0:
+        if live.eprj3_path is not None and pcb_format_errors == 0:
             try:
                 drc_res = cli.run_native_drc(
-                    resolved.eprj3_path,
+                    live.eprj3_path,
                     headless=True,
-                    rebuild_copper=False,
-                    save_after_rebuild=False,
+                    rebuild_copper=True,
+                    save_after_rebuild=True,
                 )
                 drc_ran = bool(drc_res.ran)
                 drc_passed = bool(drc_res.passed)
@@ -1145,6 +1182,12 @@ def export_manufacturing_pack(
         blocked_reasons.append(f"PCB format validation reported {pcb_format_errors} error(s)")
     if drc_clearance > 0:
         blocked_reasons.append(f"EasyEDA Pro native DRC reported {drc_clearance} clearance error(s)")
+    drc_connection = int(drc_by_category.get("Connection Error", 0))
+    if drc_connection > 0:
+        blocked_reasons.append(f"EasyEDA Pro native DRC reported {drc_connection} unconnected net error(s)")
+    body_overlaps = ["/".join(f.designators) for f in pf_report.findings if f.code == "COMPONENT_BODY_OVERLAP"]
+    if body_overlaps:
+        blocked_reasons.append(f"{len(body_overlaps)} component body overlap(s) cannot be assembled: {', '.join(body_overlaps[:10])}")
     if cli is not None and resolved.eprj3_path is not None and pcb_format_errors == 0 and not drc_ran:
         why = gate_errors.get("native_drc") or drc_summary or "no result"
         blocked_reasons.append(f"EasyEDA Pro native DRC did not complete ({why})")
@@ -1163,6 +1206,8 @@ def export_manufacturing_pack(
         "drc_ran": drc_ran,
         "drc_passed": drc_passed,
         "drc_clearance": drc_clearance,
+        "drc_connection": drc_connection,
+        "component_body_overlaps": body_overlaps,
         "drc_total": drc_total,
         "drc_by_category": drc_by_category,
         "drc_summary": drc_summary,
@@ -1223,7 +1268,7 @@ def export_manufacturing_pack(
         try:
             live_res = _export_live_lceda_artifacts(
                 cli,
-                resolved.eprj3_path,
+                live.eprj3_path,
                 out_dir,
                 resolved.safe_project_name,
                 include_3d_step=include_3d_step,

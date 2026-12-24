@@ -1,6 +1,6 @@
 """Unit and live EasyEDA Pro E2E tests for:
 1. Universal Declarative Sub-Circuit Synthesizer (`add_subcircuit` — zero per-peripheral hardcoding);
-2. Global Unified 80-Rule + Native DRC Self-Healing Delivery Gate (`self_heal.py`) wired into all PCB engines.
+2. Global Unified 81-Rule + Native DRC Self-Healing Delivery Gate (`self_heal.py`) wired into all PCB engines.
 """
 
 from __future__ import annotations
@@ -194,7 +194,7 @@ def test_live_universal_oled_and_led_on_case5_with_drc_and_self_heal(tmp_path: P
     )
     assert res["ok"] is True
     assert len(res["mcu_pin_allocations"]) == 3  # OLED_SCL, OLED_SDA, LED_STATUS_CTRL
-    # Verify NO I2C pull-up or LED current errors in 80-rule remaining_findings!
+    # Verify NO I2C pull-up or LED current errors in 81-rule remaining_findings!
     bad_codes = {f["code"] for f in res["remaining_findings"]}
     assert "I2C_PULLUP_MISSING" not in bad_codes
     assert "LED_CURRENT_TOO_HIGH" not in bad_codes
@@ -298,3 +298,52 @@ def test_cluster_site_avoids_pad_free_module_interior() -> None:
     site = _find_cluster_site(doc, box(0, 0, 1600, 1000), [{"package": "0603", "pins": {"1": "A", "2": "B"}}], anchor_target_xy=(500.0, 500.0), comp_wh_overrides=[(90.0, 35.0)])
     assert site is not None
     assert not box(150.0, 190.0, 850.0, 810.0).intersects(box(site[0][0] - 17, site[0][1] - 17, site[0][0] + 17, site[0][1] + 17))
+
+
+def test_rule81_component_body_overlap_flags_part_under_module() -> None:
+    from rf_pilot.engine.preflight import _check_component_body_overlap
+    from rf_pilot.eprj3.parser import ComponentPrimitive
+
+    doc = parse_epcb2(CASE5_PROJ.parent / "pcb" / "PCB1.epcb2")
+    doc.footprint_shape_bboxes = {"mod": (-350.0, -350.0, 350.0, 350.0), "r": (-31.0, -16.0, 31.0, 16.0)}
+
+    def _c(cid: str, fp: str, x: float, layer: int = 1) -> ComponentPrimitive:
+        return ComponentPrimitive(id=cid, ticket=1, layer_id=layer, x=x, y=0.0, angle=90.0, designator=cid.upper(), attrs={"Footprint": fp})
+
+    doc.components = {"u1": _c("u1", "mod", 0.0), "r1": _c("r1", "r", 100.0), "r2": _c("r2", "r", 100.0, layer=2), "r3": _c("r3", "r", 500.0)}
+    found = _check_component_body_overlap(doc)
+    assert [(f.code, f.severity, f.designators) for f in found] == [("COMPONENT_BODY_OVERLAP", "CRITICAL", ["U1", "R1"])]
+
+
+def test_failed_placement_is_all_or_nothing(tmp_path: Path) -> None:
+    """A sub-circuit that does not fit must not leave a half-applied project labelled APPLIED."""
+    actions = _oled_and_led_actions()
+    actions[1]["components"] = [dict(actions[1]["components"][0], package="SOIC-16", pins={str(k): "{GND}" for k in range(1, 17)}) for _ in range(12)]
+    out = tmp_path / "nofit"
+    res = execute_interface_expansion(CASE5_PROJ, output_dir=out, actions=actions, confirmed=True, validate_erc_drc=False)
+    assert res["ok"] is False and res["applied"] is False
+    assert res["status"] == "NOT_APPLIED"
+    assert "USER_STATUS_LED" in res["error"]
+    assert not list(out.rglob("*.epcb2"))
+
+
+def test_esd_tvs_avoids_component_bodies_or_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The TVS spot must clear part bodies; when nothing is free the action is refused and nothing is written."""
+    from shapely.geometry import box
+
+    from rf_pilot.engine import interface_expansion as ie
+    from rf_pilot.eprj3.geometry import component_body_box
+
+    usb = REPO_ROOT / "cases" / "usb_hs_diff_4layer"
+    act = [{"type": "insert_esd_tvs", "tvs_part": "USBLC6-2SC6", "protected_nets": ["USB_DP", "USB_DM"]}]
+    res = execute_interface_expansion(usb, output_dir=tmp_path / "ok", actions=act, confirmed=True, validate_erc_drc=False)
+    assert res["ok"] is True, res
+    doc = parse_epcb2(res["output_epcb2"])
+    tvs = next(c for c in doc.components.values() if c.designator == res["actions_executed"][0]["tvs_designator"])
+    for c in doc.components.values():
+        if c.id != tvs.id:
+            assert not box(*component_body_box(doc, tvs)).intersects(box(*component_body_box(doc, c))), c.designator
+
+    monkeypatch.setattr(ie, "component_body_box", lambda d, c: (-9999.0, -9999.0, 9999.0, 9999.0))
+    bad = execute_interface_expansion(usb, output_dir=tmp_path / "full", actions=act, confirmed=True, validate_erc_drc=False)
+    assert bad["status"] == "NOT_APPLIED" and not list((tmp_path / "full").rglob("*.epcb2"))
