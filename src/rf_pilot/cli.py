@@ -325,6 +325,29 @@ def main(argv: list[str] | None = None) -> int:
     p_mfg.add_argument("--step", action="store_true", help="Also export the 3D STEP model")
     p_mfg.add_argument("--out", default="output/manufacturing_pack", help="Output directory")
 
+    p_abp = sub.add_parser(
+        "audit-bus-pmic",
+        help="Audit 6-8+ layer high-speed bus timing (ps ToF, dual-ref splits, via stubs) and PMIC/BGA power tree & decoupling",
+    )
+    p_abp.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru project")
+    p_abp.add_argument("--rail-current", action="append", default=[], help="Override rail current 'NET=AMPS' (repeatable)")
+    p_abp.add_argument("--max-skew", action="append", default=[], help="Override bus group skew budget 'GROUP=PS' (repeatable)")
+
+    p_tbus = sub.add_parser(
+        "tune-bus",
+        help="Core-locked picosecond-domain 45° serpentine delay tuning for high-speed bus groups",
+    )
+    p_tbus.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru project")
+    p_tbus.add_argument("--group", default="", help="Bus group name (auto-selects worst failing group if omitted)")
+    p_tbus.add_argument("--nets", default="", help="Comma-separated explicit target nets (>= 2 nets)")
+    p_tbus.add_argument("--max-skew-ps", type=float, default=None, help="Target max skew budget in picoseconds")
+    p_tbus.add_argument("--min-clearance", type=float, default=5.0, help="Minimum copper clearance in mil (default: 5.0)")
+    p_tbus.add_argument("--no-lock-core", action="store_true", help="Disable automatic BGA/DDR/PMIC core-zone locking")
+    p_tbus.add_argument("--roi", default="", help="Optional ROI bounding box 'X0,Y0,X1,Y1' in mil")
+    p_tbus.add_argument("--out", default="", help="Output directory for tuned project, report_bus_tune.html & ECO.md")
+    p_tbus.add_argument("--confirm", action="store_true", help="Confirm execution (without --confirm runs read-only preview)")
+    p_tbus.add_argument("--erc-drc", action="store_true", help="Run official lceda-pro format validate + native DRC")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "diagnose":
@@ -1103,6 +1126,72 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res_m, indent=2, ensure_ascii=False))
         return 0 if res_m.get("ok") else 1
+
+    if args.cmd == "audit-bus-pmic":
+        from rf_pilot.mcp_server import audit_highspeed_bus_and_pmic_json
+
+        rail_currents: dict[str, float] = {}
+        for spec_rc in args.rail_current or []:
+            if "=" not in spec_rc:
+                print(f"错误：无效的 --rail-current 格式 '{spec_rc}'，期望 NET=AMPS", file=sys.stderr)
+                return 2
+            k, v = spec_rc.split("=", 1)
+            try:
+                rail_currents[k.strip()] = float(v.strip())
+            except ValueError:
+                print(f"错误：无效的电流数值 '{v}'", file=sys.stderr)
+                return 2
+
+        max_skews: dict[str, float] = {}
+        for spec_ms in args.max_skew or []:
+            if "=" not in spec_ms:
+                print(f"错误：无效的 --max-skew 格式 '{spec_ms}'，期望 GROUP=PS", file=sys.stderr)
+                return 2
+            k, v = spec_ms.split("=", 1)
+            try:
+                max_skews[k.strip()] = float(v.strip())
+            except ValueError:
+                print(f"错误：无效的偏斜数值 '{v}'", file=sys.stderr)
+                return 2
+
+        res_bp = audit_highspeed_bus_and_pmic_json(
+            project_path=args.project,
+            max_skew_overrides=max_skews or None,
+            rail_currents_a=rail_currents or None,
+        )
+        print(json.dumps(res_bp, indent=2, ensure_ascii=False))
+        return 0 if res_bp.get("ok") else 1
+
+    if args.cmd == "tune-bus":
+        from rf_pilot.mcp_server import tune_bus_group_delay_json
+
+        target_nets = [n.strip() for n in str(args.nets or "").split(",") if n.strip()] or None
+        roi_bbox: list[float] | None = None
+        if str(args.roi or "").strip():
+            parts = [p.strip() for p in str(args.roi).split(",") if p.strip()]
+            if len(parts) != 4:
+                print(f"错误：无效的 --roi 格式 '{args.roi}'，期望 X0,Y0,X1,Y1", file=sys.stderr)
+                return 2
+            try:
+                roi_bbox = [float(p) for p in parts]
+            except ValueError:
+                print(f"错误：无效的 --roi 坐标 '{args.roi}'", file=sys.stderr)
+                return 2
+
+        res_tb = tune_bus_group_delay_json(
+            project_path=args.project,
+            group_name=args.group,
+            target_nets=target_nets,
+            target_max_skew_ps=args.max_skew_ps,
+            min_clearance_mil=args.min_clearance,
+            lock_core_zones=not args.no_lock_core,
+            roi_bbox=roi_bbox,
+            output_dir=args.out,
+            confirmed=bool(args.confirm),
+            validate_erc_drc=bool(args.erc_drc),
+        )
+        print(json.dumps(res_tb, indent=2, ensure_ascii=False))
+        return 0 if res_tb.get("ok") else 1
 
     return 0
 

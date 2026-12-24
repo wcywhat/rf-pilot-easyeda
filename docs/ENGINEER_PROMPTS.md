@@ -7,7 +7,7 @@
 
 ## 一、核心工作流：60+ 项体检 → 分级重塑方案 → 勾选改参 → 确认执行
 
-系统内置 **81 条确定性排雷规则代码**（覆盖连通性、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC）、**29 个标准 MCP 工具**（含双向单片电源拓扑替换 `plan/execute_power_topology_swap`、接口扩展与内联 ESD `plan/execute_interface_expansion`、2L→4L 升层 `plan/execute_2layer_to_4layer_upgrade`、立创在线 PDF 数据手册解析 `ingest_mcu_datasheet`、自研 45° 多层 A\* 与耦合差分蛇形等长 `relocate_and_route_pcb` 与跨封装重绘 `upgrade_mcu_cross_package`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
+系统内置 **86 条确定性排雷规则代码**（覆盖连通性、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC，以及 **6~8+ 层高速总线皮秒级时序/双参考面跨分割/Via Stub 谐振与多路 PMIC/BGA 电源审计**）、**31 个标准 MCP 工具**（含 8 层总线与 PMIC 审计 `audit_highspeed_bus_and_pmic`、核心锁区皮秒级蛇形等长 `tune_bus_group_delay`、双向单片电源拓扑替换 `plan/execute_power_topology_swap`、接口扩展与内联 ESD `plan/execute_interface_expansion`、2L→4L 升层 `plan/execute_2layer_to_4layer_upgrade`、立创在线 PDF 数据手册解析 `ingest_mcu_datasheet`、自研 45° 多层 A\* 与耦合差分蛇形等长 `relocate_and_route_pcb` 与跨封装重绘 `upgrade_mcu_cross_package`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
 
 调用 `plan_board_reshape`（或 `rf-pilot reshape-plan`）后，所有问题与改版建议会按风险与边界分成四级：
 
@@ -310,9 +310,38 @@
 
 > 下单前仍需人工核对：Gerber 预览、器件旋转方向（以嘉立创下单页预览为准）、板厚与表面工艺。DRC 为 0 只代表铜皮间距和连接没问题；器件本体重叠由第 81 项体检另外检查，但高度干涉、插拔空间等仍要人工看。
 
+### 📋 提示词模板 11：6~8 层 Linux SoC 大板核心锁区体检与皮秒级总线调优（以立创·泰山派 RK3566 为例）
+
+**第 1 轮（只读 8 层高速总线皮秒时序 + 多路 PMIC/BGA 电源体检，零文件修改）：**
+```text
+请对 `<8层工程路径，例如 output/taishanpi_rk3566/PCB_RK3566.epcb2>` 调用 `audit_highspeed_bus_and_pmic` 和 `preflight_check`，帮我用大白话梳理：
+1) 哪些高速总线组（LPDDR4/eMMC/SDMMC/MIPI/HDMI/RGMII/USB3）皮秒级（ps）偏斜超标或存在“等长但跨层导致的速度陷阱”；
+2) 内层带状线有哪些双参考面跨分割和 GHz Via Stub 谐振风险；
+3) 多路 PMIC（如 RK809）电源树、大电流核心轨过孔阵列与 BGA 背面高频退耦是否达标；
+4) 哪些核心区（BGA/DDR/PMIC/eMMC）已被自动硬锁定不可破坏，哪些外围超偏斜总线适合做局部安全 `ps` 蛇形调优。
+先只读汇报，不要改动任何文件。
+```
+
+**第 2 轮（确认后在隔离副本执行核心锁区局部皮秒级蛇形调优）：**
+```text
+确认不动任何 BGA/DDR/PMIC 核心锁定区，请对 `<工程路径>` 的 `RGMII_PHY_RX` 总线组调用 `tune_bus_group_delay(group_name="RGMII_PHY_RX", lock_core_zones=true, confirmed=true, validate_erc_drc=true)` 输出到隔离目录，把调优前后皮秒偏斜、新增 45° 蛇形波、实测最小净距、核心区零触碰证明、双栏 SVG 报告 `report_bus_tune.html` 与 `ECO.md` 路径汇报给我。
+```
+
+**对应 CLI 命令：**
+```powershell
+# 1. 只读 8 层总线皮秒时序 + 多路 PMIC/BGA 审计
+.venv\Scripts\python.exe -m rf_pilot.cli audit-bus-pmic output/taishanpi_rk3566/PCB_RK3566.epcb2
+
+# 2. 只读预演皮秒级蛇形等长（CONFIRMATION_REQUIRED，零落盘）
+.venv\Scripts\python.exe -m rf_pilot.cli tune-bus output/taishanpi_rk3566/PCB_RK3566.epcb2 --group RGMII_PHY_RX
+
+# 3. 确认后在隔离目录执行（自动硬锁 5 大核心区 + 输出双栏 SVG 与 ECO.md）
+.venv\Scripts\python.exe -m rf_pilot.cli tune-bus output/taishanpi_rk3566/PCB_RK3566.epcb2 --group RGMII_PHY_RX --confirm --out output/rk3566_rgmii_tuned
+```
+
 ---
 
-## 七、真实能力边界对照表 & 29 工具速查
+## 七、真实能力边界对照表 & 31 工具速查
 
 ### 1. 真实能力边界对照表（100% 对齐当前代码实测行为）
 
@@ -326,17 +355,18 @@
 | **安全 GPIO 重映射 (场景 C)** | ESP32-S3/ESP32/STM32 全系列/RP2040 安全空闲脚识别（含 STM32 SWD/BOOT0/JTAG/PC13~15 防呆）；原理图剥离与重连；先清 PCB 旧焊盘走线再改 `PAD_NET`；尝试防撞折线拉线；生成 `board_pins.h` 与 `ECO.md` | 剩余 0 个安全空闲 GPIO 时绝不强占 Flash/PSRAM/Strapping/SWD/BOOT0/已占用脚；局部走线过密受阻时保留干净 `PAD_NET` 飞线并在 `ECO.md` 提醒人工拉线，不推挤全板其它信号总线 |
 | **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册、内置库或立创系统库在线抓取原厂 PDF；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔 + `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
 | **主控换芯：跨架构 / 跨封装重绘 (`upgrade_mcu_cross_package` + `evaluate_mcu_swap`)** | 面向中小型开发板/最小系统板跨架构升级至无线模组（如 `STM32F103C8T6 → ESP32-S3-WROOM-1-N16R8 C2913202`），由共享 `BoardConstraintSet` 驱动 + 全分支 3 阶段自检返工闭环（含耦合差分 45° 蛇形等长、`≤54mil` 伴随回流地孔、丝印自动避让、`POUR_COVERAGE_ANOMALY` 扩边、板边地孔、干路加粗与 `DRC > 0` 拆线重布），实现 `40/40 (100%)` 布通、`ERC=0`、`DRC=0` 与 81 项体检 `0 CRITICAL / 0 WARNING` | 若 `allow_board_expand=False` 且原板物理宽度放不下新模组+天线净空则拒绝盲塞（`BOARD_TOO_SMALL_REQUIRES_EXPANSION`）；对 500 器件 8 层 DDR4/BGA 复杂主板诚实转 `MANUAL_REVIEW` 输出迁移表与 `board_pins_draft.h` |
-| **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件保护与小阻容推挤）；自研 45° 多层 Steiner A\* 与耦合差分 45° 蛇形等长重布；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版与局部/中小板（数十网络级）物理感知布局与布线修正**，不是 500 器件 8 层 DDR4/BGA 工业全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
+| **6~8+ 层 Linux SoC 大板审计与核心锁区局部外科手术 (`audit_highspeed_bus_and_pmic` + `tune_bus_group_delay`)** | 1 秒内完成 16 组高速总线皮秒 `ToF`（区分外层微带/内层带状线/过孔 Z 延时）与跨层速度陷阱检出、8 层双参考面跨分割、Via Stub $\lambda/4$ 谐振、多路 PMIC 电源树/过孔阵列载流/BGA 背面高频退耦审计；自动硬锁定 BGA/DDR/PMIC/eMMC 核心区（0 破坏），在外围宽敞走廊完成局部安全 45° 皮秒级蛇形等长（如 RK3566 `RGMII_PHY_RX` `35.32→24.52 ps PASS`）、耐压修复与异网换层缝合电容补齐，过官方 `format validate` 0 新增错与 8 层 0 碰撞复验 | **绝不宣称全自动推倒重画 565 球 BGA / LPDDR4 扇出与 8 层全板布线**：所有位于核心锁定区内的 DDR/BGA 走线保持 100% 哈希零改动；外围走廊确实无碰撞空位时诚实保留并汇报，绝不强塞引发短路 |
+| **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件与 `auto_lock_core_zones` 保护、小阻容推挤）；自研 `STRtree` 加速 45° 任意 N 层（`routing_layers="auto"` + `roi_bbox`）Steiner A\* 与耦合差分 45° 蛇形等长重布；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版中小板全板布线与 6~8 层大板 ROI 锁区局部修正**，不是 500 器件 8 层 DDR4/BGA 全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
 | **实机闭环与验签** | 连接 `lceda-pro v4.1.70+`；`.epru` 备份；单源真值 `importChanges` 同步；`format validate`；`rebuildAllCopperRegions()`；原生 `ERC + DRC` 验签 | 无桌面客户端纯服务器环境不运行原生 ERC/DRC（自动回退至离线 Shapely DRC）；实机同步途中遇错立即中止且不调用 `save()` |
 
-### 2. 29 个标准 MCP 工具速查
+### 2. 31 个标准 MCP 工具速查
 
 - **体检与摘要（5）**：`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`
 - **射频/差分物理求解与防撞调优（5）**：`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`
 - **客户端实时巡检/高亮/选型/手术/三端同步（6）**：`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`validate_with_lceda`
 - **人机协同整板重塑、数据手册换芯、45° 多层布局布线与跨封装整板重绘（6）**：`plan_board_reshape`、`execute_board_reshape`、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）、`upgrade_mcu_cross_package`（#22）
 - **双向电源拓扑替换、接口扩展/内联 ESD 与 2L→4L 升层（6）**：`plan_power_topology_swap`（#23）、`execute_power_topology_swap`（#24）、`plan_interface_expansion`（#25）、`execute_interface_expansion`（#26）、`plan_2layer_to_4layer_upgrade`（#27）、`execute_2layer_to_4layer_upgrade`（#28）
-- **生产包导出（1）**：`export_manufacturing_pack`（#29）
+- **生产包导出与 6~8 层 Linux SoC 高速总线/PMIC 审计调优（3）**：`export_manufacturing_pack`（#29）、`audit_highspeed_bus_and_pmic`（#30）、`tune_bus_group_delay`（#31）
 
 ---
 

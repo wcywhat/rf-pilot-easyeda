@@ -25,12 +25,17 @@ except ImportError:
 from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
 from rf_pilot.eprj3.sch_parser import find_esch2_files, parse_esch2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
+from rf_pilot.engine.bus_timing import audit_highspeed_bus_timing
 from rf_pilot.engine.circuit_digest import extract_circuit_digest
 from rf_pilot.engine.cross_pkg_upgrade import upgrade_mcu_cross_package as engine_upgrade_mcu_cross_package
 from rf_pilot.engine.datasheet_ingest import ingest_mcu_datasheet, list_builtin_mcu_profiles
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
-from rf_pilot.engine.layout_router import relocate_and_route_pcb as engine_relocate_and_route_pcb
+from rf_pilot.engine.layout_router import (
+    _resolve_epcb2_path,
+    relocate_and_route_pcb as engine_relocate_and_route_pcb,
+    tune_bus_group_delay as engine_tune_bus_group_delay,
+)
 from rf_pilot.engine.layer_upgrade import (
     execute_2layer_to_4layer_upgrade as engine_execute_2layer_to_4layer_upgrade,
     plan_2layer_to_4layer_upgrade as engine_plan_2layer_to_4layer_upgrade,
@@ -41,6 +46,7 @@ from rf_pilot.engine.interface_expansion import (
 )
 from rf_pilot.engine.manufacturing import export_manufacturing_pack as engine_export_manufacturing_pack
 from rf_pilot.engine.mcu_swap import evaluate_mcu_swap as engine_evaluate_mcu_swap
+from rf_pilot.engine.pmic_audit import audit_pmic_and_bga_power
 from rf_pilot.engine.power_topology import (
     execute_power_topology_swap as engine_execute_power_topology_swap,
     plan_power_topology_swap as engine_plan_power_topology_swap,
@@ -1263,9 +1269,11 @@ def relocate_and_route_pcb_json(
     net_rules: dict[str, dict[str, Any]] | None = None,
     locked_designators: list[str] | None = None,
     grid_mil: float | None = None,
-    routing_layers: list[int] | None = None,
+    routing_layers: list[int] | str | None = None,
     ref_gnd_layer: int | None = None,
     min_clearance_mil: float = 7.0,
+    roi_bbox: list[float] | None = None,
+    auto_lock_core_zones: bool = False,
     enable_ripup_and_reroute: bool = True,
     enable_congestion_push: bool = True,
     add_hs_return_gnd_vias: bool = True,
@@ -1278,6 +1286,11 @@ def relocate_and_route_pcb_json(
 ) -> dict[str, Any]:
     """Relocate/rotate PCB components with collision & neighbor-push guards, then re-route affected nets using our custom physics-aware 45° multi-layer A* Steiner router (NOT EasyEDA's built-in Beta autorouter)."""
     try:
+        rl_arg: tuple[int, ...] | str = (
+            routing_layers
+            if isinstance(routing_layers, str)
+            else (tuple(routing_layers) if routing_layers else (1, 2))
+        )
         return engine_relocate_and_route_pcb(
             project_path,
             component_moves=component_moves,
@@ -1285,9 +1298,11 @@ def relocate_and_route_pcb_json(
             net_rules=net_rules,
             locked_designators=locked_designators,
             grid_mil=grid_mil,
-            routing_layers=tuple(routing_layers) if routing_layers else (1, 2),
+            routing_layers=rl_arg,
             ref_gnd_layer=ref_gnd_layer,
             min_clearance_mil=min_clearance_mil,
+            roi_bbox=roi_bbox,
+            auto_lock_core_zones=auto_lock_core_zones,
             enable_ripup_and_reroute=enable_ripup_and_reroute,
             enable_congestion_push=enable_congestion_push,
             add_hs_return_gnd_vias=add_hs_return_gnd_vias,
@@ -1310,9 +1325,11 @@ def mcp_relocate_and_route_pcb(
     net_rules: dict[str, dict[str, Any]] | None = None,
     locked_designators: list[str] | None = None,
     grid_mil: float | None = None,
-    routing_layers: list[int] | None = None,
+    routing_layers: list[int] | str | None = None,
     ref_gnd_layer: int | None = None,
     min_clearance_mil: float = 7.0,
+    roi_bbox: list[float] | None = None,
+    auto_lock_core_zones: bool = False,
     enable_ripup_and_reroute: bool = True,
     enable_congestion_push: bool = True,
     add_hs_return_gnd_vias: bool = True,
@@ -1323,7 +1340,7 @@ def mcp_relocate_and_route_pcb(
     live_session_id: str | None = None,
     save_live_after: bool = False,
 ) -> str:
-    """Constraint-aware PCB component relocation + custom physics-aware 45° multi-layer A* Steiner router (GND split avoidance, 3W crosstalk repulsion, automatic L1<->L2 crossing vias + HS return GND vias, Rip-up & Reroute, neighbor congestion push, orphan GND reconnection). Runs read-only in-memory preview (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
+    """Constraint-aware PCB component relocation + custom physics-aware 45° multi-layer A* Steiner router (GND split avoidance, 3W crosstalk repulsion, automatic L1<->L2 crossing vias + HS return GND vias, Rip-up & Reroute, neighbor congestion push, orphan GND reconnection, ROI windowing & core-zone hard locking). Runs read-only in-memory preview (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
     kw = dict(
         project_path=project_path,
         component_moves=component_moves,
@@ -1334,6 +1351,8 @@ def mcp_relocate_and_route_pcb(
         routing_layers=routing_layers,
         ref_gnd_layer=ref_gnd_layer,
         min_clearance_mil=min_clearance_mil,
+        roi_bbox=roi_bbox,
+        auto_lock_core_zones=auto_lock_core_zones,
         enable_ripup_and_reroute=enable_ripup_and_reroute,
         enable_congestion_push=enable_congestion_push,
         add_hs_return_gnd_vias=add_hs_return_gnd_vias,
@@ -1701,6 +1720,123 @@ def mcp_export_manufacturing_pack(
         include_3d_step=include_3d_step,
     )
     return _mcp_json_with_trace("export_manufacturing_pack", kw, lambda: export_manufacturing_pack_json(**kw))
+
+
+def audit_highspeed_bus_and_pmic_json(
+    project_path: str,
+    max_skew_overrides: dict[str, float] | None = None,
+    rail_currents_a: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Read-only multilayer high-speed bus timing (ps Time-of-Flight, dual-ref splits, via stubs) and PMIC/BGA power audit."""
+    try:
+        epcb2_path, _ = _resolve_epcb2_path(project_path)
+        doc = parse_epcb2(epcb2_path)
+        bus_rep = audit_highspeed_bus_timing(doc, max_skew_overrides=max_skew_overrides)
+        pmic_rep = audit_pmic_and_bga_power(doc, rail_currents_a=rail_currents_a)
+        return {
+            "ok": True,
+            "source_epcb2": str(epcb2_path),
+            "project_name": bus_rep.project_name,
+            "copper_layer_count": bus_rep.copper_layer_count,
+            "total_board_thickness_mil": bus_rep.total_board_thickness_mil,
+            "summary": {
+                "bus_group_count": len(bus_rep.bus_groups),
+                "bus_timing_fail_count": bus_rep.timing_skew_fail_count,
+                "cross_layer_velocity_trap_count": bus_rep.cross_layer_velocity_trap_count,
+                "dual_ref_split_count": bus_rep.dual_ref_split_count,
+                "via_stub_issue_count": bus_rep.via_stub_issue_count,
+                "pmic_count": pmic_rep.pmic_count,
+                "dcdc_count": pmic_rep.dcdc_count,
+                "ldo_count": pmic_rep.ldo_count,
+                "power_tree_edge_count": len(pmic_rep.power_tree_edges),
+                "locked_core_zone_count": len(pmic_rep.locked_core_zones),
+                "pmic_issue_count": len(pmic_rep.issues),
+            },
+            "bus_timing": bus_rep.to_dict(),
+            "pmic_power": pmic_rep.to_dict(),
+        }
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="audit_highspeed_bus_and_pmic")
+def mcp_audit_highspeed_bus_and_pmic(
+    project_path: str,
+    max_skew_overrides: dict[str, float] | None = None,
+    rail_currents_a: dict[str, float] | None = None,
+) -> str:
+    """Strictly read-only 6–8+ layer High-Speed Bus Timing & PMIC/BGA Power Auditor: computes exact stackup layer propagation delay (ps/mil), catches cross-layer velocity traps, inner stripline dual-reference-plane splits, GHz via-stub quarter-wave resonances, multi-rail PMIC/DC-DC power trees, core power via-array ampacity, BGA backside HF decoupling coverage, and hard-locked BGA/DDR/PMIC core zones."""
+    kw = dict(
+        project_path=project_path,
+        max_skew_overrides=max_skew_overrides,
+        rail_currents_a=rail_currents_a,
+    )
+    return _mcp_json_with_trace("audit_highspeed_bus_and_pmic", kw, lambda: audit_highspeed_bus_and_pmic_json(**kw))
+
+
+def tune_bus_group_delay_json(
+    project_path: str,
+    group_name: str = "",
+    target_nets: list[str] | None = None,
+    target_max_skew_ps: float | None = None,
+    min_clearance_mil: float = 5.0,
+    lock_core_zones: bool = True,
+    roi_bbox: list[float] | None = None,
+    output_dir: str = "",
+    confirmed: bool = False,
+    validate_erc_drc: bool = False,
+) -> dict[str, Any]:
+    """Core-locked picosecond-domain 45° serpentine delay tuning for high-speed bus groups on 4–8+ layer PCBs."""
+    try:
+        res = engine_tune_bus_group_delay(
+            project_path,
+            group_name=group_name,
+            target_nets=target_nets,
+            target_max_skew_ps=target_max_skew_ps,
+            min_clearance_mil=min_clearance_mil,
+            lock_core_zones=lock_core_zones,
+            roi_bbox=roi_bbox,
+            output_dir=(output_dir or None),
+            confirmed=confirmed,
+            validate_erc_drc=validate_erc_drc,
+        )
+        if isinstance(res.get("locked_core_zones"), list):
+            res["locked_core_zones"] = [
+                {k: v for k, v in z.items() if k != "polygon"} if isinstance(z, dict) else z
+                for z in res["locked_core_zones"]
+            ]
+        return res
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool(name="tune_bus_group_delay")
+def mcp_tune_bus_group_delay(
+    project_path: str,
+    group_name: str = "",
+    target_nets: list[str] | None = None,
+    target_max_skew_ps: float | None = None,
+    min_clearance_mil: float = 5.0,
+    lock_core_zones: bool = True,
+    roi_bbox: list[float] | None = None,
+    output_dir: str = "",
+    confirmed: bool = False,
+    validate_erc_drc: bool = False,
+) -> str:
+    """HITL-gated picosecond-domain (ps) 45° serpentine bus delay tuner: compensates true layer-dependent Time-of-Flight skew across outer microstrip and inner stripline layers using STRtree collision avoidance, automatically hard-locks BGA/DDR/PMIC core zones (`lock_core_zones=True`), and emits `report_bus_tune.html` + `ECO.md`. Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
+    kw = dict(
+        project_path=project_path,
+        group_name=group_name,
+        target_nets=target_nets,
+        target_max_skew_ps=target_max_skew_ps,
+        min_clearance_mil=min_clearance_mil,
+        lock_core_zones=lock_core_zones,
+        roi_bbox=roi_bbox,
+        output_dir=output_dir,
+        confirmed=confirmed,
+        validate_erc_drc=validate_erc_drc,
+    )
+    return _mcp_json_with_trace("tune_bus_group_delay", kw, lambda: tune_bus_group_delay_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

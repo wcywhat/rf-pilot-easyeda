@@ -236,7 +236,7 @@ def test_new_7_mcp_tools_agent_and_cli_wiring(tmp_path: Path, capsys: pytest.Cap
         "export_manufacturing_pack",
     ]
     tool_names = [t.name for t in mcp._tool_manager.list_tools()]
-    assert len(tool_names) == 29
+    assert len(tool_names) == 31
     schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
     dispatch = _default_tool_dispatch()
     for name in new_tools:

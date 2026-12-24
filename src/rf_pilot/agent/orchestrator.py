@@ -13,6 +13,7 @@ from rf_pilot.mcp_server import (
     apply_board_fix_json,
     apply_diff_pair_fix_json,
     apply_rf_fix_json,
+    audit_highspeed_bus_and_pmic_json,
     calculate_transmission_line,
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
@@ -37,6 +38,7 @@ from rf_pilot.mcp_server import (
     search_lcsc_part_json,
     sync_bom_and_run_erc_json,
     trace_rf_chain_json,
+    tune_bus_group_delay_json,
     upgrade_mcu_cross_package_json,
     validate_with_lceda_json,
 )
@@ -69,7 +71,7 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
    - 随后用通俗直白的“大白话”向工程师汇报分级建议、`plan_hash`、条目编号（如 `RSH-001`）、可调参数（如 `lcsc_id`、`to_pin`、`target_width_mil`）及人工边界提醒，并**立刻停下来等待工程师确认勾选或调整参数**；
    - 在工程师明确回复确认之前，**严禁擅自调用 `execute_board_reshape(confirmed=True)`**，绝不越权改板！仅当工程师明确确认后，才按其勾选的 `approved_item_ids` / `rejected_item_ids` / `item_overrides` 调用 `execute_board_reshape(confirmed=True, ...)` 执行；若方案包含 `mcu_swap` 域，需检查返回的 `post_swap_verification` 是否已收敛（`converged=true`）并如实汇报残留边界项。
 8. 物理约束 PCB 布局调整与自研 45° 多层 A* 布线工作流（`relocate_and_route_pcb`）：
-   - 当用户要求挪动器件位置（如把退耦电容拉近主控电源脚、给新元件腾位置）并对受影响网络执行 45° 物理感知重布线（避开参考地跨分割槽、3W 串扰排斥、自动换层过孔+高速回流地孔、拆线重布 Rip-up & Reroute、自动补全孤立 GND 焊盘接地）时，先调用 `relocate_and_route_pcb(..., confirmed=False)` 做纯内存零落盘预演，汇报移位坐标、布通率、换层孔与参考地覆盖率；待工程师确认后再调用 `confirmed=True` 写回 `.eprj3` 工程或实时同步至嘉立创EDA画布并触发原生 DRC 验签。
+   - 当用户要求挪动器件位置（如把退耦电容拉近主控电源脚、给新元件腾位置）并对受影响网络执行 45° 物理感知重布线（避开参考地跨分割槽、3W 串扰排斥、自动换层过孔+高速回流地孔、拆线重布 Rip-up & Reroute、自动补全孤立 GND 焊盘接地）时，先调用 `relocate_and_route_pcb(..., confirmed=False)` 做纯内存零落盘预演，汇报移位坐标、布通率、换层孔与参考地覆盖率；对 6–8 层 BGA/DDR 大板可传入 `routing_layers="auto"`、`roi_bbox` 与 `auto_lock_core_zones=True` 以仅在局部 ROI 窗口重布并硬锁定核心区；待工程师确认后再调用 `confirmed=True` 写回 `.eprj3` 工程或实时同步至嘉立创EDA画布并触发原生 DRC 验签。
 9. 跨封装 / 跨架构整板主控升级重绘工作流（`upgrade_mcu_cross_package`）：
    - 当用户要求将旧主控跨封装/跨架构升级（如 `STM32F103C8T6` → `ESP32-S3-WROOM-1-N16R8`）并允许重画原理图、自动扩板并重新布局布线时，先调用 `upgrade_mcu_cross_package(..., confirmed=False)` 输出只读架构变换方案（待删旧外围、电源 LDO/大电容升规、零交叉引脚映射表与扩板尺寸）；待工程师确认后再传入 `confirmed=True` 自动拉取立创官方符号/封装重建原理图（`ERC`）+ 导入 4 层 PCB + 顶部天线全层净空与内层 `GND/3V3` 铺铜 + 自研 45° 多层 A* 全板布线 + 3 阶段自检返工闭环 + 原生 `ERC/DRC` 与 81 项体检复审，输出可直接打开的新 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_upgrade.html`。
 10. 双向电源拓扑替换工作流（`plan_power_topology_swap` / `execute_power_topology_swap` — 覆盖《电源设计 AI 助手》）：
@@ -82,6 +84,9 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
 13. 一键导出嘉立创生产包（`export_manufacturing_pack`）：
    - 当用户要求导出 Gerber/贴片坐标/生产 BOM 或准备打样下单时调用；它不修改工程，输出官方 Gerber ZIP（含钻孔）、`bom_jlcpcb_smt.csv`、`cpl_jlcpcb_smt.csv`、`fab_notes.md` 及可选 3D STEP；
    - 若返回 `BLOCKED_BY_DRC`，必须如实汇报 `reason` 并先修板或重跑，**严禁擅自传 `force=true`**，仅当工程师看过拦截原因并明确同意后才可放行；若 `gerber_exported` 为 false，不得声称 Gerber 已导出；`gate_summary.drc_total > 0` 时要提醒仍有未连通等其他 DRC 项。
+14. 8 层高速总线皮秒级等长与多轨 PMIC/BGA 电源审计工作流（`audit_highspeed_bus_and_pmic` / `tune_bus_group_delay`）：
+   - 当审查 6–8+ 层 Linux SoC/BGA/LPDDR/eMMC/MIPI/HDMI/USB3 复杂板卡时，先调用只读工具 `audit_highspeed_bus_and_pmic` 检测跨层传播速度陷阱（ps 飞行时间偏斜）、内层带状线双参考平面跨分割、高速过孔残桩谐振、多轨 PMIC/DCDC 电源树、大电流过孔阵列载流与 BGA 背面退耦覆盖及核心锁定区；
+   - 如需修补偏斜总线组，先调用 `tune_bus_group_delay(..., confirmed=False)` 做核心区硬锁定下的皮秒级蛇形等长内存预演，确认后再传 `confirmed=True` 落盘输出修补工程、`report_bus_tune.html` 与 `ECO.md`。
 """
 
 
@@ -497,6 +502,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "routing_layers": {"type": "array", "items": {"type": "integer"}},
                     "ref_gnd_layer": {"type": "integer"},
                     "min_clearance_mil": {"type": "number", "default": 7.0},
+                    "roi_bbox": {"type": "array", "items": {"type": "number"}},
+                    "auto_lock_core_zones": {"type": "boolean", "default": False},
                     "enable_ripup_and_reroute": {"type": "boolean", "default": True},
                     "enable_congestion_push": {"type": "boolean", "default": True},
                     "add_hs_return_gnd_vias": {"type": "boolean", "default": True},
@@ -668,6 +675,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_highspeed_bus_and_pmic",
+            "description": "只读 6–8+ 层高速总线皮秒级时序（跨层速度陷阱、内层带状线双参考面跨分割、GHz 过孔残桩谐振）与多轨 PMIC/DC-DC 电源树、功率过孔阵列载流、BGA 背面退耦及核心锁定区全面审计。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "max_skew_overrides": {"type": "object"},
+                    "rail_currents_a": {"type": "object"},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "tune_bus_group_delay",
+            "description": "HITL 确认门控的高速总线组皮秒级（ps）45° 局部蛇形等长调优器：按层别实际传播延迟（外层微带线 vs 内层带状线）补偿真实 ps 偏斜，自动硬锁定 BGA/DDR/PMIC 核心区并基于 STRtree 零碰撞避让，输出修补工程、`report_bus_tune.html` 与 `ECO.md`。默认 confirmed=false 仅内存预演。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "group_name": {"type": "string", "default": ""},
+                    "target_nets": {"type": "array", "items": {"type": "string"}},
+                    "target_max_skew_ps": {"type": "number"},
+                    "min_clearance_mil": {"type": "number", "default": 5.0},
+                    "lock_core_zones": {"type": "boolean", "default": True},
+                    "roi_bbox": {"type": "array", "items": {"type": "number"}},
+                    "output_dir": {"type": "string", "default": ""},
+                    "confirmed": {"type": "boolean", "default": False},
+                    "validate_erc_drc": {"type": "boolean", "default": False},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
 ]
 
 
@@ -702,6 +748,8 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "plan_2layer_to_4layer_upgrade": plan_2layer_to_4layer_upgrade_json,
         "execute_2layer_to_4layer_upgrade": execute_2layer_to_4layer_upgrade_json,
         "export_manufacturing_pack": export_manufacturing_pack_json,
+        "audit_highspeed_bus_and_pmic": audit_highspeed_bus_and_pmic_json,
+        "tune_bus_group_delay": tune_bus_group_delay_json,
     }
 
 

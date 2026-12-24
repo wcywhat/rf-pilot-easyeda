@@ -19,14 +19,14 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（219 项测试；最近一次全仓结果见第四节）
+## 二、当前已完成的核心架构与功能（231 项测试；最近一次全仓结果见第四节）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
    - `sch_parser.py`：解析 `.esch2` / `SCH_PAGE`；`SafeEschPatcher` 支持原理图新增阻容元件、多分支 `WIRE`/`LINE`/`ATTR(NET)` 断线重连、引脚重映射与属性同步。
 2. **TXLINE 级 6 拓扑电磁物理与分布 ABCD 匹配引擎（`src/rf_pilot/physics/` & `rlc_audit.py`）**
    - 微带线、带状线、CPW、CPWG、耦合微带差分、耦合带状线差分的色散阻抗与导体/介质损耗（dB/cm）正逆向求解；嘉立创 2/4/6/8 层及 Rogers 叠层库（缺 `LAYER_PHYS` 显式告警绝不盲猜）；串入微带线真实电长度相位的二端口复数 ABCD 矩阵 $Z_{\text{in}}$ 与 $S_{11}/S_{21}$ 核算。
-3. **81 条确定性排雷与版面体检规则 + 单一共享约束中心（`src/rf_pilot/engine/` + `constraints.py`）**
+3. **86 条确定性排雷与版面体检规则 + 单一共享约束中心（`src/rf_pilot/engine/` + `constraints.py` + `bus_timing.py` + `pmic_audit.py`）**
    - `constraints.py`（`BoardConstraintSet`）：将裁判与布线器统一至同一份约束源，自动发现全板差分对（`USB/DP/DM/CAN_H/L/RS485/MIPI/HDMI` 等）并反解叠层 `(W, S)`，按 `IPC-2152` 与目标主控峰值电流动态计算电源干路最小线宽与过孔数，汇总单端高速时钟、板框安全区、全层天线 `PROHIBIT` 与丝印禁压区；
    - 上电防呆与 `R/L/C` 耐压防爆（电源短路/断路、电容耐压过载、稳压 `FB/ADJ` 分压、漏标 `Value`、板框外悬空器件）；
    - **ESP32 + STM32 全家族主控引脚防呆**（ESP32-S3 Octal PSRAM `GPIO35~37` / `GPIO45` Strapping；STM32 `PA13/14 SWD` 占用、`BOOT0` 悬空、`PB3/4/PA15 JTAG` 陷阱、`PC13~15` `3mA` 弱驱动与晶振复用）；
@@ -49,7 +49,9 @@
 10. **2 层板一键升 4 层板重构引擎（`layer_upgrade.py`，MCP #27/#28）与全局统一 81 项 + 原生 DRC 自愈质量门（`self_heal.py`）**
    - `layer_upgrade.py`：严格 HITL 门禁与 `ALREADY_MULTILAYER` 保护；自动为 2 层板添加原生 V3 `L15 Inner1_GND` + `L17 Inner2_PWR` 内电层与 `JLC04161H-3313` `LAYER_PHYS` 叠层、全板内层铺铜（自动裁切 `PROHIBIT` 天线净空）、SMD `GND` 焊盘防撞打地孔、零孤立清理外层冗余地线、调细 50Ω/差分线宽、补打板边 `SUTURE` 屏蔽地孔。
    - **全局统一出厂自愈质量门（`src/rf_pilot/engine/self_heal.py`）**：已接入**全部 5 个修改 PCB 的引擎**（`interface_expansion` / `power_topology` / `layer_upgrade` / `layout_router` / `cross_pkg_upgrade`），交卷前自动执行离线优先极速自愈（81 项体检 + 差分物理 + Shapely 净距：丝印自动避让、板边屏蔽地孔、细电源干路 IPC-2152 加粗、差分回流地孔与 45° 蛇形、DRC 间距冲突拆线重布）再跑官方 `lceda-pro` 重铺铜 + 原生 DRC 终审，透明输出 `self_heal_rounds` 与诚实 `remaining_findings`。
-11. **29 个标准 MCP 工具 + 5 个开源复现案例 + 实机 `ERC=0 & DRC=0` 闭环**
+11. **31 个标准 MCP 工具 + 6~8 层 Linux SoC 核心锁区体检/外科手术引擎 + 5 个开源复现案例 + 实机 `ERC=0 & DRC=0` 闭环**
+   - `bus_timing.py`（规则 #82~#84：`BUS_GROUP_TIMING_SKEW` / `STRIPLINE_DUAL_REF_PLANE_SPLIT` / `HS_VIA_STUB_RESONANCE`）与 `pmic_audit.py`（规则 #85~#86：`PMIC_POWER_VIA_ARRAY_UNDERSIZED` / `BGA_BACKSIDE_DECOUPLING_SPARSE` + `detect_locked_core_zones`）；
+   - `audit_highspeed_bus_and_pmic`（#30 / `rf-pilot audit-bus-pmic`）与 `tune_bus_group_delay`（#31 / `rf-pilot tune-bus`），配合 `layout_router.py` 的 Shapely `STRtree` 空间索引、任意 N 层自动信号层探测、`roi_bbox` 与 `auto_lock_core_zones` 硬锁定；
    - `export_manufacturing_pack`（#29 / `rf-pilot export-mfg`，`manufacturing.py`）：带门禁的嘉立创生产包导出；原生 DRC 没跑成时会拦截，不再当作通过；
    - `ir_drop.py`：第 80 项体检 `POWER_IR_DROP_EXCESSIVE`；`preflight.py::_check_component_body_overlap`：第 81 项体检 `COMPONENT_BODY_OVERLAP`；`subcircuit_report.py`：接口扩展与电源替换的改版前后双栏 SVG 报告；
    - `cases/` 内置 5 个完整案例：`esp32_2g4_4layer`、`lora_subg_split_gnd`、`usb_hs_diff_4layer`、`crowded_rf_self_heal_4layer`（7628 钳位 -> 自主切 3313 叠层多轮自纠）、**`full_board_reshape_4layer`（含完整 `.esch2` 原理图 + `.epcb2` 4层板的多域三端重塑、双向电源替换、CAN 接口扩展与 2L→4L 升级复现样板）**，外加 `cases/datasheets/` 数据手册样本。
@@ -59,7 +61,7 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 219 项自动化与实机测试
+# 1. 跑全套 231 项自动化与实机测试
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）
@@ -73,7 +75,11 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 
 ## 四、2026-12-24 收尾记录（换机完成，`lceda-pro 4.1.140`）
 
-- **实机结果**：在备份 `STM32_to_ESP32-S3-WROOM-1-N16R8.eprj3` 上同时加 OLED（`C42391438`）与蓝光 LED（`C72041`），`real_lcsc_sync=True`、`format=0`、`ERC=0`、原生 `DRC total=0`；随后真实导出 Gerber ZIP（17 个文件）与 STEP。
+- **2026-12-25 6~8 层 Linux SoC（立创·泰山派 RK3566）专项升级实测**：
+  - 确定性体检规则升至 **86 条**（+5：`BUS_GROUP_TIMING_SKEW` / `STRIPLINE_DUAL_REF_PLANE_SPLIT` / `HS_VIA_STUB_RESONANCE` / `PMIC_POWER_VIA_ARRAY_UNDERSIZED` / `BGA_BACKSIDE_DECOUPLING_SPARSE`），MCP/Agent/CLI 升至 **31 个工具**（+#30 `audit_highspeed_bus_and_pmic`、+#31 `tune_bus_group_delay`）。
+  - 在隔离副本 `output/rk3566_surgical_demo/`（原 `output/taishanpi_rk3566/PCB_RK3566.epcb2` SHA-256 零修改）完成 8 层实机审计与核心锁区外科手术：0.57s 识别 16 组高速总线 / 31 处双参考面跨分割 / 4 处 USB3 Via Stub 谐振 / 23 条 RK809-5 多级电源树 / 5 大硬锁定核心区（4,771 根线 + 721 颗孔 100% 哈希零改动），完成 `C258` 10V→25V 修复、2 颗 0402 100nF 异网换层缝合电容补齐、`RGMII_PHY_RX` 皮秒偏斜 `35.32→24.52 ps (PASS, -30.6%)` 与 `EMMC_BUS` `135.01→121.84 ps`，`lceda-pro format validate` 新增 0 错（`8→8`），Shapely 8 层 0 碰撞；另在 `cases/usb_hs_diff_4layer` 实机验证 `tune_bus_group_delay` `format=0` + 原生 `DRC total=0 / clearance=0`。
+  - **全仓 `pytest`（231 项）**：230 通过、1 跳过（需打开客户端窗口）、0 失败（含 2 项无头 `lceda-pro` 瞬时加载超时单跑复测通过）。
+- **2026-12-24 实机结果**：在备份 `STM32_to_ESP32-S3-WROOM-1-N16R8.eprj3` 上同时加 OLED（`C42391438`）与蓝光 LED（`C72041`），`real_lcsc_sync=True`、`format=0`、`ERC=0`、原生 `DRC total=0`；随后真实导出 Gerber ZIP（17 个文件）与 STEP。
 - **全仓 `pytest`（含实机，约 14～17 分钟）**：219 项中 218 通过、1 跳过（需打开客户端窗口）、0 失败（2026-12-25 单独运行）。实机测试期间不要并行其他重任务：曾因同时跑别的测试导致跨封装实机项超时失败，单独重跑即通过。
 - **`LEADERBOARD.md` 未刷新**：现有成绩是 Antigravity 宿主在 `47a0a60` 上跑的，代码已变，需在该宿主重新跑 Cases 1–3 后归档，不能沿用或代跑。
 - **修掉的真实缺陷**：

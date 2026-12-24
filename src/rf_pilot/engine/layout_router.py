@@ -28,8 +28,9 @@ from typing import Any
 
 import numpy as np
 from shapely import contains_xy
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, Point, Polygon, box as shapely_box
 from shapely.ops import unary_union
+from shapely.strtree import STRtree
 
 from ..eda.lceda_cli import LcedaCli
 from ..eprj3.geometry import (
@@ -486,33 +487,168 @@ def move_component_and_clean_stale_lines(
     return mv_info
 
 
+def discover_signal_routing_layers(doc: PcbDocument) -> list[int]:
+    """Return usable copper routing layers (auto-excluding dedicated single-net solid reference planes on 6–8L boards)."""
+    cu = doc.copper_layer_ids()
+    if len(cu) <= 2:
+        return [lid for lid in (1, 2) if lid in cu] or list(cu)
+
+    # Outer layers (1, 2) are always routable; inner layers are routable unless dominated by a solid GND/PWR plane
+    line_cnt: dict[int, int] = {}
+    for ln in doc.lines.values():
+        line_cnt[ln.layer_id] = line_cnt.get(ln.layer_id, 0) + 1
+    for ac in doc.arcs.values():
+        line_cnt[ac.layer_id] = line_cnt.get(ac.layer_id, 0) + 1
+
+    pour_nets: dict[int, set[str]] = {}
+    for pr in doc.pours.values():
+        if pr.net_name:
+            pour_nets.setdefault(pr.layer_id, set()).add(pr.net_name.strip().upper())
+
+    routable: list[int] = []
+    for lid in cu:
+        if lid in (1, 2):
+            routable.append(lid)
+            continue
+        pnets = pour_nets.get(lid, set())
+        lcnt = line_cnt.get(lid, 0)
+        is_dedicated_gnd = bool(pnets) and all(is_ground_net_name(n) for n in pnets) and lcnt < 25
+        is_dedicated_pwr = bool(pnets) and lcnt < 40 and all(
+            is_ground_net_name(n) or bool(_PWR_NET_RE.search(n)) for n in pnets
+        )
+        if not is_dedicated_gnd and not is_dedicated_pwr:
+            routable.append(lid)
+    return routable or [lid for lid in (1, 2) if lid in cu] or list(cu)
+
+
+class _LayerSpatialIndex:
+    """Shapely STRtree spatial index accelerating local obstacle queries on 500-part / 15k-primitive 8L boards."""
+
+    def __init__(self, items: list[tuple[Any, str, str, str]]) -> None:
+        # Each item: (geometry, net_upper, kind, primitive_id)
+        self.items = [(g, nu, kind, pid) for g, nu, kind, pid in items if g is not None and not g.is_empty]
+        self.geoms = [it[0] for it in self.items]
+        self.tree = STRtree(self.geoms) if self.geoms else None
+
+    def query_items(self, query_geom: Any) -> list[tuple[Any, str, str, str]]:
+        if self.tree is None or query_geom is None or query_geom.is_empty:
+            return []
+        idxs = self.tree.query(query_geom)
+        return [self.items[int(i)] for i in idxs]
+
+    def intersects_foreign(
+        self,
+        probe_geom: Any,
+        *,
+        ignore_nets_upper: set[str],
+        ignore_ids: set[str] | None = None,
+    ) -> bool:
+        if self.tree is None or probe_geom is None or probe_geom.is_empty:
+            return False
+        ign_ids = ignore_ids or set()
+        for idx in self.tree.query(probe_geom):
+            g, nu, _, pid = self.items[int(idx)]
+            if pid and pid in ign_ids:
+                continue
+            if nu and nu in ignore_nets_upper:
+                continue
+            if probe_geom.intersects(g):
+                return True
+        return False
+
+
+def _build_layer_spatial_index(
+    doc: PcbDocument,
+    layer_id: int,
+    *,
+    locked_zones: list[Polygon] | None = None,
+    include_vias: bool = True,
+    include_pads: bool = True,
+) -> _LayerSpatialIndex:
+    """Build a per-layer Shapely STRtree covering lines, arcs, pads, vias, NPTH slots, PROHIBIT keepouts, and locked zones."""
+    items: list[tuple[Any, str, str, str]] = []
+    for ln in doc.lines.values():
+        if ln.layer_id == layer_id:
+            items.append((line_to_geometry(ln), ln.net_name.strip().upper(), "line", ln.id))
+    for ac in doc.arcs.values():
+        if ac.layer_id == layer_id:
+            ls = arc_to_linestring(ac)
+            if ls is not None and not ls.is_empty:
+                items.append((ls.buffer(ac.width / 2.0), ac.net_name.strip().upper(), "arc", ac.id))
+    if include_pads:
+        for pad in doc.pads.values():
+            if pad.layer_id in (layer_id, 12):
+                items.append((pad_to_geometry(pad), pad.net_name.strip().upper(), "pad_th" if pad.layer_id == 12 else "pad", pad.id))
+    if include_vias:
+        for via in doc.vias.values():
+            items.append((via_to_geometry(via), via.net_name.strip().upper(), "via", via.id))
+    for fl in doc.fills.values():
+        if fl.layer_id == 12:
+            fg = parse_complex_polygon(fl.path)
+            if fg is not None and not fg.is_empty:
+                items.append((fg, "", "slot", fl.id))
+    for rg in doc.regions.values():
+        if (rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT") and rg.layer_id in (layer_id, 0, 12):
+            gp = parse_complex_polygon(rg.path)
+            if gp is not None and not gp.is_empty:
+                items.append((gp, "", "keepout", rg.id))
+    for idx_z, lz in enumerate(locked_zones or []):
+        if lz is not None and not lz.is_empty:
+            items.append((lz, "", "locked_zone", f"__locked_{idx_z}"))
+    return _LayerSpatialIndex(items)
+
+
 class PhysicsAwareAStarRouter:
-    """Custom 8-direction (45°) multi-layer PCB router with GND-split avoidance, 3W repulsion & Steiner branching."""
+    """Custom 8-direction (45°) arbitrary-N-layer PCB router with STRtree acceleration, ROI windowing,
+    hard-locked core zones, GND-split avoidance, 3W repulsion & Steiner branching."""
 
     def __init__(
         self,
         doc: PcbDocument,
         *,
         grid_mil: float | None = None,
-        routing_layers: tuple[int, ...] | list[int] = (1, 2),
+        routing_layers: tuple[int, ...] | list[int] | str = (1, 2),
         ref_gnd_layer: int | None = None,
         min_clearance_mil: float = 7.0,
         via_hole_mil: float = 11.811,
         via_dia_mil: float = 23.622,
+        roi_bbox: tuple[float, float, float, float] | None = None,
+        locked_zones: list[Polygon] | None = None,
     ):
         self.doc = doc
         bpoly = _board_bounds_polygon(doc)
         if bpoly is None or bpoly.is_empty:
             raise ValueError("Board outline polygon required for A* routing")
         self.board_poly = bpoly
-        self.grid_mil = _choose_adaptive_grid_mil(bpoly, grid_mil)
-        self.routing_layers = [int(lid) for lid in routing_layers]
+        if isinstance(routing_layers, str) and routing_layers.strip().lower() == "auto":
+            self.routing_layers = discover_signal_routing_layers(doc)
+        else:
+            self.routing_layers = [int(lid) for lid in routing_layers]
         self.ref_gnd_layer = int(ref_gnd_layer) if ref_gnd_layer is not None else _detect_ref_gnd_layer(doc)
         self.min_clearance_mil = float(min_clearance_mil)
         self.via_hole_mil = float(via_hole_mil)
         self.via_dia_mil = float(via_dia_mil)
+        self.locked_zones: list[Polygon] = [z for z in (locked_zones or []) if z is not None and not z.is_empty]
+        self.locked_union: Any = unary_union(self.locked_zones) if self.locked_zones else Polygon()
 
-        minx, miny, maxx, maxy = bpoly.bounds
+        b_minx, b_miny, b_maxx, b_maxy = bpoly.bounds
+        if roi_bbox is not None:
+            rx0, ry0, rx1, ry1 = (float(v) for v in roi_bbox)
+            minx = max(b_minx, min(rx0, rx1))
+            miny = max(b_miny, min(ry0, ry1))
+            maxx = min(b_maxx, max(rx0, rx1))
+            maxy = min(b_maxy, max(ry0, ry1))
+            if maxx - minx < 40.0 or maxy - miny < 40.0:
+                minx, miny, maxx, maxy = b_minx, b_miny, b_maxx, b_maxy
+            self.roi_bbox: tuple[float, float, float, float] | None = (minx, miny, maxx, maxy)
+            self.roi_poly: Polygon = shapely_box(minx, miny, maxx, maxy)
+            self.grid_mil = _choose_adaptive_grid_mil(self.roi_poly, grid_mil)
+        else:
+            minx, miny, maxx, maxy = b_minx, b_miny, b_maxx, b_maxy
+            self.roi_bbox = None
+            self.roi_poly = shapely_box(minx, miny, maxx, maxy)
+            self.grid_mil = _choose_adaptive_grid_mil(bpoly, grid_mil)
+
         self.minx = math.floor(minx / self.grid_mil) * self.grid_mil
         self.miny = math.floor(miny / self.grid_mil) * self.grid_mil
         self.nx = int(math.ceil((maxx - self.minx) / self.grid_mil)) + 1
@@ -526,6 +662,12 @@ class PhysicsAwareAStarRouter:
         self.in_board = contains_xy(in_b if not in_b.is_empty else bpoly, xx, yy)
         self.via_in_board = contains_xy(via_b if not via_b.is_empty else bpoly, xx, yy)
 
+        # Hard-lock BGA / DDR / PMIC core zones out of BOTH track and via grids on every routing layer!
+        if not self.locked_union.is_empty:
+            locked_mask = contains_xy(self.locked_union, xx, yy)
+            self.in_board = self.in_board & (~locked_mask)
+            self.via_in_board = self.via_in_board & (~locked_mask)
+
         # Vectorized solid reference GND plane map on ref_gnd_layer
         gnd_geom = build_layer_copper_geometry(doc, self.ref_gnd_layer, "GND")
         self.gnd_plane_geom = gnd_geom
@@ -535,6 +677,22 @@ class PhysicsAwareAStarRouter:
         else:
             self.has_solid_gnd_plane = False
             self.gnd_solid = np.ones((self.ny, self.nx), dtype=bool)
+
+        # STRtree query window for O(log N) local obstacle extraction on huge 8-layer boards
+        self._query_window = self.roi_poly.buffer(80.0)
+        self._spatial_indices: dict[int, _LayerSpatialIndex] = {}
+        self._spatial_rev: tuple[int, int, int, int] = (-1, -1, -1, -1)
+
+    def _get_spatial_index(self, layer_id: int) -> _LayerSpatialIndex:
+        rev = (len(self.doc.lines), len(self.doc.arcs), len(self.doc.vias), len(self.doc.pads))
+        if rev != self._spatial_rev:
+            self._spatial_indices.clear()
+            self._spatial_rev = rev
+        idx = self._spatial_indices.get(layer_id)
+        if idx is None:
+            idx = _build_layer_spatial_index(self.doc, layer_id, locked_zones=self.locked_zones)
+            self._spatial_indices[layer_id] = idx
+        return idx
 
     def _xy_to_grid(self, x: float, y: float) -> tuple[int, int]:
         ix = int(round((x - self.minx) / self.grid_mil))
@@ -575,92 +733,67 @@ class PhysicsAwareAStarRouter:
         foreign_unions: dict[int, Any] = {}
         via_blocked = ~self.via_in_board.copy()
 
-        keepouts_by_layer: dict[int, list[Any]] = {}
-        for rg in self.doc.regions.values():
-            if rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT":
-                gp = parse_complex_polygon(rg.path)
-                if gp is not None and not gp.is_empty:
-                    if rg.layer_id in (0, 12):
-                        for lid in self.routing_layers:
-                            keepouts_by_layer.setdefault(lid, []).append(gp)
-                    else:
-                        keepouts_by_layer.setdefault(rg.layer_id, []).append(gp)
-
         ignore_u = {net_name.strip().upper()} | {n.strip().upper() for n in (ignore_nets or set()) if n}
         for lid in self.routing_layers:
             bmask = ~self.in_board.copy()
             xmask = np.zeros((self.ny, self.nx), dtype=bool)
             f_geoms: list[Any] = []
 
-            for pad in self.doc.pads.values():
-                if pad.layer_id not in (lid, 12):
-                    continue
-                pg = pad_to_geometry(pad)
-                if pad.net_name.strip().upper() in ignore_u:
-                    # NEVER drop a transition via on top of ANY same-net pad (SMD: no via-in-pad; TH: no hole-to-hole!)
-                    if pad.layer_id == 12:
-                        self._rasterize_geom(pg, self.via_dia_mil / 2.0 + 15.0, via_blocked)
-                    else:
-                        self._rasterize_geom(pg, self.via_dia_mil / 2.0 + 4.0, via_blocked)
-                    continue
-                f_geoms.append(pg)
-                self._rasterize_geom(pg, half_w_clr, bmask)
-                pad_via_clr = max(via_rad_clr, self.via_dia_mil / 2.0 + 14.0) if pad.layer_id == 12 else via_rad_clr
-                self._rasterize_geom(pg, pad_via_clr, via_blocked)
-
-            # Avoid Multi-Layer Slot Regions / NPTH locating holes (e.g. Type-C plastic pegs, >=11.8 mil rule!)
-            for fl in self.doc.fills.values():
-                if fl.layer_id != 12:
-                    continue
-                fg = parse_complex_polygon(fl.path)
-                if fg is None or fg.is_empty:
-                    continue
-                slot_trk_clr = max(half_w_clr, trace_width_mil / 2.0 + 14.0)
-                slot_via_clr = max(via_rad_clr, self.via_dia_mil / 2.0 + 14.0)
-                f_geoms.append(fg.buffer(max(0.0, 13.5 - self.min_clearance_mil)))
-                self._rasterize_geom(fg, slot_trk_clr, bmask)
-                self._rasterize_geom(fg, slot_via_clr, via_blocked)
-
-            for via in self.doc.vias.values():
-                vg = via_to_geometry(via)
-                if via.net_name.strip().upper() not in ignore_u:
-                    f_geoms.append(vg)
-                    self._rasterize_geom(vg, half_w_clr, bmask)
-                self._rasterize_geom(vg, via_rad_clr, via_blocked)
-
-            for ln in self.doc.lines.values():
-                if ln.layer_id != lid or ln.net_name.strip().upper() in ignore_u:
-                    continue
-                lg = line_to_geometry(ln)
-                f_geoms.append(lg)
-                self._rasterize_geom(lg, half_w_clr, bmask)
-                self._rasterize_geom(lg, via_rad_clr, via_blocked)
-                if high_speed and not is_ground_net_name(ln.net_name):
-                    self._rasterize_geom(lg, xtalk_rad, xmask)
-
-            for ac in self.doc.arcs.values():
-                if ac.layer_id != lid or ac.net_name.strip().upper() in ignore_u:
-                    continue
-                ag = arc_to_linestring(ac).buffer(ac.width / 2.0)
-                f_geoms.append(ag)
-                self._rasterize_geom(ag, half_w_clr, bmask)
-                self._rasterize_geom(ag, via_rad_clr, via_blocked)
-
-            for kg in keepouts_by_layer.get(lid, []):
-                f_geoms.append(kg)
-                self._rasterize_geom(kg, half_w_clr, bmask)
-                self._rasterize_geom(kg, via_rad_clr, via_blocked)
+            # O(log N) STRtree query scoped to ROI window (critical for 8-layer 500-part SoC boards!)
+            sidx = self._get_spatial_index(lid)
+            for geom, nu, kind, _ in sidx.query_items(self._query_window):
+                if kind in ("pad", "pad_th"):
+                    if nu in ignore_u:
+                        # NEVER drop a transition via on top of ANY same-net pad!
+                        if kind == "pad_th":
+                            self._rasterize_geom(geom, self.via_dia_mil / 2.0 + 15.0, via_blocked)
+                        else:
+                            self._rasterize_geom(geom, self.via_dia_mil / 2.0 + 4.0, via_blocked)
+                        continue
+                    f_geoms.append(geom)
+                    self._rasterize_geom(geom, half_w_clr, bmask)
+                    pad_via_clr = max(via_rad_clr, self.via_dia_mil / 2.0 + 14.0) if kind == "pad_th" else via_rad_clr
+                    self._rasterize_geom(geom, pad_via_clr, via_blocked)
+                elif kind == "slot":
+                    slot_trk_clr = max(half_w_clr, trace_width_mil / 2.0 + 14.0)
+                    slot_via_clr = max(via_rad_clr, self.via_dia_mil / 2.0 + 14.0)
+                    f_geoms.append(geom.buffer(max(0.0, 13.5 - self.min_clearance_mil)))
+                    self._rasterize_geom(geom, slot_trk_clr, bmask)
+                    self._rasterize_geom(geom, slot_via_clr, via_blocked)
+                elif kind == "via":
+                    if nu not in ignore_u:
+                        f_geoms.append(geom)
+                        self._rasterize_geom(geom, half_w_clr, bmask)
+                    self._rasterize_geom(geom, via_rad_clr, via_blocked)
+                elif kind == "line":
+                    if nu in ignore_u:
+                        continue
+                    f_geoms.append(geom)
+                    self._rasterize_geom(geom, half_w_clr, bmask)
+                    self._rasterize_geom(geom, via_rad_clr, via_blocked)
+                    if high_speed and not is_ground_net_name(nu):
+                        self._rasterize_geom(geom, xtalk_rad, xmask)
+                elif kind == "arc":
+                    if nu in ignore_u:
+                        continue
+                    f_geoms.append(geom)
+                    self._rasterize_geom(geom, half_w_clr, bmask)
+                    self._rasterize_geom(geom, via_rad_clr, via_blocked)
+                elif kind in ("keepout", "locked_zone"):
+                    f_geoms.append(geom)
+                    self._rasterize_geom(geom, half_w_clr, bmask)
+                    self._rasterize_geom(geom, via_rad_clr, via_blocked)
 
             blocked[lid] = bmask
             xtalk[lid] = xmask
-            foreign_unions[lid] = unary_union(f_geoms) if f_geoms else Polygon()
+            foreign_unions[lid] = STRtree(f_geoms) if f_geoms else None
 
         return blocked, via_blocked, xtalk, foreign_unions
 
     def _smooth_layer_points(
         self,
         pts: list[tuple[float, float]],
-        foreign_union: Any,
+        foreign_tree_or_union: Any,
         trace_width_mil: float,
         *,
         avoid_gnd_split: bool = False,
@@ -677,6 +810,7 @@ class PhysicsAwareAStarRouter:
         clean.append(pts[-1])
 
         clr = trace_width_mil / 2.0 + self.min_clearance_mil + 0.5
+        is_tree = isinstance(foreign_tree_or_union, STRtree)
         out = [clean[0]]
         i = 0
         while i < len(clean) - 1:
@@ -688,7 +822,11 @@ class PhysicsAwareAStarRouter:
                 if not ((dx < 0.05) or (dy < 0.05) or (abs(dx - dy) < 0.15)):
                     continue
                 seg = LineString([(ax, ay), (bx, by)])
-                if not foreign_union.is_empty and seg.buffer(clr).intersects(foreign_union):
+                seg_buf = seg.buffer(clr)
+                if is_tree:
+                    if len(foreign_tree_or_union.query(seg_buf, predicate="intersects")) > 0:
+                        continue
+                elif foreign_tree_or_union is not None and not foreign_tree_or_union.is_empty and seg_buf.intersects(foreign_tree_or_union):
                     continue
                 if avoid_gnd_split and self.has_solid_gnd_plane:
                     ok_gnd = True
@@ -2442,9 +2580,11 @@ def relocate_and_route_pcb(
     net_rules: dict[str, dict[str, Any]] | None = None,
     locked_designators: list[str] | None = None,
     grid_mil: float | None = None,
-    routing_layers: tuple[int, ...] | list[int] = (1, 2),
+    routing_layers: tuple[int, ...] | list[int] | str = (1, 2),
     ref_gnd_layer: int | None = None,
     min_clearance_mil: float = 7.0,
+    roi_bbox: tuple[float, float, float, float] | list[float] | None = None,
+    auto_lock_core_zones: bool = False,
     enable_ripup_and_reroute: bool = True,
     enable_congestion_push: bool = True,
     add_hs_return_gnd_vias: bool = True,
@@ -2472,6 +2612,28 @@ def relocate_and_route_pcb(
     for c in doc.components.values():
         if bool(c.raw.get("locked")) and c.designator:
             locked_set.add(c.designator.upper())
+
+    locked_zone_polys: list[Polygon] = []
+    locked_zones_meta: list[dict[str, Any]] = []
+    if auto_lock_core_zones:
+        from .pmic_audit import build_locked_core_union
+
+        l_union, locked_zones_meta = build_locked_core_union(doc)
+        for zm in locked_zones_meta:
+            zdes = str(zm.get("designator") or "").strip().upper()
+            if zdes:
+                locked_set.add(zdes)
+        if l_union is not None and not l_union.is_empty:
+            if l_union.geom_type == "Polygon":
+                locked_zone_polys = [l_union]
+            elif hasattr(l_union, "geoms"):
+                locked_zone_polys = [g for g in l_union.geoms if g.geom_type == "Polygon" and not g.is_empty]
+    locked_zone_union = unary_union(locked_zone_polys) if locked_zone_polys else Polygon()
+    roi_tuple = (
+        (float(roi_bbox[0]), float(roi_bbox[1]), float(roi_bbox[2]), float(roi_bbox[3]))
+        if roi_bbox is not None and len(roi_bbox) == 4
+        else None
+    )
 
     detected_gnd_layer = int(ref_gnd_layer) if ref_gnd_layer is not None else _detect_ref_gnd_layer(doc)
     orig_line_ids = set(doc.lines.keys())
@@ -2546,6 +2708,9 @@ def relocate_and_route_pcb(
         keepout_u = _collect_keepouts_for_layer(doc, comp.layer_id)
         if not keepout_u.is_empty and cand_env.intersects(keepout_u):
             blocked_moves.append({"designator": des, "target_xy": list(target_xy), "reason": "intersects_prohibit_keepout"})
+            continue
+        if not locked_zone_union.is_empty and cand_env.intersects(locked_zone_union):
+            blocked_moves.append({"designator": des, "target_xy": list(target_xy), "reason": "intersects_locked_core_zone"})
             continue
 
         # Check overlapping neighbor components & attempt collision-safe push for unlocked small passives
@@ -2638,6 +2803,8 @@ def relocate_and_route_pcb(
         routing_layers=routing_layers,
         ref_gnd_layer=detected_gnd_layer,
         min_clearance_mil=min_clearance_mil,
+        roi_bbox=roi_tuple,
+        locked_zones=locked_zone_polys or None,
     )
 
     committed_by_net: dict[str, dict[str, Any]] = {}
@@ -2960,4 +3127,791 @@ def relocate_and_route_pcb(
         "remaining_findings": heal_res["remaining_findings"],
         "validation": drc_summary,
         "live_easyeda": live_result,
+    }
+
+
+def _verify_tuned_segments_zero_collision(
+    doc: PcbDocument,
+    added_segments: list[dict[str, Any]],
+    *,
+    locked_zone_union: Any,
+    min_clearance_mil: float,
+) -> dict[str, Any]:
+    """Independent post-tune Shapely STRtree zero-collision & core-lock audit on every newly added segment."""
+    if not added_segments:
+        return {
+            "checked_segments": 0,
+            "collision_count": 0,
+            "locked_zone_violations": 0,
+            "min_observed_clearance_mil": None,
+            "zero_collisions": True,
+        }
+
+    layers_touched = sorted({int(s["layer"]) for s in added_segments})
+    idx_by_layer = {
+        lid: _build_layer_spatial_index(doc, lid, include_vias=True, include_pads=True)
+        for lid in layers_touched
+    }
+    collision_count = 0
+    locked_violations = 0
+    min_obs_clr: float | None = None
+
+    for seg in added_segments:
+        lid = int(seg["layer"])
+        net_u = str(seg["net"]).strip().upper()
+        is_baseline_lead = bool(seg.get("is_baseline_lead", False))
+        w_half = float(seg["width_mil"]) / 2.0
+        ls = LineString([(float(seg["start_x"]), float(seg["start_y"])), (float(seg["end_x"]), float(seg["end_y"]))])
+        copper_poly = ls.buffer(w_half)
+        if locked_zone_union is not None and not locked_zone_union.is_empty:
+            if copper_poly.intersects(locked_zone_union):
+                locked_violations += 1
+
+        probe = ls.buffer(w_half + max(min_clearance_mil + 2.0, 12.0))
+        lidx = idx_by_layer[lid]
+        for g, nu, kind, _ in lidx.query_items(probe):
+            if nu and nu == net_u:
+                continue
+            d_edge = float(copper_poly.distance(g))
+            if not is_baseline_lead:
+                if min_obs_clr is None or d_edge < min_obs_clr:
+                    min_obs_clr = d_edge
+                if d_edge < max(min_clearance_mil - 0.15, 0.0):
+                    collision_count += 1
+            elif d_edge < 0.5:
+                # Baseline lead-in/lead-out lies on the original untouched segment centerline;
+                # only flag an actual copper short (< 0.5 mil), not pre-existing board pitch.
+                collision_count += 1
+
+    return {
+        "checked_segments": len(added_segments),
+        "collision_count": collision_count,
+        "locked_zone_violations": locked_violations,
+        "min_observed_clearance_mil": round(min_obs_clr, 2) if min_obs_clr is not None else None,
+        "zero_collisions": (collision_count == 0 and locked_violations == 0),
+    }
+
+
+def _render_bus_tune_html(
+    doc: PcbDocument,
+    group_name: str,
+    bus_type: str,
+    before_lines_by_net: dict[str, list[tuple[int, float, float, float, float, float]]],
+    after_lines_by_net: dict[str, list[tuple[int, float, float, float, float, float]]],
+    before_metrics: dict[str, dict[str, Any]],
+    after_metrics: dict[str, dict[str, Any]],
+    locked_zones_meta: list[dict[str, Any]],
+    summary: dict[str, Any],
+) -> str:
+    """Render a side-by-side Before/After zoomed SVG HTML report for picosecond bus delay tuning."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for seg_map in (before_lines_by_net, after_lines_by_net):
+        for segs in seg_map.values():
+            for _, x1, y1, x2, y2, _ in segs:
+                xs.extend([x1, x2])
+                ys.extend([y1, y2])
+    if not xs:
+        xs, ys = [0.0, 1000.0], [0.0, 1000.0]
+    pad_box = 120.0
+    minx, maxx = min(xs) - pad_box, max(xs) + pad_box
+    miny, maxy = min(ys) - pad_box, max(ys) + pad_box
+    vw = max(200.0, maxx - minx)
+    vh = max(200.0, maxy - miny)
+
+    palette = [
+        "#38bdf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#fb7185",
+        "#22d3ee", "#f97316", "#a3e635", "#e879f9", "#60a5fa", "#2dd4bf",
+    ]
+    net_order = sorted(set(before_lines_by_net.keys()) | set(after_lines_by_net.keys()))
+    net_color = {n: palette[i % len(palette)] for i, n in enumerate(net_order)}
+
+    def _svg_pane(seg_map: dict[str, list[tuple[int, float, float, float, float, float]]], title: str) -> str:
+        parts = [
+            f'<div class="pane"><h3>{html.escape(title)}</h3>',
+            f'<svg viewBox="{minx:.1f} {miny:.1f} {vw:.1f} {vh:.1f}" class="board-svg">',
+            f'<rect x="{minx:.1f}" y="{miny:.1f}" width="{vw:.1f}" height="{vh:.1f}" fill="#0f172a"/>',
+        ]
+        # Draw board outline if present
+        bpoly = _board_bounds_polygon(doc)
+        if bpoly is not None and not bpoly.is_empty:
+            bx0, by0, bx1, by1 = bpoly.bounds
+            parts.append(
+                f'<rect x="{bx0:.1f}" y="{by0:.1f}" width="{bx1 - bx0:.1f}" height="{by1 - by0:.1f}" '
+                f'fill="none" stroke="#475569" stroke-width="6" stroke-dasharray="18,10"/>'
+            )
+        # Draw hard-locked BGA/DDR/PMIC core zones
+        for zm in locked_zones_meta:
+            bb = zm.get("locked_bbox_mil")
+            if bb and len(bb) == 4:
+                zx0, zy0, zx1, zy1 = [float(v) for v in bb]
+                parts.append(
+                    f'<rect x="{zx0:.1f}" y="{zy0:.1f}" width="{zx1 - zx0:.1f}" height="{zy1 - zy0:.1f}" '
+                    f'fill="rgba(245,158,11,0.14)" stroke="#f59e0b" stroke-width="4" stroke-dasharray="12,6"/>'
+                )
+                parts.append(
+                    f'<text x="{(zx0 + zx1) * 0.5:.1f}" y="{(zy0 + zy1) * 0.5:.1f}" fill="#fcd34d" '
+                    f'font-size="28" text-anchor="middle" font-family="monospace">'
+                    f'LOCKED {html.escape(str(zm.get("designator", "")))}</text>'
+                )
+        # Draw target bus traces
+        for n in net_order:
+            col = net_color[n]
+            for lid, x1, y1, x2, y2, w in seg_map.get(n, []):
+                sw = max(4.0, float(w))
+                dash = ' stroke-dasharray="10,4"' if lid not in (1, 2) else ""
+                parts.append(
+                    f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" '
+                    f'stroke="{col}" stroke-width="{sw:.2f}" stroke-linecap="round"{dash}/>'
+                )
+        parts.append("</svg></div>")
+        return "\n".join(parts)
+
+    rows_html = []
+    for n in net_order:
+        bm = before_metrics.get(n) or {}
+        am = after_metrics.get(n) or {}
+        b_ps = float(bm.get("tof_ps", 0.0))
+        a_ps = float(am.get("tof_ps", 0.0))
+        d_ps = a_ps - b_ps
+        b_len = float(bm.get("total_length_mil", 0.0))
+        a_len = float(am.get("total_length_mil", 0.0))
+        col = net_color[n]
+        rows_html.append(
+            f"<tr><td><span style='color:{col};font-weight:700'>■</span> {html.escape(n)}</td>"
+            f"<td>{b_len:.1f} → {a_len:.1f} mil (+{a_len - b_len:.1f})</td>"
+            f"<td>{b_ps:.2f} → {a_ps:.2f} ps ({d_ps:+.2f} ps)</td>"
+            f"<td>L{bm.get('dominant_layer', '?')}</td></tr>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"/>
+<title>RF-Pilot Bus Delay Tuning — {html.escape(group_name)}</title>
+<style>
+body{{background:#020617;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;margin:0;padding:24px}}
+h1{{margin:0 0 8px;font-size:22px;color:#38bdf8}}
+.meta{{color:#94a3b8;font-size:13px;margin-bottom:18px}}
+.cards{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}}
+.card{{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:12px}}
+.card .lbl{{font-size:12px;color:#94a3b8}}.card .val{{font-size:20px;font-weight:700;margin-top:4px;color:#f8fafc}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px}}
+.pane{{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:12px}}
+.pane h3{{margin:0 0 8px;font-size:14px;color:#cbd5e1}}
+.board-svg{{width:100%;height:420px;border-radius:6px;border:1px solid #1e293b}}
+table{{width:100%;border-collapse:collapse;background:#0f172a;border-radius:8px;overflow:hidden;font-size:13px}}
+th,td{{padding:8px 12px;border-bottom:1px solid #1e293b;text-align:left}}
+th{{background:#1e293b;color:#cbd5e1}}
+</style></head><body>
+<h1>RF-Pilot 8L 高速总线皮秒级（ps）局部蛇形等长调优报告</h1>
+<div class="meta">总线组: <b>{html.escape(group_name)}</b> ({html.escape(bus_type)}) | 核心锁定区保护: <b>{len(locked_zones_meta)}</b> 个 (0 触碰) | 新增 45° 蛇形波: <b>{summary.get('total_waves_added', 0)}</b></div>
+<div class="cards">
+  <div class="card"><div class="lbl">调优前皮秒偏斜 (Before)</div><div class="val">{summary.get('skew_before_ps', 0):.2f} ps</div></div>
+  <div class="card"><div class="lbl">调优后皮秒偏斜 (After)</div><div class="val" style="color:#34d399">{summary.get('skew_after_ps', 0):.2f} ps</div></div>
+  <div class="card"><div class="lbl">偏斜改善量 (ΔSkew)</div><div class="val">{summary.get('skew_reduction_ps', 0):.2f} ps ({summary.get('skew_reduction_pct', 0):.1f}%)</div></div>
+  <div class="card"><div class="lbl">零碰撞 / 锁区核验</div><div class="val" style="color:#34d399">{'PASS (0 碰撞)' if summary.get('zero_collisions') else 'WARN'}</div></div>
+</div>
+<div class="grid">
+  {_svg_pane(before_lines_by_net, f"调优前 (Skew = {summary.get('skew_before_ps', 0):.2f} ps)")}
+  {_svg_pane(after_lines_by_net, f"调优后 (Skew = {summary.get('skew_after_ps', 0):.2f} ps)")}
+</div>
+<table><thead><tr><th>网络名</th><th>几何长度 (mil)</th><th>真实飞行时间 ToF (ps)</th><th>主走线层</th></tr></thead>
+<tbody>{''.join(rows_html)}</tbody></table>
+</body></html>"""
+
+
+def _render_bus_tune_eco(
+    group_name: str,
+    bus_type: str,
+    summary: dict[str, Any],
+    tuned_nets: list[dict[str, Any]],
+    locked_zones_meta: list[dict[str, Any]],
+    drc_summary: dict[str, Any] | None,
+) -> str:
+    lines = [
+        f"# RF-Pilot 高速总线皮秒级（ps）局部蛇形等长调优 ECO — {group_name}",
+        "",
+        "## 1. 调优总览",
+        f"- **总线组**: `{group_name}` (`{bus_type}`)",
+        f"- **目标偏斜上限**: `{summary.get('target_max_skew_ps')} ps`",
+        f"- **调优前偏斜**: `{summary.get('skew_before_ps')} ps` → **调优后偏斜**: `{summary.get('skew_after_ps')} ps`（改善 `{summary.get('skew_reduction_ps')} ps` / `{summary.get('skew_reduction_pct')}%`）",
+        f"- **新增 45° 蛇形波**: `{summary.get('total_waves_added')}` 波，累计补偿 `{summary.get('total_added_length_mil')} mil`（`+{summary.get('total_added_delay_ps')} ps`）",
+        f"- **核心锁定区保护**: `{len(locked_zones_meta)}` 个（BGA/DDR/PMIC/eMMC 零触碰）",
+        f"- **Shapely 零碰撞复验**: `zero_collisions={summary.get('zero_collisions')}`（min_clearance=`{summary.get('min_observed_clearance_mil')} mil`）",
+        "",
+        "## 2. 逐网络调优明细",
+    ]
+    for tn in tuned_nets:
+        lines.append(
+            f"- **{tn['net']}**: `ToF {tn['before_tof_ps']} → {tn['after_tof_ps']} ps` "
+            f"(+{tn['added_delay_ps']} ps / +{tn['added_length_mil']} mil, "
+            f"45°波={tn['waves_added']}, 层={tn['layers_tuned']}, 原因={tn['status']})"
+        )
+    if locked_zones_meta:
+        lines.extend(["", "## 3. 硬锁定只读核心区（未触碰任何扇出线）"])
+        for zm in locked_zones_meta:
+            lines.append(f"- `{zm.get('designator')}` ({zm.get('role')}, {zm.get('device_name')})")
+    if drc_summary:
+        lines.extend(["", "## 4. 嘉立创EDA 官方格式/DRC 验签"])
+        lines.append(f"- `format_errors_before={drc_summary.get('format_errors_before')}`, `format_errors_after={drc_summary.get('format_errors_after')}`, `new_format_errors={drc_summary.get('new_format_errors')}`")
+        if drc_summary.get("drc_ran"):
+            lines.append(f"- 原生 DRC: `passed={drc_summary.get('drc_passed')}`, `clearance={drc_summary.get('drc_clearance')}`, `total={drc_summary.get('drc_total')}`")
+    return "\n".join(lines) + "\n"
+
+
+def tune_bus_group_delay(
+    project_or_epcb2: str | Path,
+    *,
+    group_name: str = "",
+    target_nets: list[str] | None = None,
+    target_max_skew_ps: float | None = None,
+    min_clearance_mil: float = 5.0,
+    lock_core_zones: bool = True,
+    roi_bbox: tuple[float, float, float, float] | list[float] | None = None,
+    max_waves_per_segment: int = 8,
+    max_amplitude_mil: float = 75.0,
+    output_dir: str | Path | None = None,
+    confirmed: bool = False,
+    validate_erc_drc: bool = False,
+) -> dict[str, Any]:
+    """Local collision-safe 45° serpentine picosecond delay tuning for a high-speed bus group.
+
+    Hard engineering guarantees:
+    1. Automatically hard-locks BGA / DDR / PMIC / eMMC core zones (`build_locked_core_union`) — NEVER touches
+       BGA fanout or dense memory escape routing!
+    2. Computes true layer-specific propagation delay (`tpd_ps_per_mil`) distinguishing outer microstrip (`ε_eff`)
+       and inner stripline (`ε_r`) so serpentine trombones compensate real picosecond (`ps`) skew rather than
+       naive geometric length.
+    3. Uses Shapely `STRtree` (`_LayerSpatialIndex`) for fast collision checks across 6–8 layer boards up to
+       15,000+ primitives against foreign traces, arcs, pads, vias, keepouts, same-net bends, and locked zones.
+    4. Strictly read-only (`status="CONFIRMATION_REQUIRED"`, zero files written) unless `confirmed=True`.
+    """
+    from .bus_timing import (
+        audit_highspeed_bus_timing,
+        build_stackup_layer_profiles,
+        layer_propagation_delay_ps_per_mil,
+    )
+    from .pmic_audit import build_locked_core_union
+
+    t0 = time.perf_counter()
+    epcb2_path, eprj3_path = _resolve_epcb2_path(project_or_epcb2)
+    doc = parse_epcb2(epcb2_path)
+    patcher = SafeEpcb2Patcher(doc)
+    profiles = build_stackup_layer_profiles(doc)
+    before_report = audit_highspeed_bus_timing(doc)
+
+    # 1. Select target bus group
+    selected_group = None
+    custom_net_list: list[str] = []
+    if target_nets and len(target_nets) >= 2:
+        custom_net_list = [n.strip() for n in target_nets if n and n.strip()]
+        grp_label = group_name.strip() or "CUSTOM_BUS_GROUP"
+        bus_type = "CUSTOM"
+        tol_ps = float(target_max_skew_ps) if target_max_skew_ps is not None else 25.0
+    else:
+        groups = before_report.bus_groups
+        if not groups:
+            raise ValueError(
+                f"No high-speed bus groups discovered on {epcb2_path.name}; "
+                "pass explicit `target_nets=[...]` (>= 2 nets) to tune a custom group."
+            )
+        if group_name and group_name.strip():
+            q = group_name.strip().upper()
+            selected_group = next((g for g in groups if g.group_name.upper() == q), None)
+            if selected_group is None:
+                selected_group = next((g for g in groups if q in g.group_name.upper()), None)
+            if selected_group is None:
+                avail = ", ".join(g.group_name for g in groups)
+                raise ValueError(f"Bus group '{group_name}' not found. Available groups: {avail}")
+        else:
+            # Prefer highest relative skew among failing groups; fallback to highest absolute skew
+            failing = [g for g in groups if not g.passed]
+            pool = failing or groups
+            selected_group = max(pool, key=lambda g: (g.skew_ps / max(g.max_allowed_skew_ps, 1.0), g.skew_ps))
+        grp_label = selected_group.group_name
+        bus_type = selected_group.bus_type
+        tol_ps = float(target_max_skew_ps) if target_max_skew_ps is not None else float(selected_group.max_allowed_skew_ps)
+        custom_net_list = [nm.net_name for nm in selected_group.nets]
+
+    # Helper to extract per-net timing metrics for `custom_net_list`
+    def _measure_group_nets(cur_doc: PcbDocument) -> dict[str, dict[str, Any]]:
+        rep = audit_highspeed_bus_timing(cur_doc)
+        by_upper: dict[str, dict[str, Any]] = {}
+        for g in rep.bus_groups:
+            for nm in g.nets:
+                by_upper[nm.net_name.upper()] = nm.to_dict()
+        # Fallback direct computation for custom nets not in auto-discovered groups
+        out: dict[str, dict[str, Any]] = {}
+        for net_n in custom_net_list:
+            u = net_n.upper()
+            if u in by_upper:
+                out[net_n] = by_upper[u]
+                continue
+            tot_len = 0.0
+            tot_ps = 0.0
+            len_by_l: dict[int, float] = {}
+            for ln in cur_doc.lines.values():
+                if ln.net_name.strip().upper() == u:
+                    l_mil = math.hypot(ln.end_x - ln.start_x, ln.end_y - ln.start_y)
+                    tot_len += l_mil
+                    len_by_l[ln.layer_id] = len_by_l.get(ln.layer_id, 0.0) + l_mil
+                    tot_ps += l_mil * layer_propagation_delay_ps_per_mil(cur_doc, ln.layer_id, ln.width, profiles=profiles)
+            for ac in cur_doc.arcs.values():
+                if ac.net_name.strip().upper() == u:
+                    ls = arc_to_linestring(ac)
+                    l_mil = float(ls.length) if ls is not None else 0.0
+                    tot_len += l_mil
+                    len_by_l[ac.layer_id] = len_by_l.get(ac.layer_id, 0.0) + l_mil
+                    tot_ps += l_mil * layer_propagation_delay_ps_per_mil(cur_doc, ac.layer_id, ac.width, profiles=profiles)
+            dom_l = max(len_by_l.items(), key=lambda kv: kv[1])[0] if len_by_l else 1
+            out[net_n] = {
+                "net_name": net_n,
+                "total_length_mil": round(tot_len, 2),
+                "tof_ps": round(tot_ps, 3),
+                "dominant_layer": dom_l,
+            }
+        return out
+
+    before_metrics = _measure_group_nets(doc)
+    before_tofs = [float(m["tof_ps"]) for m in before_metrics.values()]
+    target_tof_ps = max(before_tofs) if before_tofs else 0.0
+    skew_before_ps = (max(before_tofs) - min(before_tofs)) if len(before_tofs) >= 2 else 0.0
+
+    # Snapshot before-lines for SVG comparison
+    target_net_set_u = {n.upper() for n in custom_net_list}
+    before_lines_by_net: dict[str, list[tuple[int, float, float, float, float, float]]] = {n: [] for n in custom_net_list}
+    for ln in doc.lines.values():
+        nu = ln.net_name.strip().upper()
+        if nu in target_net_set_u:
+            canon = next((n for n in custom_net_list if n.upper() == nu), ln.net_name)
+            before_lines_by_net.setdefault(canon, []).append(
+                (ln.layer_id, ln.start_x, ln.start_y, ln.end_x, ln.end_y, ln.width)
+            )
+
+    # 2. Build hard-locked core zones & ROI & board safety envelope
+    locked_union = Polygon()
+    locked_zones_meta: list[dict[str, Any]] = []
+    locked_polys: list[Polygon] = []
+    if lock_core_zones:
+        locked_union, locked_zones_meta = build_locked_core_union(doc)
+        if locked_union is not None and not locked_union.is_empty:
+            if locked_union.geom_type == "Polygon":
+                locked_polys = [locked_union]
+            elif hasattr(locked_union, "geoms"):
+                locked_polys = [g for g in locked_union.geoms if g.geom_type == "Polygon" and not g.is_empty]
+
+    bpoly = _board_bounds_polygon(doc)
+    safe_board = bpoly.buffer(-14.0) if (bpoly is not None and not bpoly.is_empty) else None
+    roi_poly = (
+        shapely_box(float(roi_bbox[0]), float(roi_bbox[1]), float(roi_bbox[2]), float(roi_bbox[3]))
+        if roi_bbox is not None and len(roi_bbox) == 4
+        else None
+    )
+
+    # Lazy per-layer STRtree spatial index cache (rebuilt per touched layer on commit)
+    layer_idx_cache: dict[int, _LayerSpatialIndex] = {}
+
+    def _get_layer_idx(lid: int) -> _LayerSpatialIndex:
+        if lid not in layer_idx_cache:
+            layer_idx_cache[lid] = _build_layer_spatial_index(
+                doc, lid, locked_zones=locked_polys, include_vias=True, include_pads=True
+            )
+        return layer_idx_cache[lid]
+
+    # 3. Tune every lagging net whose deficit exceeds `tol_ps`
+    lagging_order = sorted(
+        custom_net_list,
+        key=lambda n: float(before_metrics[n]["tof_ps"]),
+    )
+    tuned_nets_log: list[dict[str, Any]] = []
+    all_added_segments: list[dict[str, Any]] = []
+    total_waves_added = 0
+    total_added_len_mil = 0.0
+    total_added_delay_ps = 0.0
+    effective_clr = max(4.0, float(min_clearance_mil))
+
+    for net_n in lagging_order:
+        net_u = net_n.upper()
+        cur_ps = float(before_metrics[net_n]["tof_ps"])
+        deficit_ps = target_tof_ps - cur_ps
+        if deficit_ps <= tol_ps:
+            tuned_nets_log.append(
+                {
+                    "net": net_n,
+                    "before_tof_ps": round(cur_ps, 3),
+                    "after_tof_ps": round(cur_ps, 3),
+                    "added_delay_ps": 0.0,
+                    "added_length_mil": 0.0,
+                    "waves_added": 0,
+                    "layers_tuned": [],
+                    "status": "within_target_window",
+                }
+            )
+            continue
+
+        # Target reducing deficit comfortably inside `tol_ps` (aiming for `tol_ps * 0.55` residual) without overshooting
+        need_ps = max(0.0, deficit_ps - tol_ps * 0.55)
+        max_safe_add_ps = deficit_ps + tol_ps * 0.15
+
+        # Candidate straight segments strictly OUTSIDE locked core zones & inside ROI
+        cand_segs: list[LinePrimitive] = []
+        for ln in doc.lines.values():
+            if ln.locked or ln.net_name.strip().upper() != net_u:
+                continue
+            seg_len = math.hypot(ln.end_x - ln.start_x, ln.end_y - ln.start_y)
+            if seg_len < max(36.0, ln.width * 7.5):
+                continue
+            seg_ls = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+            if not locked_union.is_empty and seg_ls.buffer(ln.width * 0.5 + 2.0).intersects(locked_union):
+                continue
+            if roi_poly is not None and not roi_poly.contains(seg_ls):
+                continue
+            cand_segs.append(ln)
+        cand_segs.sort(key=lambda l: -math.hypot(l.end_x - l.start_x, l.end_y - l.start_y))
+
+        net_added_len = 0.0
+        net_added_ps = 0.0
+        net_waves = 0
+        layers_tuned: list[int] = []
+
+        for seg in cand_segs:
+            if need_ps <= 0.8 or net_added_ps >= max_safe_add_ps - 1.0:
+                break
+            lid = seg.layer_id
+            tpd = layer_propagation_delay_ps_per_mil(doc, lid, seg.width, profiles=profiles)
+            if tpd <= 0.0:
+                continue
+            ax, ay = seg.start_x, seg.start_y
+            bx, by = seg.end_x, seg.end_y
+            seg_len = math.hypot(bx - ax, by - ay)
+            ux, uy = (bx - ax) / seg_len, (by - ay) / seg_len
+            nx, ny = -uy, ux
+
+            w = max(3.5, float(seg.width))
+            chamf = max(2.8, min(5.5, round(w * 0.85, 2)))
+            leg_edge_gap = max(2.4 * w, effective_clr + 1.5)
+            wb = round(max(4.0 * chamf + 4.0, 2.0 * chamf + w + leg_edge_gap), 2)
+            gap_between = round(max(7.0, w + effective_clr + 1.5), 2)
+            end_margin = max(8.0, w * 1.8)
+            usable = seg_len - 2.0 * end_margin
+            if usable < wb + 2.0:
+                continue
+
+            max_fit_waves = max(1, int((usable + gap_between) // (wb + gap_between)))
+            max_nw = min(int(max_waves_per_segment), max_fit_waves)
+            c_loss = (8.0 - 4.0 * math.sqrt(2.0)) * chamf
+            min_amp = round(2.0 * chamf + 2.5, 2)
+            if max_amplitude_mil < min_amp:
+                continue
+
+            lidx = _get_layer_idx(lid)
+            clr_buf = w * 0.5 + effective_clr + 0.5
+
+            # Self-collision guard: other non-adjacent segments of the SAME net on `lid`
+            same_net_other: list[Any] = []
+            for oseg in doc.lines.values():
+                if oseg.id == seg.id or oseg.layer_id != lid or oseg.net_name.strip().upper() != net_u:
+                    continue
+                if (
+                    math.hypot(oseg.start_x - ax, oseg.start_y - ay) > 1.5
+                    and math.hypot(oseg.end_x - ax, oseg.end_y - ay) > 1.5
+                    and math.hypot(oseg.start_x - bx, oseg.start_y - by) > 1.5
+                    and math.hypot(oseg.end_x - bx, oseg.end_y - by) > 1.5
+                ):
+                    same_net_other.append(line_to_geometry(oseg))
+            same_net_u = unary_union(same_net_other) if same_net_other else Polygon()
+
+            # Choose less crowded normal side first
+            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+            left_occ = lidx.intersects_foreign(
+                Point(mx + nx * 24.0, my + ny * 24.0).buffer(16.0),
+                ignore_nets_upper={net_u},
+                ignore_ids={seg.id},
+            )
+            right_occ = lidx.intersects_foreign(
+                Point(mx - nx * 24.0, my - ny * 24.0).buffer(16.0),
+                ignore_nets_upper={net_u},
+                ignore_ids={seg.id},
+            )
+            sides = (1.0, -1.0) if (not left_occ or right_occ) else (-1.0, 1.0)
+
+            need_mil_here = min(need_ps, max(0.0, max_safe_add_ps - net_added_ps)) / tpd
+            placed_pts: list[tuple[float, float]] | None = None
+            placed_added_mil = 0.0
+            placed_nw = 0
+
+            # Try from more waves down to 1 wave (multi-wave low amplitude fits tight corridors best!)
+            nw_order = list(range(max_nw, 0, -1))
+            for side in sides:
+                vx, vy = nx * side, ny * side
+                for nw in nw_order:
+                    tot_span = nw * wb + (nw - 1) * gap_between
+                    slack = usable - tot_span
+                    if slack < 0.0:
+                        continue
+                    h_ideal = (need_mil_here / nw + c_loss) / 2.0
+                    h_cands: list[float] = []
+                    if min_amp <= h_ideal <= max_amplitude_mil:
+                        h_cands.append(round(h_ideal, 2))
+                    for h_try in (max_amplitude_mil, 56.0, 42.0, 32.0, 24.0, 18.0, 14.0, 11.0):
+                        if min_amp <= h_try <= max_amplitude_mil and (h_try < h_ideal + 1.0 or not h_cands):
+                            if all(abs(h_try - hc) > 1.2 for hc in h_cands):
+                                h_cands.append(round(h_try, 2))
+                    # Longitudinal candidate placements (center, start, end, quartiles)
+                    s_cands = [end_margin + 0.5 * slack]
+                    if slack > 20.0:
+                        s_cands.extend([end_margin, end_margin + slack])
+                    if slack > 80.0:
+                        s_cands.extend([end_margin + 0.25 * slack, end_margin + 0.75 * slack])
+
+                    for amp in h_cands:
+                        wave_add = 2.0 * amp - c_loss
+                        if wave_add <= 2.5:
+                            continue
+                        tot_add_mil = nw * wave_add
+                        if tot_add_mil * tpd > (max_safe_add_ps - net_added_ps) + 0.5:
+                            continue
+                        for s_start in s_cands:
+                            pts: list[tuple[float, float]] = [(ax, ay)]
+                            for wi in range(nw):
+                                s0 = s_start + wi * (wb + gap_between)
+                                local_pts = [
+                                    (s0, 0.0),
+                                    (s0 + chamf, chamf),
+                                    (s0 + chamf, amp - chamf),
+                                    (s0 + 2.0 * chamf, amp),
+                                    (s0 + wb - 2.0 * chamf, amp),
+                                    (s0 + wb - chamf, amp - chamf),
+                                    (s0 + wb - chamf, chamf),
+                                    (s0 + wb, 0.0),
+                                ]
+                                for sl, hl in local_pts:
+                                    pts.append((round(ax + ux * sl + vx * hl, 3), round(ay + uy * sl + vy * hl, 3)))
+                            pts.append((bx, by))
+
+                            meander_ls = LineString(pts[1:-1])
+                            if safe_board is not None and not safe_board.contains(meander_ls):
+                                continue
+                            if roi_poly is not None and not roi_poly.contains(meander_ls):
+                                continue
+                            probe_poly = meander_ls.buffer(clr_buf)
+                            if not locked_union.is_empty and probe_poly.intersects(locked_union):
+                                continue
+                            if not same_net_u.is_empty and probe_poly.intersects(same_net_u):
+                                continue
+                            if lidx.intersects_foreign(probe_poly, ignore_nets_upper={net_u}, ignore_ids={seg.id}):
+                                continue
+
+                            placed_pts = pts
+                            placed_added_mil = tot_add_mil
+                            placed_nw = nw
+                            break
+                        if placed_pts is not None:
+                            break
+                    if placed_pts is not None:
+                        break
+                if placed_pts is not None:
+                    break
+
+            if placed_pts is not None:
+                patcher.delete_line(seg.id)
+                doc.lines.pop(seg.id, None)
+                new_segs = []
+                for k in range(len(placed_pts) - 1):
+                    p1x, p1y = placed_pts[k]
+                    p2x, p2y = placed_pts[k + 1]
+                    if math.hypot(p2x - p1x, p2y - p1y) > 0.25:
+                        new_segs.append(
+                            {
+                                "net": seg.net_name,
+                                "layer": lid,
+                                "start_x": p1x,
+                                "start_y": p1y,
+                                "end_x": p2x,
+                                "end_y": p2y,
+                                "width_mil": seg.width,
+                                "is_baseline_lead": (k == 0 or k == len(placed_pts) - 2),
+                            }
+                        )
+                commit_route_to_doc_and_patcher(doc, patcher, {"segments": new_segs, "vias": []})
+                # Invalidate & refresh STRtree for `lid` so subsequent tuned nets never collide with this meander!
+                layer_idx_cache.pop(lid, None)
+                all_added_segments.extend(new_segs)
+                added_ps_here = placed_added_mil * tpd
+                net_added_len += placed_added_mil
+                net_added_ps += added_ps_here
+                net_waves += placed_nw
+                if lid not in layers_tuned:
+                    layers_tuned.append(lid)
+                need_ps = max(0.0, need_ps - added_ps_here)
+
+        total_waves_added += net_waves
+        total_added_len_mil += net_added_len
+        total_added_delay_ps += net_added_ps
+        tuned_nets_log.append(
+            {
+                "net": net_n,
+                "before_tof_ps": round(cur_ps, 3),
+                "after_tof_ps": round(cur_ps + net_added_ps, 3),
+                "added_delay_ps": round(net_added_ps, 3),
+                "added_length_mil": round(net_added_len, 2),
+                "waves_added": net_waves,
+                "layers_tuned": sorted(layers_tuned),
+                "status": "tuned" if net_waves > 0 else "no_collision_free_corridor_outside_locked_zones",
+            }
+        )
+
+    # 4. Re-measure true post-tune picosecond timing & verify zero collisions
+    after_metrics = _measure_group_nets(doc)
+    after_tofs = [float(m["tof_ps"]) for m in after_metrics.values()]
+    skew_after_ps = (max(after_tofs) - min(after_tofs)) if len(after_tofs) >= 2 else 0.0
+    skew_red_ps = max(0.0, skew_before_ps - skew_after_ps)
+    skew_red_pct = (100.0 * skew_red_ps / skew_before_ps) if skew_before_ps > 1e-6 else 0.0
+
+    # Re-sync exact post-tune `after_tof_ps` per net
+    for item in tuned_nets_log:
+        am = after_metrics.get(item["net"])
+        if am:
+            item["after_tof_ps"] = round(float(am["tof_ps"]), 3)
+
+    collision_audit = _verify_tuned_segments_zero_collision(
+        doc,
+        all_added_segments,
+        locked_zone_union=locked_union,
+        min_clearance_mil=effective_clr,
+    )
+
+    after_lines_by_net: dict[str, list[tuple[int, float, float, float, float, float]]] = {n: [] for n in custom_net_list}
+    for ln in doc.lines.values():
+        nu = ln.net_name.strip().upper()
+        if nu in target_net_set_u:
+            canon = next((n for n in custom_net_list if n.upper() == nu), ln.net_name)
+            after_lines_by_net.setdefault(canon, []).append(
+                (ln.layer_id, ln.start_x, ln.start_y, ln.end_x, ln.end_y, ln.width)
+            )
+
+    summary = {
+        "group_name": grp_label,
+        "bus_type": bus_type,
+        "net_count": len(custom_net_list),
+        "target_max_skew_ps": round(tol_ps, 2),
+        "skew_before_ps": round(skew_before_ps, 2),
+        "skew_after_ps": round(skew_after_ps, 2),
+        "skew_reduction_ps": round(skew_red_ps, 2),
+        "skew_reduction_pct": round(skew_red_pct, 1),
+        "passed_before": skew_before_ps <= tol_ps,
+        "passed_after": skew_after_ps <= tol_ps,
+        "total_waves_added": total_waves_added,
+        "total_added_length_mil": round(total_added_len_mil, 2),
+        "total_added_delay_ps": round(total_added_delay_ps, 2),
+        "nets_tuned_count": sum(1 for t in tuned_nets_log if t["waves_added"] > 0),
+        "locked_core_zones_count": len(locked_zones_meta),
+        "zero_collisions": collision_audit["zero_collisions"],
+        "collision_count": collision_audit["collision_count"],
+        "locked_zone_violations": collision_audit["locked_zone_violations"],
+        "min_observed_clearance_mil": collision_audit["min_observed_clearance_mil"],
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+
+    locked_zones_public = [
+        {k: v for k, v in zm.items() if k != "polygon"}
+        for zm in locked_zones_meta
+    ]
+
+    if not confirmed:
+        return {
+            "ok": True,
+            "status": "CONFIRMATION_REQUIRED",
+            "applied": False,
+            "needs_confirmation": True,
+            "message": (
+                f"已完成高速总线组 `{grp_label}` 的皮秒级（ps）局部蛇形等长内存预演（未修改任何文件，"
+                f"已硬锁定 {len(locked_zones_public)} 个核心区）："
+                f"偏斜 {summary['skew_before_ps']} ps → {summary['skew_after_ps']} ps"
+                f"（新增 {total_waves_added} 个 45° 蛇形波，零碰撞={collision_audit['zero_collisions']}）。"
+                "请确认后携带 confirmed=True 执行落盘。"
+            ),
+            "source_epcb2": str(epcb2_path),
+            "summary": summary,
+            "tuned_nets": tuned_nets_log,
+            "locked_core_zones": locked_zones_public,
+            "collision_audit": collision_audit,
+        }
+
+    out_root = Path(output_dir) if output_dir else (epcb2_path.parent.parent / "output" / f"bus_tune_{grp_label.lower()}")
+    out_root.mkdir(parents=True, exist_ok=True)
+    patched_proj_dir = out_root / "tuned_project"
+    out_epcb2 = patcher.write_to_project(patched_proj_dir)
+    out_eprj3_list = sorted(patched_proj_dir.glob("*.eprj3"))
+    out_eprj3 = out_eprj3_list[0] if out_eprj3_list else None
+
+    drc_summary: dict[str, Any] | None = None
+    if validate_erc_drc:
+        cli = LcedaCli()
+        fmt_before = cli.format_validate(epcb2_path)
+        fmt_after = cli.format_validate(out_epcb2)
+        drc_summary = {
+            "format_errors_before": int(fmt_before.error_count),
+            "format_errors_after": int(fmt_after.error_count),
+            "new_format_errors": max(0, int(fmt_after.error_count) - int(fmt_before.error_count)),
+            "format_validate_ok": fmt_after.ok or (int(fmt_after.error_count) <= int(fmt_before.error_count)),
+            "drc_ran": False,
+            "drc_passed": None,
+            "drc_clearance": None,
+            "drc_total": None,
+        }
+        if out_eprj3 is not None:
+            drc_res = cli.run_native_drc(out_eprj3, headless=True, rebuild_copper=True)
+            drc_summary.update(
+                {
+                    "drc_ran": bool(drc_res.ran),
+                    "drc_passed": bool(drc_res.passed),
+                    "drc_clearance": int(drc_res.clearance_error_count),
+                    "drc_total": int(drc_res.total_leaf_errors),
+                }
+            )
+
+    report_html_path = out_root / "report_bus_tune.html"
+    report_html_path.write_text(
+        _render_bus_tune_html(
+            doc,
+            grp_label,
+            bus_type,
+            before_lines_by_net,
+            after_lines_by_net,
+            before_metrics,
+            after_metrics,
+            locked_zones_meta,
+            summary,
+        ),
+        encoding="utf-8",
+    )
+    eco_md_path = out_root / "ECO.md"
+    eco_md_path.write_text(
+        _render_bus_tune_eco(
+            grp_label,
+            bus_type,
+            summary,
+            tuned_nets_log,
+            locked_zones_meta,
+            drc_summary,
+        ),
+        encoding="utf-8",
+    )
+
+    return {
+        "ok": True,
+        "status": "APPLIED",
+        "applied": True,
+        "needs_confirmation": False,
+        "source_epcb2": str(epcb2_path),
+        "output_project_dir": str(patched_proj_dir),
+        "output_epcb2": str(out_epcb2),
+        "output_eprj3": str(out_eprj3) if out_eprj3 else None,
+        "report_html": str(report_html_path),
+        "eco_md": str(eco_md_path),
+        "summary": summary,
+        "tuned_nets": tuned_nets_log,
+        "locked_core_zones": locked_zones_public,
+        "collision_audit": collision_audit,
+        "validation": drc_summary,
     }

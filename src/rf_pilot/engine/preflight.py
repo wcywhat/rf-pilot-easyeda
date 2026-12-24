@@ -43,6 +43,7 @@ from .grounding_si import (
     audit_multi_domain_grounding,
     check_out_of_outline_components,
 )
+from .bus_timing import check_highspeed_bus_timing
 from .ir_drop import check_power_ir_drop
 from .pi_emc import (
     check_board_edge_radiation,
@@ -50,6 +51,7 @@ from .pi_emc import (
     check_esd_tvs_routing_order,
     check_power_trunk_capacity,
 )
+from .pmic_audit import check_pmic_and_bga_power
 from .rlc_audit import classify_component_role, parse_capacitance_farad, run_rlc_parameter_audit
 from .rf_chain import GROUND_NET_EXACT, POWER_PREFIXES, _build_comp_net_maps, _extract_device_name
 
@@ -106,6 +108,8 @@ class PreflightReport:
     module_keepout_issue_count: int
     pi_emc_issue_count: int = 0
     rlc_value_issue_count: int = 0
+    hs_bus_timing_issue_count: int = 0
+    pmic_power_issue_count: int = 0
     confirmed_critical_count: int = 0
     needs_manual_check_count: int = 0
     bringup_ready: bool = True
@@ -1283,8 +1287,35 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
     pi_emc_findings.extend(layout_findings)
     pi_emc_findings.extend(_check_component_body_overlap(doc))
 
+    def _convert_issues(raw_issues: list[Any]) -> list[PreflightFinding]:
+        return [
+            PreflightFinding(
+                code=it.code,
+                severity=it.severity,
+                confidence=it.confidence,
+                category=it.category,
+                message=it.message,
+                designators=list(it.designators),
+                net_name=it.net_name,
+                location_mil=it.location_mil,
+                metrics=dict(it.metrics),
+            )
+            for it in raw_issues
+        ]
+
+    hs_bus_timing_findings = _convert_issues(check_highspeed_bus_timing(doc))
+    pmic_power_findings = _convert_issues(check_pmic_and_bga_power(doc, pad_to_comp))
+
     all_findings = (
-        conn_findings + pwr_findings + xtal_findings + boot_findings + mod_findings + pi_emc_findings + rlc_findings
+        conn_findings
+        + pwr_findings
+        + xtal_findings
+        + boot_findings
+        + mod_findings
+        + pi_emc_findings
+        + rlc_findings
+        + hs_bus_timing_findings
+        + pmic_power_findings
     )
     confirmed_crit = sum(1 for f in all_findings if f.severity == "CRITICAL" and f.confidence == "CONFIRMED")
     manual_cnt = sum(1 for f in all_findings if f.confidence == "NEEDS_MANUAL_CHECK")
@@ -1303,6 +1334,8 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         module_keepout_issue_count=len(mod_findings),
         pi_emc_issue_count=len(pi_emc_findings),
         rlc_value_issue_count=len(rlc_findings),
+        hs_bus_timing_issue_count=len(hs_bus_timing_findings),
+        pmic_power_issue_count=len(pmic_power_findings),
         confirmed_critical_count=confirmed_crit,
         needs_manual_check_count=manual_cnt,
         bringup_ready=(confirmed_crit == 0),
