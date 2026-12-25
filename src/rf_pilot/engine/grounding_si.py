@@ -465,9 +465,14 @@ def audit_multi_domain_grounding(doc: PcbDocument) -> list[GroundingSiIssue]:
 
     # Rule D: Signal trace crossing an AGND <-> DGND/PGND split moat far from the single-point bridge (> 180 mil)
     copper_layers = doc.copper_layer_ids() or [1, 2]
-    domains_by_layer: dict[int, dict[str, Any]] = {
-        lid: build_layer_ground_domains(doc, lid) for lid in copper_layers
-    }
+    domains_by_layer: dict[int, dict[str, Any]] = {}
+    for lid in copper_layers:
+        dmap = build_layer_ground_domains(doc, lid)
+        if len(dmap) >= 2:
+            domains_by_layer[lid] = dmap
+    if not domains_by_layer:
+        return issues
+
     all_bridge_pts: dict[tuple[str, str], list[tuple[str, float, float]]] = {
         pk: [(doc.components[cid].designator or cid, x, y) for cid, _, x, y in bl]
         for pk, bl in pair_bridges.items()

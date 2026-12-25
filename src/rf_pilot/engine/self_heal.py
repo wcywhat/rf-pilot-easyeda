@@ -1,4 +1,4 @@
-"""Global Unified Post-Edit 81-Rule + Native DRC Self-Healing Quality Gate.
+"""Global Unified Post-Edit 86-Rule + Native DRC Self-Healing Quality Gate.
 
 Single source of truth middleware invoked at the delivery gate of EVERY PCB-mutating engine
 (`add_subcircuit` / `interface_expansion`, `power_topology`, `layer_upgrade`, `layout_router`,
@@ -7,17 +7,16 @@ and `cross_pkg_upgrade`):
 1. Sanitizes EasyEDA Pro v4.1 serializer quirks (`PRIMITIVE.display`, `NO_CONNECT`, LF newlines);
 2. Runs official `lceda-pro` `format validate` + headless repour + native `DRC` (and optional `ERC`)
    or offline Shapely exact clearance audit when offline;
-3. Runs all 81 deterministic `preflight_check` rules + auto-discovered differential-pair physics audit;
+3. Runs all 86 deterministic `preflight_check` rules + auto-discovered differential-pair physics audit;
 4. Automatically self-heals every deterministically fixable defect (up to `max_rounds=2`, zero infinite loops):
    - `SILKSCREEN_OUT_OF_BOARD` / `SILKSCREEN_OVERLAP_PAD` -> `auto_place_clean_silkscreen`
    - `POUR_COVERAGE_ANOMALY` -> expand declared pour contour to board inset minus `PROHIBIT`
-   - `BOARD_EDGE_RADIATION` -> collision-safe perimeter `SUTURE` GND fence vias
+   - `BOARD_EDGE_RADIATION_NO_FENCE` -> collision-safe perimeter `SUTURE` GND fence vias
    - `POWER_TRUNK_NECKDOWN` / `POWER_TRUNK_TOO_NARROW` -> IPC-2152 collision-safe widening
-   - `DECOUPLING_CAP_TOO_FAR` -> pull-near IC power pin + reroute affected nets
    - `MISSING_RETURN_VIA` -> `<= 54 mil` companion GND return via
    - `DIFF_PAIR_LENGTH_SKEW` -> collision-safe 45° serpentine length tuning
-   - `DRC_CLEARANCE > 0` (native or offline) -> locate offending tracks near violation coords, rip up & reroute at `7.5 mil`
-5. Re-repours & re-verifies cleanly, logging transparent before/after `self_heal_rounds` and honest `remaining_findings`.
+   - `DRC_CLEARANCE > 0` (native or offline) -> transactional rip-up & reroute at `7.5 mil` (auto-restores original copper on failure)
+5. Re-repours & re-verifies cleanly, logging transparent before/after `self_heal_rounds`, `audit_warnings`, and honest `remaining_findings`.
 """
 
 from __future__ import annotations
@@ -32,12 +31,13 @@ from shapely.geometry import LineString, Point
 
 from ..eda.lceda_cli import LcedaCli, detect_lceda_executable
 from ..eprj3.geometry import is_ground_net_name, line_to_geometry, pad_to_geometry, parse_complex_polygon
-from ..eprj3.parser import PcbDocument, SafeEpcb2Patcher, parse_epcb2
+from ..eprj3.parser import LinePrimitive, PcbDocument, SafeEpcb2Patcher, ViaPrimitive, parse_epcb2
 from .constraints import extract_board_constraints
 from .diff_pair import analyze_diff_pair
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .layout_router import (
     PhysicsAwareAStarRouter,
+    _rip_up_committed_net,
     auto_place_clean_silkscreen,
     tune_diff_pair_length_serpentine,
 )
@@ -49,13 +49,131 @@ _AUTO_HEALABLE_PREFLIGHT_CODES: frozenset[str] = frozenset(
         "SILKSCREEN_OUT_OF_BOARD",
         "SILKSCREEN_OVERLAP_PAD",
         "POUR_COVERAGE_ANOMALY",
+        "BOARD_EDGE_RADIATION_NO_FENCE",
         "BOARD_EDGE_RADIATION",
         "POWER_TRUNK_NECKDOWN",
         "POWER_TRUNK_TOO_NARROW",
-        "DECOUPLING_CAP_TOO_FAR",
         "DIFF_PAIR_LENGTH_SKEW",
     }
 )
+
+
+def transactional_ripup_and_reroute_net(
+    doc: PcbDocument,
+    patcher: SafeEpcb2Patcher,
+    router: PhysicsAwareAStarRouter,
+    net_name: str,
+    *,
+    trace_width_mil: float = 7.5,
+    high_speed: bool = False,
+) -> dict[str, Any]:
+    """Transactionally rip up `net_name`'s lines & vias and reroute; restores exact original copper if reroute fails."""
+    saved_lines = [
+        {
+            "layer_id": int(ln.layer_id),
+            "start_x": float(ln.start_x),
+            "start_y": float(ln.start_y),
+            "end_x": float(ln.end_x),
+            "end_y": float(ln.end_y),
+            "width": float(ln.width),
+        }
+        for ln in doc.lines.values()
+        if ln.net_name == net_name
+    ]
+    saved_vias = [
+        {
+            "x": float(vv.center_x),
+            "y": float(vv.center_y),
+            "hole_diameter": float(vv.hole_diameter),
+            "via_diameter": float(vv.via_diameter),
+            "via_type": str(getattr(vv, "via_type", "NORMAL") or "NORMAL"),
+        }
+        for vv in doc.vias.values()
+        if vv.net_name == net_name
+    ]
+
+    for lid, ln in list(doc.lines.items()):
+        if ln.net_name == net_name:
+            patcher.delete_line(lid)
+            doc.lines.pop(lid, None)
+    for vid, vv in list(doc.vias.items()):
+        if vv.net_name == net_name:
+            patcher.delete_via(vid)
+            doc.vias.pop(vid, None)
+    router._spatial_rev = (-1, -1, -1, -1)
+
+    rr = router.route_net_steiner(net_name, patcher, trace_width_mil=trace_width_mil, high_speed=high_speed)
+    if rr.get("routed"):
+        router._spatial_rev = (-1, -1, -1, -1)
+        return {
+            "routed": True,
+            "rolled_back": False,
+            "route": rr,
+            "restored_lines": 0,
+            "restored_vias": 0,
+        }
+
+    # Rollback: remove any partial segments/vias committed during failed Steiner attempt, then restore original copper!
+    _rip_up_committed_net(doc, patcher, rr)
+    for lid, ln in list(doc.lines.items()):
+        if ln.net_name == net_name:
+            patcher.delete_line(lid)
+            doc.lines.pop(lid, None)
+    for vid, vv in list(doc.vias.items()):
+        if vv.net_name == net_name:
+            patcher.delete_via(vid)
+            doc.vias.pop(vid, None)
+
+    for sl in saved_lines:
+        new_lid = patcher.add_line(
+            net_name=net_name,
+            layer_id=sl["layer_id"],
+            start_x=sl["start_x"],
+            start_y=sl["start_y"],
+            end_x=sl["end_x"],
+            end_y=sl["end_y"],
+            width=sl["width"],
+        )
+        if new_lid not in doc.lines:
+            doc.lines[new_lid] = LinePrimitive(
+                id=new_lid,
+                ticket=patcher._next_ticket,
+                net_name=net_name,
+                layer_id=sl["layer_id"],
+                start_x=sl["start_x"],
+                start_y=sl["start_y"],
+                end_x=sl["end_x"],
+                end_y=sl["end_y"],
+                width=sl["width"],
+            )
+    for sv in saved_vias:
+        new_vid = patcher.add_via(
+            sv["x"],
+            sv["y"],
+            net_name=net_name,
+            hole_diameter=sv["hole_diameter"],
+            via_diameter=sv["via_diameter"],
+            via_type=sv["via_type"],
+        )
+        if new_vid not in doc.vias:
+            doc.vias[new_vid] = ViaPrimitive(
+                id=new_vid,
+                ticket=patcher._next_ticket,
+                net_name=net_name,
+                center_x=sv["x"],
+                center_y=sv["y"],
+                hole_diameter=sv["hole_diameter"],
+                via_diameter=sv["via_diameter"],
+                via_type=sv["via_type"],
+            )
+    router._spatial_rev = (-1, -1, -1, -1)
+    return {
+        "routed": False,
+        "rolled_back": True,
+        "route": rr,
+        "restored_lines": len(saved_lines),
+        "restored_vias": len(saved_vias),
+    }
 
 
 def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> None:
@@ -230,7 +348,7 @@ def verify_and_self_heal_pcb(
     auto_heal_decoupling: bool = True,
     auto_heal_drc_clearance: bool = True,
 ) -> dict[str, Any]:
-    """Universal post-edit 81-rule + native DRC verification & automatic self-healing delivery gate."""
+    """Universal post-edit 86-rule + native DRC verification & automatic self-healing delivery gate."""
     proj_dir = Path(project_dir)
     eprj3_path = next(proj_dir.glob("*.eprj3"), None)
     pcb_file = next(proj_dir.rglob("*.epcb2"), None)
@@ -243,6 +361,7 @@ def verify_and_self_heal_pcb(
     cli = LcedaCli() if has_lceda else None
 
     self_heal_rounds: list[dict[str, Any]] = []
+    audit_warnings: list[str] = []
     validation: dict[str, Any] = {
         "format_ok": True,
         "sch_format_errors": 0,
@@ -265,6 +384,12 @@ def verify_and_self_heal_pcb(
     for r_idx in range(1, total_round_cap + 1):
         sanitize_v3_schema_files(sch_file, pcb_file)
         drc_raw_dict: dict[str, Any] | None = None
+        round_warnings: list[str] = []
+
+        def _record_warn(msg: str) -> None:
+            round_warnings.append(msg)
+            if msg not in audit_warnings:
+                audit_warnings.append(msg)
 
         def _audit_offline() -> tuple[
             PcbDocument,
@@ -282,8 +407,14 @@ def verify_and_self_heal_pcb(
         ]:
             d = parse_epcb2(pcb_file)
             cu = d.copper_layer_ids()
-            eg = inner_gnd_layer if inner_gnd_layer is not None else next((l for l in cu if l not in (1, 2)), None)
-            ep = inner_pwr_layer if inner_pwr_layer is not None else next((l for l in cu if l not in (1, 2, eg)), None)
+            eg = inner_gnd_layer if inner_gnd_layer is not None else (
+                next((l for l in cu if l not in (1, 2)), None)
+                or next((pr.layer_id for pr in d.pours.values() if pr.layer_id not in (1, 2) and is_ground_net_name(pr.net_name)), None)
+            )
+            ep = inner_pwr_layer if inner_pwr_layer is not None else (
+                next((l for l in cu if l not in (1, 2, eg)), None)
+                or next((pr.layer_id for pr in d.pours.values() if pr.layer_id not in (1, 2, eg)), None)
+            )
             cs = extract_board_constraints(d)
             pr = run_preflight_audit(d)
             pff = list(pr.to_dict().get("findings") or [])
@@ -305,14 +436,14 @@ def verify_and_self_heal_pcb(
                     dpa.append(
                         {
                             "pair": f"{dp.pos_net}/{dp.neg_net}",
-                            "zdiff_ohm": round(dr.actual_zdiff_ohm, 2),
+                            "zdiff_ohm": round(dr.z_diff_ohm, 2),
                             "skew_mil": round(dr.length_skew_mil, 2),
                             "missing_return_via": mr,
                             "score": dr.health_score,
                         }
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_warn(f"diff_pair_audit({dp.pos_net}/{dp.neg_net}): {type(exc).__name__}: {exc}")
             och = _offline_clearance_violation_points(d, min_clearance_mil=5.8)
             fc = {str(f.get("code")) for f in pff} & _AUTO_HEALABLE_PREFLIGHT_CODES
             if not auto_heal_silkscreen:
@@ -320,18 +451,16 @@ def verify_and_self_heal_pcb(
             if not auto_heal_pour:
                 fc.discard("POUR_COVERAGE_ANOMALY")
             if not auto_heal_edge_vias:
-                fc.discard("BOARD_EDGE_RADIATION")
+                fc -= {"BOARD_EDGE_RADIATION_NO_FENCE", "BOARD_EDGE_RADIATION"}
             if not auto_heal_power_width:
                 fc -= {"POWER_TRUNK_NECKDOWN", "POWER_TRUNK_TOO_NARROW"}
-            if not auto_heal_decoupling:
-                fc.discard("DECOUPLING_CAP_TOO_FAR")
             if not auto_heal_diff_pairs:
                 fc.discard("DIFF_PAIR_LENGTH_SKEW")
                 mrp = []
                 skp = []
             return d, eg, ep, cs, pff, cc, wc, dpa, mrp, skp, och, fc
 
-        # Fast offline 81-rule + diff-pair + Shapely audit FIRST (<0.2s) before invoking heavy lceda-pro!
+        # Fast offline 86-rule + diff-pair + Shapely audit FIRST (<0.2s) before invoking heavy lceda-pro!
         doc, eff_gnd_l, eff_pwr_l, cset, pf_findings, crit_cnt, warn_cnt, diff_pair_audit, missing_ret_pairs, skew_pairs, offline_clr_hits, fixable_codes = _audit_offline()
         validation["offline_clearance_count"] = len(offline_clr_hits)
         offline_needs_heal = bool(
@@ -351,8 +480,8 @@ def verify_and_self_heal_pcb(
                 try:
                     erc = cli.run_native_erc(eprj3_path, headless=True)
                     validation.update({"erc_ran": erc.ran, "erc_passed": erc.passed, "erc_errors": erc.error_count})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_warn(f"run_native_erc: {type(exc).__name__}: {exc}")
             if fv_pcb.ok and eprj3_path is not None:
                 drc = cli.run_native_drc(eprj3_path, headless=True, rebuild_copper=True, save_after_rebuild=True)
                 sanitize_v3_schema_files(sch_file, pcb_file)
@@ -384,6 +513,7 @@ def verify_and_self_heal_pcb(
                 | ({"DRC_CLEARANCE"} if (auto_heal_drc_clearance and has_drc_clearance) else set())
             ),
             "repairs_applied": [],
+            "audit_warnings": round_warnings,
             "converged": not needs_heal,
         }
         self_heal_rounds.append(round_rec)
@@ -399,7 +529,7 @@ def verify_and_self_heal_pcb(
 
         # 1. Silkscreen out-of-board / overlap pad
         if fixable_codes & {"SILKSCREEN_OUT_OF_BOARD", "SILKSCREEN_OVERLAP_PAD"}:
-            s_fix = auto_place_clean_silkscreen(doc, heal_patcher, board_margin_mil=10.0, pad_margin_mil=4.0)
+            s_fix = auto_place_clean_silkscreen(doc, heal_patcher, board_margin_mil=10.0, pad_margin_mil=4.0, label_gap_mil=8.5)
             if s_fix["relocated_count"] > 0:
                 repairs.append(f"relocated {s_fix['relocated_count']} silkscreen label(s)")
 
@@ -415,37 +545,57 @@ def verify_and_self_heal_pcb(
                         try:
                             heal_patcher.reshape_pour(pr, full_rect, outline_inset_mil=18.0)
                             repairs.append(f"expanded L{pr.layer_id} pour {pr.name or pr.id} to full board minus PROHIBIT")
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _record_warn(f"reshape_pour({pr.id}): {type(exc).__name__}: {exc}")
 
-        # 3. Board-edge HS radiation -> collision-safe perimeter SUTURE GND shielding vias
-        if "BOARD_EDGE_RADIATION" in fixable_codes and eff_gnd_l is not None:
+        # 3. Board-edge HS radiation -> collision-safe outer perimeter SUTURE GND shielding fence vias
+        has_any_gnd_plane = eff_gnd_l is not None or any(is_ground_net_name(pr.net_name) for pr in doc.pours.values())
+        if (fixable_codes & {"BOARD_EDGE_RADIATION_NO_FENCE", "BOARD_EDGE_RADIATION"}) and has_any_gnd_plane:
             bpoly = _board_bounds_polygon(doc)
             if bpoly is not None and not bpoly.is_empty:
                 bx0, by0, bx1, by1 = bpoly.bounds
                 edge_cands: list[tuple[float, float]] = []
                 for f in pf_findings:
-                    if f.get("code") == "BOARD_EDGE_RADIATION" and f.get("location_mil"):
-                        lx, ly = float(f["location_mil"][0]), float(f["location_mil"][1])
+                    if f.get("code") not in ("BOARD_EDGE_RADIATION_NO_FENCE", "BOARD_EDGE_RADIATION"):
+                        continue
+                    f_lid = str((f.get("metrics") or {}).get("line_id") or "")
+                    flagged_ln = doc.lines.get(f_lid) if f_lid else None
+                    sample_pts: list[tuple[float, float]] = []
+                    if flagged_ln is not None:
+                        seg_ls = LineString([(flagged_ln.start_x, flagged_ln.start_y), (flagged_ln.end_x, flagged_ln.end_y)])
+                        n_sp = max(2, int(seg_ls.length / 65.0) + 1)
+                        for k_s in range(n_sp):
+                            sp_pt = seg_ls.interpolate((k_s / max(n_sp - 1, 1)) * seg_ls.length)
+                            sample_pts.append((float(sp_pt.x), float(sp_pt.y)))
+                    elif f.get("location_mil"):
+                        lx0, ly0 = float(f["location_mil"][0]), float(f["location_mil"][1])
                         for delta in (-140.0, -70.0, 0.0, 70.0, 140.0):
-                            if min(abs(lx - bx0), abs(lx - bx1)) <= min(abs(ly - by0), abs(ly - by1)):
-                                ex = bx0 + 38.0 if abs(lx - bx0) <= abs(lx - bx1) else bx1 - 38.0
-                                edge_cands.append((round(ex, 1), round(max(by0 + 40.0, min(by1 - 40.0, ly + delta)), 1)))
+                            if min(abs(lx0 - bx0), abs(lx0 - bx1)) <= min(abs(ly0 - by0), abs(ly0 - by1)):
+                                sample_pts.append((lx0, ly0 + delta))
                             else:
-                                ey = by0 + 38.0 if abs(ly - by0) <= abs(ly - by1) else by1 - 38.0
-                                edge_cands.append((round(max(bx0 + 40.0, min(bx1 - 40.0, lx + delta)), 1), round(ey, 1)))
+                                sample_pts.append((lx0 + delta, ly0))
+                    for lx, ly in sample_pts:
+                        for inset in (19.0, 23.0, 38.0):
+                            if min(abs(lx - bx0), abs(lx - bx1)) <= min(abs(ly - by0), abs(ly - by1)):
+                                ex = bx0 + inset if abs(lx - bx0) <= abs(lx - bx1) else bx1 - inset
+                                edge_cands.append((round(ex, 1), round(max(by0 + 25.0, min(by1 - 25.0, ly)), 1)))
+                            else:
+                                ey = by0 + inset if abs(ly - by0) <= abs(ly - by1) else by1 - inset
+                                edge_cands.append((round(max(bx0 + 25.0, min(bx1 - 25.0, lx)), 1), round(ey, 1)))
                 check_lids = [lid for lid in (1, 2, eff_gnd_l, eff_pwr_l) if lid is not None]
                 f_obs_e = [_build_foreign_obstacles(doc, {"GND"}, lid) for lid in check_lids]
                 added_edge = 0
+                placed_xy: list[tuple[float, float]] = [(ev.center_x, ev.center_y) for ev in doc.vias.values()]
                 for ex, ey in edge_cands:
                     pt = Point(ex, ey)
-                    if any(pad_to_geometry(op).buffer(21.0).contains(pt) for op in doc.pads.values()):
+                    if any(pad_to_geometry(op).buffer(17.0).contains(pt) for op in doc.pads.values()):
                         continue
-                    if any(not o.is_empty and pt.buffer(20.0).intersects(o) for o in f_obs_e):
+                    if any(not o.is_empty and pt.buffer(16.5).intersects(o) for o in f_obs_e):
                         continue
-                    if any(math.hypot(ex - ev.center_x, ey - ev.center_y) < 36.0 for ev in doc.vias.values()):
+                    if any(math.hypot(ex - vx0, ey - vy0) < 34.0 for vx0, vy0 in placed_xy):
                         continue
-                    heal_patcher.add_via(ex, ey, net_name="GND", hole_diameter=12.0, via_diameter=22.0, via_type="SUTURE")
+                    heal_patcher.add_via(ex, ey, net_name="GND", hole_diameter=12.0, via_diameter=20.0, via_type="SUTURE")
+                    placed_xy.append((ex, ey))
                     added_edge += 1
                 if added_edge > 0:
                     repairs.append(f"added {added_edge} board-edge SUTURE GND shielding via(s)")
@@ -495,10 +645,10 @@ def verify_and_self_heal_pcb(
                         )
                         if st_h.get("applied"):
                             repairs.append(f"{dp.pos_net}/{dp.neg_net}: serpentine skew {st_h['skew_before_mil']}->{st_h['skew_after_mil']}mil")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_warn(f"diff_pair_heal({dp.pos_net}/{dp.neg_net}): {type(exc).__name__}: {exc}")
 
-        # 6. DRC clearance errors (native or offline) -> rip up & reroute offending non-locked tracks at 7.5mil!
+        # 6. DRC clearance errors (native or offline) -> transactional rip-up & reroute offending non-locked tracks at 7.5mil!
         if auto_heal_drc_clearance and has_drc_clearance:
             locked_u = cset.diff_net_names_upper() | protected_u
             offending_nets: list[str] = []
@@ -532,17 +682,20 @@ def verify_and_self_heal_pcb(
                     old_widths = [ln.width for ln in doc.lines.values() if ln.net_name == onet]
                     target_w = min(old_widths) if old_widths else 7.5
                     target_w = max(6.0, min(target_w, 10.0))
-                    for lid, ln in list(doc.lines.items()):
-                        if ln.net_name == onet:
-                            heal_patcher.delete_line(lid)
-                            doc.lines.pop(lid, None)
-                    for vid, vv in list(doc.vias.items()):
-                        if vv.net_name == onet:
-                            heal_patcher.delete_via(vid)
-                            doc.vias.pop(vid, None)
-                    rr = drc_router.route_net_steiner(onet, heal_patcher, trace_width_mil=target_w, high_speed=False)
-                    if rr.get("routed"):
+                    tx_res = transactional_ripup_and_reroute_net(
+                        doc,
+                        heal_patcher,
+                        drc_router,
+                        onet,
+                        trace_width_mil=target_w,
+                        high_speed=False,
+                    )
+                    if tx_res["routed"]:
                         repairs.append(f"DRC rip-up & rerouted offending net {onet} at {max(7.5, float(min_clearance_mil))}mil clearance")
+                    else:
+                        _record_warn(
+                            f"drc_reroute_rollback({onet}): reroute failed, restored {tx_res['restored_lines']} line(s) and {tx_res['restored_vias']} via(s)"
+                        )
 
         round_rec["repairs_applied"] = repairs
         if not repairs:
@@ -580,6 +733,7 @@ def verify_and_self_heal_pcb(
             ],
         },
         "diff_pair_audit": diff_pair_audit,
+        "audit_warnings": audit_warnings,
         "self_heal_rounds": self_heal_rounds,
         "converged": bool(self_heal_rounds and self_heal_rounds[-1].get("converged")),
         "remaining_findings": [

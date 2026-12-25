@@ -35,7 +35,14 @@ from rf_pilot.eprj3.geometry import (
     pad_to_geometry,
     parse_complex_polygon,
 )
-from rf_pilot.eprj3.parser import MIL_TO_MM, ArcPrimitive, LinePrimitive, PadPrimitive, PcbDocument
+from rf_pilot.eprj3.parser import (
+    MIL_TO_MM,
+    ArcPrimitive,
+    LinePrimitive,
+    PadPrimitive,
+    PcbDocument,
+    pad_belongs_to_comp_id,
+)
 from rf_pilot.physics.impedance import (
     C0_MM_PER_NS,
     electrical_length_deg,
@@ -643,7 +650,7 @@ def _detect_pad_parasitics_and_antipad(
     # Group expanded component pads by component prefix (world_id = f"{comp_id}{pad_elem_id}")
     comp_pads: dict[str, list[PadPrimitive]] = {}
     for comp_id in doc.components:
-        matched = [p for pid, p in doc.pads.items() if pid.startswith(comp_id)]
+        matched = [p for pid, p in doc.pads.items() if pad_belongs_to_comp_id(pid, comp_id)]
         if matched:
             comp_pads[comp_id] = matched
 

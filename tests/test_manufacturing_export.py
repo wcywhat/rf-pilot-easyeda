@@ -544,7 +544,7 @@ def test_prefab_safety_gate_native_drc_and_format_blocking_and_graceful_beta_qui
     reason="EasyEDA Pro (lceda-pro) desktop CLI is not installed",
 )
 def test_live_lceda_export_manufacturing_pack_full_board_reshape_4layer(tmp_path: Path) -> None:
-    case_src = Path("cases/full_board_reshape_4layer")
+    case_src = Path(__file__).resolve().parents[1] / "cases" / "full_board_reshape_4layer"
     assert case_src.is_dir()
     case_dir = tmp_path / "full_board_reshape_4layer"
     shutil.copytree(case_src, case_dir)

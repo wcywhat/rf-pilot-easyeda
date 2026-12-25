@@ -72,10 +72,12 @@ def _audit_stm32_component_traps(
     dev_disp = _extract_device_name(comp)
     pmeta = doc.component_pin_meta.get(cid, {})
     pmap = comp_pins.get(cid, {})
+    from ..eprj3.parser import pad_belongs_to_comp_id
+
     comp_pad_nums = {
         str(p.num).strip()
         for p in doc.pads.values()
-        if p.id.startswith(cid) and len(p.id) > len(cid) and str(p.num).strip()
+        if pad_belongs_to_comp_id(p.id, cid) and str(p.num).strip()
     }
     fb_48 = infer_stm32_48pin_table(full_u)
     has_named_pmeta = any(bool(str(v.get("name") or "").strip()) for v in pmeta.values())

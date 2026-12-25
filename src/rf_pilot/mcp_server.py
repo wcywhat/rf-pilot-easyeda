@@ -22,6 +22,8 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServerClass  # type: ignore[no-redef]  # mcp 1.x
 
+from rf_pilot.agent.recovery_hints import enrich_tool_response_with_recovery
+from rf_pilot.eda.workspace_pull import pull_workspace_project as engine_pull_workspace_project
 from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
 from rf_pilot.eprj3.sch_parser import find_esch2_files, parse_esch2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
@@ -52,6 +54,7 @@ from rf_pilot.engine.power_topology import (
     plan_power_topology_swap as engine_plan_power_topology_swap,
 )
 from rf_pilot.engine.preflight import run_preflight_audit
+from rf_pilot.engine.project_diff import diff_project_versions as engine_diff_project_versions
 from rf_pilot.engine.rf_chain import discover_rf_chains
 from rf_pilot.physics.impedance import (
     coupled_microstrip_impedance_mil,
@@ -105,6 +108,8 @@ def _mcp_json_with_trace(tool_name: str, args: dict[str, Any], fn) -> str:
     """Execute an MCP tool function and automatically append an authentic JSONL trace record for Agent Host verification."""
     t0 = time.perf_counter()
     res_obj = fn()
+    if isinstance(res_obj, dict):
+        res_obj = enrich_tool_response_with_recovery(tool_name, res_obj)
     elapsed = round(time.perf_counter() - t0, 3)
     try:
         repo_root = Path(__file__).resolve().parents[2]
@@ -1056,7 +1061,7 @@ def mcp_plan_board_reshape(
     current_mcu_datasheet: str | None = None,
     mcu_designator: str = "",
 ) -> str:
-    """Strictly read-only whole-board audit + tiered Human-in-the-Loop (HITL) reshape proposal across 60+ preflight checks, JLCPCB Basic Library cost-down, power supply upgrade, safe GPIO auto-remapping, and optional datasheet-driven MCU swap evaluation. Writes `reshape_plan.json`, `reshape_plan.md`, and interactive `report_reshape_plan.html` without mutating any design files."""
+    """Strictly read-only whole-board audit + tiered Human-in-the-Loop (HITL) reshape proposal across 86-rule preflight checks, JLCPCB Basic Library cost-down, power supply upgrade, safe GPIO auto-remapping, and optional datasheet-driven MCU swap evaluation. Writes `reshape_plan.json`, `reshape_plan.md`, and interactive `report_reshape_plan.html` without mutating any design files."""
     kw = dict(
         project_path=project_path,
         output_dir=output_dir,
@@ -1403,7 +1408,7 @@ def mcp_upgrade_mcu_cross_package(
     confirmed: bool = False,
     validate_erc_drc: bool = True,
 ) -> str:
-    """Reusable cross-package / cross-architecture MCU upgrade engine (e.g. STM32F103C8T6 -> ESP32-S3-WROOM-1-N16R8): analyzes source peripherals, removes obsolete support parts, upgrades undersized LDO/bulk caps, maps headers with zero crossing, rebuilds editable Schematic (ERC=0), imports real LCSC footprints to 4-layer PCB, expands outline with all-layer antenna keepout + inner GND/3V3 planes, routes all nets via custom 45° multi-layer A* router, and runs native EasyEDA ERC/DRC + 73-rule preflight. Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
+    """Reusable cross-package / cross-architecture MCU upgrade engine (e.g. STM32F103C8T6 -> ESP32-S3-WROOM-1-N16R8): analyzes source peripherals, removes obsolete support parts, upgrades undersized LDO/bulk caps, maps headers with zero crossing, rebuilds editable Schematic (ERC=0), imports real LCSC footprints to 4-layer PCB, expands outline with all-layer antenna keepout + inner GND/3V3 planes, routes all nets via custom 45° multi-layer A* router, and runs native EasyEDA ERC/DRC + 86-rule preflight. Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
     kw = dict(
         project_path=project_path,
         target_mcu=target_mcu,
@@ -1588,7 +1593,7 @@ def mcp_execute_interface_expansion(
     confirmed: bool = False,
     validate_erc_drc: bool = True,
 ) -> str:
-    """HITL-gated UNIVERSAL declarative sub-circuit synthesizer (`{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{...}}]}` — supports ANY peripheral: OLED, LED, button, sensor, buzzer, SD card, CAN, RS485...), plus inline ESD/TVS, `swap_net_pair`, and `ferrite_bead_to_0ohm`. Automatically allocates safe MCU GPIOs (never stealing Flash/PSRAM/Strapping/SWD/USB), updates SCH + PCB + BOM + `board_pins.h`, routes via shared `BoardConstraintSet` + 45° A*, and runs the global unified 81-rule + native DRC self-healing delivery gate (`self_heal_rounds`). Strictly read-only unless `confirmed=True`."""
+    """HITL-gated UNIVERSAL declarative sub-circuit synthesizer (`{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{...}}]}` — supports ANY peripheral: OLED, LED, button, sensor, buzzer, SD card, CAN, RS485...), plus inline ESD/TVS, `swap_net_pair`, and `ferrite_bead_to_0ohm`. Automatically allocates safe MCU GPIOs (never stealing Flash/PSRAM/Strapping/SWD/USB), updates SCH + PCB + BOM + `board_pins.h`, routes via shared `BoardConstraintSet` + 45° A*, and runs the global unified 86-rule + native DRC self-healing delivery gate (`self_heal_rounds`). Strictly read-only unless `confirmed=True`."""
     kw = dict(
         project_path=project_path,
         actions=actions,
@@ -1837,6 +1842,129 @@ def mcp_tune_bus_group_delay(
         validate_erc_drc=validate_erc_drc,
     )
     return _mcp_json_with_trace("tune_bus_group_delay", kw, lambda: tune_bus_group_delay_json(**kw))
+
+
+def visual_board_review_json(
+    project_path: str,
+    output_dir: str = "output/visual_review",
+    auto_refine: bool = True,
+    confirmed: bool = False,
+    vision_provider: str = "auto",
+    max_silk_drift_mil: float = 115.0,
+) -> dict[str, Any]:
+    """Multimodal human-eye visual review + confirmation-gated 1-pass schematic/PCB aesthetic refinement."""
+    try:
+        from rf_pilot.engine.visual_review import visual_board_review as engine_visual_board_review
+
+        res = engine_visual_board_review(
+            project_path=project_path,
+            output_dir=output_dir,
+            auto_refine=auto_refine,
+            confirmed=confirmed,
+            vision_provider=vision_provider,
+            max_silk_drift_mil=max_silk_drift_mil,
+        )
+        return enrich_tool_response_with_recovery("visual_board_review", res)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return enrich_tool_response_with_recovery("visual_board_review", {"ok": False, "error": str(exc)})
+
+
+@mcp.tool(name="visual_board_review")
+def mcp_visual_board_review(
+    project_path: str,
+    output_dir: str = "output/visual_review",
+    auto_refine: bool = True,
+    confirmed: bool = False,
+    vision_provider: str = "auto",
+    max_silk_drift_mil: float = 115.0,
+) -> str:
+    """Multimodal 'Human-Eye' Visual Board Review & 1-Pass Aesthetic Auto-Refiner: exports real high-res Schematic & rendered PCB PNGs via `lceda-pro`, combines multimodal vision + deterministic geometric aesthetic inspection to catch schematic text-on-wire overlaps, drifted/ambiguous PCB silkscreen designators, and chaotic silkscreen orientation missed by electrical DRC. Runs read-only (`CONFIRMATION_REQUIRED` / `AUDIT_ONLY`) unless `confirmed=True`, and emits `before_vs_after_closeup.png` + `report_visual_review.html`."""
+    kw = dict(
+        project_path=project_path,
+        output_dir=output_dir,
+        auto_refine=auto_refine,
+        confirmed=confirmed,
+        vision_provider=vision_provider,
+        max_silk_drift_mil=max_silk_drift_mil,
+    )
+    return _mcp_json_with_trace("visual_board_review", kw, lambda: visual_board_review_json(**kw))
+
+
+def diff_project_versions_json(
+    old_project_path: str,
+    new_project_path: str,
+    output_dir: str = "output/project_diff",
+    run_preflight_diff: bool = True,
+    run_bus_timing_diff: bool = True,
+) -> dict[str, Any]:
+    """Compare two EasyEDA project revisions (V1 vs V2) across BOM/cost, netlist/pins, traces/ps-timing, and 86-rule risk convergence."""
+    try:
+        res = engine_diff_project_versions(
+            old_project_path=old_project_path,
+            new_project_path=new_project_path,
+            output_dir=(output_dir or None),
+            run_preflight_diff=run_preflight_diff,
+            run_bus_timing_diff=run_bus_timing_diff,
+        )
+        out = {"ok": True, **res}
+        return enrich_tool_response_with_recovery("diff_project_versions", out)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return enrich_tool_response_with_recovery("diff_project_versions", {"ok": False, "error": str(exc)})
+
+
+@mcp.tool(name="diff_project_versions")
+def mcp_diff_project_versions(
+    old_project_path: str,
+    new_project_path: str,
+    output_dir: str = "output/project_diff",
+    run_preflight_diff: bool = True,
+    run_bus_timing_diff: bool = True,
+) -> str:
+    """Strictly read-only V1 vs V2 Engineering Revision Diff: compares any two EasyEDA revisions (AI-reshaped or human-edited) across BOM add/remove/modify + JLCPCB Extended Feeder fee delta, netlist & MCU pin migration table, per-net trace width/length/layer/via/impedance & picosecond ToF/Skew delta, and 86-rule preflight risk convergence, emitting JSON, Markdown, dual-pane `report_project_diff.html`, and `project_diff_visual.png`."""
+    kw = dict(
+        old_project_path=old_project_path,
+        new_project_path=new_project_path,
+        output_dir=output_dir,
+        run_preflight_diff=run_preflight_diff,
+        run_bus_timing_diff=run_bus_timing_diff,
+    )
+    return _mcp_json_with_trace("diff_project_versions", kw, lambda: diff_project_versions_json(**kw))
+
+
+def pull_workspace_project_json(
+    project_name_or_uuid: str = "",
+    output_dir: str = "output/pulled_workspace_project",
+    list_only: bool = False,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """List or pull a project from the open EasyEDA workspace into an isolated local `.eprj3` directory without discarding unsaved user edits."""
+    try:
+        res = engine_pull_workspace_project(
+            project_name_or_uuid=project_name_or_uuid,
+            output_dir=output_dir,
+            list_only=list_only,
+            session_id=session_id,
+        )
+        return enrich_tool_response_with_recovery("pull_workspace_project", res)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return enrich_tool_response_with_recovery("pull_workspace_project", {"ok": False, "error": str(exc)})
+
+
+@mcp.tool(name="pull_workspace_project")
+def mcp_pull_workspace_project(
+    project_name_or_uuid: str = "",
+    output_dir: str = "output/pulled_workspace_project",
+    list_only: bool = False,
+    session_id: str | None = None,
+) -> str:
+    """List (`list_only=True`) or pull a project by name/UUID from the currently open EasyEDA desktop workspace (`dmt_Team` / `dmt_Project` / `getProjectFileByProjectUuid`) into an isolated local `.eprj3` folder without calling `openProject()` over unsaved user tabs."""
+    kw = dict(
+        project_name_or_uuid=project_name_or_uuid,
+        output_dir=output_dir,
+        list_only=list_only,
+        session_id=session_id,
+    )
+    return _mcp_json_with_trace("pull_workspace_project", kw, lambda: pull_workspace_project_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

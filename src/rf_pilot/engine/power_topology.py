@@ -884,9 +884,11 @@ def execute_power_topology_swap(
     comps_to_remove = [old_comp] + list(sub["support_dcdc_components"])
     stale_pad_pts: list[tuple[float, float]] = []
     stale_internal_nets = {n for n in (sub["sw_net"], sub["fb_net"], sub["bst_net"], sub["en_net"]) if n}
+    from ..eprj3.parser import pad_belongs_to_comp_id
+
     for rc in comps_to_remove:
         for p in list(doc.pads.values()):
-            if p.id.startswith(rc.id):
+            if pad_belongs_to_comp_id(p.id, rc.id):
                 stale_pad_pts.append((p.center_x, p.center_y))
         patcher.delete_component_pcb(rc)
         if sch_patcher is not None and rc.designator:
@@ -1072,7 +1074,9 @@ def execute_power_topology_swap(
         return res_p
 
     # 4. Pin-driven zero-hardcoding compact low-hot-loop layout: read ACTUAL placed IC pad coordinates!
-    reg_pads = [p for p in doc.pads.values() if p.id.startswith(reg_pcb["component_id"])]
+    from ..eprj3.parser import pad_belongs_to_comp_id
+
+    reg_pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, reg_pcb["component_id"])]
     sw_ic_pad = next((p for p in reg_pads if p.net_name == sw_net), None)
     vin_ic_pad = next((p for p in reg_pads if p.net_name == vin_net), None)
     bst_ic_pad = next((p for p in reg_pads if p.net_name == bst_net), None)
@@ -1199,7 +1203,7 @@ def execute_power_topology_swap(
     }
     if router.has_solid_gnd_plane:
         for p in list(doc.pads.values()):
-            if is_ground_net_name(p.net_name) and any(p.id.startswith(cid) for cid in new_comp_ids):
+            if is_ground_net_name(p.net_name) and any(pad_belongs_to_comp_id(p.id, cid) for cid in new_comp_ids):
                 f_obs_l1 = _build_foreign_obstacles(doc, {"GND"}, 1)
                 f_obs_all = [_build_foreign_obstacles(doc, {"GND"}, lid) for lid in (1, 2)]
                 for dist in (42.0, 54.0, 68.0, 84.0):

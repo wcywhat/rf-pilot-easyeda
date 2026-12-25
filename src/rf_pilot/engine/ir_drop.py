@@ -35,6 +35,7 @@ from typing import Any
 import numpy as np
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
+from shapely.prepared import prep
 
 from rf_pilot.eprj3.geometry import (
     arc_to_linestring,
@@ -827,14 +828,14 @@ class _RailResistiveGraph:
             self.pad_node_ids.append(nid)
 
         # 2. Create pour supernodes for every connected pour island on every layer
-        pour_nodes_by_layer: dict[int, list[tuple[int, Polygon]]] = defaultdict(list)
+        pour_nodes_by_layer: dict[int, list[tuple[int, Polygon, Any, tuple[float, float, float, float]]]] = defaultdict(list)
         for lid, islands in self.pour_islands_by_layer.items():
             for isl_idx, poly in enumerate(islands):
                 c = poly.centroid
                 pnid = self._add_node(
                     "pour", lid, c.x, c.y, island_idx=isl_idx, pour_id=f"pour_L{lid}_{isl_idx}"
                 )
-                pour_nodes_by_layer[lid].append((pnid, poly))
+                pour_nodes_by_layer[lid].append((pnid, poly, prep(poly), poly.bounds))
 
         # 3. Determine which layers actually have copper (pads, traces, arcs, or pours) for via attachment
         layers_with_copper: set[int] = set(self.pour_islands_by_layer.keys())
@@ -961,8 +962,15 @@ class _RailResistiveGraph:
                 split_dists: list[float] = []
                 perp_tol = max(ln.width / 2.0 + 2.5, 5.0)
                 ls_buf = ls.buffer(max(ln.width / 2.0 + 2.5, 3.0))
+                bx0, by0, bx1, by1 = ls.bounds
+                bx0 -= perp_tol + 24.0
+                by0 -= perp_tol + 24.0
+                bx1 += perp_tol + 24.0
+                by1 += perp_tol + 24.0
 
                 for px, py, pgeom in layer_pad_pts:
+                    if not (bx0 <= px <= bx1 and by0 <= py <= by1):
+                        continue
                     pt = Point(px, py)
                     if ls.distance(pt) <= perp_tol or ls_buf.intersects(pgeom):
                         d_along = ls.project(pt)
@@ -970,6 +978,8 @@ class _RailResistiveGraph:
                             split_dists.append(d_along)
 
                 for vx, vy, vgeom in layer_via_pts:
+                    if not (bx0 <= vx <= bx1 and by0 <= vy <= by1):
+                        continue
                     pt = Point(vx, vy)
                     if ls.distance(pt) <= perp_tol or ls_buf.intersects(vgeom):
                         d_along = ls.project(pt)
@@ -977,7 +987,7 @@ class _RailResistiveGraph:
                             split_dists.append(d_along)
 
                 for ex, ey, owner_id in endpoint_pts:
-                    if owner_id == ln.id:
+                    if owner_id == ln.id or not (bx0 <= ex <= bx1 and by0 <= ey <= by1):
                         continue
                     pt = Point(ex, ey)
                     if ls.distance(pt) <= perp_tol:
@@ -1110,8 +1120,11 @@ class _RailResistiveGraph:
                         self._add_contact(p_nid, vn_id)
 
                 # 5c. Pad <-> same-layer connected copper pour supernode
-                for pnid, poly in pour_nodes_by_layer.get(lid, []):
-                    if pgeom_pour.intersects(poly):
+                pb0, pb1, pb2, pb3 = pgeom_pour.bounds
+                for pnid, _poly, pprep, (qb0, qb1, qb2, qb3) in pour_nodes_by_layer.get(lid, []):
+                    if pb2 < qb0 or qb2 < pb0 or pb3 < qb1 or qb3 < pb1:
+                        continue
+                    if pprep.intersects(pgeom_pour):
                         self.edges.append(
                             _GraphEdge(
                                 u=p_nid,
@@ -1133,10 +1146,13 @@ class _RailResistiveGraph:
             for vi_idx, (vn_id, via, vgeom) in enumerate(vlist):
                 vgeom_touch = vgeom.buffer(2.5)
                 vgeom_pour = vgeom.buffer(22.0)
+                vb0, vb1, vb2, vb3 = vgeom_pour.bounds
 
                 touched_pour = False
-                for pnid, poly in pours:
-                    if vgeom_pour.intersects(poly):
+                for pnid, _poly, pprep, (qb0, qb1, qb2, qb3) in pours:
+                    if vb2 < qb0 or qb2 < vb0 or vb3 < qb1 or qb3 < vb1:
+                        continue
+                    if pprep.intersects(vgeom_pour):
                         touched_pour = True
                         self.edges.append(
                             _GraphEdge(
@@ -1188,8 +1204,11 @@ class _RailResistiveGraph:
             for v in verts:
                 vnid = int(v["nid"])
                 vpt_buf = Point(v["x"], v["y"]).buffer(max(float(v["max_w"]) / 2.0, 5.0))
-                for pnid, poly in pours:
-                    if vpt_buf.intersects(poly):
+                vb0, vb1, vb2, vb3 = vpt_buf.bounds
+                for pnid, _poly, pprep, (qb0, qb1, qb2, qb3) in pours:
+                    if vb2 < qb0 or qb2 < vb0 or vb3 < qb1 or qb3 < vb1:
+                        continue
+                    if pprep.intersects(vpt_buf):
                         self.edges.append(
                             _GraphEdge(
                                 u=vnid,

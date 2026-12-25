@@ -20,7 +20,7 @@ from rf_pilot.eprj3.geometry import (
     build_layer_any_ground_geometry,
     parse_complex_polygon,
 )
-from rf_pilot.eprj3.parser import ComponentPrimitive, LinePrimitive, PadPrimitive, PcbDocument
+from rf_pilot.eprj3.parser import ComponentPrimitive, LinePrimitive, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
 
 _SW_NET_RE = re.compile(r"^(?:.*_)?(SW|LX|PH|PHASE)\d*$", re.IGNORECASE)
 _FB_NET_RE = re.compile(r"^(?:.*_)?(FB|VFB|ADJ)\d*$", re.IGNORECASE)
@@ -110,7 +110,7 @@ def _component_pad_map(doc: PcbDocument) -> dict[str, list[PadPrimitive]]:
     for pad in doc.pads.values():
         matched = False
         for cid in comp_ids_desc:
-            if pad.id.startswith(cid):
+            if pad_belongs_to_comp_id(pad.id, cid):
                 out[cid].append(pad)
                 matched = True
                 break

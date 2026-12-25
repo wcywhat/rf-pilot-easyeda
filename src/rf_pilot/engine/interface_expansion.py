@@ -34,7 +34,7 @@ from shapely.ops import unary_union
 
 from ..eda.lceda_cli import LcedaCli, detect_lceda_executable
 from ..eprj3.geometry import component_body_box, is_ground_net_name, line_to_geometry, pad_to_geometry, parse_complex_polygon
-from ..eprj3.parser import ComponentPrimitive, PcbDocument, SafeEpcb2Patcher, parse_epcb2
+from ..eprj3.parser import ComponentPrimitive, PcbDocument, SafeEpcb2Patcher, pad_belongs_to_comp_id, parse_epcb2
 from ..eprj3.sch_parser import SafeEschPatcher, parse_esch2
 from .constraints import extract_board_constraints
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
@@ -177,7 +177,7 @@ def _find_breakout_header_tap_gpios(
             nu = net.upper()
             if any(k in nu for k in ("USB", "UART", "TXD", "RXD", "SWD", "RST", "RESET", "BOOT", "LED", "SW", "BTN", "RF", "ANT")):
                 continue
-            pad = next((p for p in doc.pads.values() if p.id.startswith(mcu_cid) and str(p.num).strip() == pnum), None)
+            pad = next((p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, mcu_cid) and str(p.num).strip() == pnum), None)
             cands.append(
                 {
                     "pin_number": pnum,
@@ -364,7 +364,7 @@ def _compute_cluster_layout(
 
 def _comp_pad_bbox(doc: PcbDocument, comp: ComponentPrimitive) -> tuple[float, float, float, float]:
     """Compute exact real world-coordinate `(min_x, min_y, max_x, max_y)` across all pads of `comp`."""
-    pads = [p for p in doc.pads.values() if p.id.startswith(comp.id)]
+    pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id)]
     if not pads:
         return (comp.x - 40.0, comp.y - 25.0, comp.x + 40.0, comp.y + 25.0)
     geoms = [pad_to_geometry(p) for p in pads]
@@ -402,7 +402,7 @@ def _is_safe_pushable_passive(
     des = (comp.designator or "").strip().upper()
     if not re.match(r"^[RC]\d+", des):
         return False
-    pads = [p for p in doc.pads.values() if p.id.startswith(comp.id)]
+    pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id)]
     if len(pads) != 2 or any(p.layer_id == 12 for p in pads):
         return False
     pkg = f"{comp.attrs.get('Supplier Footprint', '')} {comp.attrs.get('Footprint', '')}".upper()
@@ -457,7 +457,7 @@ def _try_safe_passive_push_for_box(
 
     comp_pad_map: dict[str, list[Any]] = {}
     for p in doc.pads.values():
-        owner = next((c.id for c in doc.components.values() if p.id.startswith(c.id)), "")
+        owner = next((c.id for c in doc.components.values() if pad_belongs_to_comp_id(p.id, c.id)), "")
         if owner in exclude_comp_ids:
             continue
         comp_pad_map.setdefault(owner, []).append(p)
@@ -537,7 +537,7 @@ def _try_safe_passive_push_for_box(
             for bc, nx, ny, _ in planned_moves:
                 old_xy = [round(bc.x, 1), round(bc.y, 1)]
                 for p in doc.pads.values():
-                    if p.id.startswith(bc.id) and p.net_name and not is_ground_net_name(p.net_name):
+                    if pad_belongs_to_comp_id(p.id, bc.id) and p.net_name and not is_ground_net_name(p.net_name):
                         affected_nets.add(p.net_name)
                 _move_component_centered(doc, patcher, bc, nx, ny, angle=bc.angle)
                 pushed_records.append(
@@ -587,7 +587,7 @@ def _find_cluster_site(
         hg = [
             pad_to_geometry(p).buffer(24.0)
             for p in doc.pads.values()
-            if not any(p.id.startswith(eid) for eid in excl)
+            if not any(pad_belongs_to_comp_id(p.id, eid) for eid in excl)
         ]
         hg += [Point(v.center_x, v.center_y).buffer(v.via_diameter / 2.0 + 22.0) for v in doc.vias.values()]
         hg += [shapely_box(*component_body_box(doc, c)) for c in doc.components.values() if c.id not in excl and c.layer_id != 2]
@@ -917,7 +917,7 @@ def execute_interface_expansion(
                 em_nets = {
                     p.net_name.strip().upper(): (p.net_name.strip(), str(p.num), (p.center_x, p.center_y))
                     for p in doc.pads.values()
-                    if p.id.startswith(mcid) and p.net_name and p.net_name.strip()
+                    if pad_belongs_to_comp_id(p.id, mcid) and p.net_name and p.net_name.strip()
                 }
                 for req in preqs:
                     rnet = str(req.get("net") or "").strip()
@@ -1129,7 +1129,7 @@ def execute_interface_expansion(
                 added_bom.append({"designator": des, "value": val, "package": pkg, "lcsc_id": lcsc, "part_class": pclass, "mpn": mpn})
 
             for p in list(doc.pads.values()):
-                if is_ground_net_name(p.net_name) and p.layer_id in (1, 2) and any(p.id.startswith(cid) for cid in new_comp_ids):
+                if is_ground_net_name(p.net_name) and p.layer_id in (1, 2) and any(pad_belongs_to_comp_id(p.id, cid) for cid in new_comp_ids):
                     _ground_new_pad((p.center_x, p.center_y))
 
             # Include any nets affected by Phase C safe passive push so they are cleanly rerouted!
@@ -1168,7 +1168,7 @@ def execute_interface_expansion(
                     continue
                 is_pwr = snet.upper() in {v.upper() for k, v in rails.items() if k != "GND"}
                 w_tries = (10.0, 8.0) if is_pwr else (8.0, 6.5)
-                new_p = [p for p in net_pads if any(p.id.startswith(cid) for cid in new_comp_ids)]
+                new_p = [p for p in net_pads if any(pad_belongs_to_comp_id(p.id, cid) for cid in new_comp_ids)]
                 old_p = [p for p in net_pads if p not in new_p]
                 ok_n = False
                 if old_p and new_p and snet not in grp_pushed_nets:
@@ -1266,7 +1266,7 @@ def execute_interface_expansion(
                     existing_mcu_nets = {
                         p.net_name.strip().upper(): (p.net_name.strip(), str(p.num), (p.center_x, p.center_y))
                         for p in doc.pads.values()
-                        if p.id.startswith(mcu_cid) and p.net_name and p.net_name.strip()
+                        if pad_belongs_to_comp_id(p.id, mcu_cid) and p.net_name and p.net_name.strip()
                     }
                     for req in pin_reqs:
                         req_net = str(req.get("net") or "").strip()
@@ -1419,7 +1419,7 @@ def execute_interface_expansion(
 
             # 4) Connect newly added SMD GND pads to inner GND plane (TH layer=12 pads auto-connect on repour!)
             for p in list(doc.pads.values()):
-                if is_ground_net_name(p.net_name) and p.layer_id in (1, 2) and any(p.id.startswith(cid) for cid in new_comp_ids):
+                if is_ground_net_name(p.net_name) and p.layer_id in (1, 2) and any(pad_belongs_to_comp_id(p.id, cid) for cid in new_comp_ids):
                     _ground_new_pad((p.center_x, p.center_y))
 
             # 5) Shared BoardConstraintSet auto-discovers ANY new diff pairs (CAN/RS485/USB/LVDS) + routes ALL new nets!
@@ -1457,7 +1457,7 @@ def execute_interface_expansion(
                 is_pwr = snet.upper() in {v.upper() for k, v in rails.items() if k != "GND"}
                 w_tries = (10.0, 8.0) if is_pwr else (8.0, 6.5)
                 # For already-routed board power/tapped nets, route from new subcircuit pad(s) to nearest existing pad!
-                new_p = [p for p in net_pads if any(p.id.startswith(cid) for cid in new_comp_ids)]
+                new_p = [p for p in net_pads if any(pad_belongs_to_comp_id(p.id, cid) for cid in new_comp_ids)]
                 old_p = [p for p in net_pads if p not in new_p]
                 ok_n = False
                 if old_p and new_p:
@@ -1636,7 +1636,7 @@ def execute_interface_expansion(
                 )
             added_bom.append({"designator": tvs_des, "value": tvs_spec["mpn"], "package": tvs_spec["package"], "lcsc_id": tvs_spec["lcsc_id"], "part_class": tvs_spec["part_class"], "mpn": tvs_spec["mpn"]})
 
-            gnd_pad = next((p for p in doc.pads.values() if p.id.startswith(tvs_pcb["component_id"]) and p.num == tvs_spec["gnd_pin"]), None)
+            gnd_pad = next((p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, tvs_pcb["component_id"]) and p.num == tvs_spec["gnd_pin"]), None)
             if gnd_pad is not None:
                 _ground_new_pad((gnd_pad.center_x, gnd_pad.center_y))
 
@@ -1646,8 +1646,8 @@ def execute_interface_expansion(
                 cp = conn_pads[idx_n]
                 ip = ic_pads[idx_n]
                 p_in_num, p_out_num = tvs_spec["io_pairs"][idx_n]
-                tvs_in = next((p for p in doc.pads.values() if p.id.startswith(tvs_pcb["component_id"]) and p.num == p_in_num), None)
-                tvs_out = next((p for p in doc.pads.values() if p.id.startswith(tvs_pcb["component_id"]) and p.num == p_out_num), None)
+                tvs_in = next((p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, tvs_pcb["component_id"]) and p.num == p_in_num), None)
+                tvs_out = next((p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, tvs_pcb["component_id"]) and p.num == p_out_num), None)
                 if tvs_in is None or tvs_out is None:
                     routed_ok = False
                     continue
@@ -1686,8 +1686,8 @@ def execute_interface_expansion(
                 action_logs.append({"type": atype, "ok": False, "error": f"未找到器件 {des_t} 或引脚 {pin_a}/{pin_b}"})
                 continue
             pad_to_comp = _match_pad_to_comp(doc)
-            pad_a = next((p for p in doc.pads.values() if (p.id.startswith(comp.id) or pad_to_comp.get(p.id) == comp.id) and str(p.num) == pin_a), None)
-            pad_b = next((p for p in doc.pads.values() if (p.id.startswith(comp.id) or pad_to_comp.get(p.id) == comp.id) and str(p.num) == pin_b), None)
+            pad_a = next((p for p in doc.pads.values() if (pad_belongs_to_comp_id(p.id, comp.id) or pad_to_comp.get(p.id) == comp.id) and str(p.num) == pin_a), None)
+            pad_b = next((p for p in doc.pads.values() if (pad_belongs_to_comp_id(p.id, comp.id) or pad_to_comp.get(p.id) == comp.id) and str(p.num) == pin_b), None)
             if pad_a is None or pad_b is None:
                 action_logs.append({"type": atype, "ok": False, "error": f"未找到 {des_t} 引脚焊盘 {pin_a}/{pin_b}"})
                 continue

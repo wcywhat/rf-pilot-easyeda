@@ -1360,8 +1360,10 @@ def execute_board_reshape(
                         if vpin and mcu_comp is not None:
                             cur_pcb_net = (doc.component_pin_nets.get(mcu_comp.id, {}).get(vpin) or "").strip()
                             if not cur_pcb_net:
+                                from ..eprj3.parser import pad_belongs_to_comp_id
+
                                 for p_obj in doc.pads.values():
-                                    if p_obj.id.startswith(mcu_comp.id) and str(p_obj.num).strip() == vpin:
+                                    if pad_belongs_to_comp_id(p_obj.id, mcu_comp.id) and str(p_obj.num).strip() == vpin:
                                         cur_pcb_net = (p_obj.net_name or "").strip()
                                         break
                             if cur_pcb_net == "":
@@ -1693,6 +1695,19 @@ def execute_board_reshape(
                             "end_x": ln_obj.end_x,
                             "end_y": ln_obj.end_y,
                             "width_mil": ln_obj.width,
+                        }
+                    )
+            for vid in g_res.get("created_via_ids") or []:
+                v_obj = doc.vias.get(vid)
+                if v_obj is not None:
+                    live_pcb_ops["create_vias"].append(
+                        {
+                            "net": v_obj.net_name,
+                            "x": v_obj.center_x,
+                            "y": v_obj.center_y,
+                            "hole_mil": v_obj.hole_diameter,
+                            "diameter_mil": v_obj.via_diameter,
+                            "via_type": v_obj.via_type,
                         }
                     )
             if g_res["from_pin"]:
@@ -2193,8 +2208,10 @@ def execute_board_reshape(
                             if cap_f is None or cap_f < 1.0e-6:
                                 return False
                             valid_cap_cnt += 1
+                from ..eprj3.parser import pad_belongs_to_comp_id
+
                 for pad in after_doc.pads.values():
-                    if (pad.net_name or "").strip().upper() == f_net_u and pad.id.startswith(mcu_cid):
+                    if (pad.net_name or "").strip().upper() == f_net_u and pad_belongs_to_comp_id(pad.id, mcu_cid):
                         if str(pad.num).strip() != pnum:
                             return False
                         saw_mcu_pin = True
@@ -2311,6 +2328,7 @@ def execute_board_reshape(
         "plan_id": plan.get("plan_id"),
         "plan_hash": actual_hash,
         "project_name": before_rep.project_name,
+        "applied_count": len(executed_items),
         "executed_count": len(executed_items),
         "executed_item_ids": [it["item_id"] for it in executed_items],
         "executed_items": executed_items,

@@ -34,8 +34,10 @@ from shapely.strtree import STRtree
 
 from ..eda.lceda_cli import LcedaCli
 from ..eprj3.geometry import (
+    arc_to_geometry,
     arc_to_linestring,
     build_layer_copper_geometry,
+    component_body_box,
     fill_to_geometry,
     is_ground_net_name,
     line_to_geometry,
@@ -50,6 +52,7 @@ from ..eprj3.parser import (
     PcbDocument,
     SafeEpcb2Patcher,
     ViaPrimitive,
+    pad_belongs_to_comp_id,
     parse_epcb2,
 )
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
@@ -169,7 +172,7 @@ def _classify_net_routing_spec(
 
 
 def _component_pads(doc: PcbDocument, comp: ComponentPrimitive) -> list[PadPrimitive]:
-    return [p for p in doc.pads.values() if p.id.startswith(comp.id)]
+    return [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id)]
 
 
 def _is_pushable_passive(
@@ -229,7 +232,7 @@ def _component_footprint_geom(
 def _collect_keepouts_for_layer(doc: PcbDocument, layer_id: int) -> Any:
     geoms: list[Any] = []
     for rg in doc.regions.values():
-        if rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT":
+        if rg.prohibits_tracks:
             if rg.layer_id in (layer_id, 0, 12):
                 g = parse_complex_polygon(rg.path)
                 if g is not None and not g.is_empty:
@@ -343,7 +346,7 @@ def _find_orphaned_gnd_pads(
             continue
         owner_des = ""
         for cid, comp in comp_by_id.items():
-            if pad.id.startswith(cid):
+            if pad_belongs_to_comp_id(pad.id, cid):
                 owner_des = comp.designator or cid
                 break
         gnd_pads.append((owner_des, pad))
@@ -588,7 +591,7 @@ def _build_layer_spatial_index(
             if fg is not None and not fg.is_empty:
                 items.append((fg, "", "slot", fl.id))
     for rg in doc.regions.values():
-        if (rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT") and rg.layer_id in (layer_id, 0, 12):
+        if rg.prohibits_tracks and rg.layer_id in (layer_id, 0, 12):
             gp = parse_complex_polygon(rg.path)
             if gp is not None and not gp.is_empty:
                 items.append((gp, "", "keepout", rg.id))
@@ -1074,7 +1077,7 @@ class PhysicsAwareAStarRouter:
                 if fg is not None and not fg.is_empty:
                     extra_nogo.append(fg.buffer(self.via_dia_mil / 2.0 + 14.0))
         for rg in self.doc.regions.values():
-            if rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT":
+            if rg.prohibits_vias:
                 kg = parse_complex_polygon(rg.path)
                 if kg is not None and not kg.is_empty:
                     extra_nogo.append(kg.buffer(self.via_dia_mil / 2.0 + 6.0))
@@ -1275,7 +1278,7 @@ class PhysicsAwareAStarRouter:
 
         def _comp_of(pad: PadPrimitive) -> str:
             for c in self.doc.components.values():
-                if pad.id.startswith(c.id):
+                if pad_belongs_to_comp_id(pad.id, c.id):
                     return c.id
             return pad.id
 
@@ -1314,7 +1317,7 @@ class PhysicsAwareAStarRouter:
                 ) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]]:
                     mx, my = 0.5 * (pa.center_x + nb.center_x), 0.5 * (pa.center_y + nb.center_y)
                     comp = self.doc.components.get(cid)
-                    cpads = [q for q in self.doc.pads.values() if q.id.startswith(cid)]
+                    cpads = [q for q in self.doc.pads.values() if pad_belongs_to_comp_id(q.id, cid)]
                     if comp is not None and cpads:
                         xs = [q.center_x for q in cpads]
                         ys = [q.center_y for q in cpads]
@@ -1854,7 +1857,7 @@ def tune_diff_pair_length_serpentine(
         f_obs = _build_foreign_obstacles(doc, {short_net, long_net}, seg.layer_id)
         extra_obs: list[Any] = [f_obs] if (f_obs is not None and not f_obs.is_empty) else []
         for rg in doc.regions.values():
-            if (rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT") and rg.layer_id in (seg.layer_id, 0, 12):
+            if rg.prohibits_tracks and rg.layer_id in (seg.layer_id, 0, 12):
                 g = parse_complex_polygon(rg.path)
                 if g is not None and not g.is_empty:
                     extra_obs.append(g)
@@ -1987,15 +1990,16 @@ def auto_place_clean_silkscreen(
     *,
     board_margin_mil: float = 10.0,
     pad_margin_mil: float = 4.0,
-    label_gap_mil: float = 4.0,
+    label_gap_mil: float = 8.5,
 ) -> dict[str, Any]:
     """Online silkscreen collision-avoidance placer: guarantees visible Designator labels stay
-    strictly inside `BOARD_OUTLINE`, never overlap exposed copper pads, and avoid vias & sibling labels.
-
-    Shares the EXACT `designator_text_polygon` geometry used by the `preflight.py` referee!
+    strictly inside `BOARD_OUTLINE`, never overlap exposed copper pads or neighbor `component_body_box`
+    outlines, enforce `>= 8.5 mil` label-to-label spacing, preserve unambiguous nearest-body ownership,
+    avoid vias & same-side copper traces, and anchor tall vertical headers (`H2/H3`) symmetrically at header ends.
     """
     from .preflight import designator_text_polygon
 
+    eff_label_gap = max(8.5, float(label_gap_mil))
     bpoly = _board_bounds_polygon(doc)
     safe_board = bpoly.buffer(-board_margin_mil) if (bpoly is not None and not bpoly.is_empty) else None
     if safe_board is not None and safe_board.is_empty:
@@ -2012,6 +2016,68 @@ def auto_place_clean_silkscreen(
         4: pad_raw_by_side[4].buffer(pad_margin_mil) if not pad_raw_by_side[4].is_empty else Polygon(),
     }
     via_u = unary_union([via_to_geometry(v).buffer(3.0) for v in doc.vias.values()]) if doc.vias else Polygon()
+
+    top_traces = [line_to_geometry(ln).buffer(1.5) for ln in doc.lines.values() if ln.layer_id == 1] + [
+        arc_to_geometry(ar).buffer(1.5) for ar in doc.arcs.values() if ar.layer_id == 1
+    ]
+    bot_traces = [line_to_geometry(ln).buffer(1.5) for ln in doc.lines.values() if ln.layer_id == 2] + [
+        arc_to_geometry(ar).buffer(1.5) for ar in doc.arcs.values() if ar.layer_id == 2
+    ]
+    trace_u_by_side = {
+        3: unary_union(top_traces) if top_traces else Polygon(),
+        4: unary_union(bot_traces) if bot_traces else Polygon(),
+    }
+
+    comp_bodies: dict[str, Polygon] = {
+        cid: shapely_box(*component_body_box(doc, c))
+        for cid, c in doc.components.items()
+    }
+
+    def _calibrated_silk_dims(attr_data: dict[str, Any], val_str: str) -> tuple[float, float]:
+        fs_v = max(20.0, float(attr_data.get("fontSize") or 45.0))
+        sw_v = max(4.0, float(attr_data.get("strokeWidth") or 6.0))
+        w_v = max(fs_v * 0.80, len(val_str) * fs_v * 0.80) + sw_v
+        h_v = fs_v * 0.96 + sw_v
+        return w_v, h_v
+
+    def _effective_silk_polygon(attr_data: dict[str, Any]) -> Polygon | None:
+        base_p = designator_text_polygon(attr_data)
+        if base_p is None or base_p.is_empty:
+            return None
+        val_s = str(attr_data.get("value") or "").strip()
+        if not val_s:
+            return base_p
+        try:
+            x_v = float(attr_data["x"])
+            y_v = float(attr_data["y"])
+            ang_v = float(attr_data.get("angle") or 0.0)
+        except (KeyError, TypeError, ValueError):
+            return base_p
+        w_c, h_c = _calibrated_silk_dims(attr_data, val_s)
+        origin = str(attr_data.get("origin") or "LEFT_BOTTOM").upper()
+        if "CENTER" in origin and "LEFT" not in origin and "RIGHT" not in origin:
+            lx0, lx1 = -0.5 * w_c, 0.5 * w_c
+        elif "RIGHT" in origin:
+            lx0, lx1 = -w_c, 0.0
+        else:
+            lx0, lx1 = 0.0, w_c
+        if "TOP" in origin:
+            ly0, ly1 = -h_c, 0.0
+        elif "MIDDLE" in origin or origin == "CENTER":
+            ly0, ly1 = -0.5 * h_c, 0.5 * h_c
+        else:
+            ly0, ly1 = 0.0, h_c
+        rad = math.radians(ang_v)
+        ca, sa = math.cos(rad), math.sin(rad)
+        corners = [
+            (x_v + lx * ca - ly * sa, y_v + lx * sa + ly * ca)
+            for lx, ly in ((lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1))
+        ]
+        cal_p = Polygon(corners)
+        if cal_p.is_empty or not cal_p.is_valid:
+            return base_p
+        merged = unary_union([base_p, cal_p]).convex_hull
+        return merged if isinstance(merged, Polygon) and not merged.is_empty else cal_p
 
     # Collect visible Designator ATTR records tied to components
     des_entries: list[tuple[ComponentPrimitive, dict[str, Any], int]] = []
@@ -2032,16 +2098,17 @@ def auto_place_clean_silkscreen(
             continue
         des_entries.append((comp, ad, lid_attr))
 
-    # Process larger components first (MCU/headers/USB), then small passives so small labels nest around big bodies
-    def _pad_bbox_of(comp: ComponentPrimitive) -> tuple[float, float, float, float]:
-        cp = [p for p in doc.pads.values() if p.id.startswith(comp.id)]
-        if not cp:
-            return (comp.x - 25.0, comp.y - 25.0, comp.x + 25.0, comp.y + 25.0)
-        return unary_union([pad_to_geometry(p) for p in cp]).bounds
+    def _is_tall_vertical_header(comp: ComponentPrimitive) -> bool:
+        bb = comp_bodies[comp.id].bounds
+        bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+        return bh > 3.0 * max(bw, 1.0) and bh >= 350.0
 
+    # Order: 1) tall vertical headers (H2/H3 symmetric end-anchors), 2) constrained small passives/switches/LEDs
+    # so they secure their tight <=25 mil local slots before big ICs, 3) larger ICs/connectors with roomy perimeters.
     des_entries.sort(
         key=lambda it: (
-            -(_pad_bbox_of(it[0])[2] - _pad_bbox_of(it[0])[0]) * (_pad_bbox_of(it[0])[3] - _pad_bbox_of(it[0])[1]),
+            0 if _is_tall_vertical_header(it[0]) else (1 if comp_bodies[it[0].id].area < 28000.0 else 2),
+            comp_bodies[it[0].id].area if comp_bodies[it[0].id].area < 28000.0 else -comp_bodies[it[0].id].area,
             it[0].designator or it[0].id,
         )
     )
@@ -2056,88 +2123,188 @@ def auto_place_clean_silkscreen(
         des = str(ad.get("value") or comp.designator or comp.id).strip()
         pad_u_raw = pad_raw_by_side[side]
         pad_u_buf = pad_buf_by_side[side]
-        sib_u = unary_union([g.buffer(label_gap_mil) for g in placed_label_polys[side]]) if placed_label_polys[side] else Polygon()
-
-        cur_poly = designator_text_polygon(ad)
-
-        def _is_clean(poly: Polygon | None, *, strict_buf: bool = True, check_vias: bool = True) -> bool:
-            if poly is None or poly.is_empty:
-                return False
-            if safe_board is not None and not safe_board.contains(poly):
-                return False
-            pu = pad_u_buf if strict_buf else pad_u_raw
-            if not pu.is_empty and poly.intersects(pu):
-                if strict_buf or poly.intersection(pu).area >= 1.0:
-                    return False
-            if not sib_u.is_empty and poly.intersects(sib_u):
-                return False
-            if check_vias and not via_u.is_empty and poly.intersects(via_u):
-                return False
-            return True
-
-        if _is_clean(cur_poly, strict_buf=True, check_vias=True):
-            already_clean += 1
-            if cur_poly is not None:
-                placed_label_polys[side].append(cur_poly)
-            continue
-
-        cb = _pad_bbox_of(comp)
+        trace_u = trace_u_by_side[side]
+        own_body = comp_bodies[comp.id]
+        cb = own_body.bounds
         cx, cy = 0.5 * (cb[0] + cb[2]), 0.5 * (cb[1] + cb[3])
         bw_c, bh_c = cb[2] - cb[0], cb[3] - cb[1]
-        fs = max(20.0, float(ad.get("fontSize") or 45.0))
-        tw = max(fs * 0.65, len(des) * fs * 0.60)
-        th = fs * 0.92
+        is_tall_hdr = _is_tall_vertical_header(comp)
 
-        # Build prioritized candidate (x, y, angle) anchors (assuming LEFT_BOTTOM or matching existing origin)
-        cands: list[tuple[float, float, float]] = []
-        # For large wireless modules/shields (> 500x500 mil), try clean center-upper interior first!
-        if bw_c > 500.0 and bh_c > 500.0:
-            for dy_in in (-160.0, -240.0, -90.0, -320.0):
-                for dx_in in (0.0, -100.0, 100.0):
-                    cands.append((round(cx - 0.5 * tw + dx_in, 1), round(cb[3] + dy_in, 1), 0.0))
-
-        # 8-direction exterior search rings at angle=0 (readable horizontal) and fallback angle=90
-        for ring in (14.0, 26.0, 42.0, 62.0, 88.0, 120.0, 155.0):
-            # Top, Bottom, Left, Right, Top-Left, Top-Right, Bottom-Left, Bottom-Right
-            ring_pts = [
-                (cx - 0.5 * tw, cb[3] + ring),
-                (cx - 0.5 * tw, cb[1] - ring - th),
-                (cb[0] - ring - tw, cy - 0.5 * th),
-                (cb[2] + ring, cy - 0.5 * th),
-                (cb[0] - ring * 0.6, cb[3] + ring),
-                (cb[2] - tw + ring * 0.6, cb[3] + ring),
-                (cb[0] - ring * 0.6, cb[1] - ring - th),
-                (cb[2] - tw + ring * 0.6, cb[1] - ring - th),
-            ]
-            for px, py in ring_pts:
-                cands.append((round(px, 1), round(py, 1), 0.0))
-        for ring in (18.0, 36.0, 60.0, 95.0):
-            cands.append((round(cb[0] - ring, 1), round(cy - 0.5 * tw, 1), 90.0))
-            cands.append((round(cb[2] + ring + th, 1), round(cy - 0.5 * tw, 1), 90.0))
-
-        # Evaluate candidates across 3 progressive tiers:
-        # Tier 0: strict pad margin + 0 via overlap + 0 sibling overlap + inside safe_board
-        # Tier 1: strict pad margin + 0 sibling overlap + inside safe_board (allow minor via touch if vias are dense)
-        # Tier 2: raw 0 pad overlap (<1 mil²) + inside board (still 0 SILKSCREEN_OVERLAP_PAD & 0 SILKSCREEN_OUT_OF_BOARD!)
-        chosen: tuple[float, float, float, Polygon] | None = None
-        for strict_b, chk_v in ((True, True), (True, False), (False, False)):
-            best_score: tuple[float, float] | None = None
-            for px, py, ang in cands:
-                probe = dict(ad)
-                probe["x"] = px
-                probe["y"] = py
-                probe["angle"] = ang
-                probe["origin"] = "LEFT_BOTTOM"
-                poly = designator_text_polygon(probe)
-                if not _is_clean(poly, strict_buf=strict_b, check_vias=chk_v):
+        foreign_bodies: list[Polygon] = []
+        for ocid, ocomp in doc.components.items():
+            if ocid != comp.id and ocomp.layer_id == comp.layer_id:
+                obody = comp_bodies[ocid]
+                # Skip giant enclosing carrier/module shield that physically contains `comp`
+                if obody.area > 4.0 * max(own_body.area, 100.0) and obody.contains(own_body.centroid):
                     continue
-                assert poly is not None
-                pc = poly.centroid
-                via_pen = poly.intersection(via_u).area if (not via_u.is_empty and poly.intersects(via_u)) else 0.0
-                dist_c = math.hypot(pc.x - cx, pc.y - cy) + (40.0 if ang != 0.0 else 0.0)
-                sc = (round(via_pen, 1), round(dist_c, 2))
-                if best_score is None or sc < best_score:
-                    best_score = sc
+                foreign_bodies.append(obody)
+        foreign_body_buf_u = unary_union([fb.buffer(2.5) for fb in foreign_bodies]) if foreign_bodies else Polygon()
+        foreign_body_raw_u = unary_union(foreign_bodies) if foreign_bodies else Polygon()
+
+        sib_u = unary_union([g.buffer(eff_label_gap) for g in placed_label_polys[side]]) if placed_label_polys[side] else Polygon()
+        sib_tight_u = unary_union([g.buffer(5.0) for g in placed_label_polys[side]]) if placed_label_polys[side] else Polygon()
+
+        def _ownership_eval(poly: Polygon) -> tuple[float, float, bool]:
+            own_d = float(poly.distance(own_body))
+            own_cd = float(poly.centroid.distance(own_body))
+            near_d = float("inf")
+            near_cd = float("inf")
+            for fb in foreign_bodies:
+                d_fb = float(poly.distance(fb))
+                if d_fb < near_d:
+                    near_d = d_fb
+                    near_cd = float(poly.centroid.distance(fb))
+            is_ambig = bool(
+                math.isfinite(near_d)
+                and (
+                    own_d > 85.0
+                    or own_d + 10.0 >= near_d
+                    or (own_d > 16.0 and near_d < 55.0 and near_cd + 12.0 < own_cd)
+                )
+            )
+            return own_d, near_d, is_ambig
+
+        def _is_cardinal(angle_val: float) -> bool:
+            a = float(angle_val) % 360.0
+            return min(abs(a - 0.0), abs(a - 360.0)) <= 1.0 or abs(a - 90.0) <= 1.0
+
+        cur_poly = _effective_silk_polygon(ad)
+        cur_ang = float(ad.get("angle") or 0.0)
+        keep_initial = False
+        if cur_poly is not None and not cur_poly.is_empty and _is_cardinal(cur_ang):
+            own_d0, _, amb0 = _ownership_eval(cur_poly)
+            hdr_end_ok = (not is_tall_hdr) or (
+                abs(cur_ang % 360.0) <= 1.0
+                and (cur_poly.bounds[1] >= cb[3] + 4.0 or cur_poly.bounds[3] <= cb[1] - 4.0)
+            )
+            if (
+                hdr_end_ok
+                and not amb0
+                and own_d0 <= 65.0
+                and (safe_board is None or safe_board.contains(cur_poly))
+                and (pad_u_buf.is_empty or not cur_poly.intersects(pad_u_buf))
+                and (sib_u.is_empty or not cur_poly.intersects(sib_u))
+                and (via_u.is_empty or not cur_poly.intersects(via_u))
+                and (trace_u.is_empty or not cur_poly.intersects(trace_u))
+                and (foreign_body_buf_u.is_empty or not cur_poly.intersects(foreign_body_buf_u))
+            ):
+                keep_initial = True
+
+        if keep_initial and cur_poly is not None:
+            already_clean += 1
+            placed_label_polys[side].append(cur_poly)
+            continue
+
+        tw, th = _calibrated_silk_dims(ad, des)
+        cands: list[tuple[float, float, float, int]] = []  # (x, y, angle, group_pref_rank)
+
+        if is_tall_hdr:
+            # Priority 0: Symmetric Top-end horizontal (above Pin 1), Priority 1: Symmetric Bottom-end horizontal
+            for ring in (14.0, 22.0, 32.0, 44.0, 58.0, 74.0):
+                for dx_h in (0.0, -14.0, 14.0, -28.0, 28.0):
+                    cands.append((round(cx - 0.5 * tw + dx_h, 1), round(cb[3] + ring, 1), 0.0, 0))
+            for ring in (14.0, 22.0, 32.0, 44.0, 58.0, 74.0):
+                for dx_h in (0.0, -14.0, 14.0, -28.0, 28.0):
+                    cands.append((round(cx - 0.5 * tw + dx_h, 1), round(cb[1] - ring - th, 1), 0.0, 1))
+            # Fallback only: outer board-facing side (away from inner breakout traces)
+            board_cx = 0.5 * (bpoly.bounds[0] + bpoly.bounds[2]) if (bpoly is not None and not bpoly.is_empty) else cx
+            outer_left = cx <= board_cx
+            for ring in (14.0, 24.0, 36.0):
+                if outer_left:
+                    cands.append((round(cb[0] - ring - tw, 1), round(cb[3] - th, 1), 0.0, 3))
+                    cands.append((round(cb[0] - ring, 1), round(cb[3] - tw, 1), 90.0, 4))
+                else:
+                    cands.append((round(cb[2] + ring, 1), round(cb[3] - th, 1), 0.0, 3))
+                    cands.append((round(cb[2] + ring + th, 1), round(cb[3] - tw, 1), 90.0, 4))
+        else:
+            if bw_c > 500.0 and bh_c > 500.0:
+                for dy_in in (-150.0, -230.0, -95.0, -310.0):
+                    for dx_in in (0.0, -95.0, 95.0):
+                        cands.append((round(cx - 0.5 * tw + dx_in, 1), round(cb[3] + dy_in, 1), 0.0, 0))
+
+            for ring in (7.0, 12.0, 18.0, 25.0, 34.0, 45.0, 58.0, 72.0, 84.0):
+                ring_pts = [
+                    (cx - 0.5 * tw, cb[3] + ring),
+                    (cx - 0.5 * tw, cb[1] - ring - th),
+                    (cb[0] - ring - tw, cy - 0.5 * th),
+                    (cb[2] + ring, cy - 0.5 * th),
+                    (cb[0], cb[3] + ring),
+                    (cb[2] - tw, cb[3] + ring),
+                    (cb[0], cb[1] - ring - th),
+                    (cb[2] - tw, cb[1] - ring - th),
+                    (cb[0] - ring - tw, cb[3] - th),
+                    (cb[2] + ring, cb[3] - th),
+                    (cb[0] - ring - tw, cb[1]),
+                    (cb[2] + ring, cb[1]),
+                ]
+                for px, py in ring_pts:
+                    cands.append((round(px, 1), round(py, 1), 0.0, 0))
+
+            for ring in (8.0, 15.0, 24.0, 36.0, 50.0, 68.0):
+                cands.extend(
+                    [
+                        (round(cb[0] - ring, 1), round(cy - 0.5 * tw, 1), 90.0, 1),
+                        (round(cb[2] + ring + th, 1), round(cy - 0.5 * tw, 1), 90.0, 1),
+                        (round(cx + 0.5 * th, 1), round(cb[3] + ring, 1), 90.0, 1),
+                        (round(cx + 0.5 * th, 1), round(cb[1] - ring - tw, 1), 90.0, 1),
+                    ]
+                )
+
+        # Progressive tiers:
+        # Tier 0: strict pad buf + >=8.5mil label gap + 0 foreign body + strict ownership + 0 via + 0 copper trace
+        # Tier 1: strict pad buf + >=8.5mil label gap + 0 foreign body + strict ownership (penalize trace/via overlap)
+        # Tier 2: strict pad buf + >=8.5mil label gap + 0 foreign body + own_d <= 85 (maximize neighbor separation if boxed in)
+        # Tier 3: emergency fallback (0 raw pad overlap >=1mil², >=5mil label gap, 0 raw foreign body overlap)
+        chosen: tuple[float, float, float, Polygon] | None = None
+        tier_specs = (
+            (True, True, True, True, True),
+            (True, True, True, True, False),
+            (True, True, True, False, False),
+            (False, False, True, False, False),
+        )
+        for strict_pad, strict_sib, no_fbody, strict_own, no_trace_via in tier_specs:
+            best_score: tuple[float, ...] | None = None
+            for px, py, ang, grp_rank in cands:
+                probe = dict(ad, x=px, y=py, angle=ang, origin="LEFT_BOTTOM")
+                poly = _effective_silk_polygon(probe)
+                if poly is None or poly.is_empty:
+                    continue
+                if safe_board is not None and not safe_board.contains(poly):
+                    continue
+                pu = pad_u_buf if strict_pad else pad_u_raw
+                if not pu.is_empty and poly.intersects(pu):
+                    if strict_pad or poly.intersection(pu).area >= 1.0:
+                        continue
+                su = sib_u if strict_sib else sib_tight_u
+                if not su.is_empty and poly.intersects(su):
+                    continue
+                fbu = foreign_body_buf_u if strict_pad else foreign_body_raw_u
+                if no_fbody and not fbu.is_empty and poly.intersects(fbu):
+                    continue
+
+                own_d, near_d, is_ambig = _ownership_eval(poly)
+                if strict_own and is_ambig:
+                    continue
+                if not strict_own and own_d > 95.0 and not is_tall_hdr:
+                    continue
+
+                via_area = poly.intersection(via_u).area if (not via_u.is_empty and poly.intersects(via_u)) else 0.0
+                trc_area = poly.intersection(trace_u).area if (not trace_u.is_empty and poly.intersects(trace_u)) else 0.0
+                if no_trace_via and (via_area > 0.01 or trc_area > 0.01):
+                    continue
+
+                fb_area = poly.intersection(foreign_body_raw_u).area if (not foreign_body_raw_u.is_empty and poly.intersects(foreign_body_raw_u)) else 0.0
+                margin_bonus = min(max(near_d - own_d, -40.0), 60.0) if math.isfinite(near_d) else 60.0
+                ang_pen = 18.0 if ang != 0.0 else 0.0
+                cost = (
+                    float(grp_rank),
+                    round(fb_area, 1),
+                    1.0 if is_ambig else 0.0,
+                    round(via_area * 4.0 + trc_area * 2.5, 1),
+                    round(own_d * 1.4 - margin_bonus * 0.45 + ang_pen, 2),
+                )
+                if best_score is None or cost < best_score:
+                    best_score = cost
                     chosen = (px, py, ang, poly)
             if chosen is not None:
                 break
@@ -2145,11 +2312,21 @@ def auto_place_clean_silkscreen(
         if chosen is not None:
             bx, by, bang, bpoly_lbl = chosen
             old_xy = (ad.get("x"), ad.get("y"))
+            old_ang = float(ad.get("angle") or 0.0)
+            old_orig = str(ad.get("origin") or "LEFT_BOTTOM").upper()
             patcher.set_component_designator_pos(comp, bx, by, angle=bang)
             placed_label_polys[side].append(bpoly_lbl)
-            relocated.append({"designator": des, "from": old_xy, "to": [bx, by], "angle": bang})
+            if (
+                old_xy[0] is None
+                or old_xy[1] is None
+                or math.hypot(float(old_xy[0]) - bx, float(old_xy[1]) - by) > 0.25
+                or abs((old_ang - bang) % 360.0) > 0.5
+                or old_orig != "LEFT_BOTTOM"
+            ):
+                relocated.append({"designator": des, "from": old_xy, "to": [bx, by], "angle": bang})
+            else:
+                already_clean += 1
         else:
-            # Verify whether original still fails referee thresholds
             if cur_poly is not None:
                 placed_label_polys[side].append(cur_poly)
                 if not pad_u_raw.is_empty and cur_poly.intersection(pad_u_raw).area >= 15.0:
@@ -3016,7 +3193,7 @@ def relocate_and_route_pcb(
             },
         }
 
-    # Confirmed execution: write patched project + global unified 81-rule & native DRC self-healing gate!
+    # Confirmed execution: write patched project + global unified 86-rule & native DRC self-healing gate!
     out_root = Path(output_dir) if output_dir else (epcb2_path.parent.parent / "output" / "layout_route")
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj_dir = out_root / "routed_project"

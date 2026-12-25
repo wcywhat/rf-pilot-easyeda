@@ -23,7 +23,7 @@ from shapely.geometry import LineString, Point
 from shapely.ops import unary_union
 
 from rf_pilot.eprj3.geometry import line_to_geometry, pad_to_geometry, parse_complex_polygon
-from rf_pilot.eprj3.parser import LinePrimitive, PadPrimitive, PcbDocument, SafeEpcb2Patcher
+from rf_pilot.eprj3.parser import LinePrimitive, PadPrimitive, PcbDocument, SafeEpcb2Patcher, pad_belongs_to_comp_id
 from rf_pilot.eprj3.sch_parser import SafeEschPatcher, SchematicDocument, _point_on_segment
 from .board_surgery import extract_stm32_port_pin, infer_stm32_48pin_table
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
@@ -146,7 +146,7 @@ def _is_pin_occupied(doc: PcbDocument, cid: str, pin_num: str, comp_pins: dict[s
     if net:
         return True
     for pad in doc.pads.values():
-        if pad.id.startswith(cid) and str(pad.num).strip() == str(pin_num).strip():
+        if pad_belongs_to_comp_id(pad.id, cid) and str(pad.num).strip() == str(pin_num).strip():
             if pad.net_name and pad.net_name.strip():
                 return True
     return False
@@ -259,6 +259,32 @@ class SafeGpioCandidate:
         return asdict(self)
 
 
+def _compute_signal_target_centroid(
+    doc: PcbDocument,
+    mcu_cid: str,
+    signal_net: str,
+    from_pin: str = "",
+) -> tuple[float, float] | None:
+    """Compute target peripheral pad centroid on `signal_net` (excluding `mcu_cid` pads) for proximity GPIO ranking."""
+    unet = (signal_net or "").strip().upper()
+    if unet:
+        periph_pads = [
+            p
+            for p in doc.pads.values()
+            if p.net_name and p.net_name.strip().upper() == unet and not pad_belongs_to_comp_id(p.id, mcu_cid)
+        ]
+        if periph_pads:
+            cx = sum(p.center_x for p in periph_pads) / len(periph_pads)
+            cy = sum(p.center_y for p in periph_pads) / len(periph_pads)
+            return (cx, cy)
+    fp = (from_pin or "").strip()
+    if fp:
+        for p in doc.pads.values():
+            if pad_belongs_to_comp_id(p.id, mcu_cid) and str(p.num).strip() == fp:
+                return (p.center_x, p.center_y)
+    return None
+
+
 def find_safe_idle_gpios(
     doc: PcbDocument,
     mcu_cid: str,
@@ -267,6 +293,7 @@ def find_safe_idle_gpios(
     usb_in_use: bool | None = None,
     signal_direction: str = "bidirectional",
     excluded_pins: set[str] | None = None,
+    target_xy: tuple[float, float] | None = None,
 ) -> tuple[str, list[SafeGpioCandidate], list[str]]:
     """Return (mcu_family, safe_idle_candidates, blocked_reasons_summary) for mcu_cid."""
     comp_pins, _ = _build_comp_net_maps(doc)
@@ -280,7 +307,7 @@ def find_safe_idle_gpios(
 
     pad_xy_by_num: dict[str, tuple[float, float]] = {}
     for pad in doc.pads.values():
-        if pad.id.startswith(mcu_cid) and len(pad.id) > len(mcu_cid) and pad.num:
+        if pad_belongs_to_comp_id(pad.id, mcu_cid) and pad.num:
             pad_xy_by_num[str(pad.num).strip()] = (round(pad.center_x, 2), round(pad.center_y, 2))
 
     candidates: list[SafeGpioCandidate] = []
@@ -321,7 +348,23 @@ def find_safe_idle_gpios(
             )
         )
 
-    candidates.sort(key=lambda c: (c.gpio_number if c.gpio_number is not None else 9999, len(c.pin_number), c.pin_number))
+    if target_xy is not None and any(c.pcb_pad_xy is not None for c in candidates):
+        tx, ty = float(target_xy[0]), float(target_xy[1])
+        candidates.sort(
+            key=lambda c: (
+                round(math.hypot(c.pcb_pad_xy[0] - tx, c.pcb_pad_xy[1] - ty), 3)
+                if c.pcb_pad_xy is not None
+                else float("inf"),
+                c.gpio_number if c.gpio_number is not None else 9999,
+                extract_stm32_port_pin(c.pin_name) or c.pin_name,
+                len(c.pin_number),
+                c.pin_number,
+            )
+        )
+    else:
+        candidates.sort(
+            key=lambda c: (c.gpio_number if c.gpio_number is not None else 9999, len(c.pin_number), c.pin_number)
+        )
     return family, candidates, blocked_notes
 
 
@@ -394,11 +437,14 @@ def build_gpio_remap_reshape_items(
     def _next_safe_pin(
         mcu_cid: str,
         *,
+        signal_net: str = "",
+        from_pin: str = "",
         explicit_to_gpio: int | None = None,
         explicit_to_pin: str | None = None,
         direction: str = "bidirectional",
     ) -> tuple[str, SafeGpioCandidate | None, list[str]]:
         used = allocated_pins_by_mcu.setdefault(mcu_cid, set())
+        target_xy = _compute_signal_target_centroid(doc, mcu_cid, signal_net, from_pin=from_pin)
         family, cands, blocked = find_safe_idle_gpios(
             doc,
             mcu_cid,
@@ -406,6 +452,7 @@ def build_gpio_remap_reshape_items(
             usb_in_use=usb_in_use,
             signal_direction=direction,
             excluded_pins=used,
+            target_xy=target_xy,
         )
         chosen: SafeGpioCandidate | None = None
         if explicit_to_pin:
@@ -476,7 +523,7 @@ def build_gpio_remap_reshape_items(
         covered_keys.add((f.code, mcu_des.upper(), signal_net.upper()))
         seen_remap_targets.add((mcu_cid, from_pin, signal_net.upper()))
 
-        family, cand, blocked = _next_safe_pin(mcu_cid)
+        family, cand, blocked = _next_safe_pin(mcu_cid, signal_net=signal_net, from_pin=from_pin)
         if cand is None:
             reserved_desc = (
                 "SWD/JTAG/备份域/BOOT/晶振/USB 保留脚"
@@ -561,6 +608,8 @@ def build_gpio_remap_reshape_items(
 
         family, cand, blocked = _next_safe_pin(
             mcu_cid,
+            signal_net=signal_net,
+            from_pin=from_pin,
             explicit_to_gpio=req.get("to_gpio"),
             explicit_to_pin=req.get("to_pin"),
             direction=str(req.get("direction") or "bidirectional"),
@@ -622,7 +671,7 @@ def build_gpio_remap_reshape_items(
         mcu_cid, resolved_des = _resolve_mcu_component(doc, None)
         if not mcu_cid or not resolved_des:
             continue
-        family, cand, blocked = _next_safe_pin(mcu_cid)
+        family, cand, blocked = _next_safe_pin(mcu_cid, signal_net=sig_net)
         if cand is None:
             items.append(
                 {
@@ -676,9 +725,11 @@ def build_gpio_remap_reshape_items(
 
 
 def _find_pcb_pad(doc: PcbDocument, mcu_cid: str, pin_num: str) -> PadPrimitive | None:
+    from ..eprj3.parser import pad_belongs_to_comp_id
+
     want = str(pin_num).strip()
     for pad in doc.pads.values():
-        if pad.id.startswith(mcu_cid) and str(pad.num).strip() == want:
+        if pad_belongs_to_comp_id(pad.id, mcu_cid) and str(pad.num).strip() == want:
             return pad
     return None
 
@@ -752,7 +803,7 @@ def _route_collision_safe_trace(
     foreign_obs = _build_foreign_obstacles(doc, ignore_nets={signal_net}, layer_id=layer_id)
     keepout_polys = []
     for rg in doc.regions.values():
-        if rg.layer_id in (layer_id, 0, 12) and (rg.prohibits_copper_or_plane or str(rg.region_type).upper() == "PROHIBIT"):
+        if rg.layer_id in (layer_id, 0, 12) and rg.prohibits_tracks:
             g = parse_complex_polygon(rg.path)
             if g is not None and not g.is_empty:
                 keepout_polys.append(g)
@@ -895,6 +946,7 @@ def apply_gpio_remap_item(
 
     new_pad = _find_pcb_pad(doc, mcu_cid, to_pin)
     created_line_ids: list[str] = []
+    created_via_ids: list[str] = []
     ratline_warning = ""
     if new_pad is not None:
         unet = signal_net.upper()
@@ -903,15 +955,58 @@ def apply_gpio_remap_item(
             if p.id != new_pad.id and p.net_name.strip().upper() == unet
         ]
         target_xy: tuple[float, float] | None = None
+        target_layer = 1
         if junction_anchors:
             best_anc = min(junction_anchors, key=lambda a: math.hypot(a[0] - new_pad.center_x, a[1] - new_pad.center_y))
             target_xy = (best_anc[0], best_anc[1])
+            target_layer = int(best_anc[2])
         elif peer_pads:
             best_peer = min(peer_pads, key=lambda p: math.hypot(p.center_x - new_pad.center_x, p.center_y - new_pad.center_y))
             target_xy = (best_peer.center_x, best_peer.center_y)
+            target_layer = 1 if (best_peer.layer_id == 12 or best_peer.hole is not None) else best_peer.layer_id
 
         if target_xy is not None:
             created_line_ids = _route_collision_safe_trace(doc, pcb_patcher, new_pad, target_xy, signal_net)
+            if not created_line_ids:
+                # Stage-2 Fallback: invoke PhysicsAwareAStarRouter (45° multi-layer A* with automatic layer-crossing vias)
+                try:
+                    from .layout_router import PhysicsAwareAStarRouter, commit_route_to_doc_and_patcher
+
+                    copper_lids = doc.copper_layer_ids() or [1, 2]
+                    start_layer = target_layer if (new_pad.layer_id == 12 or new_pad.hole is not None) else new_pad.layer_id
+                    if start_layer not in copper_lids:
+                        start_layer = copper_lids[0]
+                    if target_layer not in copper_lids:
+                        target_layer = copper_lids[0]
+                    pad_margin = 320.0
+                    roi = (
+                        min(new_pad.center_x, target_xy[0]) - pad_margin,
+                        min(new_pad.center_y, target_xy[1]) - pad_margin,
+                        max(new_pad.center_x, target_xy[0]) + pad_margin,
+                        max(new_pad.center_y, target_xy[1]) + pad_margin,
+                    )
+                    astar = PhysicsAwareAStarRouter(
+                        doc,
+                        grid_mil=10.0,
+                        routing_layers="auto",
+                        min_clearance_mil=6.0,
+                        roi_bbox=roi,
+                    )
+                    r_astar = astar.route_two_points(
+                        signal_net,
+                        (new_pad.center_x, new_pad.center_y),
+                        start_layer,
+                        target_xy,
+                        target_layer,
+                        trace_width_mil=8.0,
+                        allow_vias=True,
+                    )
+                    if r_astar.get("routed"):
+                        lids_a, vids_a = commit_route_to_doc_and_patcher(doc, pcb_patcher, r_astar)
+                        created_line_ids.extend(lids_a)
+                        created_via_ids.extend(vids_a)
+                except Exception:
+                    pass
             if not created_line_ids:
                 ratline_warning = (
                     f"GPIO 重映射提示：{mcu_des} 新引脚 #{to_pin} ('{signal_net}') 周围高密度障碍阻挡自动走线，"
@@ -926,6 +1021,7 @@ def apply_gpio_remap_item(
         "sch_updated": sch_updated,
         "deleted_line_ids": deleted_line_ids,
         "created_line_ids": created_line_ids,
+        "created_via_ids": created_via_ids,
         "routed": bool(created_line_ids),
         "ratline_warning": ratline_warning,
     }

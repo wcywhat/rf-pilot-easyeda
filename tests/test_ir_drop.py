@@ -457,7 +457,7 @@ def test_rail_filtering_and_temperature_and_current_overrides(tmp_path: Path) ->
 
 def test_real_board_smoke_full_board_reshape_4layer() -> None:
     """Real board smoke test on cases/full_board_reshape_4layer/pcb/PCB1.epcb2."""
-    case_path = Path("cases/full_board_reshape_4layer/pcb/PCB1.epcb2")
+    case_path = Path(__file__).resolve().parents[1] / "cases" / "full_board_reshape_4layer" / "pcb" / "PCB1.epcb2"
     assert case_path.is_file(), f"Missing real test case: {case_path}"
 
     doc = parse_epcb2(case_path)

@@ -348,6 +348,43 @@ def main(argv: list[str] | None = None) -> int:
     p_tbus.add_argument("--confirm", action="store_true", help="Confirm execution (without --confirm runs read-only preview)")
     p_tbus.add_argument("--erc-drc", action="store_true", help="Run official lceda-pro format validate + native DRC")
 
+    p_vr = sub.add_parser(
+        "visual-review",
+        help="Multimodal human-eye visual board review (high-res Schematic & PCB PNG export + 1-pass aesthetic refinement)",
+    )
+    p_vr.add_argument("project", help="Path to .eprj3 / .epcb2 / .esch2 project")
+    p_vr.add_argument("--out", default="output/visual_review", help="Output directory for PNGs & report_visual_review.html")
+    p_vr.add_argument("--audit-only", action="store_true", help="Inspect and export PNGs without proposing refinement")
+    p_vr.add_argument("--confirm", action="store_true", help="Confirm 1-pass aesthetic auto-refinement into refined_project")
+    p_vr.add_argument("--vision-provider", default="auto", help="Vision LLM provider ('auto', 'gemini', 'openai', or 'none')")
+    p_vr.add_argument("--max-silk-drift", type=float, default=115.0, help="Maximum allowed PCB silkscreen drift in mil (default: 115.0)")
+
+    p_diff = sub.add_parser(
+        "diff",
+        help="Compare two EasyEDA project revisions (V1 vs V2) across BOM/cost, pins, copper/ps-timing, and 86-rule preflight",
+    )
+    p_diff.add_argument("old_project", help="Path to baseline V1 .eprj3 / .epcb2 / .epru / .epro2 project")
+    p_diff.add_argument("new_project", help="Path to revised V2 .eprj3 / .epcb2 / .epru / .epro2 project")
+    p_diff.add_argument("--out", default="output/project_diff", help="Output directory for JSON, Markdown, HTML & PNG diff")
+    p_diff.add_argument("--no-preflight", action="store_true", help="Skip 86-rule preflight risk convergence diff")
+    p_diff.add_argument("--no-bus-timing", action="store_true", help="Skip high-speed bus picosecond timing diff")
+
+    p_pull = sub.add_parser(
+        "pull-project",
+        help="List or pull an EasyEDA project by name/UUID from the open desktop workspace into an isolated local folder",
+    )
+    p_pull.add_argument("query", nargs="?", default="", help="Project name or UUID (omit or pass --list to enumerate workspace)")
+    p_pull.add_argument("--list", dest="list_only", action="store_true", help="List all enumerated workspace projects without pulling")
+    p_pull.add_argument("--out", default="output/pulled_workspace_project", help="Output directory for pulled project")
+    p_pull.add_argument("--session-id", default=None, help="Optional target EasyEDA GUI session ID")
+
+    p_init = sub.add_parser(
+        "init",
+        help="Run RF-Pilot environment doctor and emit ready-to-paste MCP host configs (Antigravity, Claude Code, Cursor, Trae)",
+    )
+    p_init.add_argument("--host", default="all", help="Target MCP host ('all', 'antigravity', 'claude_code', 'cursor', 'trae')")
+    p_init.add_argument("--write", default=None, help="Optional config file path to write/merge non-destructively")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "diagnose":
@@ -1192,6 +1229,56 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res_tb, indent=2, ensure_ascii=False))
         return 0 if res_tb.get("ok") else 1
+
+    if args.cmd == "visual-review":
+        from rf_pilot.mcp_server import visual_board_review_json
+
+        res_vr = visual_board_review_json(
+            project_path=args.project,
+            output_dir=args.out,
+            auto_refine=not args.audit_only,
+            confirmed=bool(args.confirm),
+            vision_provider=args.vision_provider,
+            max_silk_drift_mil=args.max_silk_drift,
+        )
+        print(json.dumps(res_vr, indent=2, ensure_ascii=False))
+        return 0 if res_vr.get("ok") else 1
+
+    if args.cmd == "diff":
+        from rf_pilot.mcp_server import diff_project_versions_json
+
+        res_df = diff_project_versions_json(
+            old_project_path=args.old_project,
+            new_project_path=args.new_project,
+            output_dir=args.out,
+            run_preflight_diff=not args.no_preflight,
+            run_bus_timing_diff=not args.no_bus_timing,
+        )
+        print(json.dumps(res_df, indent=2, ensure_ascii=False))
+        return 0 if res_df.get("ok") else 1
+
+    if args.cmd == "pull-project":
+        from rf_pilot.mcp_server import pull_workspace_project_json
+
+        res_pw = pull_workspace_project_json(
+            project_name_or_uuid=args.query,
+            output_dir=args.out,
+            list_only=bool(args.list_only or not str(args.query or "").strip()),
+            session_id=args.session_id,
+        )
+        print(json.dumps(res_pw, indent=2, ensure_ascii=False))
+        return 0 if res_pw.get("ok") else 1
+
+    if args.cmd == "init":
+        from rf_pilot.agent.recovery_hints import run_init_wizard
+
+        try:
+            res_in = run_init_wizard(host=args.host, write_path=args.write)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+            return 2
+        print(json.dumps(res_in, indent=2, ensure_ascii=False))
+        return 0 if res_in.get("ok") else 1
 
     return 0
 

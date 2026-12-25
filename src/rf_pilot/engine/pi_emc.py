@@ -18,6 +18,7 @@ from typing import Any
 
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.ops import nearest_points, unary_union
+from shapely.strtree import STRtree
 
 from rf_pilot.eprj3.geometry import (
     arc_to_linestring,
@@ -125,7 +126,10 @@ def _is_power_net(net: str) -> bool:
     u = net.strip().upper()
     if not u or _is_gnd_net(u):
         return False
-    # Exclude power-control / sense / ADC / button GPIO signals (e.g. PWRON_KEY, USB_OTG0_VBUSDET, SARADC_VIN0)
+    if u.endswith(("-", "#")) or u.startswith("FB_") or re.match(r"^VIN\d+$", u):
+        return False
+    # Exclude power-control / clock / sync / reference / sense / ADC / button GPIO signals
+    # (e.g. PWRON_KEY, PWR_SYNC_CLK_N, DAC_VREF_5V, USB_OTG0_VBUSDET, SARADC_VIN0, VCCST_PWRGD, 5VSB_CTRL)
     if any(
         bad in u
         for bad in (
@@ -137,14 +141,39 @@ def _is_power_net(net: str) -> bool:
             "PWREN",
             "PGOOD",
             "PWRGOOD",
+            "PWRGD",
+            "_PGD",
+            "_BTN",
+            "_CTRL",
+            "OVERRIDE",
             "VBUSDET",
             "SARADC",
             "ADC_VIN",
             "ADC_IN",
+            "CLK",
+            "CLOCK",
+            "SYNC",
+            "VREF",
+            "REF_",
+            "_REF",
+            "PWM",
+            "MOSI",
+            "MISO",
+            "SCLK",
+            "SDA",
+            "SCL",
+            "TXD",
+            "RXD",
         )
-    ) or u.endswith(("_DET", "_KEY", "_BTN", "_EN", "_RST", "_INT", "_SENSE", "_MON", "_FAULT")):
+    ) or u.endswith(("_DET", "_KEY", "_BTN", "_EN", "_RST", "_INT", "_SENSE", "_MON", "_FAULT", "_PG", "_OK", "_RDY", "_CS")):
         return False
-    if u.startswith(POWER_PREFIXES) or re.match(r"^\+\d+(?:\.\d+)?V(?:_|$)", u):
+    if (
+        u.startswith(POWER_PREFIXES)
+        or re.match(r"^\+\d+(?:\.\d+)?V(?:_|$)", u)
+        or re.match(r"^\+V?\d+[P.]\d+V?(?:_|ALW|STBY|DUAL|AUX|A|D|S|$)", u)
+    ):
+        return True
+    if re.search(r"(?<![A-Z0-9])\d+P\d+V(?:_|OUT|IN|ALW|STBY|DUAL|AUX|A|D|S|$)", u):
         return True
     if re.search(r"(?<![A-Z0-9])(?:9|10|12|15|18|19|20|24|28|36|48)V(?:_|OUT|IN|BUS|SYS|DC|PWR|$)", u):
         return True
@@ -305,9 +334,11 @@ def check_power_trunk_capacity(
             p_layers = set(copper_layers) if (pad.layer_id == 12 or pad.hole is not None) else {pad.layer_id}
             nodes.append((pad_to_geometry(pad).buffer(2.5), p_layers, INF_AMP, {"kind": "pad", "pad_idx": idx}))
 
+        pour_node_indices: list[tuple[int, int, Any]] = []
         for lid, pgeom in pours_by_layer.items():
-            # Bridge 22 mil thermal relief spokes around pads
-            nodes.append((pgeom.buffer(22.0), {lid}, INF_AMP, {"kind": "pour", "layer": lid}))
+            p_node_idx = len(nodes)
+            nodes.append((pgeom, {lid}, INF_AMP, {"kind": "pour", "layer": lid}))
+            pour_node_indices.append((p_node_idx, lid, pgeom))
 
         # Precompute IC pad centers for short QFN/BGA fanout dogbone exemption (<= 65 mil)
         ic_pad_pts = [Point(net_pads[i].center_x, net_pads[i].center_y) for i in load_pad_indices + source_pad_indices]
@@ -390,23 +421,35 @@ def check_power_trunk_capacity(
                 )
             )
 
-        # Build adjacency list
+        # Build adjacency list via Shapely STRtree spatial index (O(N log N) instead of O(N^2))
         n_total = len(nodes)
         adj: list[list[int]] = [[] for _ in range(n_total)]
-        bboxes = [nd[0].bounds for nd in nodes]
-        for i in range(n_total):
-            gi, li, _, _ = nodes[i]
-            bi = bboxes[i]
-            for j in range(i + 1, n_total):
-                _, lj, _, _ = nodes[j]
-                if not (li & lj):
-                    continue
-                bj = bboxes[j]
-                if bi[2] < bj[0] or bj[2] < bi[0] or bi[3] < bj[1] or bj[3] < bi[1]:
-                    continue
-                if gi.intersects(nodes[j][0]):
-                    adj[i].append(j)
-                    adj[j].append(i)
+        if n_total >= 2:
+            node_geoms = [nd[0] for nd in nodes]
+            node_layers = [nd[1] for nd in nodes]
+            tree = STRtree(node_geoms)
+            qa, qb = tree.query(node_geoms, predicate="intersects")
+            mask = qa < qb
+            for ia, ib in zip(qa[mask].tolist(), qb[mask].tolist()):
+                if node_layers[ia] & node_layers[ib]:
+                    adj[ia].append(ib)
+                    adj[ib].append(ia)
+            # Bridge 20-mil thermal-relief spoke moat between pads/vias and same-layer copper pours without buffering giant pours
+            if pour_node_indices:
+                pv_indices = [
+                    idx_n for idx_n, nd in enumerate(nodes) if nd[3].get("kind") in ("pad", "via")
+                ]
+                if pv_indices:
+                    pv_spoke_geoms = [nodes[idx_n][0].buffer(20.0, quad_segs=3) for idx_n in pv_indices]
+                    pv_tree = STRtree(pv_spoke_geoms)
+                    for p_node_idx, p_lid, pgeom in pour_node_indices:
+                        existing_nbrs = set(adj[p_node_idx])
+                        for hit_k in pv_tree.query(pgeom, predicate="intersects").tolist():
+                            orig_idx = pv_indices[hit_k]
+                            if orig_idx not in existing_nbrs and p_lid in node_layers[orig_idx]:
+                                adj[p_node_idx].append(orig_idx)
+                                adj[orig_idx].append(p_node_idx)
+                                existing_nbrs.add(orig_idx)
 
         # Multi-source Max-Min Widest-Path Dijkstra from ALL power source pads simultaneously!
         best_cap = [0.0] * n_total
@@ -562,21 +605,34 @@ def check_dcdc_sw_and_hot_loop(
         if gnd_p is not None and pwr_p is not None:
             caps_by_rail_unet.setdefault(pwr_p.net_name.upper(), []).append((des, pwr_p, gnd_p, comp.layer_id))
 
+    from .rlc_audit import classify_component_role, is_component_dnp
+
+    _LDO_NET_TOKENS = ("ALDO", "DLDO", "BLDO", "VLDO", "ELDO", "LDO")
+    roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
+
     audited_sw_pairs: set[tuple[str, str]] = set()
     for l_cid, l_comp in doc.components.items():
+        if is_component_dnp(l_comp):
+            continue
         l_des = (l_comp.designator or "").strip()
         if not _is_inductor_des(l_des.upper()):
+            continue
+        # Exclude ferrite beads placed under L* designators (e.g. L6 = BLM18KG601SN1D filtering an LDO rail!)
+        if roles.get(l_cid) != "inductor":
             continue
         l_nets = sorted({n for n in comp_pins.get(l_cid, {}).values() if n and not _is_gnd_net(n)})
         if len(l_nets) != 2:
             continue
 
         for idx_sw, cand_sw_net in enumerate(l_nets):
+            u_cand_sw = cand_sw_net.strip().upper()
+            if any(tok in u_cand_sw for tok in _LDO_NET_TOKENS):
+                continue
             other_rail = l_nets[1 - idx_sw]
             connected_cids = net_to_comps.get(cand_sw_net, set()) - {l_cid}
             for ic_cid in sorted(connected_cids):
                 ic_comp = doc.components.get(ic_cid)
-                if ic_comp is None:
+                if ic_comp is None or is_component_dnp(ic_comp):
                     continue
                 ic_des = (ic_comp.designator or ic_cid).strip()
                 if not ic_des.upper().startswith(("U", "IC", "PMU", "PWR")):
@@ -587,13 +643,17 @@ def check_dcdc_sw_and_hot_loop(
                 if len(ic_pmap) < 5:
                     continue
 
-                # Check deterministic DC-DC signature (prevent false-triggering on RF matching inductors!)
+                # Check deterministic DC-DC signature (prevent false-triggering on RF matching inductors or LDO pins!)
                 ic_pmeta = doc.component_pin_meta.get(ic_cid, {})
                 sw_pin_nums = [pn for pn, nv in ic_pmap.items() if nv == cand_sw_net]
-                has_sw_pin_name = any(
-                    ic_pmeta.get(pn, {}).get("name", "").strip().upper() in SW_PIN_EXACT
+                sw_pin_names = [
+                    ic_pmeta.get(pn, {}).get("name", "").strip().upper()
                     for pn in sw_pin_nums
-                )
+                    if ic_pmeta.get(pn, {}).get("name", "").strip()
+                ]
+                has_sw_pin_name = any(pn_name in SW_PIN_EXACT for pn_name in sw_pin_names)
+                if not has_sw_pin_name and sw_pin_names and any("LDO" in pn_name for pn_name in sw_pin_names):
+                    continue
                 has_dcdc_model = any(kw in u_ic_dev for kw in DCDC_IC_KEYWORDS)
                 is_compact_power_sw_node = (
                     _is_power_net(other_rail)

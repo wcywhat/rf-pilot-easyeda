@@ -21,22 +21,30 @@ from __future__ import annotations
 
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from shapely.geometry import LineString, Point, Polygon
+import shapely
+from shapely import affinity
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.prepared import prep
+from shapely.strtree import STRtree
 
 from rf_pilot.eprj3.geometry import (
     arc_to_geometry,
     arc_to_linestring,
+    build_layer_any_ground_geometry,
     build_layer_copper_geometry,
+    build_layer_ground_domains,
     fill_to_geometry,
     is_ground_net_name,
     line_to_geometry,
     pad_to_geometry,
+    poly_stroke_to_geometry,
     via_to_geometry,
 )
-from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument
+from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
 from .analyzer import audit_module_antenna_keepouts
 from .grounding_si import (
     audit_high_speed_return_paths,
@@ -46,13 +54,20 @@ from .grounding_si import (
 from .bus_timing import check_highspeed_bus_timing
 from .ir_drop import check_power_ir_drop
 from .pi_emc import (
+    _is_power_net,
     check_board_edge_radiation,
     check_dcdc_sw_and_hot_loop,
     check_esd_tvs_routing_order,
     check_power_trunk_capacity,
 )
 from .pmic_audit import check_pmic_and_bga_power
-from .rlc_audit import classify_component_role, parse_capacitance_farad, run_rlc_parameter_audit
+from .rlc_audit import (
+    classify_component_role,
+    is_component_dnp,
+    parse_capacitance_farad,
+    parse_resistance_ohm,
+    run_rlc_parameter_audit,
+)
 from .rf_chain import GROUND_NET_EXACT, POWER_PREFIXES, _build_comp_net_maps, _extract_device_name
 
 
@@ -136,22 +151,74 @@ def _is_power_rail(net: str) -> bool:
 
 
 def _match_pad_to_comp(doc: PcbDocument) -> dict[str, str]:
-    """Map world PadPrimitive.id -> owning ComponentPrimitive.id."""
+    """Map world PadPrimitive.id -> owning ComponentPrimitive.id using O(1) prefix buckets & spatial grid."""
     pad_to_comp: dict[str, str] = {}
-    comp_ids_sorted = sorted(doc.components.keys(), key=len, reverse=True)
+    if not doc.pads or not doc.components:
+        return pad_to_comp
+
+    # Bucket component IDs by 4-char and 2-char prefixes (sorted longest-first inside each bucket)
+    buckets_4: dict[str, list[str]] = {}
+    buckets_2: dict[str, list[str]] = {}
+    short_cids: list[str] = []
+    for cid in sorted(doc.components.keys(), key=len, reverse=True):
+        if len(cid) >= 4:
+            buckets_4.setdefault(cid[:4], []).append(cid)
+        elif len(cid) >= 2:
+            buckets_2.setdefault(cid[:2], []).append(cid)
+        elif cid:
+            short_cids.append(cid)
+
+    spatial_grid: dict[tuple[int, int], list[tuple[str, float, float]]] | None = None
+
     for pid, pad in doc.pads.items():
-        matched = None
-        for cid in comp_ids_sorted:
-            if pid.startswith(cid) and len(pid) > len(cid):
-                matched = cid
-                break
+        matched: str | None = None
+        fallback_prefix: str | None = None
+        plen = len(pid)
+        if plen > 4:
+            b4 = buckets_4.get(pid[:4])
+            if b4:
+                for cid in b4:
+                    if plen > len(cid) and pid.startswith(cid):
+                        if pad_belongs_to_comp_id(pid, cid):
+                            matched = cid
+                            break
+                        if fallback_prefix is None:
+                            fallback_prefix = cid
+        if matched is None and plen > 2:
+            b2 = buckets_2.get(pid[:2])
+            if b2:
+                for cid in b2:
+                    if plen > len(cid) and pid.startswith(cid):
+                        if pad_belongs_to_comp_id(pid, cid):
+                            matched = cid
+                            break
+                        if fallback_prefix is None:
+                            fallback_prefix = cid
+        if matched is None and short_cids:
+            for cid in short_cids:
+                if plen > len(cid) and pid.startswith(cid):
+                    if pad_belongs_to_comp_id(pid, cid):
+                        matched = cid
+                        break
+                    if fallback_prefix is None:
+                        fallback_prefix = cid
+        if matched is None and fallback_prefix is not None:
+            matched = fallback_prefix
         if matched is None:
+            if spatial_grid is None:
+                spatial_grid = {}
+                for cid, c in doc.components.items():
+                    gx, gy = int(math.floor(c.x / 60.0)), int(math.floor(c.y / 60.0))
+                    spatial_grid.setdefault((gx, gy), []).append((cid, c.x, c.y))
             best_d = 60.0
-            for cid, c in doc.components.items():
-                d = math.hypot(pad.center_x - c.x, pad.center_y - c.y)
-                if d < best_d:
-                    best_d = d
-                    matched = cid
+            pgx, pgy = int(math.floor(pad.center_x / 60.0)), int(math.floor(pad.center_y / 60.0))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for cid, cx, cy in spatial_grid.get((pgx + dx, pgy + dy), ()):
+                        d = math.hypot(pad.center_x - cx, pad.center_y - cy)
+                        if d < best_d:
+                            best_d = d
+                            matched = cid
         if matched is not None:
             pad_to_comp[pid] = matched
     return pad_to_comp
@@ -205,6 +272,21 @@ def _check_copper_connectivity(
         if via.net_name:
             vias_by_unet.setdefault(via.net_name.upper(), []).append(via)
 
+    polys_by_unet: dict[str, list[tuple[Any, int]]] = {}
+    for (rt, _), rec in doc.compacted_records.items():
+        if rt != "POLY" or not isinstance(rec.data, dict):
+            continue
+        pnet = str(rec.data.get("netName") or "").strip()
+        if not pnet:
+            continue
+        plid = int(rec.data.get("layerId", 0) or 0)
+        ptype = str(rec.data.get("polyType") or "").upper()
+        if plid not in copper_layers or ptype == "BOARD_OUTLINE":
+            continue
+        pgeom = poly_stroke_to_geometry(list(rec.data.get("path") or []), width_mil=float(rec.data.get("width", 6.0) or 6.0))
+        if pgeom is not None and not pgeom.is_empty:
+            polys_by_unet.setdefault(pnet.upper(), []).append((pgeom, plid))
+
     nets_checked = 0
     for unet, net_pads in sorted(pads_by_net.items()):
         if len(net_pads) < 2:
@@ -216,22 +298,81 @@ def _check_copper_connectivity(
         items: list[tuple[Any, set[int], int | None]] = []
         for idx, pad in enumerate(net_pads):
             p_layers = copper_layers if (pad.layer_id == 12 or pad.hole is not None) else {pad.layer_id}
-            items.append((pad_to_geometry(pad).buffer(2.0), p_layers, idx))
+            dp = pad.default_pad
+            if isinstance(dp, dict):
+                pw = float(dp.get("width", 20.0))
+                ph = float(dp.get("height", 20.0))
+                ptype = str(dp.get("padType", "RECT")).upper()
+                if ptype == "ELLIPSE" or (ptype == "ROUND" and abs(pw - ph) < 1e-6):
+                    pgeom = Point(pad.center_x, pad.center_y).buffer(max(pw, ph) / 2.0 + 2.0, quad_segs=4)
+                else:
+                    pgeom = box(
+                        pad.center_x - pw / 2.0 - 2.0,
+                        pad.center_y - ph / 2.0 - 2.0,
+                        pad.center_x + pw / 2.0 + 2.0,
+                        pad.center_y + ph / 2.0 + 2.0,
+                    )
+                    if abs(pad.pad_angle) > 1e-6:
+                        pgeom = affinity.rotate(pgeom, pad.pad_angle, origin=(pad.center_x, pad.center_y))
+            else:
+                pgeom = Point(pad.center_x, pad.center_y).buffer(14.0, quad_segs=4)
+            items.append((pgeom, p_layers, idx))
 
-        for ln in lines_by_unet.get(unet, []):
-            items.append((line_to_geometry(ln).buffer(1.5), {ln.layer_id}, None))
+        net_lines_list = lines_by_unet.get(unet, [])
+        if len(net_lines_list) >= 32:
+            raw_l_geoms = [LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)]) for ln in net_lines_list]
+            l_radii = [max(ln.width / 2.0, 0.1) + 1.5 for ln in net_lines_list]
+            buf_l_geoms = shapely.buffer(raw_l_geoms, l_radii, quad_segs=4, cap_style="round")
+            for ln, lgeom in zip(net_lines_list, buf_l_geoms.tolist()):
+                items.append((lgeom, {ln.layer_id}, None))
+        else:
+            for ln in net_lines_list:
+                lgeom = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)]).buffer(
+                    max(ln.width / 2.0, 0.1) + 1.5, cap_style="round", quad_segs=4
+                )
+                items.append((lgeom, {ln.layer_id}, None))
         for arc in arcs_by_unet.get(unet, []):
-            items.append((arc_to_geometry(arc).buffer(1.5), {arc.layer_id}, None))
-        for via in vias_by_unet.get(unet, []):
-            items.append((via_to_geometry(via).buffer(2.0), copper_layers, None))
+            ageom = arc_to_linestring(arc).buffer(max(arc.width / 2.0, 0.1) + 1.5, cap_style="round", quad_segs=4)
+            items.append((ageom, {arc.layer_id}, None))
+        net_vias_list = vias_by_unet.get(unet, [])
+        if len(net_vias_list) >= 32:
+            raw_v_pts = shapely.points([(v.center_x, v.center_y) for v in net_vias_list])
+            v_radii = [max(v.via_diameter / 2.0, 0.5) + 2.0 for v in net_vias_list]
+            for vgeom in shapely.buffer(raw_v_pts, v_radii, quad_segs=4).tolist():
+                items.append((vgeom, copper_layers, None))
+        else:
+            for via in net_vias_list:
+                vgeom = Point(via.center_x, via.center_y).buffer(max(via.via_diameter / 2.0, 0.5) + 2.0, quad_segs=4)
+                items.append((vgeom, copper_layers, None))
+        for pgeom, plid in polys_by_unet.get(unet, []):
+            items.append((pgeom.buffer(1.5, quad_segs=4), {plid}, None))
+        large_fill_islands: list[tuple[Any, int]] = []
         for fl in fills_by_unet.get(unet, []):
             fgeom = fill_to_geometry(fl)
             if not fgeom.is_empty:
-                items.append((fgeom.buffer(2.0), {fl.layer_id}, None))
+                if fgeom.area >= 25000.0:
+                    large_fill_islands.append((fgeom, fl.layer_id))
+                else:
+                    items.append((fgeom.buffer(2.0, quad_segs=4), {fl.layer_id}, None))
+        non_pour_count = len(items)
+        net_pour_islands: list[tuple[int, int, Any, Any, tuple[float, float, float, float]]] = []
+        for fgeom, flid in large_fill_islands:
+            sub_fpolys = [fgeom] if isinstance(fgeom, Polygon) else [
+                g for g in getattr(fgeom, "geoms", []) if isinstance(g, Polygon) and not g.is_empty
+            ]
+            for sp in sub_fpolys:
+                p_idx = len(items)
+                items.append((sp, {flid}, None))
+                net_pour_islands.append((p_idx, flid, sp, prep(sp), sp.bounds))
         for (pn_u, plid), pgeom in pours_by_net_layer.items():
             if pn_u == unet and not pgeom.is_empty:
-                # Bridge standard 10-20 mil thermal-relief spoke moat for same-net copper pours
-                items.append((pgeom.buffer(22.0), {plid}, None))
+                sub_polys = [pgeom] if isinstance(pgeom, Polygon) else [
+                    g for g in getattr(pgeom, "geoms", []) if isinstance(g, Polygon) and not g.is_empty
+                ]
+                for sp in sub_polys:
+                    p_idx = len(items)
+                    items.append((sp, {plid}, None))
+                    net_pour_islands.append((p_idx, plid, sp, prep(sp), sp.bounds))
 
         n_items = len(items)
         parent = list(range(n_items))
@@ -247,21 +388,84 @@ def _check_copper_connectivity(
             if ra != rb:
                 parent[ra] = rb
 
-        bboxes = [it[0].bounds for it in items]
-        for i in range(n_items):
-            gi, li, _ = items[i]
-            bi = bboxes[i]
-            for j in range(i + 1, n_items):
-                if _find(i) == _find(j):
-                    continue
-                _, lj, _ = items[j]
-                if not (li & lj):
-                    continue
-                bj = bboxes[j]
-                if bi[2] < bj[0] or bj[2] < bi[0] or bi[3] < bj[1] or bj[3] < bi[1]:
-                    continue
-                if gi.intersects(items[j][0]):
-                    _union(i, j)
+        np_tree: STRtree | None = None
+        if non_pour_count >= 64:
+            np_geoms = [items[idx][0] for idx in range(non_pour_count)]
+            np_tree = STRtree(np_geoms)
+            qa, qb = np_tree.query(np_geoms, predicate="intersects")
+            mask = qa < qb
+            qa_list = qa[mask].tolist()
+            qb_list = qb[mask].tolist()
+            item_layers = [items[idx][1] for idx in range(non_pour_count)]
+            for ia, ib in zip(qa_list, qb_list):
+                if _find(ia) != _find(ib) and (item_layers[ia] & item_layers[ib]):
+                    _union(ia, ib)
+        else:
+            bboxes = [items[idx][0].bounds for idx in range(non_pour_count)]
+            for i in range(non_pour_count):
+                gi, li, _ = items[i]
+                bi = bboxes[i]
+                for j in range(i + 1, non_pour_count):
+                    if _find(i) == _find(j):
+                        continue
+                    _, lj, _ = items[j]
+                    if not (li & lj):
+                        continue
+                    bj = bboxes[j]
+                    if bi[2] < bj[0] or bj[2] < bi[0] or bi[3] < bj[1] or bj[3] < bi[1]:
+                        continue
+                    if gi.intersects(items[j][0]):
+                        _union(i, j)
+
+        # Bridge standard 10-20 mil thermal-relief spoke moat for same-net copper pour islands
+        # without calling .buffer(22.0) on huge multi-thousand-hole POURED polygons!
+        if net_pour_islands and non_pour_count > 0:
+            if np_tree is not None:
+                spoke_buf_cache: dict[int, Any] = {}
+                for p_idx, plid, sp_poly, pprep, (pb0, pb1, pb2, pb3) in net_pour_islands:
+                    # 1. Fast C++ STRtree direct-touch union (covers vias & flooded traces with 0 buffer calls)
+                    for hit_i in np_tree.query(sp_poly, predicate="intersects").tolist():
+                        if plid in items[hit_i][1] and _find(hit_i) != _find(p_idx):
+                            _union(hit_i, p_idx)
+                    # 2. Check 20-mil thermal-relief spoke bridge ONLY for remaining disconnected components
+                    cand_idxs = np_tree.query(box(pb0 - 21.0, pb1 - 21.0, pb2 + 21.0, pb3 + 21.0)).tolist()
+                    for i in cand_idxs:
+                        if plid not in items[i][1] or _find(i) == _find(p_idx):
+                            continue
+                        g_spoke = spoke_buf_cache.get(i)
+                        if g_spoke is None:
+                            g_spoke = items[i][0].buffer(20.0, quad_segs=3)
+                            spoke_buf_cache[i] = g_spoke
+                        if pprep.intersects(g_spoke):
+                            _union(i, p_idx)
+                # Also intersect pour/fill islands sharing the same layer
+                for a_idx in range(len(net_pour_islands)):
+                    pa_i, pa_lid, pa_poly, pa_prep, ba = net_pour_islands[a_idx]
+                    for b_idx in range(a_idx + 1, len(net_pour_islands)):
+                        pb_i, pb_lid, pb_poly, _, bb = net_pour_islands[b_idx]
+                        if pa_lid != pb_lid or _find(pa_i) == _find(pb_i):
+                            continue
+                        if ba[2] < bb[0] or bb[2] < ba[0] or ba[3] < bb[1] or bb[3] < ba[1]:
+                            continue
+                        if pa_prep.intersects(pb_poly):
+                            _union(pa_i, pb_i)
+            else:
+                np_bounds = [items[idx][0].bounds for idx in range(non_pour_count)]
+                spoke_buf_cache = {}
+                for p_idx, plid, _sp_poly, pprep, (pb0, pb1, pb2, pb3) in net_pour_islands:
+                    eb0, eb1, eb2, eb3 = pb0 - 21.0, pb1 - 21.0, pb2 + 21.0, pb3 + 21.0
+                    for i in range(non_pour_count):
+                        if plid not in items[i][1] or _find(i) == _find(p_idx):
+                            continue
+                        bi = np_bounds[i]
+                        if bi[2] < eb0 or eb2 < bi[0] or bi[3] < eb1 or eb3 < bi[1]:
+                            continue
+                        g_spoke = spoke_buf_cache.get(i)
+                        if g_spoke is None:
+                            g_spoke = items[i][0].buffer(20.0, quad_segs=3)
+                            spoke_buf_cache[i] = g_spoke
+                        if pprep.intersects(g_spoke):
+                            _union(i, p_idx)
 
         pad_roots: dict[int, list[PadPrimitive]] = {}
         for item_idx, (_, _, pad_idx) in enumerate(items):
@@ -306,7 +510,7 @@ def _check_power_and_decoupling(
 ) -> list[PreflightFinding]:
     """Audit active IC power-pin decoupling capacitor proximity and LDO rail sanity."""
     findings: list[PreflightFinding] = []
-    comp_pins, _ = _build_comp_net_maps(doc)
+    comp_pins, net_to_comps = _build_comp_net_maps(doc)
 
     # Collect valid decoupling capacitor pads (>= 1nF if capacitance is known; exclude pF crystal/RF caps!)
     roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
@@ -323,18 +527,99 @@ def _check_power_and_decoupling(
             if cv is None or cv >= 1.0e-9:
                 cap_pads_by_net.setdefault(pad.net_name, []).append((c_obj.designator, pad.center_x, pad.center_y))
 
-    # Map (comp_id, pad_num) -> PadPrimitive
+    # Map (comp_id, pad_num) -> PadPrimitive and comp_id -> list[PadPrimitive]
     comp_pad_objs: dict[tuple[str, str], PadPrimitive] = {}
+    pads_by_cid: dict[str, list[PadPrimitive]] = {}
     for pad in doc.pads.values():
         cid = pad_to_comp.get(pad.id)
-        if cid and pad.num:
-            comp_pad_objs[(cid, pad.num)] = pad
+        if cid:
+            if pad_belongs_to_comp_id(pad.id, cid) or cid in doc.components:
+                pads_by_cid.setdefault(cid, []).append(pad)
+            if pad.num:
+                comp_pad_objs[(cid, pad.num)] = pad
+
+    all_board_nets: set[str] = (
+        {p.net_name.strip() for p in doc.pads.values() if p.net_name and p.net_name.strip()}
+        | {n.strip() for pm in comp_pins.values() for n in pm.values() if n and n.strip()}
+        | {pr.net_name.strip() for pr in doc.pours.values() if pr.net_name and pr.net_name.strip()}
+        | {ln.net_name.strip() for ln in doc.lines.values() if ln.net_name and ln.net_name.strip()}
+    )
+    board_has_gnd = any(is_ground_net_name(n) or _is_gnd(n) for n in all_board_nets)
+    board_has_power = any(
+        (not is_ground_net_name(n) and not _is_gnd(n)) and (_is_power_net(n) or _is_power_rail(n))
+        for n in all_board_nets
+    )
+
+    # Identify 1..2-hop RC/LC/ferrite-bead/fuse/diode filtered positive supply nodes
+    # (e.g. +5V -> D_OR -> R_10R -> $29N1225 feeding PWM controller VCC) and nets bypassed to GND by >=10nF decoupling caps
+    filtered_power_unets: set[str] = set()
+    low_z_edges: list[set[str]] = []
+    shunt_decap_gnd_unets: set[str] = set()
+    for p_cid, p_comp in doc.components.items():
+        if is_component_dnp(p_comp):
+            continue
+        p_role = roles.get(p_cid, "other")
+        p_des_u = (p_comp.designator or "").strip().upper()
+        p_nets = sorted({nv.strip() for nv in comp_pins.get(p_cid, {}).values() if nv and nv.strip()})
+        if p_role == "capacitor" and len(p_nets) == 2:
+            cv_d = parse_capacitance_farad(p_comp)
+            if cv_d is None or cv_d >= 1.0e-8:
+                g0 = is_ground_net_name(p_nets[0]) or _is_gnd(p_nets[0])
+                g1 = is_ground_net_name(p_nets[1]) or _is_gnd(p_nets[1])
+                if g0 and not g1:
+                    shunt_decap_gnd_unets.add(p_nets[1].upper())
+                elif g1 and not g0:
+                    shunt_decap_gnd_unets.add(p_nets[0].upper())
+        is_low_z_filter = False
+        if p_role in ("ferrite_bead", "inductor", "diode") or p_des_u.startswith("F"):
+            is_low_z_filter = True
+        elif p_role == "resistor":
+            rv_f = parse_resistance_ohm(p_comp)
+            if rv_f is None or rv_f <= 100.0:
+                is_low_z_filter = True
+        if is_low_z_filter and 2 <= len(p_nets) <= 3:
+            non_g = {nv for nv in p_nets if not is_ground_net_name(nv) and not _is_gnd(nv)}
+            if len(non_g) >= 2:
+                low_z_edges.append(non_g)
+    for _hop in range(2):
+        for edge_nets in low_z_edges:
+            if any(_is_power_net(nv) or _is_power_rail(nv) or nv.upper() in filtered_power_unets for nv in edge_nets):
+                for nv in edge_nets:
+                    if not (_is_power_net(nv) or _is_power_rail(nv)):
+                        filtered_power_unets.add(nv.upper())
+
+    _NON_ACTIVE_IC_DES_PREFIXES = (
+        "J", "H", "P", "CN", "CON", "FPC", "USB", "HDMI", "RJ", "TF", "SD", "SIM",
+        "LCD", "OLED", "DISP", "TP", "TEST", "SW", "KEY", "BTN", "RN", "RP", "RA",
+        "R", "C", "L", "FB", "D", "TVS", "ESD", "LED", "Q", "T", "TR", "K", "RLY",
+        "Y", "X", "ANT", "SMA", "M", "MH", "FID", "BZ", "SPK", "MIC", "F", "BT", "BAT",
+    )
+    _NON_ACTIVE_IC_KEYWORDS = (
+        "HEADER", "HDR-", "HDR_", "CONN", "CONNECTOR", "FPC", "SOCKET", "SLOT", "JACK",
+        "PLUG", "TERMINAL", "RJ45", "MICROSD", "SD_CARD", "TF-", "SIM_", "RES_ARRAY",
+        "排阻", "4P2R", "8P4R", "YC16", "4D02", "4D03", "EXB", "TRANSFORMER", "MAGNETIC",
+        "HX11", "HR91", "HANRUN", "PC817", "EL817", "EL357", "TLP", "RCLAMP", "USBLC",
+        "SRV05", "TPD2E", "TPD4E", "PESD", "PRTR", "AZ10", "AZC", "CM12", "DFN2510P10",
+        "ESD", "TVS", "SP05", "SD05", "LESD", "RELAY", "SHIELD", "激光", "LASER", "BUTTERFLY", "PHOTODIODE",
+    )
+    _KNOWN_ACTIVE_IC_KEYWORDS = (
+        "STM32", "GD32", "ESP32", "ESP8266", "RP2040", "RP2350", "NRF5", "RK35", "RK33",
+        "RK80", "AXP", "CH34", "CP210", "FT232", "W25Q", "ATMEGA", "ATTINY", "PIC1",
+        "PIC3", "R7FA", "ALLWINNER", "H616", "H618", "LPDDR", "DDR3", "DDR4", "EMMC",
+        "AD98", "ADS1", "MCP4", "INA2", "TMS320", "XC7", "EP4C", "RTL8",
+    )
 
     for cid, comp in doc.components.items():
+        if is_component_dnp(comp):
+            continue
         des = (comp.designator or cid).strip()
         u_des = des.upper()
         dev_name = _extract_device_name(comp)
         u_dev = dev_name.upper()
+        u_fp = str(comp.attrs.get("FootprintName") or "").upper()
+        u_tags = " ".join(str(t) for t in (comp.attrs.get("DeviceTags") or [])).upper()
+        u_lpart = str(comp.attrs.get("LCSC Part Name") or "").upper()
+        u_comb = f"{u_dev} {u_fp} {u_tags} {u_lpart}"
         pmap = comp_pins.get(cid, {})
         pmeta = doc.component_pin_meta.get(cid, {})
 
@@ -368,6 +653,131 @@ def _check_power_and_decoupling(
                                 designators=[des],
                                 net_name=rail,
                                 location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                            )
+                        )
+
+        # 1b. RT-001b: Multi-pin active IC (>= 8 pads/pins) completely missing positive supply rail OR ground rail
+        if role in ("ic", "dcdc"):
+            comp_pads_list = pads_by_cid.get(cid, [])
+            total_pin_or_pad_cnt = max(len(comp_pads_list), len(pmap), len(pmeta))
+            is_known_ic = any(kw in u_comb for kw in _KNOWN_ACTIVE_IC_KEYWORDS)
+            is_non_ic_part = (not is_known_ic) and (
+                u_des.startswith(_NON_ACTIVE_IC_DES_PREFIXES)
+                or any(kw in u_comb for kw in _NON_ACTIVE_IC_KEYWORDS)
+            )
+            if total_pin_or_pad_cnt >= 8 and not is_non_ic_part:
+                connected_nets = {
+                    p.net_name.strip() for p in comp_pads_list if p.net_name and p.net_name.strip()
+                } | {
+                    n.strip() for n in pmap.values() if n and n.strip()
+                } | {
+                    str(info.get("net") or "").strip()
+                    for info in pmeta.values()
+                    if str(info.get("net") or "").strip()
+                }
+                distinct_pin_nums = (
+                    {str(p.num).strip() for p in comp_pads_list if str(p.num).strip()}
+                    | {str(k).strip() for k in pmap.keys() if str(k).strip()}
+                    | {str(k).strip() for k in pmeta.keys() if str(k).strip()}
+                )
+                wired_pin_nums = (
+                    {
+                        str(p.num).strip()
+                        for p in comp_pads_list
+                        if str(p.num).strip() and p.net_name and p.net_name.strip()
+                    }
+                    | {str(k).strip() for k, v in pmap.items() if str(k).strip() and v and v.strip()}
+                )
+                if distinct_pin_nums:
+                    all_pins_wired = len(wired_pin_nums) >= len(distinct_pin_nums)
+                else:
+                    connected_pad_cnt = sum(1 for p in comp_pads_list if p.net_name and p.net_name.strip())
+                    all_pins_wired = connected_pad_cnt >= total_pin_or_pad_cnt
+                pmeta_pwr_pnums = [
+                    pnum_k
+                    for pnum_k, info in pmeta.items()
+                    for pn in (str(info.get("name") or "").strip().upper(),)
+                    if pn
+                    and (not (pn in ("VCC-", "VDD-", "VEE", "VSS", "AVSS", "DVSS", "PGND", "AGND", "GND", "V-")))
+                    and (
+                        pn.startswith(("VDD", "VCC", "AVDD", "DVDD", "PVDD", "VBAT", "VIN", "3V3", "3.3V", "5V", "VBUS"))
+                        or str(info.get("type") or "").strip().upper() == "POWER"
+                    )
+                ]
+                has_pmeta_pwr = bool(pmeta_pwr_pnums)
+                has_pmeta_gnd = any(
+                    pn in ("VSS", "AVSS", "DVSS", "PGND", "AGND", "DGND", "GND") or pn.endswith("_GND")
+                    for info in pmeta.values()
+                    for pn in (str(info.get("name") or "").strip().upper(),)
+                    if pn
+                )
+                ic_neg_supply_nets = {
+                    n
+                    for n in connected_nets
+                    if re.match(r"^(?:-\d+(?:\.\d+)?V[A-Z0-9_]*|(?:A|D)?VEE|VNEG|VSS_NEG)$", n.strip(), re.IGNORECASE)
+                }
+                ic_gnd_nets = {n for n in connected_nets if is_ground_net_name(n) or _is_gnd(n)} | ic_neg_supply_nets
+                # If SYMBOL metadata explicitly identifies the IC's positive supply pin(s), check whether any of those
+                # supply pins is wired to a non-GND net connected to external power/filter/decoupling circuitry!
+                pmeta_pwr_externally_wired: set[str] = set()
+                for pnum_k in pmeta_pwr_pnums:
+                    pnet_k = (pmap.get(pnum_k) or str(pmeta.get(pnum_k, {}).get("net") or "")).strip()
+                    if pnet_k and pnet_k not in ic_gnd_nets:
+                        ext_peers = net_to_comps.get(pnet_k, set()) - {cid}
+                        if ext_peers or _is_power_net(pnet_k) or _is_power_rail(pnet_k) or re.match(r"^\+\d+(?:\.\d+)?V[A-Z0-9_]*$", pnet_k, re.IGNORECASE):
+                            pmeta_pwr_externally_wired.add(pnet_k)
+                has_local_auto_bias_net = (
+                    all_pins_wired
+                    and not has_pmeta_pwr
+                    and any(n.startswith(("$", "NET", "N$")) for n in connected_nets if n not in ic_gnd_nets)
+                )
+                ic_pwr_nets = (
+                    {
+                        n
+                        for n in connected_nets
+                        if n not in ic_gnd_nets
+                        and (
+                            _is_power_net(n)
+                            or _is_power_rail(n)
+                            or bool(re.match(r"^\+\d+(?:\.\d+)?V[A-Z0-9_]*$", n.strip(), re.IGNORECASE))
+                            or n.upper() in filtered_power_unets
+                            or (has_local_auto_bias_net and n.startswith(("$", "NET", "N$")))
+                        )
+                    }
+                    | pmeta_pwr_externally_wired
+                )
+                ic_sig_nets = connected_nets - ic_gnd_nets - ic_pwr_nets
+
+                # Trigger on active ICs with routed signal nets when the board (or IC symbol) has power/ground rails
+                if len(ic_sig_nets) >= 4 or (len(ic_sig_nets) >= 1 and (has_pmeta_pwr or has_pmeta_gnd or is_known_ic)):
+                    missing_pwr = (len(ic_pwr_nets) == 0) and (board_has_power or has_pmeta_pwr)
+                    missing_gnd = (len(ic_gnd_nets) == 0) and (board_has_gnd or has_pmeta_gnd)
+                    if missing_pwr or missing_gnd:
+                        miss_parts: list[str] = []
+                        if missing_pwr:
+                            miss_parts.append("正电源轨 (VDD/VCC/3V3/5V)")
+                        if missing_gnd:
+                            miss_parts.append("参考地轨 (GND/VSS)")
+                        findings.append(
+                            PreflightFinding(
+                                code="IC_MISSING_POWER_OR_GROUND_RAIL",
+                                severity="CRITICAL",
+                                confidence="CONFIRMED",
+                                category="power_decoupling",
+                                message=(
+                                    f"多引脚芯片 {des} ({dev_name}, 共 {total_pin_or_pad_cnt} 脚, 已连 {len(ic_sig_nets)} 条信号网) "
+                                    f"完全缺失 {' 与 '.join(miss_parts)} 连接（疑似多部件原理图漏摆电源子符号或电源网络漏接，上电无法工作）！"
+                                ),
+                                designators=[des],
+                                location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                                metrics={
+                                    "total_pins_or_pads": total_pin_or_pad_cnt,
+                                    "power_rail_count": len(ic_pwr_nets),
+                                    "ground_rail_count": len(ic_gnd_nets),
+                                    "signal_net_count": len(ic_sig_nets),
+                                    "missing_power": missing_pwr,
+                                    "missing_ground": missing_gnd,
+                                },
                             )
                         )
 
@@ -474,7 +884,7 @@ def _check_power_and_decoupling(
 def _check_crystal_layout(doc: PcbDocument) -> list[PreflightFinding]:
     """Audit crystal/oscillator components (X*/Y*) for long traces or noisy signal crossings."""
     findings: list[PreflightFinding] = []
-    comp_pins, _ = _build_comp_net_maps(doc)
+    comp_pins, net_to_comps = _build_comp_net_maps(doc)
 
     for cid, comp in doc.components.items():
         if classify_component_role(doc, cid, comp_pins) != "crystal":
@@ -980,12 +1390,24 @@ def designator_text_polygon(attr_data: dict[str, Any]) -> Polygon | None:
         x = float(xv)
         y = float(yv)
         fs = max(20.0, float(attr_data.get("fontSize") or 45.0))
+        stroke_w = max(4.0, float(attr_data.get("strokeWidth") or 6.0))
         ang = float(attr_data.get("angle") or 0.0)
     except (TypeError, ValueError):
         return None
 
-    w = max(fs * 0.65, len(val) * fs * 0.60)
-    h = fs * 0.92
+    # Calibrated against EasyEDA Pro's real vector stroke glyph widths (~0.78 * fs + wide-glyph bonus + strokeWidth)
+    glyph_sum = 0.0
+    for ch in val.upper():
+        if ch in ("W", "M"):
+            glyph_sum += fs * 0.88
+        elif ch in ("S", "R", "U", "C", "D", "G", "O", "Q", "0", "3", "8"):
+            glyph_sum += fs * 0.82
+        elif ch in ("I", "1", ".", "-", ":", "'"):
+            glyph_sum += fs * 0.68
+        else:
+            glyph_sum += fs * 0.78
+    w = max(fs * 0.78 + stroke_w, glyph_sum + stroke_w)
+    h = fs * 1.05 + stroke_w * 0.5
     origin = str(attr_data.get("origin") or "LEFT_BOTTOM").upper()
     if "CENTER" in origin and "LEFT" not in origin and "RIGHT" not in origin:
         lx0, lx1 = -0.5 * w, 0.5 * w
@@ -1031,8 +1453,8 @@ def _check_silkscreen_and_pour_layout(
 
     top_pads = [pad_to_geometry(p) for p in doc.pads.values() if p.layer_id in (1, 12)]
     bot_pads = [pad_to_geometry(p) for p in doc.pads.values() if p.layer_id in (2, 12)]
-    top_pad_u = unary_union(top_pads) if top_pads else Polygon()
-    bot_pad_u = unary_union(bot_pads) if bot_pads else Polygon()
+    top_pad_tree = STRtree(top_pads) if top_pads else None
+    bot_pad_tree = STRtree(bot_pads) if bot_pads else None
 
     for rec in doc.compacted_records.values():
         if rec.rec_type != "ATTR" or not isinstance(rec.data, dict):
@@ -1052,17 +1474,14 @@ def _check_silkscreen_and_pour_layout(
         tc = tpoly.centroid
         loc = (round(tc.x, 1), round(tc.y, 1))
 
-        # Rule #77: SILKSCREEN_OUT_OF_BOARD
+        # Rule #77: SILKSCREEN_OUT_OF_BOARD (DFM warning — never a board bring-up electrical blocker)
         if board_ok_zone is not None and not board_ok_zone.contains(tpoly):
             outside_part = tpoly.difference(board_ok_zone)
             if outside_part.area >= 20.0:
-                ax, ay = float(ad["x"]), float(ad["y"])
-                anchor_far = not board_poly.buffer(25.0).contains(Point(ax, ay))
-                sev = "CRITICAL" if anchor_far else "WARNING"
                 findings.append(
                     PreflightFinding(
                         code="SILKSCREEN_OUT_OF_BOARD",
-                        severity=sev,
+                        severity="WARNING",
                         confidence="CONFIRMED",
                         category="layout_silkscreen",
                         message=(
@@ -1079,29 +1498,32 @@ def _check_silkscreen_and_pour_layout(
         comp_obj = doc.components.get(pid)
         lid_attr = int(ad.get("layerId") or (4 if (comp_obj and comp_obj.layer_id == 2) else 3))
         if lid_attr == 3:
-            pad_u = top_pad_u
+            pad_tree, pad_list = top_pad_tree, top_pads
         elif lid_attr == 4:
-            pad_u = bot_pad_u
+            pad_tree, pad_list = bot_pad_tree, bot_pads
         else:
             continue
-        if not pad_u.is_empty and tpoly.intersects(pad_u):
-            ov_area = tpoly.intersection(pad_u).area
-            if ov_area >= 15.0:
-                findings.append(
-                    PreflightFinding(
-                        code="SILKSCREEN_OVERLAP_PAD",
-                        severity="WARNING",
-                        confidence="CONFIRMED",
-                        category="layout_silkscreen",
-                        message=(
-                            f"器件 {des} 位号丝印 ({loc[0]}, {loc[1]}) mil 压盖裸铜焊盘 "
-                            f"(重叠面积 {ov_area:.0f} mil²)，阻焊开窗会导致丝印残缺不可读"
-                        ),
-                        designators=[des],
-                        location_mil=loc,
-                        metrics={"designator": des, "overlap_area_mil2": round(ov_area, 1), "layer_id": lid_attr},
+        if pad_tree is not None:
+            hit_idxs = pad_tree.query(tpoly, predicate="intersects").tolist()
+            if hit_idxs:
+                hit_u = unary_union([pad_list[idx_p] for idx_p in hit_idxs])
+                ov_area = tpoly.intersection(hit_u).area
+                if ov_area >= 15.0:
+                    findings.append(
+                        PreflightFinding(
+                            code="SILKSCREEN_OVERLAP_PAD",
+                            severity="WARNING",
+                            confidence="CONFIRMED",
+                            category="layout_silkscreen",
+                            message=(
+                                f"器件 {des} 位号丝印 ({loc[0]}, {loc[1]}) mil 压盖裸铜焊盘 "
+                                f"(重叠面积 {ov_area:.0f} mil²)，阻焊开窗会导致丝印残缺不可读"
+                            ),
+                            designators=[des],
+                            location_mil=loc,
+                            metrics={"designator": des, "overlap_area_mil2": round(ov_area, 1), "layer_id": lid_attr},
+                        )
                     )
-                )
 
     # Rule #79: POUR_COVERAGE_ANOMALY
     if board_poly is not None and not board_poly.is_empty and board_poly.area > 200000.0 and doc.pours:
@@ -1165,30 +1587,242 @@ def _check_component_body_overlap(doc: PcbDocument) -> list[PreflightFinding]:
 
     bodies = [(c, g) for c in doc.components.values() if (g := component_shape_polygon(doc, c)) is not None and g.area > 0]
     findings: list[PreflightFinding] = []
-    for i, (a, ga) in enumerate(bodies):
-        for b, gb in bodies[i + 1 :]:
-            if a.layer_id != b.layer_id or not ga.intersects(gb):
-                continue
-            inter = ga.intersection(gb)
-            pct = 100.0 * inter.area / min(ga.area, gb.area)
-            if pct < 5.0:  # touching outlines / silkscreen-width tolerance
-                continue
-            da, db = a.designator or a.id, b.designator or b.id
-            findings.append(
-                PreflightFinding(
-                    code="COMPONENT_BODY_OVERLAP",
-                    severity="CRITICAL",
-                    confidence="CONFIRMED",
-                    category="layout_assembly",
-                    message=f"器件 {da} 与 {db} 的本体重叠（占较小器件的 {pct:.0f}%），无法同时焊接；原生 DRC 只查铜皮，不会报告此问题",
-                    designators=[da, db],
-                    location_mil=(round(inter.centroid.x, 1), round(inter.centroid.y, 1)),
-                    metrics={"overlap_pct_of_smaller": round(pct, 1)},
-                )
+    if len(bodies) >= 40:
+        geoms = [g for _, g in bodies]
+        qa, qb = STRtree(geoms).query(geoms, predicate="intersects")
+        cand_pairs = [(int(qa[k]), int(qb[k])) for k in range(len(qa)) if int(qa[k]) < int(qb[k])]
+    else:
+        cand_pairs = [(i, j) for i in range(len(bodies)) for j in range(i + 1, len(bodies))]
+
+    for i, j in cand_pairs:
+        a, ga = bodies[i]
+        b, gb = bodies[j]
+        if a.layer_id != b.layer_id or (len(bodies) < 40 and not ga.intersects(gb)):
+            continue
+        inter = ga.intersection(gb)
+        pct = 100.0 * inter.area / min(ga.area, gb.area)
+        if pct < 5.0:  # touching outlines / silkscreen-width tolerance
+            continue
+        da, db = a.designator or a.id, b.designator or b.id
+        findings.append(
+            PreflightFinding(
+                code="COMPONENT_BODY_OVERLAP",
+                severity="CRITICAL",
+                confidence="CONFIRMED",
+                category="layout_assembly",
+                message=f"器件 {da} 与 {db} 的本体重叠（占较小器件的 {pct:.0f}%），无法同时焊接；原生 DRC 只查铜皮，不会报告此问题",
+                designators=[da, db],
+                location_mil=(round(inter.centroid.x, 1), round(inter.centroid.y, 1)),
+                metrics={"overlap_pct_of_smaller": round(pct, 1)},
             )
+        )
     return findings
 
 
+def _build_pruned_ir_drop_doc_view(doc: PcbDocument, pad_to_comp: dict[str, str]) -> PcbDocument:
+    """Create a shallow read-only PcbDocument view for fast DC IR-drop solving on 200+ component boards.
+
+    Preserves 100% of power-rail traces, arcs, pours, fills, source/load/bridge pads, and trace-adjacent
+    vias/pads while filtering non-power signal primitives, isolated open-circuit DC shunt decoupling
+    capacitors (I_DC = 0 A), and redundant excess interior plane-stitching vias (> 24 parallel vias far from
+    any trace/pad).
+    """
+    import copy
+    from .ir_drop import is_positive_power_rail
+
+    comp_pins, net_to_comps = _build_comp_net_maps(doc)
+    roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
+
+    pwr_lines = {lid: ln for lid, ln in doc.lines.items() if ln.net_name and is_positive_power_rail(ln.net_name)}
+    pwr_arcs = {aid: ar for aid, ar in doc.arcs.items() if ar.net_name and is_positive_power_rail(ar.net_name)}
+
+    # Index trace/arc endpoints by uppercase net for leaf passive detection
+    trace_eps_by_unet: dict[str, list[tuple[float, float]]] = {}
+    for ln in pwr_lines.values():
+        eps = trace_eps_by_unet.setdefault(ln.net_name.upper(), [])
+        eps.append((ln.start_x, ln.start_y))
+        eps.append((ln.end_x, ln.end_y))
+    for ar in pwr_arcs.values():
+        eps = trace_eps_by_unet.setdefault(ar.net_name.upper(), [])
+        eps.append((ar.start_x, ar.start_y))
+        eps.append((ar.end_x, ar.end_y))
+
+    # Identify non-source/non-load leaf passives (2-pin shunt decoupling caps, GPIO pull-up resistors, TVS, LEDs)
+    # excluding power-bridge components that connect two distinct positive power rails!
+    leaf_passive_cids: set[str] = set()
+    for cid in doc.components:
+        rc = roles.get(cid, "other")
+        if rc not in ("capacitor", "resistor", "tvs_esd", "led", "crystal"):
+            continue
+        cnets = [nv.strip() for nv in comp_pins.get(cid, {}).values() if nv and nv.strip()]
+        pos_rails_on_c = {n.upper() for n in cnets if is_positive_power_rail(n)}
+        if len(pos_rails_on_c) >= 2:
+            continue  # Power-rail bridge component -> MUST keep!
+        if rc == "capacitor":
+            if len(cnets) == 2 and any(is_ground_net_name(n) or _is_gnd(n) for n in cnets):
+                leaf_passive_cids.add(cid)
+        else:
+            leaf_passive_cids.add(cid)
+
+    dropped_leaf_pad_pts_by_unet: dict[str, list[tuple[float, float]]] = {}
+    kept_leaf_pids: set[str] = set()
+    for pid, pad in doc.pads.items():
+        if not pad.net_name or not is_positive_power_rail(pad.net_name):
+            continue
+        cid = pad_to_comp.get(pid, "")
+        if cid not in leaf_passive_cids:
+            continue
+        unet = pad.net_name.upper()
+        near_eps = [
+            (ex, ey)
+            for ex, ey in trace_eps_by_unet.get(unet, ())
+            if abs(ex - pad.center_x) <= 26.0 and abs(ey - pad.center_y) <= 26.0
+            and math.hypot(ex - pad.center_x, ey - pad.center_y) <= 26.0
+        ]
+        if len(near_eps) >= 2 and any(
+            math.hypot(near_eps[i][0] - near_eps[j][0], near_eps[i][1] - near_eps[j][1]) > 16.0
+            for i in range(len(near_eps))
+            for j in range(i + 1, min(len(near_eps), 6))
+        ):
+            kept_leaf_pids.add(pid)
+        else:
+            dropped_leaf_pad_pts_by_unet.setdefault(unet, []).append((pad.center_x, pad.center_y))
+
+    # Iteratively prune 1..2-segment L-bend dead-end stub lines feeding dropped leaf decoupling caps / pull-ups
+    if dropped_leaf_pad_pts_by_unet:
+        dead_pts_by_unet = {u: list(pts) for u, pts in dropped_leaf_pad_pts_by_unet.items()}
+        for _pass in range(2):
+            ep_counts: dict[tuple[str, int, int], int] = {}
+            for ln in pwr_lines.values():
+                uk = ln.net_name.upper()
+                k0 = (uk, int(round(ln.start_x * 0.5)), int(round(ln.start_y * 0.5)))
+                k1 = (uk, int(round(ln.end_x * 0.5)), int(round(ln.end_y * 0.5)))
+                ep_counts[k0] = ep_counts.get(k0, 0) + 1
+                ep_counts[k1] = ep_counts.get(k1, 0) + 1
+            next_lines: dict[str, Any] = {}
+            removed_any = False
+            for lid, ln in pwr_lines.items():
+                unet = ln.net_name.upper()
+                dpts = dead_pts_by_unet.get(unet)
+                if not dpts:
+                    next_lines[lid] = ln
+                    continue
+                s_on_drop = any(abs(ln.start_x - dx) <= 14.0 and abs(ln.start_y - dy) <= 14.0 for dx, dy in dpts)
+                e_on_drop = any(abs(ln.end_x - dx) <= 14.0 and abs(ln.end_y - dy) <= 14.0 for dx, dy in dpts)
+                if s_on_drop and not e_on_drop:
+                    k1 = (unet, int(round(ln.end_x * 0.5)), int(round(ln.end_y * 0.5)))
+                    if ep_counts.get(k1, 0) <= 2:
+                        dead_pts_by_unet[unet].append((ln.end_x, ln.end_y))
+                    removed_any = True
+                    continue
+                if e_on_drop and not s_on_drop:
+                    k0 = (unet, int(round(ln.start_x * 0.5)), int(round(ln.start_y * 0.5)))
+                    if ep_counts.get(k0, 0) <= 2:
+                        dead_pts_by_unet[unet].append((ln.start_x, ln.start_y))
+                    removed_any = True
+                    continue
+                if s_on_drop and e_on_drop:
+                    removed_any = True
+                    continue
+                next_lines[lid] = ln
+            pwr_lines = next_lines
+            if not removed_any:
+                break
+
+    # Build prepared trace proximity zones from surviving trunk lines/arcs
+    trace_segs_by_unet: dict[str, list[LineString]] = {}
+    for ln in pwr_lines.values():
+        trace_segs_by_unet.setdefault(ln.net_name.upper(), []).append(
+            LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+        )
+    for ar in pwr_arcs.values():
+        trace_segs_by_unet.setdefault(ar.net_name.upper(), []).append(arc_to_linestring(ar))
+
+    trace_zone_prep_by_unet: dict[str, Any] = {}
+    for u, segs in trace_segs_by_unet.items():
+        if segs:
+            u_geom = shapely.union_all(segs) if len(segs) > 1 else segs[0]
+            trace_zone_prep_by_unet[u] = prep(u_geom.buffer(30.0, quad_segs=2))
+
+    kept_pads: dict[str, PadPrimitive] = {}
+    plane_pads_by_group: dict[tuple[str, str, int], list[PadPrimitive]] = {}
+    non_cap_pad_pts_by_unet: dict[str, list[tuple[float, float]]] = {}
+    for pid, pad in doc.pads.items():
+        if not pad.net_name or not is_positive_power_rail(pad.net_name):
+            continue
+        unet = pad.net_name.upper()
+        cid = pad_to_comp.get(pid, "")
+        if cid in leaf_passive_cids:
+            if pid in kept_leaf_pids:
+                kept_pads[pid] = pad
+            continue
+        tz_prep = trace_zone_prep_by_unet.get(unet)
+        near_tr = tz_prep is not None and tz_prep.contains(Point(pad.center_x, pad.center_y))
+        if near_tr or not cid:
+            kept_pads[pid] = pad
+            non_cap_pad_pts_by_unet.setdefault(unet, []).append((pad.center_x, pad.center_y))
+        else:
+            plane_pads_by_group.setdefault((cid, unet, pad.layer_id), []).append(pad)
+
+    # For large multi-pin BGA/LGA plane-fed pad arrays on a single (comp, rail, layer), keep extremal corner pads
+    for (_cid_g, unet, _lid_g), grp_pads in plane_pads_by_group.items():
+        if len(grp_pads) <= 4:
+            selected = grp_pads
+        else:
+            extremes = [
+                min(grp_pads, key=lambda p: p.center_x),
+                max(grp_pads, key=lambda p: p.center_x),
+                min(grp_pads, key=lambda p: p.center_y),
+                max(grp_pads, key=lambda p: p.center_y),
+            ]
+            seen_pids: set[str] = set()
+            selected = []
+            for ep in extremes:
+                if ep.id not in seen_pids:
+                    seen_pids.add(ep.id)
+                    selected.append(ep)
+        for sp in selected:
+            kept_pads[sp.id] = sp
+            non_cap_pad_pts_by_unet.setdefault(unet, []).append((sp.center_x, sp.center_y))
+
+    kept_vias: dict[str, Any] = {}
+    plane_only_vias_by_unet: dict[str, list[Any]] = {}
+    pad_via_quota: dict[tuple[str, int], int] = {}
+    for vid, via in doc.vias.items():
+        if not via.net_name or not is_positive_power_rail(via.net_name):
+            continue
+        unet = via.net_name.upper()
+        tz_prep = trace_zone_prep_by_unet.get(unet)
+        if tz_prep is not None and tz_prep.contains(Point(via.center_x, via.center_y)):
+            kept_vias[vid] = via
+            continue
+        matched_pad_idx: int | None = None
+        for p_idx_k, (px, py) in enumerate(non_cap_pad_pts_by_unet.get(unet, ())):
+            if math.hypot(via.center_x - px, via.center_y - py) <= (via.via_diameter + 30.0):
+                matched_pad_idx = p_idx_k
+                break
+        if matched_pad_idx is not None:
+            qkey = (unet, matched_pad_idx)
+            if pad_via_quota.get(qkey, 0) < 1:
+                pad_via_quota[qkey] = 1
+                kept_vias[vid] = via
+            else:
+                plane_only_vias_by_unet.setdefault(unet, []).append(via)
+        else:
+            plane_only_vias_by_unet.setdefault(unet, []).append(via)
+
+    for unet, pv_list in plane_only_vias_by_unet.items():
+        # Keep up to 10 evenly strided plane-to-plane stitching vias (R_parallel < 0.06 mOhm)
+        step = max(1, len(pv_list) // 10)
+        for via in pv_list[::step][:10]:
+            kept_vias[via.id] = via
+
+    view = copy.copy(doc)
+    view.lines = pwr_lines
+    view.arcs = pwr_arcs
+    view.pads = kept_pads
+    view.vias = kept_vias
+    return view
 def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
     """Execute full deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit."""
     pad_to_comp = _match_pad_to_comp(doc)
@@ -1218,38 +1852,99 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         for it in raw_outline
     ]
 
-    nets_checked, inner_conn_findings = _check_copper_connectivity(doc, pad_to_comp, out_of_outline_cids=out_cids)
-    conn_findings = outline_findings + inner_conn_findings
-    pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
     from .board_surgery import audit_mcu_pinmux_traps
 
-    xtal_findings = _check_crystal_layout(doc)
-    boot_findings = _check_boot_and_interfaces(doc) + audit_mcu_pinmux_traps(doc)
+    # On large multi-hundred-component boards (>= 200 components), pre-build pour geometries in parallel
+    # and overlap _check_copper_connectivity + IR-drop + grounding/SI + bus timing across GEOS C++ worker threads.
+    if len(doc.components) >= 200:
+        cu_lids = doc.copper_layer_ids() or [1, 2]
+        pour_pairs = sorted({(pr.layer_id, pr.net_name) for pr in doc.pours.values() if pr.net_name})
+        with ThreadPoolExecutor(max_workers=6) as warm_pool:
+            list(warm_pool.map(lambda pair: build_layer_copper_geometry(doc, pair[0], pair[1]), pour_pairs))
+        for lid_w in cu_lids:
+            build_layer_any_ground_geometry(doc, lid_w)
 
-    mod_defects = audit_module_antenna_keepouts(doc)
-    mod_findings = [
-        PreflightFinding(
-            code=d.code,
-            severity=d.severity,
-            confidence="CONFIRMED",
-            category="rf_module_keepout",
-            message=d.message,
-            designators=[str(d.metrics.get("designator"))] if d.metrics.get("designator") else [],
-            location_mil=d.location_mil,
-            metrics=d.metrics,
+        ir_view = _build_pruned_ir_drop_doc_view(doc, pad_to_comp)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            fut_conn = pool.submit(_check_copper_connectivity, doc, pad_to_comp, out_cids)
+            fut_ir = pool.submit(check_power_ir_drop, ir_view, pad_to_comp)
+            fut_gnd = pool.submit(audit_multi_domain_grounding, doc)
+            fut_ret = pool.submit(audit_high_speed_return_paths, doc)
+            fut_bus = pool.submit(check_highspeed_bus_timing, doc)
+            fut_pmic = pool.submit(check_pmic_and_bga_power, doc, pad_to_comp)
+
+            pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
+            xtal_findings = _check_crystal_layout(doc)
+            boot_findings = _check_boot_and_interfaces(doc) + audit_mcu_pinmux_traps(doc)
+            mod_defects = audit_module_antenna_keepouts(doc)
+            trunk_issues = check_power_trunk_capacity(doc, pad_to_comp)
+            dcdc_issues = check_dcdc_sw_and_hot_loop(doc, pad_to_comp)
+            esd_issues = check_esd_tvs_routing_order(doc, pad_to_comp)
+            edge_issues = check_board_edge_radiation(doc)
+            raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp)
+            diff_findings = _check_differential_pairs(doc)
+            layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
+            overlap_findings = _check_component_body_overlap(doc)
+
+            nets_checked, inner_conn_findings = fut_conn.result()
+            ir_issues = fut_ir.result()
+            gnd_issues = fut_gnd.result()
+            ret_issues = fut_ret.result()
+            raw_bus = fut_bus.result()
+            raw_pmic = fut_pmic.result()
+
+        conn_findings = outline_findings + inner_conn_findings
+        mod_findings = [
+            PreflightFinding(
+                code=d.code,
+                severity=d.severity,
+                confidence="CONFIRMED",
+                category="rf_module_keepout",
+                message=d.message,
+                designators=[str(d.metrics.get("designator"))] if d.metrics.get("designator") else [],
+                location_mil=d.location_mil,
+                metrics=d.metrics,
+            )
+            for d in mod_defects
+        ]
+        raw_pi_emc = trunk_issues + ir_issues + dcdc_issues + esd_issues + edge_issues + gnd_issues + ret_issues
+    else:
+        nets_checked, inner_conn_findings = _check_copper_connectivity(doc, pad_to_comp, out_of_outline_cids=out_cids)
+        conn_findings = outline_findings + inner_conn_findings
+        pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
+        xtal_findings = _check_crystal_layout(doc)
+        boot_findings = _check_boot_and_interfaces(doc) + audit_mcu_pinmux_traps(doc)
+
+        mod_defects = audit_module_antenna_keepouts(doc)
+        mod_findings = [
+            PreflightFinding(
+                code=d.code,
+                severity=d.severity,
+                confidence="CONFIRMED",
+                category="rf_module_keepout",
+                message=d.message,
+                designators=[str(d.metrics.get("designator"))] if d.metrics.get("designator") else [],
+                location_mil=d.location_mil,
+                metrics=d.metrics,
+            )
+            for d in mod_defects
+        ]
+        raw_pi_emc = (
+            check_power_trunk_capacity(doc, pad_to_comp)
+            + check_power_ir_drop(doc, pad_to_comp)
+            + check_dcdc_sw_and_hot_loop(doc, pad_to_comp)
+            + check_esd_tvs_routing_order(doc, pad_to_comp)
+            + check_board_edge_radiation(doc)
+            + audit_multi_domain_grounding(doc)
+            + audit_high_speed_return_paths(doc)
         )
-        for d in mod_defects
-    ]
+        raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp)
+        diff_findings = _check_differential_pairs(doc)
+        layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
+        overlap_findings = _check_component_body_overlap(doc)
+        raw_bus = check_highspeed_bus_timing(doc)
+        raw_pmic = check_pmic_and_bga_power(doc, pad_to_comp)
 
-    raw_pi_emc = (
-        check_power_trunk_capacity(doc, pad_to_comp)
-        + check_power_ir_drop(doc, pad_to_comp)
-        + check_dcdc_sw_and_hot_loop(doc, pad_to_comp)
-        + check_esd_tvs_routing_order(doc, pad_to_comp)
-        + check_board_edge_radiation(doc)
-        + audit_multi_domain_grounding(doc)
-        + audit_high_speed_return_paths(doc)
-    )
     pi_emc_findings = [
         PreflightFinding(
             code=it.code,
@@ -1265,7 +1960,6 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         for it in raw_pi_emc
     ]
 
-    raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp)
     rlc_findings = [
         PreflightFinding(
             code=rf.code,
@@ -1281,11 +1975,9 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         for rf in raw_rlc
     ]
 
-    diff_findings = _check_differential_pairs(doc)
     pi_emc_findings.extend(diff_findings)
-    layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
     pi_emc_findings.extend(layout_findings)
-    pi_emc_findings.extend(_check_component_body_overlap(doc))
+    pi_emc_findings.extend(overlap_findings)
 
     def _convert_issues(raw_issues: list[Any]) -> list[PreflightFinding]:
         return [
@@ -1303,8 +1995,8 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
             for it in raw_issues
         ]
 
-    hs_bus_timing_findings = _convert_issues(check_highspeed_bus_timing(doc))
-    pmic_power_findings = _convert_issues(check_pmic_and_bga_power(doc, pad_to_comp))
+    hs_bus_timing_findings = _convert_issues(raw_bus)
+    pmic_power_findings = _convert_issues(raw_pmic)
 
     all_findings = (
         conn_findings

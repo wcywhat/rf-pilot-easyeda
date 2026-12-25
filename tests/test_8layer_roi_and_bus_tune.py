@@ -382,18 +382,18 @@ def test_mcp_30_31_orchestrator_31_and_cli_subcommands(
     monkeypatch.setenv("RF_PILOT_MCP_TRACE_FILE", str(tmp_path / "mcp_trace.jsonl"))
     proj = _build_skewed_sdmmc_8layer_project(tmp_path / "wiring_proj")
 
-    # 1. Verify FastMCP, TOOL_SCHEMAS, _default_tool_dispatch, and SYSTEM_PROMPT all expose 31 tools
+    # 1. Verify FastMCP, TOOL_SCHEMAS, _default_tool_dispatch, and SYSTEM_PROMPT all expose 34 tools
     tool_names = [t.name for t in mcp._tool_manager.list_tools()]
-    assert len(tool_names) == 31
+    assert len(tool_names) == 34
     assert "audit_highspeed_bus_and_pmic" in tool_names
     assert "tune_bus_group_delay" in tool_names
 
     schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
-    assert len(TOOL_SCHEMAS) == 31
+    assert len(TOOL_SCHEMAS) == 34
     assert {"audit_highspeed_bus_and_pmic", "tune_bus_group_delay"}.issubset(schema_names)
 
     dispatch = _default_tool_dispatch()
-    assert len(dispatch) == 31
+    assert len(dispatch) == 34
     assert set(dispatch.keys()) == schema_names
 
     assert "audit_highspeed_bus_and_pmic" in SYSTEM_PROMPT

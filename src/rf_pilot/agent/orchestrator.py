@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from rf_pilot.agent.recovery_hints import enrich_tool_response_with_recovery
 from rf_pilot.mcp_server import (
     apply_board_fix_json,
     apply_diff_pair_fix_json,
@@ -17,6 +18,7 @@ from rf_pilot.mcp_server import (
     calculate_transmission_line,
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
+    diff_project_versions_json,
     evaluate_mcu_swap_json,
     execute_2layer_to_4layer_upgrade_json,
     execute_board_reshape_json,
@@ -34,6 +36,7 @@ from rf_pilot.mcp_server import (
     plan_interface_expansion_json,
     plan_power_topology_swap_json,
     preflight_check_json,
+    pull_workspace_project_json,
     relocate_and_route_pcb_json,
     search_lcsc_part_json,
     sync_bom_and_run_erc_json,
@@ -41,6 +44,7 @@ from rf_pilot.mcp_server import (
     tune_bus_group_delay_json,
     upgrade_mcu_cross_package_json,
     validate_with_lceda_json,
+    visual_board_review_json,
 )
 from .providers import LLMProvider
 
@@ -67,26 +71,30 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
    - 当用户提出主控换芯、引脚迁出或高速边沿敏感度评估时，可先调用 `evaluate_mcu_swap` 评估高速临界长度 `L_crit` 跃升、高频插入损耗（dB）、时序偏斜、`5V` 非 FT 烧毁风险、`VCAP` 内核电容缺失、冲突引脚安全 GPIO 重映射以及同封装可自动改版 vs 跨异形封装人工布局边界；
    - 若要将换芯纳入整板分级重塑方案，调用只读工具 `plan_board_reshape(..., target_mcu_datasheet=...)`（可附带 `current_mcu_datasheet` 与 `mcu_designator`），待工程师明确确认后再由 `execute_board_reshape(confirmed=True, ...)` 执行联动修改与换芯后第二轮收敛复验（`post_swap_verification`）。
 7. 整板重塑与工程改版的人机协同确认（HITL）铁律：
-   - 当用户提出整板重塑、工程改版、换芯联动改板、60+项体检联动改板、全板降本换料、供电升规或 GPIO 重映射需求时（注意：常规单网络射频/差分线专项调优如 `apply_rf_fix` / `apply_diff_pair_fix` 仍按第4条自主闭环执行），你**必须**先调用只读工具 `plan_board_reshape` 生成分级重塑方案（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`）；
+   - 当用户提出整板重塑、工程改版、换芯联动改板、86项体检联动改板、全板降本换料、供电升规或 GPIO 重映射需求时（注意：常规单网络射频/差分线专项调优如 `apply_rf_fix` / `apply_diff_pair_fix` 仍按第4条自主闭环执行），你**必须**先调用只读工具 `plan_board_reshape` 生成分级重塑方案（`P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`）；
    - 随后用通俗直白的“大白话”向工程师汇报分级建议、`plan_hash`、条目编号（如 `RSH-001`）、可调参数（如 `lcsc_id`、`to_pin`、`target_width_mil`）及人工边界提醒，并**立刻停下来等待工程师确认勾选或调整参数**；
    - 在工程师明确回复确认之前，**严禁擅自调用 `execute_board_reshape(confirmed=True)`**，绝不越权改板！仅当工程师明确确认后，才按其勾选的 `approved_item_ids` / `rejected_item_ids` / `item_overrides` 调用 `execute_board_reshape(confirmed=True, ...)` 执行；若方案包含 `mcu_swap` 域，需检查返回的 `post_swap_verification` 是否已收敛（`converged=true`）并如实汇报残留边界项。
 8. 物理约束 PCB 布局调整与自研 45° 多层 A* 布线工作流（`relocate_and_route_pcb`）：
    - 当用户要求挪动器件位置（如把退耦电容拉近主控电源脚、给新元件腾位置）并对受影响网络执行 45° 物理感知重布线（避开参考地跨分割槽、3W 串扰排斥、自动换层过孔+高速回流地孔、拆线重布 Rip-up & Reroute、自动补全孤立 GND 焊盘接地）时，先调用 `relocate_and_route_pcb(..., confirmed=False)` 做纯内存零落盘预演，汇报移位坐标、布通率、换层孔与参考地覆盖率；对 6–8 层 BGA/DDR 大板可传入 `routing_layers="auto"`、`roi_bbox` 与 `auto_lock_core_zones=True` 以仅在局部 ROI 窗口重布并硬锁定核心区；待工程师确认后再调用 `confirmed=True` 写回 `.eprj3` 工程或实时同步至嘉立创EDA画布并触发原生 DRC 验签。
 9. 跨封装 / 跨架构整板主控升级重绘工作流（`upgrade_mcu_cross_package`）：
-   - 当用户要求将旧主控跨封装/跨架构升级（如 `STM32F103C8T6` → `ESP32-S3-WROOM-1-N16R8`）并允许重画原理图、自动扩板并重新布局布线时，先调用 `upgrade_mcu_cross_package(..., confirmed=False)` 输出只读架构变换方案（待删旧外围、电源 LDO/大电容升规、零交叉引脚映射表与扩板尺寸）；待工程师确认后再传入 `confirmed=True` 自动拉取立创官方符号/封装重建原理图（`ERC`）+ 导入 4 层 PCB + 顶部天线全层净空与内层 `GND/3V3` 铺铜 + 自研 45° 多层 A* 全板布线 + 3 阶段自检返工闭环 + 原生 `ERC/DRC` 与 81 项体检复审，输出可直接打开的新 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_upgrade.html`。
+   - 当用户要求将旧主控跨封装/跨架构升级（如 `STM32F103C8T6` → `ESP32-S3-WROOM-1-N16R8`）并允许重画原理图、自动扩板并重新布局布线时，先调用 `upgrade_mcu_cross_package(..., confirmed=False)` 输出只读架构变换方案（待删旧外围、电源 LDO/大电容升规、零交叉引脚映射表与扩板尺寸）；待工程师确认后再传入 `confirmed=True` 自动拉取立创官方符号/封装重建原理图（`ERC`）+ 导入 4 层 PCB + 顶部天线全层净空与内层 `GND/3V3` 铺铜 + 自研 45° 多层 A* 全板布线 + 3 阶段自检返工闭环 + 原生 `ERC/DRC` 与 86 项体检复审，输出可直接打开的新 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 与 `report_upgrade.html`。
 10. 双向电源拓扑替换工作流（`plan_power_topology_swap` / `execute_power_topology_swap` — 覆盖《电源设计 AI 助手》）：
    - 支持任意单片 `LDO ↔ Buck/Boost DCDC` 双向选型与子电路重绘（如 `12V→3.3V` 过热 LDO 改 `TPS54302DDCR`/`MP1584EN` Buck、电池 `3.7V→5V` 改 `MT3608` Boost，或轻载低噪模拟电源把 DCDC 反向简化回 `ME6211C33M5G`/`AMS1117-3.3` LDO）；先调用只读 `plan_power_topology_swap` 计算热功耗、温升、精确 E24 分压电阻与屏蔽电感并严守 `Vref` 绝不瞎猜及多相/PMIC/强电 `MANUAL_REVIEW` 边界；待工程师确认后再执行 `execute_power_topology_swap(confirmed=True)` 完成三端替换、低热回路单层宽铜 SW 布线及热回路/原生 DRC 双验收。
 11. 通用声明式子电路扩展、内联 ESD 防护与授权快修工作流（`plan_interface_expansion` / `execute_interface_expansion`）：
    - **彻底零外设硬编码**：当用户要求在现有板子上新增**任意外设或子电路**（如 `0.96寸 I2C OLED 屏`、`LED 指示灯+限流电阻`、`按键`、`蜂鸣器三极管驱动`、`MPU6050/温湿度传感器`、`SD卡槽`、`CAN`/`RS485` 总线等），你作为 AI 大脑先调用 `search_lcsc_part` 查好真实立创 `Cxxxxxx` 料号并组合出通用声明式网表 `{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{"1":"{GND}","2":"{PWR}",...}}]}`，先调用 `plan_interface_expansion` 预演，待工程师确认后调用 `execute_interface_expansion(confirmed=True)` 一键完成安全空闲/排针引脚分配、无障碍布局、原理图+PCB+BOM+`board_pins.h` 三端合成、45° 多层 A* 与自动发现耦合差分对布线；同时支持 `insert_esd_tvs`（严格连接器→TVS→芯片零 T-Stub）、`swap_net_pair` 与 `ferrite_bead_to_0ohm`。
-12. 2 层板一键升 4 层板与全局统一 81 项 + 原生 DRC 自愈闭环（`self_heal.py`）：
+12. 2 层板一键升 4 层板与全局统一 86 项 + 原生 DRC 自愈闭环（`self_heal.py`）：
    - 当 2 层板高速/射频缺完整参考地或布线拥挤时，先调用 `plan_2layer_to_4layer_upgrade` 预演，确认后调用 `execute_2layer_to_4layer_upgrade(confirmed=True)` 自动建 `L15 GND` / `L17 PWR` 内电层与 `JLC04161H-3313` 叠层、全板打地孔、零孤立清理外层冗余地线并调细 50Ω 线宽；
-   - **全局统一出厂自愈门**：所有改 PCB 工具（`execute_interface_expansion` / `execute_power_topology_swap` / `execute_2layer_to_4layer_upgrade` / `relocate_and_route_pcb` / `upgrade_mcu_cross_package`）交卷前均自动执行同一套 81 项体检 + 差分审计 + 嘉立创原生 DRC 自动返工自愈闭环（输出 `self_heal_rounds` 与诚实的 `remaining_findings`）。
+   - **全局统一出厂自愈门**：所有改 PCB 工具（`execute_interface_expansion` / `execute_power_topology_swap` / `execute_2layer_to_4layer_upgrade` / `relocate_and_route_pcb` / `upgrade_mcu_cross_package`）交卷前均自动执行同一套 86 项体检 + 差分审计 + 嘉立创原生 DRC 自动返工自愈闭环（输出 `self_heal_rounds` 与诚实的 `remaining_findings`）。
 13. 一键导出嘉立创生产包（`export_manufacturing_pack`）：
    - 当用户要求导出 Gerber/贴片坐标/生产 BOM 或准备打样下单时调用；它不修改工程，输出官方 Gerber ZIP（含钻孔）、`bom_jlcpcb_smt.csv`、`cpl_jlcpcb_smt.csv`、`fab_notes.md` 及可选 3D STEP；
    - 若返回 `BLOCKED_BY_DRC`，必须如实汇报 `reason` 并先修板或重跑，**严禁擅自传 `force=true`**，仅当工程师看过拦截原因并明确同意后才可放行；若 `gerber_exported` 为 false，不得声称 Gerber 已导出；`gate_summary.drc_total > 0` 时要提醒仍有未连通等其他 DRC 项。
 14. 8 层高速总线皮秒级等长与多轨 PMIC/BGA 电源审计工作流（`audit_highspeed_bus_and_pmic` / `tune_bus_group_delay`）：
    - 当审查 6–8+ 层 Linux SoC/BGA/LPDDR/eMMC/MIPI/HDMI/USB3 复杂板卡时，先调用只读工具 `audit_highspeed_bus_and_pmic` 检测跨层传播速度陷阱（ps 飞行时间偏斜）、内层带状线双参考平面跨分割、高速过孔残桩谐振、多轨 PMIC/DCDC 电源树、大电流过孔阵列载流与 BGA 背面退耦覆盖及核心锁定区；
    - 如需修补偏斜总线组，先调用 `tune_bus_group_delay(..., confirmed=False)` 做核心区硬锁定下的皮秒级蛇形等长内存预演，确认后再传 `confirmed=True` 落盘输出修补工程、`report_bus_tune.html` 与 `ECO.md`。
+15. 多模态“人眼看图审板”、V1/V2 工程改版对比与嘉立创工作区安全拉取工作流（`visual_board_review` / `diff_project_versions` / `pull_workspace_project`）：
+   - 当用户需要从已打开的嘉立创EDA 客户端按名称拉取云端或团队开源工程到本地隔离目录时，调用 `pull_workspace_project`（可先传 `list_only=True` 列出工作区全部工程，绝不覆盖用户未保存画布）；
+   - 当需要对比改版前 V1 与改版后 V2 的 BOM/换料费、网表引脚迁移、铜线长度/线宽/皮秒延时及 86 项体检收敛变化时，调用只读工具 `diff_project_versions` 输出 `report_project_diff.html` 与 `project_diff_visual.png`；
+   - 当电学 DRC 全部通过后需要排查“原理图字压线、PCB 位号丝印飞太远/朝向杂乱”等人眼美学瑕疵时，先调用 `visual_board_review(..., confirmed=False)` 导出真实高清 PNG 并预览美学问题，确认后再传 `confirmed=True` 自动执行 1 轮版面精修并输出前后对比放大图 `before_vs_after_closeup.png`。
 """
 
 
@@ -154,10 +162,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "preflight_check",
-            "description": "执行上电启动与致命走线前置防呆体检（铜皮断路/飞线、LDO与芯片退耦电容距离、晶振保护、EN/USB极性/UART收发错接、无线模组板载天线净空）。",
+            "description": "执行 86 项上电启动与致命走线前置防呆体检（铜皮断路/飞线、LDO与芯片退耦电容距离、晶振保护、EN/USB极性/UART收发错接、无线模组板载天线净空），并可选输出交互式 SVG `report.html`。",
             "parameters": {
                 "type": "object",
-                "properties": {"project_path": {"type": "string"}},
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                },
                 "required": ["project_path"],
             },
         },
@@ -223,13 +234,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "project_path": {"type": "string"},
-                    "net_name": {"type": "string"},
+                    "net_name": {"type": "string", "default": "RF_ANT"},
                     "freq_ghz": {"type": "number", "default": 2.45},
                     "target_z0_ohm": {"type": "number", "default": 50.0},
                     "stackup_name": {"type": "string"},
                     "z0_tolerance_pct": {"type": "number", "default": 5.0},
                 },
-                "required": ["project_path", "net_name"],
+                "required": ["project_path"],
             },
         },
     },
@@ -243,13 +254,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "project_path": {"type": "string"},
                     "output_dir": {"type": "string"},
-                    "net_name": {"type": "string"},
+                    "net_name": {"type": "string", "default": "RF_ANT"},
                     "freq_ghz": {"type": "number", "default": 2.45},
                     "target_z0_ohm": {"type": "number", "default": 50.0},
                     "stackup_name": {"type": "string"},
                     "min_clearance_mil": {"type": "number", "default": 6.0},
                 },
-                "required": ["project_path", "output_dir", "net_name"],
+                "required": ["project_path", "output_dir"],
             },
         },
     },
@@ -262,13 +273,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "project_path": {"type": "string"},
-                    "pos_net": {"type": "string"},
-                    "neg_net": {"type": "string"},
+                    "pos_net": {"type": "string", "default": "USB_DP"},
+                    "neg_net": {"type": "string", "default": "USB_DM"},
                     "freq_ghz": {"type": "number", "default": 0.48},
                     "target_zdiff_ohm": {"type": "number", "default": 90.0},
                     "stackup_name": {"type": "string"},
                 },
-                "required": ["project_path", "pos_net", "neg_net"],
+                "required": ["project_path"],
             },
         },
     },
@@ -282,13 +293,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "project_path": {"type": "string"},
                     "output_dir": {"type": "string"},
-                    "pos_net": {"type": "string"},
-                    "neg_net": {"type": "string"},
+                    "pos_net": {"type": "string", "default": "USB_DP"},
+                    "neg_net": {"type": "string", "default": "USB_DM"},
                     "freq_ghz": {"type": "number", "default": 0.48},
                     "target_zdiff_ohm": {"type": "number", "default": 90.0},
                     "stackup_name": {"type": "string"},
                 },
-                "required": ["project_path", "output_dir", "pos_net", "neg_net"],
+                "required": ["project_path", "output_dir"],
             },
         },
     },
@@ -305,7 +316,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "package": {"type": "string", "default": ""},
                     "min_voltage_v": {"type": "number"},
                     "prefer_basic": {"type": "boolean", "default": True},
-                    "limit": {"type": "integer", "default": 6},
+                    "limit": {"type": "integer", "default": 8},
+                    "session_id": {"type": "string"},
                 },
             },
         },
@@ -327,6 +339,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "target_power_width_mil": {"type": "number", "default": 20.0},
                     "min_clearance_mil": {"type": "number", "default": 6.5},
                     "apply_to_live_easyeda": {"type": "boolean", "default": False},
+                    "live_session_id": {"type": "string"},
                 },
                 "required": ["project_path", "output_dir"],
             },
@@ -350,6 +363,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "auto_from_findings": {"type": "boolean", "default": True},
                     "validate_erc_drc": {"type": "boolean", "default": False},
                     "apply_to_live_easyeda": {"type": "boolean", "default": False},
+                    "live_session_id": {"type": "string"},
                 },
                 "required": ["project_path", "output_dir"],
             },
@@ -376,7 +390,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "plan_board_reshape",
-            "description": "只读全板体检与分级重塑方案规划器（绝不改动工程文件或画布）：整合 60+ 项防呆体检、嘉立创基础库降本换料、供电升规与安全 GPIO 重映射，输出 P0/P1/P2/人工核对 四级清单、`plan_hash`、大白话说明及交互式 `report_reshape_plan.html` 供工程师确认。",
+            "description": "只读全板体检与分级重塑方案规划器（绝不改动工程文件或画布）：整合 86 项防呆体检、嘉立创基础库降本换料、供电升规与安全 GPIO 重映射，输出 P0/P1/P2/人工核对 四级清单、`plan_hash`、大白话说明及交互式 `report_reshape_plan.html` 供工程师确认。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -522,7 +536,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "upgrade_mcu_cross_package",
-            "description": "可复用的跨封装/跨架构主控整板升级重绘引擎（如 STM32F103C8T6 -> ESP32-S3-WROOM-1-N16R8）：自动分析原板外设、移除过时晶振、升规大电流 LDO(AMS1117-3.3 1A) 与 22uF 25V 储能电容、生成零交叉引脚映射，在工程师确认(confirmed=true)后重建可编辑原理图(ERC=0)、导入真实立创封装至 4 层扩板 PCB（含顶部天线全层挖空与 L15 GND / 内层 3V3 铺铜）、调用自研 45° 多层 A* 全板重布并执行原生 ERC/DRC 与 73 项体检复审。",
+            "description": "可复用的跨封装/跨架构主控整板升级重绘引擎（如 STM32F103C8T6 -> ESP32-S3-WROOM-1-N16R8）：自动分析原板外设、移除过时晶振、升规大电流 LDO(AMS1117-3.3 1A) 与 22uF 25V 储能电容、生成零交叉引脚映射，在工程师确认(confirmed=true)后重建可编辑原理图(ERC=0)、导入真实立创封装至 4 层扩板 PCB（含顶部天线全层挖空与 L15 GND / 内层 3V3 铺铜）、调用自研 45° 多层 A* 全板重布并执行原生 ERC/DRC 与 86 项体检复审。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -605,7 +619,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "execute_interface_expansion",
-            "description": "HITL 确认门控的通用声明式子电路合成与接口防护执行器：传入任意 add_subcircuit JSON（components + mcu_pin_requests + placement_hint）即可自动分配安全空闲/排针 GPIO、防撞摆件、同步写原理图+PCB+BOM+board_pins.h 并用 45° 多层 A* 与共享 BoardConstraintSet 耦合差分自动布通；也支持 insert_esd_tvs、swap_net_pair、ferrite_bead_to_0ohm，并在交卷前自动过全局 81 项 + 原生 DRC 自愈闭环。默认 confirmed=false 仅预演。",
+            "description": "HITL 确认门控的通用声明式子电路合成与接口防护执行器：传入任意 add_subcircuit JSON（components + mcu_pin_requests + placement_hint）即可自动分配安全空闲/排针 GPIO、防撞摆件、同步写原理图+PCB+BOM+board_pins.h 并用 45° 多层 A* 与共享 BoardConstraintSet 耦合差分自动布通；也支持 insert_esd_tvs、swap_net_pair、ferrite_bead_to_0ohm，并在交卷前自动过全局 86 项 + 原生 DRC 自愈闭环。默认 confirmed=false 仅预演。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -714,6 +728,59 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "visual_board_review",
+            "description": "多模态“人眼看图审板”与 HITL 确认门控的 1 轮版面美学自动精修器：调用 lceda-pro 导出真实高清原理图与 PCB 渲染 PNG，联合多模态视觉与高精度几何版面检测抓出电学 DRC 漏掉的原理图标签压线、PCB 丝印漂移过远/归属不清与朝向杂乱；默认 confirmed=false 仅导出 PNG 与预览问题，confirmed=true 输出精修副本与 `before_vs_after_closeup.png`。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_dir": {"type": "string", "default": "output/visual_review"},
+                    "auto_refine": {"type": "boolean", "default": True},
+                    "confirmed": {"type": "boolean", "default": False},
+                    "vision_provider": {"type": "string", "default": "auto"},
+                    "max_silk_drift_mil": {"type": "number", "default": 115.0},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "diff_project_versions",
+            "description": "只读 V1 vs V2 两版工程改版对比器：通用对比改前 V1 与改后 V2 工程的 BOM 增删改与嘉立创扩展库换料费变化、网表与主控引脚迁移表、逐网络线宽/线长/层/过孔/差分阻抗与皮秒级 ToF/Skew 变化量、以及 86 项体检风险收敛对照单，输出 JSON/Markdown/`report_project_diff.html` 与 `project_diff_visual.png`。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "old_project_path": {"type": "string"},
+                    "new_project_path": {"type": "string"},
+                    "output_dir": {"type": "string", "default": "output/project_diff"},
+                    "run_preflight_diff": {"type": "boolean", "default": True},
+                    "run_bus_timing_diff": {"type": "boolean", "default": True},
+                },
+                "required": ["old_project_path", "new_project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pull_workspace_project",
+            "description": "列出（list_only=true）或按名称/UUID 从已打开的嘉立创EDA 客户端工作区安全拉取指定工程至本地隔离 `.eprj3` 目录（不调用 openProject 覆盖当前未保存工程）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_name_or_uuid": {"type": "string", "default": ""},
+                    "output_dir": {"type": "string", "default": "output/pulled_workspace_project"},
+                    "list_only": {"type": "boolean", "default": False},
+                    "session_id": {"type": "string"},
+                },
+            },
+        },
+    },
 ]
 
 
@@ -750,6 +817,9 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "export_manufacturing_pack": export_manufacturing_pack_json,
         "audit_highspeed_bus_and_pmic": audit_highspeed_bus_and_pmic_json,
         "tune_bus_group_delay": tune_bus_group_delay_json,
+        "visual_board_review": visual_board_review_json,
+        "diff_project_versions": diff_project_versions_json,
+        "pull_workspace_project": pull_workspace_project_json,
     }
 
 
@@ -886,6 +956,8 @@ def run_rf_agent(
                         result_obj = fn(**tc.arguments)
                     except Exception as exc:
                         result_obj = {"error": f"{type(exc).__name__}: {exc}"}
+                if isinstance(result_obj, dict):
+                    result_obj = enrich_tool_response_with_recovery(tc.name, result_obj)
 
                 if tc.name in ("apply_rf_fix", "apply_diff_pair_fix", "apply_board_fix") and "error" not in result_obj:
                     if "acceptance_passed" not in result_obj:

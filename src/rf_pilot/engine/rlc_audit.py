@@ -770,7 +770,10 @@ def audit_rf_net_rlc(
 
     # Pre-scan series 2-pin passives & endpoints so we can isolate true RF transmission paths from Bias-Tee DC feed branches
     # (e.g., ERA-3SM+ RF_OUT -> L_choke(47nH) -> $1N11 -> R_bias(51.1Ω) -> $1N5 -> C_bypass(100nF||GND) + 2.54mm DC header!)
+    from .rf_chain import LOW_FREQ_ANALOG_KEYWORDS, RF_TRANSCEIVER_KEYWORDS
+
     passive_candidates: list[tuple[str, ComponentPrimitive, str, str, str]] = []
+    endpoint_ic_names: list[str] = []
     for cid, comp in doc.components.items():
         role = classify_component_role(doc, cid, comp_pins)
         pmap = comp_pins.get(cid, {})
@@ -778,6 +781,7 @@ def audit_rf_net_rlc(
         if role == "ic" and comp_rf_unets:
             source_nets |= comp_rf_unets
             source_pts.append((comp.x, comp.y))
+            endpoint_ic_names.append(_extract_device_name(comp).upper())
             continue
         if role == "connector" and comp_rf_unets:
             load_nets |= comp_rf_unets
@@ -802,6 +806,12 @@ def audit_rf_net_rlc(
         if not (_is_gnd_net(n0) or _is_gnd_net(n1)) and u0 != u1:
             series_adj[u0].add(u1)
             series_adj[u1].add(u0)
+
+    # Skip GHz 2.45 GHz nH->uH / SRF checks when the chain strictly terminates on sub-100 MHz DDS/DAC/Op-Amp ICs (e.g. AD9833 LC LPF -> SMA)
+    if endpoint_ic_names and all(any(lk in nm for lk in LOW_FREQ_ANALOG_KEYWORDS) for nm in endpoint_ic_names) and not any(
+        any(rk in nm for rk in RF_TRANSCEIVER_KEYWORDS) for nm in endpoint_ic_names
+    ):
+        return findings, {}
 
     target_load_nets = rf_load_nets or load_nets
     signal_path_nets: set[str] | None = None
@@ -1274,6 +1284,14 @@ def run_rlc_parameter_audit(
             continue
         n0, n1 = nets[0], nets[1]
         if _is_power_net(n0) and _is_power_net(n1) and n0.upper() != n1.upper():
+            # Exempt resistive voltage-divider sense nodes (e.g. +5V -> 15kΩ -> USB_VBUS -> 30kΩ -> GND feeding 3.3V MCU VBUS sense pin!)
+            has_gnd_divider_leg = any(
+                rc_other != cid and rv_other >= 100.0 and _is_gnd_net(onet)
+                for un in (n0.upper(), n1.upper())
+                for rc_other, rv_other, onet in resistors_by_unet.get(un, [])
+            )
+            if has_gnd_divider_leg:
+                continue
             # Verify at least one side feeds an IC, regulator, or motor header (not a voltage reference bias)
             downstream_cids = (net_to_comps.get(n0, set()) | net_to_comps.get(n1, set())) - {cid}
             feeds_major = any(
@@ -1508,10 +1526,13 @@ def run_rlc_parameter_audit(
                     )
 
     # 3b. EN / NRST RC Time Constant & Type-C CC 5.1kΩ & I2C Pull-Up Checks
+    _NON_I2C_PUSHPULL_TOKENS = ("SPI", "QSPI", "OSPI", "ISP", "UART", "USART", "SWD", "JTAG", "TFT", "LCD_S", "OLED_SPI")
     i2c_nets: dict[str, str] = {}  # unet -> display net_name
     for ln in doc.lines.values():
         if ln.net_name:
             u = ln.net_name.upper()
+            if any(tok in u for tok in _NON_I2C_PUSHPULL_TOKENS):
+                continue
             if u in ("SDA", "SCL", "I2C_SDA", "I2C_SCL") or re.search(r"(?:^|_)(?:I2C\d*_)?(?:SDA|SCL)\d*$", u):
                 i2c_nets.setdefault(u, ln.net_name)
 
@@ -1530,9 +1551,9 @@ def run_rlc_parameter_audit(
             if not pname or not net_v:
                 continue
 
-            # Collect I2C nets from official SYMBOL pin names
+            # Collect I2C nets from official SYMBOL pin names (excluding push-pull SPI OLED nets like SPI_SCL / SPI_SDA)
             if role == "ic" and (pname in ("SDA", "SCL", "I2C_SDA", "I2C_SCL") or re.fullmatch(r"I2C\d*_(?:SDA|SCL)", pname)):
-                if len(net_to_comps.get(net_v, set())) >= 2:
+                if not any(tok in net_v.upper() for tok in _NON_I2C_PUSHPULL_TOKENS) and len(net_to_comps.get(net_v, set())) >= 2:
                     i2c_nets.setdefault(net_v.upper(), net_v)
 
             # MCU / ESP32 EN / NRST RC Time Constant Check

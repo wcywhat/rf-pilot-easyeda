@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（231 项测试；最近一次全仓结果见第四节）
+## 二、当前已完成的核心架构与功能（301 项测试；34 个 MCP/Agent 工具；87 条确定性规则）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -61,7 +61,7 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 231 项自动化与实机测试
+# 1. 跑全套 301 项自动化与实机测试
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）
@@ -96,6 +96,22 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 - **已知边界**：客户端冷启动数秒内元件库未就绪，`search_lcsc_devices` 会吞掉该错误并返回 0 条；第 81 项只判断带 48 层外形的封装，不判断高度；IR-Drop 的负载电流是按器件类型估算的，结论需人工核对。
 
 ---
+
+## 六、Stage-2 全功能硬化与 `Gemini Neon (XHigh)` 红军两轮终审签收记录（2026-12-25 完成）
+
+- **已全部落盘并通过 301 项测试（34 个 MCP / Agent Orchestrator 工具 100% Schema 对齐；87 条确定性体检规则）**：
+  1. **数据手册驱动的零硬编码通用主控契约与三厂商跨封装重构（`src/rf_pilot/engine/mcu_contract.py` + `cross_pkg_upgrade.py`）**：
+     - 彻底杜绝按芯片型号写 `if/elif` 特化模板，统一抽象 5 大硬件契约域（供电域、`VCAP`/`RBIAS` 专用外挂无源引脚、内置天线 vs 裸片外部晶振/Flash、Reset/Boot/Debug、IO 与差分/总线复用矩阵）；
+     - 支持**多单元符号（`.1`, `.2`, ...）零网络按未覆盖引脚自动展开并行放置**与 `_assert_imported_mcu_power_ground_nets` 强制电源/地连通校验，并在 `preflight.py` 新增第 87 条 `CRITICAL` 规则 `IC_MISSING_POWER_OR_GROUND_RAIL`（兼容双电源模拟运放 `+/-V` 与光电负载，14 块野板 0 误报）；
+     - 双重反作弊验证 100% 通过：① 虚构未知芯片 `AETHER_RV32_X77` 零先验盲测；② **乐鑫 `ESP32-C3-WROOM-02D-N4`（`C2980301` 模组）、ST `STM32F405RGT6`（`C15742` LQFP-64 `U1.1+U1.2` 双单元 + 双 `VCAP` + `8MHz` 晶振）、沁恒 `CH32V203G6U6`（`C5142280` 0.4mm QFN-28 RISC-V）**三厂商实机闭环均达成 `format=0`、原生 `ERC=0`、4 层重铺铜原生 `DRC=0`、`100%` 布通、87 项体检 `0 CRITICAL / 0 WARNING`、原理图与 PCB 视觉美学缺陷 `= 0`；同时在预览与 `ECO.md` 第四节诚实披露 `dropped_unmodeled_peripherals`。
+  2. **多模态“人眼看图审板”与 1 轮自动版面精修（`src/rf_pilot/engine/visual_review.py` + MCP `#32 visual_board_review` / CLI `rf-pilot visual-review`）**：
+     - 支持 `.eprj3` 文件/目录自动定位、导出前强制切回顶层 `Layer 1`（告别底铜遮顶）、按需选择性刷新 `ATTR` 矢量路径（使 6 层 `ESP32-S31` 与 8 层 `RK3566` 均实现 `lceda_pro_native_headless` 原生 WebGL 高清出图）；新增 `PCB_SILKSCREEN_OVERLAP_VIA` 检测与严格“零过孔压盖退化”不变量，特写框自动对焦真实高密修复簇（`before_vs_after_closeup.png` + `report_visual_review.html`）。
+  3. **V1 / V2 工程改版对比器（`src/rf_pilot/engine/project_diff.py` + MCP `#33 diff_project_versions` / CLI `rf-pilot diff`）**：
+     - 输出 BOM 增删改与扩展库换料费变化、引脚迁移、走线/阻抗/皮秒时序变化、`REGION` 禁布区与铺铜轮廓变化、87 项风险收敛单（双栏 SVG `report_project_diff.html` + TrueType 防叠字胶囊与 `[AUTO-FIT]` 独立视口 `project_diff_visual.png`）。
+  4. **嘉立创工作区拉取、中小模型自救提示与 14 块野生开源真板硬化（`src/rf_pilot/eda/workspace_pull.py` + `src/rf_pilot/agent/recovery_hints.py` + MCP `#34 pull_workspace_project` / CLI `rf-pilot pull-project` & `rf-pilot init`）**：
+     - 14 块跨 2~6 层、0~1,066 器件真实野生板 100% 跑通；根治了 `parser.py` 就地重编号连接器 `PAD_NET` 优先级倒置（消灭 6 层 `ESP32-S31` `FPC1` 21 条假断路）、`geometry.py` 整条 `POURED` 10× 铜岛统一归一化（恢复 `RA6E2` 20/20 铜岛）、`self_heal.py` `dr.z_diff_ohm` 与事务式 DRC 拆线回滚、`gpio_remap.py` 欧氏距离就近引脚重映射（消灭 `AD9833` 75mm 跨板巨斜线）、以及 `STRtree` + O(1) 桶索引使 1,060 器件 `H610` 主板体检从 `60~100s` 降至 **`13.86s`**。
+  5. **独立 `Gemini Neon (XHigh)` 首席红军两轮终审签收**：Round-1 开出 `RT-001`..`RT-010` 十张整改工单与 7 大维度下一代演进提案；研发团队逐条根因修复并重导 20+ 张高清真机 PNG 后，Round-2 独立复审 **10/10 工单全 PASS**，裁决 `APPROVED_WITH_MINOR_HOUSEKEEPING`，随后 `H1`~`H3` 收尾清理已全部清零。
+
 
 ## 五、后续待推进的高价值事项（供下一棒 AI 接力）
 

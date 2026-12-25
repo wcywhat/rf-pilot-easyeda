@@ -54,8 +54,12 @@ class McuPeripheralSpec:
     decoupling_cap_value: str = "100nF"
     bulk_cap_value: str = "10uF"
     crystal_load_cap_pf: float | None = 12.0
+    crystal_freq_mhz: float | None = None
     crystal_max_drive_uw: float | None = 100.0
     reset_rc_min_ms: float | None = 1.0
+    is_integrated_rf_module: bool = False
+    has_onboard_antenna: bool = False
+    raw_notes: list[str] = field(default_factory=list)
     citation: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,6 +122,8 @@ class McuDatasheetProfile:
 def normalize_mcu_package(pkg: str) -> str:
     u = pkg.strip().upper().replace("_", "-")
     u = re.sub(r"\s+", "", u)
+    if u in ("", "-", "N/A", "NONE"):
+        return "SMD-MODULE"
     m = re.search(r"(LQFP|UFQFPN|QFN|QFP|TSSOP|SOP|SOIC|BGA)-?(\d+)", u)
     if m:
         return f"{m.group(1)}-{m.group(2)}"
@@ -627,6 +633,8 @@ def _build_esp32s3_wroom1(octal_psram: bool) -> McuDatasheetProfile:
         "21": McuPinSpec("21", "IO13", "IO", False, ["GPIO", "SPI"], False, "", "Table 3"),
         "22": McuPinSpec("22", "IO14", "IO", False, ["GPIO", "SPI"], False, "", "Table 3"),
         "23": McuPinSpec("23", "IO21", "IO", False, ["GPIO", "I2C"], False, "", "Table 3"),
+        "24": McuPinSpec("24", "IO47", "IO", False, ["GPIO", "SPI"], False, "", "Table 3"),
+        "25": McuPinSpec("25", "IO48", "IO", False, ["GPIO", "SPI"], False, "", "Table 3"),
         "26": McuPinSpec("26", "IO45", "BOOT", False, ["BOOT"], True, "VDD_SPI 1.8V strapping trap", "Table 3"),
         "27": McuPinSpec("27", "IO0", "BOOT", False, ["BOOT"], True, "Download boot strapping pin", "Table 3"),
         "28": McuPinSpec(
@@ -666,6 +674,8 @@ def _build_esp32s3_wroom1(octal_psram: bool) -> McuDatasheetProfile:
         "35": McuPinSpec("35", "IO42", "IO", False, ["GPIO", "SPI"], False, "", "Table 3"),
         "36": McuPinSpec("36", "RXD0/IO44", "DEBUG", False, ["UART"], True, "UART0 RX", "Table 3"),
         "37": McuPinSpec("37", "TXD0/IO43", "DEBUG", False, ["UART"], True, "UART0 TX", "Table 3"),
+        "38": McuPinSpec("38", "IO2", "IO", False, ["GPIO", "ADC"], False, "", "Table 3"),
+        "39": McuPinSpec("39", "IO1", "IO", False, ["GPIO", "ADC"], False, "", "Table 3"),
         "40": McuPinSpec("40", "GND_2", "GND", False, [], True, "Ground", "Table 3"),
         "41": McuPinSpec("41", "EPAD_GND", "GND", False, [], True, "Thermal ground pad", "Table 3"),
     }
@@ -698,6 +708,8 @@ def _build_esp32s3_wroom1(octal_psram: bool) -> McuDatasheetProfile:
             bulk_cap_value="22uF",
             crystal_load_cap_pf=None,
             reset_rc_min_ms=1.0,
+            is_integrated_rf_module=True,
+            has_onboard_antenna=True,
             citation="ESP32-S3-WROOM-1 Peripheral Schematic: 22uF + 0.1uF on 3V3, 10k+1uF on EN",
         ),
         citations=[{"source": "ESP32-S3-WROOM-1 Datasheet v1.4", "section": "Table 3 & Section 2.2"}],
@@ -747,7 +759,11 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
     vcap_uf = 0.0
     min_decoup = 4
     cl_pf: float | None = None
+    xtal_mhz: float | None = None
     reset_ms: float | None = 1.0
+    is_rf_mod = False
+    has_ant = False
+    raw_notes: list[str] = []
 
     pins: dict[str, McuPinSpec] = {}
     citations: list[dict[str, Any]] = []
@@ -838,12 +854,56 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
                 periph_cit = f"Page {page_num}: {ln[:100]}"
                 citations.append({"page": page_num, "field": "vcap_capacitance_uf", "excerpt": ln[:120]})
 
-            m_cl = re.search(r"(?:Crystal\s*Load\s*Cap(?:acitance)?|CL)\s*[:=]\s*(\d+(?:\.\d+)?)\s*pF", ln, re.IGNORECASE)
-            if m_cl:
-                cl_cand = float(m_cl.group(1))
-                # Exclude I/O AC capacitive test loads (e.g. `CL = 30pF, VDD > 2.70V`)
-                if not re.search(r"VDD|Fmax|I/O|output", ln, re.IGNORECASE) and 4.0 <= cl_cand <= 32.0:
+            m_cl_explicit = re.search(r"Crystal\s*Load\s*Cap(?:acitance)?\s*[:=]\s*(\d+(?:\.\d+)?)\s*pF", ln, re.IGNORECASE)
+            if m_cl_explicit:
+                cl_cand = float(m_cl_explicit.group(1))
+                if 4.0 <= cl_cand <= 36.0:
                     cl_pf = cl_cand
+            else:
+                m_cl = re.search(r"\bC_?L\s*[:=]\s*(\d+(?:\.\d+)?)\s*pF", ln, re.IGNORECASE)
+                if m_cl:
+                    cl_cand = float(m_cl.group(1))
+                    # Require crystal/oscillator context and exclude I/O AC capacitive test loads (e.g. `CL = 30pF`)
+                    if (
+                        re.search(r"crystal|xtal|osc|hse|lse|resonator", ln, re.IGNORECASE)
+                        and not re.search(r"VDD|Fmax|I/O|output|AC\s+char", ln, re.IGNORECASE)
+                        and 4.0 <= cl_cand <= 24.0
+                    ):
+                        cl_pf = cl_cand
+
+            m_xtal_range = re.search(
+                r"(\d+(?:\.\d+)?)\s*(?:to|-|~)\s*(\d+(?:\.\d+)?)\s*-?\s*MHz\s+(?:crystal|oscillator|HSE|external\s+clock)",
+                ln,
+                re.IGNORECASE,
+            )
+            if m_xtal_range:
+                x_lo, x_hi = float(m_xtal_range.group(1)), float(m_xtal_range.group(2))
+                if 1.0 <= x_lo < x_hi <= 64.0 and xtal_mhz is None:
+                    xtal_mhz = 8.0 if (x_lo <= 8.0 <= x_hi) else (12.0 if (x_lo <= 12.0 <= x_hi) else round(0.5 * (x_lo + x_hi), 1))
+            else:
+                m_xtal = re.search(
+                    r"(?:(?:Crystal|XTAL|External\s+Clock|HSE)\s*(?:Freq(?:uency)?)?\s*[:=]\s*(\d+(?:\.\d+)?)\s*MHz|(\d+(?:\.\d+)?)\s*MHz\s+(?:external\s+)?(?:crystal|xtal|resonator))",
+                    ln,
+                    re.IGNORECASE,
+                )
+                if m_xtal and xtal_mhz is None and not re.search(r"\binternal\b|\bHSI\b|\bRC\b", ln, re.IGNORECASE):
+                    xv = float(m_xtal.group(1) or m_xtal.group(2))
+                    if 1.0 <= xv <= 64.0:
+                        xtal_mhz = xv
+
+            if re.search(r"\b(?:Wi-?Fi|BLE|Bluetooth|Zigbee|LoRa|RF\s+Module|Wireless\s+Module|2\.4\s*GHz\s+Transceiver)\b", ln, re.IGNORECASE):
+                if re.search(r"module|WROOM|WROVER|castellated|shield", ln, re.IGNORECASE):
+                    is_rf_mod = True
+            if re.search(r"\b(?:onboard\s+(?:PCB\s+)?antenna|integrated\s+(?:PCB\s+)?antenna|PCB\s+antenna)\b", ln, re.IGNORECASE):
+                has_ant = True
+                is_rf_mod = True
+
+            if re.search(
+                r"(?:\d+(?:\.\d+)?\s*(?:uF|µF|μF|nF|pF|kΩ|kohm|Ω|ohm)\b|\bpull-?(?:up|down)\b|\bstabiliz|\breference\s+resistor|\bexternal\s+capacitor)",
+                ln,
+                re.IGNORECASE,
+            ) and len(raw_notes) < 80:
+                raw_notes.append(ln[:200])
 
             # Table rows: `| 22 | VCAP_1 | VCAP | No | VCAP | Kernel cap 4.7uF |` or pipe-delimited PDF lines
             if "|" in ln:
@@ -857,7 +917,20 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
                     funcs_col = cols[4] if len(cols) >= 5 else ""
                     note_col = cols[5] if len(cols) >= 6 else ""
                     funcs = [f.strip().upper() for f in re.split(r"[,;/\s]+", funcs_col) if f.strip() and f.strip() != "-"]
-                    is_trap = etype in ("POWER", "GND", "VCAP", "BOOT", "DEBUG", "CLOCK", "NC") or ("TRAP" in note_col.upper()) or ("OCCUPIED" in note_col.upper()) or ("WEAK" in note_col.upper())
+                    has_passive_or_strap_note = bool(
+                        re.search(
+                            r"(\d+(?:\.\d+)?\s*(?:uF|µF|μF|nF|pF|kΩ|kohm|Ω|ohm)|pull-?(?:up|down)|stabiliz|reference|strapping|external|to\s+GND|to\s+VDD)",
+                            note_col,
+                            re.IGNORECASE,
+                        )
+                    )
+                    is_trap = (
+                        etype in ("POWER", "GND", "VCAP", "PASSIVE", "REG", "REF", "BOOT", "RESET", "DEBUG", "CLOCK", "NC", "SPECIAL")
+                        or ("TRAP" in note_col.upper())
+                        or ("OCCUPIED" in note_col.upper())
+                        or ("WEAK" in note_col.upper())
+                        or has_passive_or_strap_note
+                    )
                     if etype == "VCAP" and vcap_uf <= 0:
                         m_u = re.search(r"(\d+(?:\.\d+)?)\s*uF", note_col, re.IGNORECASE)
                         vcap_uf = float(m_u.group(1)) if m_u else 2.2
@@ -868,7 +941,7 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
                         five_volt_tolerant=ft_bool,
                         functions=funcs,
                         is_reserved_or_trap=is_trap,
-                        trap_reason=note_col if is_trap else "",
+                        trap_reason=note_col,
                         citation=f"Page {page_num}, Pin Table: Pin {pnum} ({pname})",
                     )
 
@@ -931,7 +1004,11 @@ def _parse_paged_text_into_profile(pages: list[tuple[int, str]], source_path: st
             vcap_capacitance_uf=vcap_uf,
             min_decoupling_caps=min_decoup,
             crystal_load_cap_pf=cl_pf,
+            crystal_freq_mhz=xtal_mhz,
             reset_rc_min_ms=reset_ms,
+            is_integrated_rf_module=is_rf_mod,
+            has_onboard_antenna=has_ant,
+            raw_notes=raw_notes,
             citation=periph_cit or f"Page 1 ({Path(source_path).name})",
         ),
         source_path=str(source_path),
@@ -952,31 +1029,41 @@ def _classify_lcsc_symbol_pin(pin_num: str, pin_name: str, part_number: str) -> 
     funcs: list[str] = []
     ft = False
 
-    if "VCAP" in u:
+    if re.search(r"\b(VCAP(?:_?\d+)?|VDDCORE|VDD_?CORE|DEC\d+|VREG_?(?:VOUT|OUT|CAP)|CORE_?REG_?CAP|CEXT|LDO_?CAP)\b", u):
         etype = "VCAP"
         is_trap = True
         trap_reason = "Internal regulator stabilization pin: MUST connect low-ESR MLCC to GND"
         funcs = ["VCAP"]
+    elif re.search(r"\b(RBIAS|IREF|REXTR?|RREF|\w*_RREF|\w*_RBIAS|\w*_IREF)\b", u):
+        etype = "PASSIVE"
+        is_trap = True
+        trap_reason = "External precision reference resistor pin to GND"
+        funcs = ["RREF"]
     elif re.search(r"\b(VSS\w*|VSSA|GND\w*|AGND|DGND|PGND|EPAD|EP)\b", u):
         etype = "GND"
         is_trap = True
         trap_reason = "Ground reference pin"
-    elif re.search(r"\b(VDD\w*|VDDA|VBAT|VREF\+?|VCC\w*|3V3|VIN|VBUS|VOUT)\b", u):
+    elif re.search(r"\b(VDD\w*|VDDA|IOVDD|AVDD|DVDD|VBAT|VREF\+?|VCC\w*|3V3|VIN|VBUS|VOUT)\b", u):
         etype = "POWER"
         is_trap = True
         trap_reason = "Power supply / reference pin"
-    elif re.search(r"(SWDIO|SWCLK|JTMS|JTCK|JTDI|JTDO|NJTRST|PA13|PA14)", u):
+    elif re.search(r"(SWDIO|SWCLK|SWIM|\bSDI\b|JTMS|JTCK|JTDI|JTDO|NJTRST|PA13|PA14)", u):
         etype = "DEBUG"
         is_trap = True
         trap_reason = "SWD/JTAG debug programming pin (hijacking locks out flashing)"
-        funcs = ["SWD" if ("SWD" in u or "PA13" in u or "PA14" in u) else "JTAG"]
+        if "SWIM" in u or re.search(r"\bSDI\b", u):
+            funcs = ["SDI"]
+        elif "SWD" in u or "PA13" in u or "PA14" in u or "JTMS" in u or "JTCK" in u:
+            funcs = ["SWD"]
+        else:
+            funcs = ["JTAG"]
         ft = "STM32" in part_u or "GD32" in part_u or "CH32" in part_u
-    elif re.search(r"(BOOT0|BOOT1|NRST|RESET|\bEN\b|CHIP_PU)", u):
+    elif re.search(r"(BOOT0|BOOT1|BOOT_?SEL|NRST\w*|RSTN\w*|RESET\w*|\bEN\b|CHIP_PU|\bRUN\b)", u):
         etype = "BOOT"
         is_trap = True
         trap_reason = "Boot mode or reset control pin"
-        funcs = ["RESET" if ("RST" in u or "RESET" in u or u == "EN") else "BOOT"]
-    elif re.search(r"(OSC32|OSC_IN|OSC_OUT|XTAL|XIN|XOUT)", u):
+        funcs = ["RESET" if re.search(r"(RST|RESET|\bEN\b|CHIP_PU|\bRUN\b)", u) else "BOOT"]
+    elif re.search(r"(OSC32\w*|OSC_?IN|OSC_?OUT|XTAL\w*|EXTAL|XIN|XOUT)", u):
         etype = "CLOCK"
         is_trap = True
         trap_reason = "Crystal oscillator pin"
@@ -987,13 +1074,29 @@ def _classify_lcsc_symbol_pin(pin_num: str, pin_name: str, part_number: str) -> 
         trap_reason = "No-connect pin"
     else:
         funcs.append("GPIO")
+        if re.search(r"(USB\d*D[P\+]|USB_?D[P\+]|OTG_?FS_?DP|\bD\+|\bDP\b)", u):
+            for fn in ("USB", "USB_DP"):
+                if fn not in funcs:
+                    funcs.append(fn)
+        if re.search(r"(USB\d*D[M\-]|USB_?D[M\-]|OTG_?FS_?DM|\bD\-|\bDM\b)", u):
+            for fn in ("USB", "USB_DM"):
+                if fn not in funcs:
+                    funcs.append(fn)
+        if re.search(r"(\bTXD\d*\b|UART\d*_?TX|USART\d*_?TX)", u):
+            for fn in ("UART", "UART_TX"):
+                if fn not in funcs:
+                    funcs.append(fn)
+        if re.search(r"(\bRXD\d*\b|UART\d*_?RX|USART\d*_?RX)", u):
+            for fn in ("UART", "UART_RX"):
+                if fn not in funcs:
+                    funcs.append(fn)
         for kw, fn in (
             ("SPI", "SPI"),
             ("I2C", "I2C"),
+            ("SDA", "I2C_SDA"),
+            ("SCL", "I2C_SCL"),
             ("UART", "UART"),
             ("USART", "UART"),
-            ("TXD", "UART"),
-            ("RXD", "UART"),
             ("USB", "USB"),
             ("CAN", "CAN"),
             ("ADC", "ADC"),
@@ -1024,6 +1127,28 @@ def _classify_lcsc_symbol_pin(pin_num: str, pin_name: str, part_number: str) -> 
             is_trap = True
             trap_reason = "ESP32-S3 boot/VDD_SPI strapping pin"
             funcs = ["BOOT"]
+        elif "ESP32-C3" in part_u and re.search(r"\b(?:GP)?IO9\b", u):
+            etype = "BOOT"
+            is_trap = True
+            trap_reason = "Download boot strapping pin (pull-up 10kΩ, pull low for download boot)"
+            funcs = ["BOOT", "GPIO"]
+        elif "ESP32-C3" in part_u and re.search(r"\b(?:GP)?IO8\b", u):
+            etype = "BOOT"
+            is_trap = True
+            trap_reason = "Boot strapping pin (requires pull-up 10kΩ to 3V3 for download boot)"
+            funcs = ["BOOT", "GPIO"]
+        elif "ESP32-C3" in part_u and re.search(r"\b(?:GP)?IO18\b", u):
+            for fn in ("USB", "USB_DM"):
+                if fn not in funcs:
+                    funcs.append(fn)
+        elif "ESP32-C3" in part_u and re.search(r"\b(?:GP)?IO19\b", u):
+            for fn in ("USB", "USB_DP"):
+                if fn not in funcs:
+                    funcs.append(fn)
+        elif u in ("TXD", "TXD0", "RXD", "RXD0"):
+            etype = "DEBUG"
+            is_trap = True
+            trap_reason = "Primary UART0 debug/programming pin"
 
     return McuPinSpec(
         pin_number=pn,
@@ -1038,7 +1163,7 @@ def _classify_lcsc_symbol_pin(pin_num: str, pin_name: str, part_number: str) -> 
 
 
 def _enrich_pin_ft_from_pdf_pages(pins: dict[str, McuPinSpec], pages: list[tuple[int, str]]) -> int:
-    """Scan real manufacturer PDF pin-definition pages for `FT` (5V tolerant) vs `TTa`/`TC` tags."""
+    """Scan real manufacturer PDF pin-definition & alternate-function pages for `FT` tags and peripheral mux functions."""
     updated = 0
     port_to_pnums: dict[str, list[str]] = {}
     for pnum, ps in pins.items():
@@ -1048,27 +1173,62 @@ def _enrich_pin_ft_from_pdf_pages(pins: dict[str, McuPinSpec], pages: list[tuple
     if not port_to_pnums:
         return 0
 
+    af_patterns: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (r"\b(?:OTG_FS_DP|USB\d*_?DP|USBD\+)", ("USB", "USB_DP")),
+        (r"\b(?:OTG_FS_DM|USB\d*_?DM|USBD\-)", ("USB", "USB_DM")),
+        (r"\bU[S]?ART\d+_TX\b", ("UART", "UART_TX")),
+        (r"\bU[S]?ART\d+_RX\b", ("UART", "UART_RX")),
+        (r"\bI2C\d+_SDA\b", ("I2C", "I2C_SDA")),
+        (r"\bI2C\d+_SCL\b", ("I2C", "I2C_SCL")),
+        (r"\bSPI\d+_(?:SCK|MISO|MOSI|NSS)\b", ("SPI",)),
+        (r"\bCAN\d+_(?:TX|RX)\b", ("CAN",)),
+        (r"\bADC\d*(?:_IN\d+)?\b", ("ADC",)),
+        (r"\bDAC\d*(?:_OUT\d*)?\b", ("DAC",)),
+        (r"\bTIM\d+_CH\d+\b", ("PWM",)),
+    )
+
     for page_num, txt in pages:
-        if not re.search(r"pin\s+(?:and\s+ball\s+)?definitions|I/O\s+structure", txt, re.IGNORECASE):
+        is_pin_page = bool(
+            re.search(
+                r"pin\s+(?:and\s+ball\s+)?definitions|pinouts?\s+and\s+pin\s+description|alternate\s+function|I/O\s+structure",
+                txt,
+                re.IGNORECASE,
+            )
+        )
+        if not is_pin_page:
             continue
-        for ln in txt.splitlines():
+        lines = txt.splitlines()
+        for idx, ln in enumerate(lines):
             m_p = re.search(r"\b(P[A-I]\d{1,2})\b", ln)
             if not m_p:
                 continue
             port_tok = m_p.group(1).upper()
             if port_tok not in port_to_pnums:
                 continue
+            # Inspect current row + up to 5 continuation lines until another port token appears
+            window_chunks = [ln]
+            for nxt in lines[idx + 1 : idx + 6]:
+                m_nxt = re.search(r"\b(P[A-I]\d{1,2})\b", nxt)
+                if m_nxt and m_nxt.group(1).upper() != port_tok:
+                    break
+                window_chunks.append(nxt)
+            blob = " ".join(window_chunks)
+
             has_ft = bool(re.search(r"\bFT(?:_[a-zA-Z]+)?\b", ln))
             has_non_ft = bool(re.search(r"\b(?:TTa?|TC)\b", ln))
-            if not (has_ft or has_non_ft):
-                continue
             for pnum in port_to_pnums[port_tok]:
                 ps = pins[pnum]
-                if ps.electrical_type in ("IO", "DEBUG", "BOOT"):
+                if (has_ft or has_non_ft) and ps.electrical_type in ("IO", "DEBUG", "BOOT"):
                     ps.five_volt_tolerant = has_ft and not has_non_ft
                     tag = "FT (5V tolerant)" if ps.five_volt_tolerant else "TTa/TC (3.6V max, non-FT)"
                     ps.citation = f"Page {page_num} PDF Pin Table: {port_tok} = {tag}"
                     updated += 1
+                if ps.electrical_type == "IO":
+                    for pat, add_fns in af_patterns:
+                        if re.search(pat, blob, re.IGNORECASE):
+                            for fn in add_fns:
+                                if fn not in ps.functions:
+                                    ps.functions.append(fn)
     return updated
 
 
@@ -1102,14 +1262,40 @@ def build_profile_from_lcsc_and_pdf(fetch_res: dict[str, Any]) -> McuDatasheetPr
     else:
         m_vs = re.search(r"(\d+(?:\.\d+)?)\s*V", v_str, re.IGNORECASE)
         if m_vs:
-            vdd_max = float(m_vs.group(1))
-            vdd_min = 0.0
+            vn = float(m_vs.group(1))
+            if 2.7 <= vn <= 3.6:
+                vdd_min, vdd_max = 2.0, 3.6
+            elif vn > 3.6:
+                vdd_min, vdd_max = 2.7, vn
+            else:
+                vdd_min, vdd_max = max(1.0, vn - 0.3), vn + 0.3
+
+    meta_blob = " ".join(
+        [
+            part_number,
+            raw_pkg,
+            str(dev.get("description") or ""),
+            json.dumps(dev.get("classification") or [], ensure_ascii=False),
+            str(op.get("Description") or ""),
+        ]
+    )
+    is_bare_jedec_ic = bool(re.match(r"^(LQFP|UFQFPN|QFN|QFP|TSSOP|SOP|SOIC|BGA|WLCSP)-\d+$", package))
+    is_rf_mod = (not is_bare_jedec_ic) and bool(
+        re.search(
+            r"(WiFi模组|蓝牙模组|无线收发|射频模组|WROOM|WROVER|Wi-?Fi|BLE|Bluetooth|Zigbee|LoRa)",
+            meta_blob,
+            re.IGNORECASE,
+        )
+    )
+    has_ant = is_rf_mod and not bool(re.search(r"(?:IPEX\s*only|-U\b|无板载天线)", part_number, re.IGNORECASE))
 
     max_freq_mhz = 50.0
     spd_str = str(op.get("CPU Maximum Speed") or op.get("Frequency") or op.get("Description") or "")
     m_spd = re.search(r"(\d+(?:\.\d+)?)\s*MHz", spd_str, re.IGNORECASE)
     if m_spd:
-        max_freq_mhz = float(m_spd.group(1))
+        cand_mhz = float(m_spd.group(1))
+        if 1.0 <= cand_mhz <= 1000.0:
+            max_freq_mhz = cand_mhz
 
     citations: list[dict[str, Any]] = [
         {
@@ -1121,19 +1307,22 @@ def build_profile_from_lcsc_and_pdf(fetch_res: dict[str, Any]) -> McuDatasheetPr
     if ds_url:
         citations.append({"source": "LCSC Official Datasheet", "field": "datasheet_url", "excerpt": ds_url})
 
-    peak_ma = 80.0
+    peak_ma = 350.0 if is_rf_mod else 80.0
     if max_freq_mhz >= 400:
-        peak_ma = 250.0
+        peak_ma = max(peak_ma, 250.0)
     elif max_freq_mhz >= 140:
-        peak_ma = 140.0
+        peak_ma = max(peak_ma, 140.0)
     elif max_freq_mhz >= 80:
-        peak_ma = 100.0
+        peak_ma = max(peak_ma, 100.0)
 
     rise_ns = round(max(1.0, min(5.0, 350.0 / max(max_freq_mhz, 50.0))), 2)
     max_loss_db = 1.5 if max_freq_mhz >= 120 else (2.5 if max_freq_mhz >= 70 else 3.5)
     max_skew_ps = 60.0 if max_freq_mhz >= 120 else 100.0
     vcap_uf = 0.0
-    cl_pf: float | None = 12.0 if any(p.electrical_type == "CLOCK" for p in pins.values()) else None
+    has_clock_pins = any(p.electrical_type == "CLOCK" and "OSC" in p.functions for p in pins.values())
+    cl_pf: float | None = (12.0 if has_clock_pins and not is_rf_mod else None)
+    xtal_mhz: float | None = (8.0 if has_clock_pins and not is_rf_mod else None)
+    raw_notes: list[str] = []
     hs_cit = f"EasyEDA System Library (fmax={max_freq_mhz:g}MHz, derived tr={rise_ns}ns)"
     periph_cit = f"EasyEDA System Library Symbol ({len(pins)} pins)"
 
@@ -1146,7 +1335,7 @@ def build_profile_from_lcsc_and_pdf(fetch_res: dict[str, Any]) -> McuDatasheetPr
         if any(c.get("field") == "vdd_range" for c in pdf_prof.citations):
             vdd_min, vdd_max = pdf_prof.vdd_min_v, pdf_prof.vdd_max_v
         if any(c.get("field") == "peak_current_ma" for c in pdf_prof.citations):
-            peak_ma = pdf_prof.peak_current_ma
+            peak_ma = max(peak_ma, pdf_prof.peak_current_ma) if is_rf_mod else pdf_prof.peak_current_ma
         if any(c.get("field") == "fastest_rise_time_ns" for c in pdf_prof.citations):
             rise_ns = pdf_prof.high_speed_si.fastest_rise_time_ns
             hs_cit = pdf_prof.high_speed_si.citation
@@ -1157,8 +1346,15 @@ def build_profile_from_lcsc_and_pdf(fetch_res: dict[str, Any]) -> McuDatasheetPr
         if pdf_prof.peripherals.vcap_capacitance_uf > 0:
             vcap_uf = pdf_prof.peripherals.vcap_capacitance_uf
             periph_cit = pdf_prof.peripherals.citation
-        if pdf_prof.peripherals.crystal_load_cap_pf is not None:
+        if pdf_prof.peripherals.crystal_load_cap_pf is not None and not is_rf_mod:
             cl_pf = pdf_prof.peripherals.crystal_load_cap_pf
+        if pdf_prof.peripherals.crystal_freq_mhz is not None and not is_rf_mod:
+            xtal_mhz = pdf_prof.peripherals.crystal_freq_mhz
+        if pdf_prof.peripherals.is_integrated_rf_module:
+            is_rf_mod = True
+        if pdf_prof.peripherals.has_onboard_antenna:
+            has_ant = True
+        raw_notes.extend(pdf_prof.peripherals.raw_notes[:40])
         citations.extend(pdf_prof.citations[:20])
 
     vcap_pins = sorted(
@@ -1209,9 +1405,13 @@ def build_profile_from_lcsc_and_pdf(fetch_res: dict[str, Any]) -> McuDatasheetPr
             vcap_capacitance_uf=vcap_uf,
             min_decoupling_caps=min_decoup,
             decoupling_cap_value="100nF",
-            bulk_cap_value="10uF",
+            bulk_cap_value="22uF" if is_rf_mod else "10uF",
             crystal_load_cap_pf=cl_pf,
+            crystal_freq_mhz=xtal_mhz,
             reset_rc_min_ms=1.0,
+            is_integrated_rf_module=is_rf_mod,
+            has_onboard_antenna=has_ant,
+            raw_notes=raw_notes,
             citation=periph_cit,
         ),
         source_path=source_tag,
@@ -1281,15 +1481,69 @@ def ingest_mcu_datasheet(
     live_err: str = ""
     if allow_live_lcsc:
         try:
-            from ..eda.lceda_cli import fetch_lcsc_device_datasheet
+            import shutil
+            import tempfile
+            from ..eda.lceda_cli import LcedaCli, detect_lceda_executable, fetch_lcsc_device_datasheet
 
-            fetch_res = fetch_lcsc_device_datasheet(
-                raw_s,
-                cache_dir=cache_dir,
-                download_pdf=download_pdf,
-                session_id=session_id,
-            )
-            return build_profile_from_lcsc_and_pdf(fetch_res)
+            temp_cli: LcedaCli | None = None
+            temp_sid: str | None = None
+            temp_host_dir: tempfile.TemporaryDirectory[str] | None = None
+            eff_sid = session_id
+            try:
+                if eff_sid is None and detect_lceda_executable() is not None:
+                    cli_probe = LcedaCli()
+                    alive = [s for s in cli_probe.list_sessions() if s.get("status") == "alive"]
+                    if not alive:
+                        tmpl_eprj3 = Path(__file__).resolve().parents[3] / "cases" / "full_board_reshape_4layer" / "full_board_reshape_4layer.eprj3"
+                        if tmpl_eprj3.is_file():
+                            temp_host_dir = tempfile.TemporaryDirectory(prefix="rfpilot_ds_host_")
+                            staged_host = Path(temp_host_dir.name) / "host_proj"
+                            shutil.copytree(tmpl_eprj3.parent, staged_host)
+                            temp_cli = cli_probe
+                            temp_sid = temp_cli.open_project(staged_host / tmpl_eprj3.name, headless=True)
+                            eff_sid = temp_sid
+                try:
+                    fetch_res = fetch_lcsc_device_datasheet(
+                        raw_s,
+                        cache_dir=cache_dir,
+                        download_pdf=download_pdf,
+                        session_id=eff_sid,
+                    )
+                except Exception:
+                    # Fallback to system-library keyword search when caller omits flash/package suffix (e.g. `ESP32-C3-WROOM-02`)
+                    cli_s = temp_cli or LcedaCli()
+                    sr = cli_s.search_lcsc_devices(keyword=raw_s, prefer_basic=False, limit=8, session_id=eff_sid)
+                    cands = [
+                        c
+                        for c in (sr.get("candidates") or [])
+                        if not re.search(r"开发板|核心板|DEVKIT|EVAL|BOARD", f"{c.get('mpn','')} {c.get('description','')}", re.IGNORECASE)
+                    ] or (sr.get("candidates") or [])
+                    if not cands:
+                        raise
+                    cands.sort(
+                        key=lambda c: (
+                            0 if str(c.get("mpn") or "").upper().startswith(key_u) else 1,
+                            0 if key_u in str(c.get("mpn") or "").upper() else 1,
+                        )
+                    )
+                    fetch_res = fetch_lcsc_device_datasheet(
+                        cands[0]["lcsc_id"],
+                        cache_dir=cache_dir,
+                        download_pdf=download_pdf,
+                        session_id=eff_sid,
+                    )
+                return build_profile_from_lcsc_and_pdf(fetch_res)
+            finally:
+                if temp_cli is not None and temp_sid is not None:
+                    try:
+                        temp_cli.close_session(temp_sid, destroy=True)
+                    except Exception:
+                        pass
+                if temp_host_dir is not None:
+                    try:
+                        temp_host_dir.cleanup()
+                    except Exception:
+                        pass
         except Exception as exc:
             live_err = str(exc)
 

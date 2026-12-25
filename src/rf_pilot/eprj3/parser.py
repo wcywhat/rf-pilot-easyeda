@@ -169,7 +169,35 @@ class RegionPrimitive:
     @property
     def prohibits_copper_or_plane(self) -> bool:
         upper = {str(x).upper() for x in self.prohibit_types}
-        return bool(upper & {"COPPER", "PLANE", "4", "7", "8"})
+        return bool(upper & {"COPPER", "POUR", "PLANE", "4", "7", "8"})
+
+    @property
+    def prohibits_tracks(self) -> bool:
+        """Return True when REGION prohibits wire/track routing (excluding pour-only `COPPER`/`7` or `COMPONENT`/`2` regions)."""
+        if str(self.region_type).upper() != "PROHIBIT" and not self.prohibit_types:
+            return False
+        if not self.prohibit_types:
+            return True
+        upper = {str(x).upper() for x in self.prohibit_types}
+        if upper & {"TRACK", "WIRE", "WIRES", "ROUTING", "ALL", "1", "5"}:
+            return True
+        if any(k in (self.name or "").upper() for k in ("ANT", "KEEPOUT", "RADIAT")):
+            return True
+        return False
+
+    @property
+    def prohibits_vias(self) -> bool:
+        """Return True when REGION prohibits via placement (excluding pour-only `COPPER`/`7` or `COMPONENT`/`2` regions)."""
+        if str(self.region_type).upper() != "PROHIBIT" and not self.prohibit_types:
+            return False
+        if not self.prohibit_types:
+            return True
+        upper = {str(x).upper() for x in self.prohibit_types}
+        if upper & {"VIA", "VIAS", "TRACK", "WIRE", "WIRES", "ROUTING", "ALL", "1", "3", "5"}:
+            return True
+        if any(k in (self.name or "").upper() for k in ("ANT", "KEEPOUT", "RADIAT")):
+            return True
+        return False
 
 
 @dataclass
@@ -196,6 +224,15 @@ class ComponentPrimitive:
     designator: str = ""
     attrs: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
+
+
+def pad_belongs_to_comp_id(prim_id: str, comp_id: str) -> bool:
+    """Return True if expanded world primitive ID (`{comp_id}{local_eid}`) belongs to `comp_id` without prefix collision (`e3` vs `e32e24`)."""
+    if not comp_id or not prim_id.startswith(comp_id) or len(prim_id) <= len(comp_id):
+        return False
+    if comp_id[-1].isdigit() and prim_id[len(comp_id)].isdigit():
+        return False
+    return True
 
 
 @dataclass
@@ -656,7 +693,9 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
         device_uuids=device_uuids_seen,
     )
 
-    pad_nets: dict[tuple[str, str], str] = {}  # (comp_id, pad_elem_id or pad_num) -> net_name
+    pad_nets_by_triple: dict[tuple[str, str, str], str] = {}  # (comp_id, pad_num, pad_eid) -> net_name
+    pad_nets_by_num: dict[tuple[str, str], str] = {}  # (comp_id, pad_num) -> net_name
+    pad_nets_by_eid: dict[tuple[str, str], str] = {}  # (comp_id, pad_eid) -> net_name
     comp_child_attrs: dict[str, dict[str, Any]] = {}
     layer_order = 0
     for rec in sorted(live_records.values(), key=lambda r: r.line_index):
@@ -672,10 +711,15 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                     pad_num = str(arr[2])
                     pad_eid = str(arr[3])
                     net_val = str(d.get("padNet") or "")
-                    pad_nets[(comp_id, pad_eid)] = net_val
-                    pad_nets[(comp_id, pad_num)] = net_val
+                    pad_nets_by_triple[(comp_id, pad_num, pad_eid)] = net_val
+                    if pad_num:
+                        pad_nets_by_num[(comp_id, pad_num)] = net_val
+                    if pad_eid:
+                        pad_nets_by_eid[(comp_id, pad_eid)] = net_val
                     if net_val:
                         doc.component_pin_nets.setdefault(comp_id, {})[pad_num] = net_val
+                    elif pad_num in doc.component_pin_nets.get(comp_id, {}):
+                        doc.component_pin_nets[comp_id].pop(pad_num, None)
             except json.JSONDecodeError:
                 pass
             continue
@@ -1084,11 +1128,14 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             else:
                 world_layer = local_layer
             pnum = str(pd.get("num", ""))
-            net_name = (
-                pad_nets.get((comp.id, pad_rec.rec_id))
-                or pad_nets.get((comp.id, pnum))
-                or str(pd.get("netName") or "")
-            )
+            if (comp.id, pnum, pad_rec.rec_id) in pad_nets_by_triple:
+                net_name = pad_nets_by_triple[(comp.id, pnum, pad_rec.rec_id)]
+            elif pnum and (comp.id, pnum) in pad_nets_by_num:
+                net_name = pad_nets_by_num[(comp.id, pnum)]
+            elif (not pnum or (comp.id, pnum) not in pad_nets_by_num) and (comp.id, pad_rec.rec_id) in pad_nets_by_eid:
+                net_name = pad_nets_by_eid[(comp.id, pad_rec.rec_id)]
+            else:
+                net_name = str(pd.get("netName") or "")
             world_id = f"{comp.id}{pad_rec.rec_id}"
             if world_id not in doc.pads:
                 doc.pads[world_id] = PadPrimitive(
@@ -1377,7 +1424,7 @@ class SafeEpcb2Patcher:
         comp.raw = payload
         moved_pads = 0
         for pad in self.doc.pads.values():
-            if pad.id.startswith(comp.id):
+            if pad_belongs_to_comp_id(pad.id, comp.id):
                 rx = pad.center_x - old_x
                 ry = pad.center_y - old_y
                 pad.center_x = round(nx + rx * ca - ry * sa, 4)
@@ -1387,7 +1434,7 @@ class SafeEpcb2Patcher:
 
         # Keep expanded footprint Multi-Layer slot/NPTH FILL coordinates aligned with moved component
         for fl in self.doc.fills.values():
-            if fl.id.startswith(comp.id) and fl.layer_id == 12 and isinstance(fl.raw, dict) and fl.raw.get("path"):
+            if pad_belongs_to_comp_id(fl.id, comp.id) and fl.layer_id == 12 and isinstance(fl.raw, dict) and fl.raw.get("path"):
                 fl.path = _transform_v3_path(fl.raw.get("path") or [], nx, ny, target_angle, comp.layer_id == 2)
 
         return {
@@ -1589,7 +1636,7 @@ class SafeEpcb2Patcher:
         if not resolved_eid:
             # 1) Derive from expanded PadPrimitive.id (`f"{comp.id}{pad_rec.rec_id}"`)
             for pad in self.doc.pads.values():
-                if pad.id.startswith(comp_id) and len(pad.id) > len(comp_id) and str(pad.num).strip() == pnum_str:
+                if pad_belongs_to_comp_id(pad.id, comp_id) and str(pad.num).strip() == pnum_str:
                     resolved_eid = pad.id[len(comp_id) :]
                     break
         if not resolved_eid:
@@ -1641,7 +1688,7 @@ class SafeEpcb2Patcher:
             self.doc.component_pin_meta[comp_id][pnum_str]["net"] = new_net
         for pad in self.doc.pads.values():
             if (pad.id == f"{comp_id}{resolved_eid}") or (
-                pad.id.startswith(comp_id) and str(pad.num).strip() == pnum_str
+                pad_belongs_to_comp_id(pad.id, comp_id) and str(pad.num).strip() == pnum_str
             ):
                 pad.net_name = new_net
         return rec_id
@@ -2135,10 +2182,10 @@ class SafeEpcb2Patcher:
         self.doc.components.pop(comp.id, None)
         self.doc.component_pin_nets.pop(comp.id, None)
         self.doc.component_pin_meta.pop(comp.id, None)
-        for pid in [k for k in list(self.doc.pads.keys()) if k.startswith(comp.id)]:
+        for pid in [k for k in list(self.doc.pads.keys()) if pad_belongs_to_comp_id(k, comp.id)]:
             self.doc.pads.pop(pid, None)
             removed_pads += 1
-        for fid in [k for k in list(self.doc.fills.keys()) if k.startswith(comp.id)]:
+        for fid in [k for k in list(self.doc.fills.keys()) if pad_belongs_to_comp_id(k, comp.id)]:
             self.doc.fills.pop(fid, None)
         return {"component_id": comp.id, "designator": comp.designator, "removed_pads": removed_pads, "removed_attrs": removed_attrs}
 

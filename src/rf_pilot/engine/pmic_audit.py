@@ -47,6 +47,7 @@ from rf_pilot.eprj3.parser import (
     PadPrimitive,
     PcbDocument,
     ViaPrimitive,
+    pad_belongs_to_comp_id,
 )
 from .ir_drop import (
     UM_TO_MIL,
@@ -64,6 +65,7 @@ from .rlc_audit import (
     is_component_dnp,
     parse_capacitance_farad,
     parse_capacitor_voltage_rating,
+    parse_resistance_ohm,
 )
 
 
@@ -354,24 +356,67 @@ def _infer_effective_rail_voltage(net_name: str) -> float | None:
 
 
 def _match_pad_to_comp_local(doc: PcbDocument) -> dict[str, str]:
-    """Map world `PadPrimitive.id` -> owning `ComponentPrimitive.id`."""
+    """Map world `PadPrimitive.id` -> owning `ComponentPrimitive.id` using O(1) prefix buckets."""
     pad_to_comp: dict[str, str] = {}
     if not doc.pads or not doc.components:
         return pad_to_comp
-    comp_ids_sorted = sorted(doc.components.keys(), key=len, reverse=True)
+    buckets_4: dict[str, list[str]] = {}
+    buckets_2: dict[str, list[str]] = {}
+    short_cids: list[str] = []
+    for cid in sorted(doc.components.keys(), key=len, reverse=True):
+        if len(cid) >= 4:
+            buckets_4.setdefault(cid[:4], []).append(cid)
+        elif len(cid) >= 2:
+            buckets_2.setdefault(cid[:2], []).append(cid)
+        elif cid:
+            short_cids.append(cid)
+
+    spatial_grid: dict[tuple[int, int], list[tuple[str, float, float]]] | None = None
     for pid, pad in doc.pads.items():
         matched: str | None = None
-        for cid in comp_ids_sorted:
-            if pid.startswith(cid) and len(pid) > len(cid):
-                matched = cid
-                break
+        fallback_prefix: str | None = None
+        plen = len(pid)
+        if plen > 4:
+            for cid in buckets_4.get(pid[:4], ()):
+                if plen > len(cid) and pid.startswith(cid):
+                    if pad_belongs_to_comp_id(pid, cid):
+                        matched = cid
+                        break
+                    if fallback_prefix is None:
+                        fallback_prefix = cid
+        if matched is None and plen > 2:
+            for cid in buckets_2.get(pid[:2], ()):
+                if plen > len(cid) and pid.startswith(cid):
+                    if pad_belongs_to_comp_id(pid, cid):
+                        matched = cid
+                        break
+                    if fallback_prefix is None:
+                        fallback_prefix = cid
+        if matched is None and short_cids:
+            for cid in short_cids:
+                if plen > len(cid) and pid.startswith(cid):
+                    if pad_belongs_to_comp_id(pid, cid):
+                        matched = cid
+                        break
+                    if fallback_prefix is None:
+                        fallback_prefix = cid
+        if matched is None and fallback_prefix is not None:
+            matched = fallback_prefix
         if matched is None:
+            if spatial_grid is None:
+                spatial_grid = {}
+                for cid, comp in doc.components.items():
+                    gx, gy = int(math.floor(comp.x / 60.0)), int(math.floor(comp.y / 60.0))
+                    spatial_grid.setdefault((gx, gy), []).append((cid, comp.x, comp.y))
             best_d = 60.0
-            for cid, comp in doc.components.items():
-                d = math.hypot(pad.center_x - comp.x, pad.center_y - comp.y)
-                if d < best_d:
-                    best_d = d
-                    matched = cid
+            pgx, pgy = int(math.floor(pad.center_x / 60.0)), int(math.floor(pad.center_y / 60.0))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for cid, cx, cy in spatial_grid.get((pgx + dx, pgy + dy), ()):
+                        d = math.hypot(pad.center_x - cx, pad.center_y - cy)
+                        if d < best_d:
+                            best_d = d
+                            matched = cid
         if matched is not None:
             pad_to_comp[pid] = matched
     return pad_to_comp
@@ -519,7 +564,7 @@ def estimate_component_body_polygon(
     elif pad_to_comp is not None:
         pads_for_comp = [p for pid, p in doc.pads.items() if pad_to_comp.get(pid) == comp.id]
     else:
-        pads_for_comp = [p for pid, p in doc.pads.items() if pid.startswith(comp.id) and len(pid) > len(comp.id)]
+        pads_for_comp = [p for pid, p in doc.pads.items() if pad_belongs_to_comp_id(pid, comp.id)]
 
     if pads_for_comp:
         pad_geoms = [pad_to_geometry(p) for p in pads_for_comp]
@@ -1186,10 +1231,14 @@ def _audit_power_rail_vias(
     # Index multi-pin (>= 20 pin) active ICs per positive supply rail
     multipin_ic_des_by_unet: dict[str, list[str]] = defaultdict(list)
     multipin_ic_cids_by_unet: dict[str, set[str]] = defaultdict(set)
+    cids_by_unet: dict[str, set[str]] = defaultdict(set)
     for net, cids in net_to_comps.items():
-        if not _is_positive_supply_rail(net):
+        if not net:
             continue
         u = net.upper()
+        cids_by_unet[u].update(cids)
+        if not _is_positive_supply_rail(net):
+            continue
         net_disp.setdefault(u, net)
         for cid in sorted(cids):
             comp = doc.components.get(cid)
@@ -1201,9 +1250,58 @@ def _audit_power_rail_vias(
                 multipin_ic_des_by_unet[u].append(comp.designator or cid)
                 multipin_ic_cids_by_unet[u].add(cid)
 
+    _DEDICATED_PWR_CONN_KEYWORDS = (
+        "TYPE-C", "TYPE_C", "USB", "JACK", "BARREL", "BATTERY", "DC-", "DC_", "XT30", "XT60",
+    )
+
+    def _is_voltage_sense_or_divider_net(unet_k: str) -> bool:
+        """Return True if `unet_k` is a high-impedance voltage-sense / resistor-divider node (e.g. RA6E2 USB_VBUS)."""
+        # Driven by any PMIC / DC-DC / LDO output -> real supply rail
+        if unet_k in reg_sources_by_unet or unet_k in reg_rail_unets:
+            return False
+        net_cids = [c for c in cids_by_unet.get(unet_k, set()) if c in doc.components and not is_component_dnp(doc.components[c])]
+        if not net_cids:
+            return False
+        has_high_r_to_pwr = False
+        has_high_r_to_gnd = False
+        max_multipin_ic_pins_on_net = 0
+        for cid in net_cids:
+            comp = doc.components[cid]
+            role_c = roles.get(cid, "other")
+            # Driven by a power inductor or ferrite bead -> real power rail
+            if role_c in ("inductor", "ferrite_bead", "ldo", "dcdc"):
+                return False
+            u_des = (comp.designator or "").strip().upper()
+            u_search = _comp_search_text(comp).upper()
+            # Driven by a dedicated power connector (USB / Type-C / DC jack / Battery — NOT a generic 2.54mm GPIO breakout header!)
+            if role_c == "connector" and (
+                u_des.startswith(("USB", "DC", "BAT", "PWR", "VIN"))
+                or any(kw in u_search for kw in _DEDICATED_PWR_CONN_KEYWORDS)
+            ):
+                return False
+            if role_c == "resistor":
+                rv = parse_resistance_ohm(comp)
+                if rv is not None and rv >= 100.0:
+                    other_nets = [
+                        nv for nv in comp_pins.get(cid, {}).values() if nv and nv.upper() != unet_k
+                    ]
+                    for onet in other_nets:
+                        if is_ground_net_name(onet):
+                            has_high_r_to_gnd = True
+                        elif _is_positive_supply_rail(onet):
+                            has_high_r_to_pwr = True
+            if cid in multipin_ic_cids_by_unet.get(unet_k, set()):
+                pins_here = sum(1 for nv in comp_pins.get(cid, {}).values() if nv and nv.upper() == unet_k)
+                if pins_here > max_multipin_ic_pins_on_net:
+                    max_multipin_ic_pins_on_net = pins_here
+        # Voltage-divider sense net: fed through >=100Ω from a supply rail (with optional GND divider leg) into a single sense pin
+        if has_high_r_to_pwr and (has_high_r_to_gnd or max_multipin_ic_pins_on_net <= 1) and max_multipin_ic_pins_on_net <= 1:
+            return True
+        return False
+
     candidate_unets = sorted(
         u for u in (reg_rail_unets | set(multipin_ic_des_by_unet.keys()))
-        if _is_positive_supply_rail(net_disp.get(u, u))
+        if _is_positive_supply_rail(net_disp.get(u, u)) and not _is_voltage_sense_or_divider_net(u)
     )
 
     for unet in candidate_unets:
