@@ -1020,9 +1020,10 @@ def _refine_pcb_silkscreen_aesthetics(pcb_file: Path, *, max_silk_drift_mil: flo
         orig_body_ov = float(old_poly.intersection(other_bodies_u).area) if (old_poly is not None and not other_bodies_u.is_empty and old_poly.intersects(other_bodies_u)) else 0.0
 
         pref_d = cluster_pref.get(comp.id, "")
+        # Dense multi-ring, 8-direction + 0°/90° candidate lattice (including tight 3.5-9 mil offsets for crowded crystals like X1)
         cands = [
             (round(px, 1), round(py, 1), 0.0, tag)
-            for ring in (10.0, 15.0, 22.0, 30.0, 38.0, 46.0, 58.0, 72.0, 86.0)
+            for ring in (3.5, 6.0, 9.0, 13.0, 18.0, 24.0, 31.0, 39.0, 48.0, 60.0, 74.0, 88.0)
             for px, py, tag in (
                 (cx - 0.5 * tw, cb[3] + ring, "top"),
                 (cx - 0.5 * tw, cb[1] - ring - th, "bottom"),
@@ -1032,15 +1033,29 @@ def _refine_pcb_silkscreen_aesthetics(pcb_file: Path, *, max_silk_drift_mil: flo
                 (cb[2] - tw, cb[3] + ring, "top"),
                 (cb[0], cb[1] - ring - th, "bottom"),
                 (cb[2] - tw, cb[1] - ring - th, "bottom"),
-                (cb[0] - ring - tw, cb[3] + 4.0, "top"),
-                (cb[2] + ring, cb[3] + 4.0, "top"),
-                (cb[0] - ring - tw, cb[1] - th - 4.0, "bottom"),
-                (cb[2] + ring, cb[1] - th - 4.0, "bottom"),
+                (cb[2] + ring, cb[3] - th, "right"),
+                (cb[2] + ring, cb[1], "right"),
+                (cb[0] - ring - tw, cb[3] - th, "left"),
+                (cb[0] - ring - tw, cb[1], "left"),
+                (cb[0] - ring - tw, cb[3] + max(3.5, ring * 0.5), "top"),
+                (cb[2] + ring, cb[3] + max(3.5, ring * 0.5), "top"),
+                (cb[0] - ring - tw, cb[1] - th - max(3.5, ring * 0.5), "bottom"),
+                (cb[2] + ring, cb[1] - th - max(3.5, ring * 0.5), "bottom"),
             )
         ]
         cands.extend(
-            [(round(cb[0] - r, 1), round(cy - 0.5 * tw, 1), 90.0, "left90") for r in (14.0, 24.0, 36.0, 50.0, 66.0)]
-            + [(round(cb[2] + r + th, 1), round(cy - 0.5 * tw, 1), 90.0, "right90") for r in (14.0, 24.0, 36.0, 50.0, 66.0)]
+            (round(px, 1), round(py, 1), 90.0, tag)
+            for r in (3.5, 6.5, 10.0, 15.0, 22.0, 30.0, 40.0, 52.0, 66.0)
+            for px, py, tag in (
+                (cb[0] - r, cy - 0.5 * tw, "left90"),
+                (cb[2] + r + th, cy - 0.5 * tw, "right90"),
+                (cb[0] - r, cb[1], "left90"),
+                (cb[0] - r, cb[3] - tw, "left90"),
+                (cb[2] + r + th, cb[1], "right90"),
+                (cb[2] + r + th, cb[3] - tw, "right90"),
+                (cx + 0.5 * th, cb[3] + r, "top90"),
+                (cx + 0.5 * th, cb[1] - r - tw, "bottom90"),
+            )
         )
 
         chosen = None
@@ -1078,8 +1093,10 @@ def _refine_pcb_silkscreen_aesthetics(pcb_file: Path, *, max_silk_drift_mil: flo
                 own_d, own_cd, near_des, near_d, amb = _evaluate_silk_ownership(poly, comp.id, doc, comp_bodies)
                 if own_d > max(drift_cap, 25.0):
                     continue
-                neighbor_closer = bool(near_des and near_d + 2.0 < own_d)
+                # Strict parent dominance: prefer own_d strictly < near_d to eliminate ambiguous ownership (e.g. X1 vs C8)
+                strict_neighbor_closer = bool(near_des and near_d <= own_d + 0.5)
                 min_m = (near_d - own_d) if math.isfinite(near_d) else 99.0
+                ideal_own = 10.0 if (math.isfinite(near_d) and near_d < 55.0) else 18.0
                 sc = (
                     1 if via_ov_area > 0.0 else 0,
                     round(via_ov_area, 2),
@@ -1087,14 +1104,15 @@ def _refine_pcb_silkscreen_aesthetics(pcb_file: Path, *, max_silk_drift_mil: flo
                     round(pad_ov_area, 2),
                     1 if body_ov_area > 0.0 else 0,
                     round(body_ov_area, 2),
-                    1 if (amb or neighbor_closer) else 0,
+                    1 if amb else 0,
+                    1 if strict_neighbor_closer else 0,
                     1 if via_buf_hit else 0,
                     1 if pad_buf_hit else 0,
                     round(
-                        abs(own_d - 20.0)
+                        abs(own_d - ideal_own)
                         + (0.0 if (not pref_d or tag == pref_d) else 18.0)
-                        + ((95.0 if pref_d else 30.0) if ang != 0.0 else 0.0)
-                        - min(min_m, 40.0) * 0.15,
+                        + ((95.0 if pref_d else 24.0) if ang != 0.0 else 0.0)
+                        - min(min_m, 45.0) * 0.25,
                         2,
                     ),
                     round(own_cd, 2),
@@ -1102,13 +1120,14 @@ def _refine_pcb_silkscreen_aesthetics(pcb_file: Path, *, max_silk_drift_mil: flo
                 if best_sc is None or sc < best_sc:
                     best_sc, best_cand = sc, (px, py, ang, poly)
             if best_cand is not None and best_sc is not None:
-                chosen, chosen_sc = best_cand, best_sc
-                if best_sc[:7] == (0, 0.0, 0, 0.0, 0, 0.0, 0):
+                if chosen_sc is None or best_sc < chosen_sc:
+                    chosen, chosen_sc = best_cand, best_sc
+                if chosen_sc[:8] == (0, 0.0, 0, 0.0, 0, 0.0, 0, 0):
                     break
 
         if chosen is not None and des.upper() not in initial_dirty_des:
             # Clean cluster sibling pulled in only for baseline alignment: never degrade clearance/angle/ownership
-            if chosen_sc is None or chosen_sc[:9] != (0, 0.0, 0, 0.0, 0, 0.0, 0, 0, 0) or chosen[2] != 0.0:
+            if chosen_sc is None or chosen_sc[:10] != (0, 0.0, 0, 0.0, 0, 0.0, 0, 0, 0, 0) or chosen[2] != 0.0:
                 chosen = None
 
         if chosen is not None:
@@ -1167,6 +1186,33 @@ def _expand_crop_for_straddling_labels(docs: list[PcbDocument], x0: float, y0: f
                     ny1 = by1 + 14.0
     return nx0, ny0, nx1, ny1
 
+def _primary_mcu_component(pcb_doc: PcbDocument) -> ComponentPrimitive | None:
+    """Return the highest-pin-count multi-pin `U*` / `IC*` component (>= 16 pads) as the MCU core anchor."""
+    pad_counts: dict[str, int] = {}
+    for cid in pcb_doc.components:
+        pn_map = pcb_doc.component_pin_nets.get(cid)
+        if pn_map:
+            pad_counts[cid] = len(pn_map)
+    if not pad_counts:
+        for p in pcb_doc.pads.values():
+            pid_l = p.id
+            for cid in pcb_doc.components:
+                if pid_l.startswith(cid):
+                    pad_counts[cid] = pad_counts.get(cid, 0) + 1
+                    break
+    best_comp: ComponentPrimitive | None = None
+    best_cnt = 15
+    for cid, comp in pcb_doc.components.items():
+        des_u = (comp.designator or "").strip().upper()
+        if not (des_u.startswith("U") or des_u.startswith("IC")):
+            continue
+        cnt = pad_counts.get(cid, 0)
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_comp = comp
+    return best_comp
+
+
 def _compute_closeup_region_from_findings(pcb_doc: PcbDocument, findings: list[VisualFinding]) -> dict[str, Any]:
     xs, ys = [], []
     des_polys = _visible_designator_polys_by_upper(pcb_doc)
@@ -1188,6 +1234,17 @@ def _compute_closeup_region_from_findings(pcb_doc: PcbDocument, findings: list[V
             ys.extend(cy)
     if not xs:
         bpoly = _board_bounds_polygon(pcb_doc)
+        mcu_comp = _primary_mcu_component(pcb_doc)
+        if mcu_comp is not None:
+            mb = component_body_box(pcb_doc, mcu_comp)
+            pad_m = 185.0
+            x0, y0, x1, y1 = mb[0] - pad_m, mb[1] - pad_m, mb[2] + pad_m, mb[3] + pad_m
+            if bpoly is not None and not bpoly.is_empty:
+                bx0, by0, bx1, by1 = bpoly.bounds
+                x0, y0 = max(bx0 - 30.0, x0), max(by0 - 30.0, y0)
+                x1, y1 = min(bx1 + 30.0, x1), min(by1 + 30.0, y1)
+            x0, y0, x1, y1 = _expand_crop_for_straddling_labels([pcb_doc], x0, y0, x1, y1)
+            return {"name": "closeup", "left": round(x0, 1), "right": round(x1, 1), "bottom": round(y0, 1), "top": round(y1, 1)}
         bx0, by0, bx1, by1 = bpoly.bounds if (bpoly is not None and not bpoly.is_empty) else (0.0, 0.0, 600.0, 450.0)
         return {"name": "closeup", "left": round(bx0, 1), "right": round(bx1, 1), "bottom": round(by0, 1), "top": round(by1, 1)}
     margin = 92.0
@@ -1244,7 +1301,9 @@ def _compute_closeup_region_from_repairs(
     if not item_boxes:
         return _compute_closeup_region_from_findings(after_doc, fallback_findings)
 
-    best_cluster: tuple[int, float, float, float, float, float] | None = None
+    mcu_anchor = _primary_mcu_component(after_doc)
+    mcu_xy = (mcu_anchor.x, mcu_anchor.y) if mcu_anchor is not None else None
+    best_cluster: tuple[int, float, float, float, float, float, float] | None = None
     for idx_s, (_, sx0, sy0, sx1, sy1) in enumerate(item_boxes):
         scx, scy = 0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1)
         ux0, uy0, ux1, uy1 = sx0, sy0, sx1, sy1
@@ -1260,12 +1319,13 @@ def _compute_closeup_region_from_repairs(
                 ux0, uy0, ux1, uy1 = cx0, cy0, cx1, cy1
                 cnt += 1
         area = max(1.0, (ux1 - ux0) * (uy1 - uy0))
-        cand_key = (cnt, -area, ux0, uy0, ux1, uy1)
-        if best_cluster is None or cand_key[:2] > best_cluster[:2]:
+        mcu_prox = -math.hypot(0.5 * (ux0 + ux1) - mcu_xy[0], 0.5 * (uy0 + uy1) - mcu_xy[1]) if mcu_xy is not None else 0.0
+        cand_key = (cnt, round(mcu_prox, 1), -area, ux0, uy0, ux1, uy1)
+        if best_cluster is None or cand_key[:3] > best_cluster[:3]:
             best_cluster = cand_key
 
     assert best_cluster is not None
-    _, _, ux0, uy0, ux1, uy1 = best_cluster
+    _, _, _, ux0, uy0, ux1, uy1 = best_cluster
     margin = 92.0  # >= 85 mil margin around both old_poly & new_poly text bounds
     x0, x1, y0, y1 = ux0 - margin, ux1 + margin, uy0 - margin, uy1 + margin
     if x1 - x0 < 320.0:
@@ -1302,7 +1362,14 @@ def _clean_truncate_subtitle(text: str, max_chars: int = 94) -> str:
             return cut[:pos].rstrip(", ") + "..."
     return cut.rstrip(", ") + "..."
 
-def _stitch_before_after_closeup_png(before_png: Path, after_png: Path, out_path: Path, *, subtitle: str = "") -> Path:
+def _stitch_before_after_closeup_png(
+    before_png: Path,
+    after_png: Path,
+    out_path: Path,
+    *,
+    subtitle: str = "",
+    after_issue_count: int = 0,
+) -> Path:
     with Image.open(before_png) as imb0, Image.open(after_png) as ima0:
         imb, ima = imb0.convert("RGB"), ima0.convert("RGB")
         th = max(imb.height, ima.height, 640)
@@ -1317,13 +1384,21 @@ def _stitch_before_after_closeup_png(before_png: Path, after_png: Path, out_path
     if subtitle:
         draw.text((pad + 16, 44), _clean_truncate_subtitle(subtitle, max_chars=94), fill=(252, 165, 165), font=fs)
     rx0 = pad + bw + gap
-    draw.rectangle([rx0, 12, rx0 + aw, hh - 8], fill=(6, 78, 59), outline=(16, 185, 129), width=2)
-    draw.text((rx0 + 16, 22), "AFTER — 1-Pass Auto-Refined Clean Silkscreen", fill=(209, 250, 229), font=ft)
-    draw.text((rx0 + 16, 44), "0°/90° cardinal orientation · tight parent ownership · 0 overlaps", fill=(110, 231, 183), font=fs)
+    if int(after_issue_count) == 0:
+        r_fill, r_out, r_tcol, r_scol = (6, 78, 59), (16, 185, 129), (209, 250, 229), (110, 231, 183)
+        r_title = "AFTER — 1-Pass Auto-Refined Clean Silkscreen"
+        r_sub = "0°/90° cardinal orientation · tight parent ownership · 0 remaining issues"
+    else:
+        r_fill, r_out, r_tcol, r_scol = (120, 53, 15), (245, 158, 11), (254, 243, 199), (252, 211, 77)
+        r_title = f"AFTER — 1-Pass Auto-Refined ({int(after_issue_count)} remaining)"
+        r_sub = f"{int(after_issue_count)} residual aesthetic finding(s) remaining — manual review advised"
+    draw.rectangle([rx0, 12, rx0 + aw, hh - 8], fill=r_fill, outline=r_out, width=2)
+    draw.text((rx0 + 16, 22), r_title, fill=r_tcol, font=ft)
+    draw.text((rx0 + 16, 44), _clean_truncate_subtitle(r_sub, max_chars=94), fill=r_scol, font=fs)
     canvas.paste(im_b, (pad, hh))
     canvas.paste(im_a, (rx0, hh))
     draw.rectangle([pad, hh, pad + bw, hh + th], outline=(239, 68, 68), width=2)
-    draw.rectangle([rx0, hh, rx0 + aw, hh + th], outline=(16, 185, 129), width=2)
+    draw.rectangle([rx0, hh, rx0 + aw, hh + th], outline=r_out, width=2)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path, format="PNG")
     return out_path
@@ -1405,6 +1480,24 @@ def visual_board_review(
 
     before_export = export_project_visual_pngs(src_path, output_dir=out_dir, prefix="before", zoom_regions=zoom_list)
 
+    # Pixel-domain raster visual inspection on the actual exported PNGs + distilled open-source aesthetic score!
+    before_pixel_findings: list[dict[str, Any]] = []
+    before_aesthetic_score: dict[str, Any] = {}
+    try:
+        from .open_pattern_distill import compute_board_aesthetic_score
+        from .pcb_gloss_river import inspect_rendered_png_pixels
+
+        if before_export.get("pcb_full_png") and Path(before_export["pcb_full_png"]).is_file():
+            before_pixel_findings.extend(inspect_rendered_png_pixels(before_export["pcb_full_png"], domain="pcb"))
+        for spng in (before_export.get("sch_pngs") or [])[:4]:
+            if spng and Path(spng).is_file():
+                before_pixel_findings.extend(inspect_rendered_png_pixels(spng, domain="sch"))
+        _, src_schs = _find_project_pcb_and_sch(src_path)
+        src_sch_doc = parse_esch2(src_schs[0]) if src_schs else None
+        before_aesthetic_score = compute_board_aesthetic_score(pcb_doc=before_pcb_doc, sch_doc=src_sch_doc)
+    except Exception:
+        pass
+
     merged_findings = list(geom_findings)
     vision_cfg = _resolve_vision_config(vision_provider)
     if vision_cfg is not None:
@@ -1429,7 +1522,7 @@ def visual_board_review(
     if not auto_refine or not is_confirmed:
         status = "CONFIRMATION_REQUIRED" if auto_refine else "AUDIT_ONLY"
         r_html = _write_visual_review_html(out_dir / "report_visual_review.html", project_name=proj_name, status=status, vision_mode=vision_mode, vision_note=vision_note, before_findings=before_dicts, after_findings=None, repairs=[], preflight_summary=preflight_summary, image_paths={"before_pcb_full": before_export.get("pcb_full_png"), "before_sch": before_export.get("sch_pngs")})
-        return {"ok": True, "status": status, "project_mutated": False, "vision_mode": vision_mode, "vision_status_note": vision_note, "renderer": before_export["renderer"], "before_pngs": {"sch_pngs": before_export["sch_pngs"], "pcb_full_png": before_export["pcb_full_png"]}, "before_visual_issue_count": len(before_dicts), "before_visual_findings": before_dicts, "proposed_repairs": proposed_repairs, "preflight_summary": preflight_summary, "report_html_path": str(r_html)}
+        return {"ok": True, "status": status, "project_mutated": False, "vision_mode": vision_mode, "pixel_vision_mode": "pixel_raster_active", "vision_status_note": vision_note, "renderer": before_export["renderer"], "before_pngs": {"sch_pngs": before_export["sch_pngs"], "pcb_full_png": before_export["pcb_full_png"]}, "before_visual_issue_count": len(before_dicts), "before_visual_findings": before_dicts, "before_pixel_findings": before_pixel_findings, "before_aesthetic_score": before_aesthetic_score, "proposed_repairs": proposed_repairs, "preflight_summary": preflight_summary, "report_html_path": str(r_html)}
 
     validation: dict[str, Any] = {"ran": False, "format_ok": True, "sch_format_errors": 0, "pcb_format_errors": 0}
     if detect_lceda_executable() is not None:
@@ -1444,6 +1537,7 @@ def visual_board_review(
             validation["pcb_format_errors"] = fvp.error_count
             validation["format_ok"] = bool(validation["format_ok"] and fvp.ok)
 
+    after_dicts = [f.to_dict() for f in inspect_visual_aesthetics(refined_dir, max_silk_drift_mil=max_silk_drift_mil)]
     after_export = export_project_visual_pngs(refined_dir, output_dir=out_dir, prefix="after", zoom_regions=zoom_list)
     before_zoom, after_zoom = before_export["pcb_zoom_pngs"].get("closeup"), after_export["pcb_zoom_pngs"].get("closeup")
     left_src = before_zoom or before_export.get("pcb_full_png") or (before_export["sch_pngs"][0] if before_export["sch_pngs"] else None)
@@ -1451,19 +1545,41 @@ def visual_board_review(
 
     stitched_closeup: str | None = None
     if left_src and right_src and Path(left_src).is_file() and Path(right_src).is_file():
-        _stitch_before_after_closeup_png(Path(left_src), Path(right_src), out_dir / "before_vs_after_closeup.png", subtitle=_format_repair_subtitle(all_repairs))
+        _stitch_before_after_closeup_png(
+            Path(left_src),
+            Path(right_src),
+            out_dir / "before_vs_after_closeup.png",
+            subtitle=_format_repair_subtitle(all_repairs),
+            after_issue_count=len(after_dicts),
+        )
         stitched_closeup = str(out_dir / "before_vs_after_closeup.png")
+    after_pixel_findings: list[dict[str, Any]] = []
+    after_aesthetic_score: dict[str, Any] = {}
+    try:
+        from .open_pattern_distill import compute_board_aesthetic_score
+        from .pcb_gloss_river import inspect_rendered_png_pixels
 
-    after_dicts = [f.to_dict() for f in inspect_visual_aesthetics(refined_dir, max_silk_drift_mil=max_silk_drift_mil)]
+        if after_export.get("pcb_full_png") and Path(after_export["pcb_full_png"]).is_file():
+            after_pixel_findings.extend(inspect_rendered_png_pixels(after_export["pcb_full_png"], domain="pcb"))
+        for spng in (after_export.get("sch_pngs") or [])[:4]:
+            if spng and Path(spng).is_file():
+                after_pixel_findings.extend(inspect_rendered_png_pixels(spng, domain="sch"))
+        after_pcb_doc = parse_epcb2(refined_pcb) if refined_pcb is not None else None
+        after_sch_doc = parse_esch2(refined_schs[0]) if refined_schs else None
+        after_aesthetic_score = compute_board_aesthetic_score(pcb_doc=after_pcb_doc, sch_doc=after_sch_doc)
+    except Exception:
+        pass
     r_html = _write_visual_review_html(out_dir / "report_visual_review.html", project_name=proj_name, status="REFINED", vision_mode=vision_mode, vision_note=vision_note, before_findings=before_dicts, after_findings=after_dicts, repairs=all_repairs, preflight_summary=preflight_summary, image_paths={"before_vs_after_closeup": stitched_closeup, "before_pcb_full": before_export.get("pcb_full_png"), "after_pcb_full": after_export.get("pcb_full_png"), "before_sch": before_export.get("sch_pngs"), "after_sch": after_export.get("sch_pngs")})
 
     return {
         "ok": True, "status": "REFINED", "project_mutated": False, "refined_project_dir": str(refined_dir),
-        "vision_mode": vision_mode, "vision_status_note": vision_note, "renderer": after_export["renderer"],
+        "vision_mode": vision_mode, "pixel_vision_mode": "pixel_raster_active", "vision_status_note": vision_note, "renderer": after_export["renderer"],
         "before_pngs": {"sch_pngs": before_export["sch_pngs"], "pcb_full_png": before_export["pcb_full_png"], "closeup_png": before_zoom},
         "after_pngs": {"sch_pngs": after_export["sch_pngs"], "pcb_full_png": after_export["pcb_full_png"], "closeup_png": after_zoom},
         "before_vs_after_closeup_png": stitched_closeup, "report_html_path": str(r_html),
         "before_visual_issue_count": len(before_dicts), "before_visual_findings": before_dicts,
         "after_visual_issue_count": len(after_dicts), "after_visual_findings": after_dicts,
+        "before_pixel_findings": before_pixel_findings, "after_pixel_findings": after_pixel_findings,
+        "before_aesthetic_score": before_aesthetic_score, "after_aesthetic_score": after_aesthetic_score,
         "repairs_applied": all_repairs, "preflight_summary": preflight_summary, "validation": validation,
     }

@@ -546,6 +546,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "mcu_designator": {"type": "string", "default": ""},
                     "allow_board_expand": {"type": "boolean", "default": True},
                     "stackup_name": {"type": "string", "default": "JLC04161H-3313"},
+                    "preserve_peripheral_islands": {"type": "string", "default": "auto", "description": "auto/true/false：自动识别并锁定保留原板业务外设孤岛与内部走线"},
+                    "engineer_requirements": {"type": "object", "description": "可选工程师增量改版要求，如 upgrade_to_4layer、power_swap、add_subcircuits"},
                     "confirmed": {"type": "boolean", "default": False},
                     "validate_erc_drc": {"type": "boolean", "default": True},
                 },

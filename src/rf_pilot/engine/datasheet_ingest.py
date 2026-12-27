@@ -1173,21 +1173,45 @@ def _enrich_pin_ft_from_pdf_pages(pins: dict[str, McuPinSpec], pages: list[tuple
     if not port_to_pnums:
         return 0
 
-    af_patterns: tuple[tuple[str, tuple[str, ...]], ...] = (
-        (r"\b(?:OTG_FS_DP|USB\d*_?DP|USBD\+)", ("USB", "USB_DP")),
-        (r"\b(?:OTG_FS_DM|USB\d*_?DM|USBD\-)", ("USB", "USB_DM")),
-        (r"\bU[S]?ART\d+_TX\b", ("UART", "UART_TX")),
-        (r"\bU[S]?ART\d+_RX\b", ("UART", "UART_RX")),
-        (r"\bI2C\d+_SDA\b", ("I2C", "I2C_SDA")),
-        (r"\bI2C\d+_SCL\b", ("I2C", "I2C_SCL")),
-        (r"\bSPI\d+_(?:SCK|MISO|MOSI|NSS)\b", ("SPI",)),
-        (r"\bCAN\d+_(?:TX|RX)\b", ("CAN",)),
-        (r"\bADC\d*(?:_IN\d+)?\b", ("ADC",)),
-        (r"\bDAC\d*(?:_OUT\d*)?\b", ("DAC",)),
-        (r"\bTIM\d+_CH\d+\b", ("PWM",)),
+    af_patterns: tuple[tuple[str, tuple[str, ...], bool], ...] = (
+        (r"(?:OTG_?(?:FS|HS)_?DP|USB\d*_?DP|USBD\+|USBDP)", ("USB", "USB_DP"), False),
+        (r"(?:OTG_?(?:FS|HS)_?DM|USB\d*_?DM|USBD\-|USBDM)", ("USB", "USB_DM"), False),
+        (r"(U[S]?ART\d+_TX)", ("UART", "UART_TX"), True),
+        (r"(U[S]?ART\d+_RX)", ("UART", "UART_RX"), True),
+        (r"(I2C\d+_SDA)", ("I2C", "I2C_SDA"), True),
+        (r"(I2C\d+_SCL)", ("I2C", "I2C_SCL"), True),
+        (r"(SPI\d+_(?:SCK|CLK))", ("SPI", "SPI_SCK"), True),
+        (r"(SPI\d+_MOSI)", ("SPI", "SPI_MOSI"), True),
+        (r"(SPI\d+_MISO)", ("SPI", "SPI_MISO"), True),
+        (r"(SPI\d+_(?:NSS|CS))", ("SPI", "SPI_CS"), True),
+        (r"(I2S\d+_(?:CK|BCLK|SCK))(?!IN)", ("I2S", "I2S_BCLK"), True),
+        (r"(I2S\d+_WS)", ("I2S", "I2S_WS"), True),
+        (r"(I2S\d+_SD)", ("I2S", "I2S_SD"), True),
+        (r"(I2S\d+ext_SD)", ("I2S", "I2S_EXT_SD"), True),
+        (r"(?:DCMI|CSI|DVP)_(?:D\d+|PIXCLK|PIXCK|HSYNC|VSYNC)", ("CAMERA_BUS",), False),
+        (r"(CAN\d+_(?:TX|RX))", ("CAN",), True),
+        (r"\bADC\d*(?:_IN\d+)?\b", ("ADC",), False),
+        (r"\bDAC\d*(?:_OUT\d*)?\b", ("DAC",), False),
+        (r"(TIM\d+_CH\d+)", ("PWM",), False),
     )
+    # PyMuPDF table extraction often glues package pin numbers, I/O structure columns, or AF names
+    # directly to port tokens without spaces (e.g. `122PA11I/OFT`, `PC6TIM3_CH1`, `PC9MCO2TIM3_CH4`),
+    # so recognize both I/O structure suffixes and alternate-function prefixes as row boundaries!
+    port_row_re = re.compile(
+        r"(?:^|[^A-Za-z_])(P[A-I]\d{1,2})"
+        r"(?=$|[^0-9A-Za-z_]|I/O|FT|TT|TC|TIM\d|U[S]?ART\d|UART\d|SPI\d|I2S\d|I2C\d|MCO|ETH|ADC|DAC|"
+        r"DCMI|FSMC|FMC|SDIO|OTG|USB|CAN\d|EVENTOUT|TRACE|JTMS|JTCK|JTDI|JTDO|NJTRST|WKUP|OSC)"
+    )
+    table_boundary_re = re.compile(
+        r"(?:^\s*(?:Table\s+\d+\.|Port\s+[A-I]\b|AF0\s*AF1|Pin\s+number\b|Pinouts?\s+and\s+pin|DocID\d+|\d+/\d+\s*$)"
+        r"|^\s*\d+[A-Z0-9\-]+(?:VSS|VDD|VBAT|VCAP|NRST|BOOT|BYPASS))",
+        re.IGNORECASE,
+    )
+    inline_table_re = re.compile(r"Table\s+\d+\.", re.IGNORECASE)
 
     for page_num, txt in pages:
+        if re.search(r"revision\s+history|document\s+history", txt, re.IGNORECASE):
+            continue
         is_pin_page = bool(
             re.search(
                 r"pin\s+(?:and\s+ball\s+)?definitions|pinouts?\s+and\s+pin\s+description|alternate\s+function|I/O\s+structure",
@@ -1199,23 +1223,37 @@ def _enrich_pin_ft_from_pdf_pages(pins: dict[str, McuPinSpec], pages: list[tuple
             continue
         lines = txt.splitlines()
         for idx, ln in enumerate(lines):
-            m_p = re.search(r"\b(P[A-I]\d{1,2})\b", ln)
+            m_p = port_row_re.search(ln)
             if not m_p:
                 continue
             port_tok = m_p.group(1).upper()
             if port_tok not in port_to_pnums:
                 continue
-            # Inspect current row + up to 5 continuation lines until another port token appears
-            window_chunks = [ln]
-            for nxt in lines[idx + 1 : idx + 6]:
-                m_nxt = re.search(r"\b(P[A-I]\d{1,2})\b", nxt)
-                if m_nxt and m_nxt.group(1).upper() != port_tok:
-                    break
-                window_chunks.append(nxt)
+            # Inspect current row + up to 9 continuation lines, truncating IMMEDIATELY on any
+            # different port token, table header, page break, or non-GPIO pin row!
+            cur_seg = ln
+            m_it0 = inline_table_re.search(cur_seg)
+            if m_it0:
+                cur_seg = cur_seg[: m_it0.start()]
+            window_chunks = [cur_seg]
+            if not m_it0 and "\f" not in ln:
+                for nxt in lines[idx + 1 : idx + 10]:
+                    if "\f" in nxt or table_boundary_re.search(nxt):
+                        break
+                    m_nxt = port_row_re.search(nxt)
+                    if m_nxt and m_nxt.group(1).upper() != port_tok:
+                        break
+                    m_it = inline_table_re.search(nxt)
+                    if m_it:
+                        prefix = nxt[: m_it.start()].strip()
+                        if prefix:
+                            window_chunks.append(prefix)
+                        break
+                    window_chunks.append(nxt)
             blob = " ".join(window_chunks)
 
-            has_ft = bool(re.search(r"\bFT(?:_[a-zA-Z]+)?\b", ln))
-            has_non_ft = bool(re.search(r"\b(?:TTa?|TC)\b", ln))
+            has_ft = bool(re.search(r"(?:^|[^A-Za-z]|I/O)FT(?:_[a-zA-Z]+)?(?=$|[^A-Za-z])", ln))
+            has_non_ft = bool(re.search(r"(?:^|[^A-Za-z]|I/O)(?:TTa?|TC)(?=$|[^A-Za-z])", ln))
             for pnum in port_to_pnums[port_tok]:
                 ps = pins[pnum]
                 if (has_ft or has_non_ft) and ps.electrical_type in ("IO", "DEBUG", "BOOT"):
@@ -1224,8 +1262,15 @@ def _enrich_pin_ft_from_pdf_pages(pins: dict[str, McuPinSpec], pages: list[tuple
                     ps.citation = f"Page {page_num} PDF Pin Table: {port_tok} = {tag}"
                     updated += 1
                 if ps.electrical_type == "IO":
-                    for pat, add_fns in af_patterns:
-                        if re.search(pat, blob, re.IGNORECASE):
+                    for pat, add_fns, capture_inst in af_patterns:
+                        matched_any = False
+                        for m_af in re.finditer(pat, blob, re.IGNORECASE):
+                            matched_any = True
+                            if capture_inst and m_af.lastindex:
+                                inst_tok = m_af.group(1).upper()
+                                if inst_tok not in ps.functions:
+                                    ps.functions.append(inst_tok)
+                        if matched_any:
                             for fn in add_fns:
                                 if fn not in ps.functions:
                                     ps.functions.append(fn)
@@ -1490,18 +1535,24 @@ def ingest_mcu_datasheet(
             temp_host_dir: tempfile.TemporaryDirectory[str] | None = None
             eff_sid = session_id
             try:
+                def _ensure_temp_host_session() -> str | None:
+                    nonlocal temp_cli, temp_sid, temp_host_dir
+                    if temp_sid is not None:
+                        return temp_sid
+                    tmpl_eprj3 = Path(__file__).resolve().parents[3] / "cases" / "full_board_reshape_4layer" / "full_board_reshape_4layer.eprj3"
+                    if tmpl_eprj3.is_file():
+                        temp_host_dir = tempfile.TemporaryDirectory(prefix="rfpilot_ds_host_")
+                        staged_host = Path(temp_host_dir.name) / "host_proj"
+                        shutil.copytree(tmpl_eprj3.parent, staged_host)
+                        temp_cli = LcedaCli()
+                        temp_sid = temp_cli.open_project(staged_host / tmpl_eprj3.name, headless=True)
+                    return temp_sid
+
                 if eff_sid is None and detect_lceda_executable() is not None:
                     cli_probe = LcedaCli()
                     alive = [s for s in cli_probe.list_sessions() if s.get("status") == "alive"]
                     if not alive:
-                        tmpl_eprj3 = Path(__file__).resolve().parents[3] / "cases" / "full_board_reshape_4layer" / "full_board_reshape_4layer.eprj3"
-                        if tmpl_eprj3.is_file():
-                            temp_host_dir = tempfile.TemporaryDirectory(prefix="rfpilot_ds_host_")
-                            staged_host = Path(temp_host_dir.name) / "host_proj"
-                            shutil.copytree(tmpl_eprj3.parent, staged_host)
-                            temp_cli = cli_probe
-                            temp_sid = temp_cli.open_project(staged_host / tmpl_eprj3.name, headless=True)
-                            eff_sid = temp_sid
+                        eff_sid = _ensure_temp_host_session()
                 try:
                     fetch_res = fetch_lcsc_device_datasheet(
                         raw_s,
@@ -1509,29 +1560,38 @@ def ingest_mcu_datasheet(
                         download_pdf=download_pdf,
                         session_id=eff_sid,
                     )
-                except Exception:
-                    # Fallback to system-library keyword search when caller omits flash/package suffix (e.g. `ESP32-C3-WROOM-02`)
-                    cli_s = temp_cli or LcedaCli()
-                    sr = cli_s.search_lcsc_devices(keyword=raw_s, prefer_basic=False, limit=8, session_id=eff_sid)
-                    cands = [
-                        c
-                        for c in (sr.get("candidates") or [])
-                        if not re.search(r"开发板|核心板|DEVKIT|EVAL|BOARD", f"{c.get('mpn','')} {c.get('description','')}", re.IGNORECASE)
-                    ] or (sr.get("candidates") or [])
-                    if not cands:
-                        raise
-                    cands.sort(
-                        key=lambda c: (
-                            0 if str(c.get("mpn") or "").upper().startswith(key_u) else 1,
-                            0 if key_u in str(c.get("mpn") or "").upper() else 1,
+                except Exception as first_exc:
+                    if eff_sid is None and detect_lceda_executable() is not None and "No alive EasyEDA session" in str(first_exc):
+                        eff_sid = _ensure_temp_host_session()
+                        fetch_res = fetch_lcsc_device_datasheet(
+                            raw_s,
+                            cache_dir=cache_dir,
+                            download_pdf=download_pdf,
+                            session_id=eff_sid,
                         )
-                    )
-                    fetch_res = fetch_lcsc_device_datasheet(
-                        cands[0]["lcsc_id"],
-                        cache_dir=cache_dir,
-                        download_pdf=download_pdf,
-                        session_id=eff_sid,
-                    )
+                    else:
+                        # Fallback to system-library keyword search when caller omits flash/package suffix (e.g. `ESP32-C3-WROOM-02`)
+                        cli_s = temp_cli or LcedaCli()
+                        sr = cli_s.search_lcsc_devices(keyword=raw_s, prefer_basic=False, limit=8, session_id=eff_sid)
+                        cands = [
+                            c
+                            for c in (sr.get("candidates") or [])
+                            if not re.search(r"开发板|核心板|DEVKIT|EVAL|BOARD", f"{c.get('mpn','')} {c.get('description','')}", re.IGNORECASE)
+                        ] or (sr.get("candidates") or [])
+                        if not cands:
+                            raise
+                        cands.sort(
+                            key=lambda c: (
+                                0 if str(c.get("mpn") or "").upper().startswith(key_u) else 1,
+                                0 if key_u in str(c.get("mpn") or "").upper() else 1,
+                            )
+                        )
+                        fetch_res = fetch_lcsc_device_datasheet(
+                            cands[0]["lcsc_id"],
+                            cache_dir=cache_dir,
+                            download_pdf=download_pdf,
+                            session_id=eff_sid,
+                        )
                 return build_profile_from_lcsc_and_pdf(fetch_res)
             finally:
                 if temp_cli is not None and temp_sid is not None:

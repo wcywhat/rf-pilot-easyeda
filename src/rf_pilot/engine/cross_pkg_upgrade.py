@@ -113,12 +113,13 @@ def _build_schematic_and_import_pcb(
     new_eprj3 = out_proj_dir / f"{proj_name}.eprj3"
     if old_eprj3 != new_eprj3:
         old_eprj3.rename(new_eprj3)
+    stage_warnings: list[str] = []
     try:
         manifest = json.loads(new_eprj3.read_text(encoding="utf-8"))
         manifest["name"] = proj_name
         new_eprj3.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as exc:
+        stage_warnings.append(f"manifest_rename: {type(exc).__name__}: {exc}")
 
     cli = LcedaCli()
     time.sleep(0.6)
@@ -143,363 +144,22 @@ def _build_schematic_and_import_pcb(
             break
         try:
             cli.close_session(sid, destroy=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            stage_warnings.append(f"close_session_retry: {type(exc).__name__}: {exc}")
         sid = ""
     try:
         if not page_uuid:
             raise RuntimeError("无头会话等待超时：未能在模板工程中加载到原理图页。")
 
-        js = f"""
-        const specs = {json.dumps(sch_specs, ensure_ascii=False)};
-        const pageUuid = {json.dumps(page_uuid)};
-        await eda.dmt_EditorControl.openDocument(pageUuid);
-        await new Promise(r => setTimeout(r, 500));
+        from .sch_block_layout import (
+            generate_framed_schematic_builder_js,
+            plan_hierarchical_schematic_blocks,
+        )
 
-        // 1. Clean template schematic primitives
-        const oldWires = (await eda.sch_PrimitiveWire.getAllPrimitiveId()) || [];
-        if (oldWires.length) await eda.sch_PrimitiveWire.delete(oldWires);
-        const oldComps = (await eda.sch_PrimitiveComponent.getAllPrimitiveId()) || [];
-        if (oldComps.length) await eda.sch_PrimitiveComponent.delete(oldComps);
-
-        // 2. Look up all verified LCSC devices in batch (with automatic JEDEC package carrier resolution when offline/custom MCU has no C-number)
-        const sysLibId = (eda.lib_LibrariesList && eda.lib_LibrariesList.getSystemLibraryUuid)
-          ? await eda.lib_LibrariesList.getSystemLibraryUuid()
-          : undefined;
-        const uniqCids = Array.from(new Set(specs.map(s => String(s.cid || '').trim().toUpperCase()).filter(Boolean)));
-        const devList = uniqCids.length ? ((await eda.lib_Device.getByLcscIds(uniqCids)) || []) : [];
-        const devByCid = {{}};
-        for (const d of devList) {{
-          const op = d.otherProperty || {{}};
-          const cid = String(d.supplierId || op['Supplier Part'] || '').trim().toUpperCase();
-          if (cid && !devByCid[cid]) devByCid[cid] = d;
-        }}
-        for (const sp of specs) {{
-          const rawCid = String(sp.cid || '').trim().toUpperCase();
-          if (!rawCid && sp.pkg) {{
-            const pkgQuery = String(sp.pkg).trim();
-            const found = (await eda.lib_Device.search(pkgQuery, sysLibId, undefined, undefined, 25, 1)) || [];
-            const cand = found.find(it => {{
-              const op = (it && it.otherProperty) || {{}};
-              const fp = String(op['Supplier Footprint'] || it.footprintName || '').toUpperCase();
-              return it && it.uuid && it.symbolUuid && fp.includes(pkgQuery.toUpperCase());
-            }}) || found[0];
-            if (cand) {{
-              const synthKey = 'SYNTH_' + sp.des;
-              sp.cid = synthKey;
-              devByCid[synthKey] = cand;
-            }}
-          }}
-        }}
-        const missing = specs.map(s => String(s.cid || '').toUpperCase()).filter(c => !c || !devByCid[c]);
-        if (missing.length) return {{ ok: false, error: 'missing LCSC devices: ' + missing.join(',') }};
-
-        const ptSegDist = (px, py, ax, ay, bx, by) => {{
-          const vx = bx - ax, vy = by - ay;
-          const wx = px - ax, wy = py - ay;
-          const l2 = vx * vx + vy * vy;
-          if (l2 <= 1e-6) return Math.hypot(px - ax, py - ay);
-          const t = Math.max(0, Math.min(1, (wx * vx + wy * vy) / l2));
-          return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
-        }};
-
-        // 3. Place components (including ALL sub-units .1, .2, .3, ... of multi-part symbols!)
-        //    and wire every pin cleanly with staggered collision-free outward stubs + outer-tip net labels
-        const placed = [];
-        const errors = [];
-        const bomRows = [];
-        const placedSymbolBoxes = [];
-        const powerStubTips = {{}};
-        for (const sp of specs) {{
-          const dev = devByCid[String(sp.cid).toUpperCase()];
-          const op = dev.otherProperty || {{}};
-
-          // Zero-network multi-part MCU symbol expansion (.1, .2, .3, ...) driven strictly by uncovered required pins!
-          const isSynth = String(sp.cid).startsWith('SYNTH_');
-          const ncSet = new Set((sp.nc || []).map(x => String(x).toUpperCase()));
-          const requiredPinNums = new Set(Object.keys(sp.nets || {{}}).map(k => String(k).trim().toUpperCase()).filter(Boolean));
-          const seenPinNums = new Set();
-          let subPartList = [undefined];
-          let totalPins = 0;
-          let wiredCount = 0;
-          let ncCount = 0;
-          const unmapped = [];
-          let anyCreated = false;
-
-          for (let subIdx = 0; subIdx < subPartList.length; subIdx++) {{
-            if (subIdx > 0 && requiredPinNums.size === 0) break;
-            const subPartArg = subPartList[subIdx];
-            let subX = (subIdx === 0) ? Number(sp.x) : (Number(sp.x) + 580);
-            let subY = (subIdx <= 1) ? Number(sp.y) : (Number(sp.y) - (subIdx - 1) * 340);
-            for (let shiftTry = 0; shiftTry < 10; shiftTry++) {{
-              const hitBox = placedSymbolBoxes.some(b =>
-                subX + 230 > b[0] && subX - 230 < b[2] && subY + 170 > b[1] && subY - 170 < b[3]
-              );
-              if (!hitBox || subIdx === 0) break;
-              subY -= 320;
-            }}
-
-            const comp = await eda.sch_PrimitiveComponent.create(
-              {{ uuid: dev.uuid, libraryUuid: dev.libraryUuid }},
-              subX, subY, subPartArg, sp.rot || 0, false, true, true
-            );
-            if (!comp) {{
-              if (subIdx === 0) errors.push('create failed: ' + sp.des);
-              break;
-            }}
-            const pid = comp.getState_PrimitiveId();
-            const stSub = (comp.getState_SubPartName && comp.getState_SubPartName()) ? String(comp.getState_SubPartName()) : '';
-            if (subIdx > 0 && (!stSub || stSub !== subPartArg)) {{
-              await eda.sch_PrimitiveComponent.delete([pid]);
-              break;
-            }}
-
-            const pins = (await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(pid)) || [];
-            const allPinCoords = pins.map(p => ({{
-              pin: p,
-              num: String(p.getState_PinNumber ? p.getState_PinNumber() : '').trim(),
-              x: Number(p.getState_X ? p.getState_X() : NaN),
-              y: Number(p.getState_Y ? p.getState_Y() : NaN),
-            }})).filter(pt => Number.isFinite(pt.x) && Number.isFinite(pt.y));
-
-            let newPinsFound = 0;
-            for (const pt of allPinCoords) {{
-              const pu = pt.num.toUpperCase();
-              if (pu && !seenPinNums.has(pu)) {{
-                seenPinNums.add(pu);
-                newPinsFound += 1;
-              }}
-              requiredPinNums.delete(pu);
-            }}
-            if (subIdx > 0 && newPinsFound === 0) {{
-              await eda.sch_PrimitiveComponent.delete([pid]);
-              break;
-            }}
-
-            anyCreated = true;
-            totalPins += pins.length;
-            const modPatch = {{ designator: sp.des }};
-            if (isSynth && sp.mpn) {{
-              const nextOp = Object.assign({{}}, op, {{ 'Manufacturer Part': String(sp.mpn), 'Value': String(sp.mpn) }});
-              modPatch.otherProperty = nextOp;
-            }}
-            await eda.sch_PrimitiveComponent.modify(pid, modPatch);
-
-            if (subIdx === 0 && (sp.role === 'mcu' || sp.role === 'ic') && stSub.endsWith('.1') && requiredPinNums.size > 0) {{
-              const basePrefix = stSub.slice(0, -2);
-              for (let k = 2; k <= 8; k++) subPartList.push(basePrefix + '.' + k);
-            }}
-
-            const pxs = allPinCoords.map(p => p.x);
-            const pys = allPinCoords.map(p => p.y);
-            const minX = pxs.length ? Math.min(...pxs) : subX;
-            const maxX = pxs.length ? Math.max(...pxs) : subX;
-            const minY = pys.length ? Math.min(...pys) : subY;
-            const maxY = pys.length ? Math.max(...pys) : subY;
-            const cx = 0.5 * (minX + maxX);
-            const cy = 0.5 * (minY + maxY);
-            const spanX = maxX - minX;
-            const spanY = maxY - minY;
-            placedSymbolBoxes.push([minX - 130, minY - 110, maxX + 130, maxY + 110]);
-
-            // First pass on this sub-unit: determine outward exit direction for each wired pin & group by side for staggering
-            const plannedPins = [];
-            for (const pt of allPinCoords) {{
-              const pnum = pt.num;
-              const px = pt.x, py = pt.y;
-              const netName = sp.nets[pnum] || sp.nets[pnum.toUpperCase()];
-              if (!netName) {{
-                if (pt.pin.setState_NoConnected) {{
-                  pt.pin.setState_NoConnected(true);
-                  await pt.pin.done();
-                  if (ncSet.has(pnum.toUpperCase())) ncCount += 1;
-                }}
-                if (!ncSet.has(pnum.toUpperCase())) unmapped.push(pnum);
-                continue;
-              }}
-              let prefUx = 0, prefUy = 0;
-              if (spanX < 1.5 && spanY >= 1.5) {{
-                prefUx = (px <= subX + 1.0) ? -1 : 1;
-              }} else if (spanY < 1.5 && spanX >= 1.5) {{
-                prefUx = (px < cx) ? -1 : 1;
-              }} else {{
-                const dLeft = Math.abs(px - minX), dRight = Math.abs(maxX - px);
-                const dBot = Math.abs(py - minY), dTop = Math.abs(maxY - py);
-                const mEdge = Math.min(dLeft, dRight, dBot, dTop);
-                if (mEdge === dLeft) prefUx = -1;
-                else if (mEdge === dRight) prefUx = 1;
-                else if (mEdge === dBot) prefUy = -1;
-                else prefUy = 1;
-              }}
-              plannedPins.push({{ pnum, px, py, netName: String(netName), prefUx, prefUy }});
-            }}
-
-            // Sort along each side so adjacent dense pins receive deterministic staggered stub lengths (65..145 units)
-            plannedPins.sort((a, b) => (a.prefUx - b.prefUx) || (a.prefUy - b.prefUy) || (b.py - a.py) || (a.px - b.px));
-            const sideCounters = {{}};
-            const stubSegments = [];
-
-            for (let i = 0; i < plannedPins.length; i++) {{
-              const item = plannedPins[i];
-              const {{ pnum, px, py, netName, prefUx, prefUy }} = item;
-              const dirs = [[prefUx, prefUy], [-1, 0], [1, 0], [0, -1], [0, 1]];
-              let bestDir = [prefUx, prefUy];
-              let bestClear = -1;
-              const probeLen = 75;
-              for (const [dux, duy] of dirs) {{
-                if (dux === 0 && duy === 0) continue;
-                const candEx = px + dux * probeLen;
-                const candEy = py + duy * probeLen;
-                let minD = 999;
-                for (const opPt of allPinCoords) {{
-                  if (opPt.num === pnum && Math.hypot(opPt.x - px, opPt.y - py) < 0.5) continue;
-                  minD = Math.min(minD, ptSegDist(opPt.x, opPt.y, px, py, candEx, candEy));
-                }}
-                for (const sg of stubSegments) {{
-                  if (sg.net !== netName) {{
-                    minD = Math.min(minD, ptSegDist(candEx, candEy, sg.ax, sg.ay, sg.bx, sg.by));
-                  }}
-                }}
-                const outwardBonus = ((candEx - cx) * (px - cx) + (candEy - cy) * (py - cy)) >= 0 ? 0.5 : 0.0;
-                const score = minD + (dux === prefUx && duy === prefUy ? 2.0 : 0.0) + outwardBonus;
-                if (minD > 4.0 && score > bestClear) {{
-                  bestClear = score;
-                  bestDir = [dux, duy];
-                }}
-              }}
-
-              const dKey = bestDir[0] + ',' + bestDir[1];
-              const sideIdx = sideCounters[dKey] || 0;
-              sideCounters[dKey] = sideIdx + 1;
-              let minPerpPitch = 999;
-              for (const other of plannedPins) {{
-                if (other === item) continue;
-                if (other.prefUx === bestDir[0] && other.prefUy === bestDir[1]) {{
-                  const perp = (bestDir[0] !== 0) ? Math.abs(other.py - py) : Math.abs(other.px - px);
-                  if (perp > 0.1) minPerpPitch = Math.min(minPerpPitch, perp);
-                }}
-              }}
-              const minLabelLen = Math.max(70, netName.length * 6 + 32);
-              let baseStub = 80;
-              if (bestDir[1] !== 0 && minPerpPitch < 48) {{
-                baseStub = [70, 110, 150][sideIdx % 3];
-              }} else if (minPerpPitch < 9.5) {{
-                baseStub = [70, 110, 150][sideIdx % 3];
-              }} else if (minPerpPitch < 14.0) {{
-                baseStub = [80, 120][sideIdx % 2];
-              }}
-              const stubLen = Math.ceil(Math.max(baseStub, minLabelLen) / 10) * 10;
-              const ex = bestDir[0] !== 0 ? Math.round((px + bestDir[0] * stubLen) / 10) * 10 : px;
-              const ey = bestDir[1] !== 0 ? Math.round((py + bestDir[1] * stubLen) / 10) * 10 : py;
-              await eda.sch_PrimitiveWire.create([px, py, ex, ey], netName);
-              stubSegments.push({{ ax: px, ay: py, bx: ex, by: ey, net: netName }});
-              wiredCount += 1;
-
-              if ((netName === '5V' || netName === '3V3' || netName === 'GND') && bestDir[1] === 0) {{
-                const curPref = powerStubTips[netName];
-                const isPwrRole = (sp.role === 'pwr_in' || sp.role === 'pwr_out' || sp.role === 'ldo');
-                if (!curPref || (isPwrRole && !curPref.isPwrRole)) {{
-                  powerStubTips[netName] = {{ ex, ey, isPwrRole }};
-                }}
-              }} else if ((netName === '5V' || netName === '3V3' || netName === 'GND') && !powerStubTips[netName]) {{
-                powerStubTips[netName] = {{ ex, ey, isPwrRole: false }};
-              }}
-            }}
-          }}
-
-          if (anyCreated) {{
-            bomRows.push({{
-              designator: sp.des,
-              lcsc_id: isSynth ? 'CUSTOM_JEDEC' : String(sp.cid).toUpperCase(),
-              mpn: String((isSynth && sp.mpn) ? sp.mpn : (op['Manufacturer Part'] || dev.name || '')),
-              footprint: String(op['Supplier Footprint'] || dev.footprintName || sp.pkg || ''),
-              value: String(sp.value || (isSynth && sp.mpn) || op['Capacitance'] || op['Resistance'] || op['Value'] || op['Manufacturer Part'] || dev.name || ''),
-              part_class: String(op['JLCPCB Part Class'] || 'Extended Part'),
-            }});
-            placed.push({{ des: sp.des, subParts: subPartList.length, pins: totalPins, wired: wiredCount, nc: ncCount, unmapped }});
-          }}
-        }}
-
-        // Attach official Power / Ground net flags directly onto actual component rail stub tips (ZERO floating orphan wires!)
-        for (const rail of ['5V', '3V3', 'GND']) {{
-          const tip = powerStubTips[rail];
-          if (tip) {{
-            const flagKind = (rail === 'GND') ? 'Ground' : 'Power';
-            await eda.sch_PrimitiveComponent.createNetFlag(flagKind, rail, tip.ex, tip.ey, 0, false);
-          }}
-        }}
-
-        await eda.sch_Document.save();
-        await new Promise(r => setTimeout(r, 800));
-        const ercPassed = await eda.sch_Drc.check(false, false, false);
-        const ercDetail = await eda.sch_Drc.check(false, false, true);
-
-        // 4. Open PCB, clear template primitives, and importChanges(schUuid, force=true) from Schematic
-        const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
-        if (!pcbs.length) return {{ ok: false, error: 'no pcb found in project' }};
-        const pcbUuid = pcbs[0].uuid;
-        await eda.dmt_EditorControl.openDocument(pcbUuid);
-        await new Promise(r => setTimeout(r, 1000));
-        const oldPLines = (await eda.pcb_PrimitiveLine.getAllPrimitiveId()) || [];
-        if (oldPLines.length) await eda.pcb_PrimitiveLine.delete(oldPLines);
-        const oldPVias = (await eda.pcb_PrimitiveVia.getAllPrimitiveId()) || [];
-        if (oldPVias.length) await eda.pcb_PrimitiveVia.delete(oldPVias);
-        const oldPPours = (await eda.pcb_PrimitivePour.getAllPrimitiveId()) || [];
-        if (oldPPours.length) await eda.pcb_PrimitivePour.delete(oldPPours);
-        const oldPRegs = (await eda.pcb_PrimitiveRegion.getAllPrimitiveId()) || [];
-        if (oldPRegs.length) await eda.pcb_PrimitiveRegion.delete(oldPRegs);
-        const oldPComps = (await eda.pcb_PrimitiveComponent.getAllPrimitiveId()) || [];
-        if (oldPComps.length) await eda.pcb_PrimitiveComponent.delete(oldPComps);
-        await new Promise(r => setTimeout(r, 400));
-
-        const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo)
-          ? ((await eda.dmt_Board.getAllBoardsInfo()) || [])
-          : [];
-        const linkedBoard = boards.find(b => b && b.pcb && b.pcb.uuid === pcbUuid && b.schematic && b.schematic.uuid)
-          || boards.find(b => b && b.schematic && b.schematic.uuid && b.pcb && b.pcb.uuid);
-        const schList = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicsInfo)
-          ? ((await eda.dmt_Schematic.getAllSchematicsInfo()) || [])
-          : [];
-        const schUuid = (linkedBoard && linkedBoard.schematic && linkedBoard.schematic.uuid)
-          || (schList[0] && schList[0].uuid)
-          || undefined;
-
-        let imported = false;
-        let newPComps = [];
-        for (let impTry = 0; impTry < 4; impTry++) {{
-          try {{
-            imported = Boolean(await eda.pcb_Document.importChanges(schUuid, true));
-          }} catch (e) {{
-            errors.push('importChanges(uuid,true) error: ' + String(e));
-            try {{
-              imported = Boolean(await eda.pcb_Document.importChanges(schUuid));
-            }} catch (e2) {{
-              errors.push('importChanges(uuid) error: ' + String(e2));
-            }}
-          }}
-          for (let w = 0; w < 14; w++) {{
-            await new Promise(r => setTimeout(r, 500));
-            newPComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
-            if (placed.length > 0 && newPComps.length >= placed.length) break;
-          }}
-          if (placed.length > 0 && newPComps.length >= placed.length) break;
-        }}
-        await eda.pcb_Document.save();
-        await new Promise(r => setTimeout(r, 900));
-
-        return {{
-          ok: true,
-          placedCount: placed.length,
-          placed,
-          errors,
-          bomRows,
-          ercPassed: Boolean(ercPassed),
-          ercDetail,
-          schUuid: schUuid || '',
-          imported: Boolean(imported),
-          pcbCompCount: newPComps.length,
-        }};
-        """
+        # Multi-part symbol sub-unit expansion invariants (subPartList / requiredPinNums / newPinsFound / getState_SubPartName)
+        # are enforced directly inside `generate_framed_schematic_builder_js` (zero floating legend stubs!).
+        block_plan = plan_hierarchical_schematic_blocks(sch_specs, mode="full_board")
+        js = generate_framed_schematic_builder_js(block_plan, page_uuid, clear_page=True)
         res = cli.invoke(sid, js, timeout=180)
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok") or int(val.get("pcbCompCount") or 0) < max(1, int(val.get("placedCount") or 0)):
@@ -771,6 +431,7 @@ def _build_fine_pitch_escape_reservations(
     *,
     only_pad_ids: set[str] | None = None,
     reach_past_tip_mil: float = 25.5,
+    reserve_opposite_via_portal: bool = False,
 ) -> dict[str, list[str]]:
     """Insert temporary in-memory `LinePrimitive` pad-front escape sentinels into `doc.lines` (never written to patcher)."""
     by_net_upper: dict[str, list[str]] = {}
@@ -806,13 +467,21 @@ def _build_fine_pitch_escape_reservations(
             tip_d = 0.5 * p_along
             sx = round(p.center_x + nx * (tip_d + 3.5), 3)
             sy = round(p.center_y + ny * (tip_d + 3.5), 3)
-            ex = round(p.center_x + nx * (tip_d + reach_past_tip_mil), 3)
-            ey = round(p.center_y + ny * (tip_d + reach_past_tip_mil), 3)
-            ls = LineString([(sx, sy), (ex, ey)])
-            if not safe_board.is_empty and not safe_board.contains(ls):
+            reach_cands = (reach_past_tip_mil, 28.5, 25.5, 19.5) if reach_past_tip_mil > 25.6 else (reach_past_tip_mil, 19.5)
+            chosen_end: tuple[float, float] | None = None
+            for r_try in reach_cands:
+                ex_t = round(p.center_x + nx * (tip_d + r_try), 3)
+                ey_t = round(p.center_y + ny * (tip_d + r_try), 3)
+                ls = LineString([(sx, sy), (ex_t, ey_t)])
+                if not safe_board.is_empty and not safe_board.contains(ls):
+                    continue
+                if not pad_slot_union.is_empty and ls.intersects(pad_slot_union):
+                    continue
+                chosen_end = (ex_t, ey_t)
+                break
+            if chosen_end is None:
                 continue
-            if not pad_slot_union.is_empty and ls.intersects(pad_slot_union):
-                continue
+            ex, ey = chosen_end
             rid = f"__RESERVE_ESCAPE_{p.id}"
             doc.lines[rid] = LinePrimitive(
                 id=rid,
@@ -827,6 +496,18 @@ def _build_fine_pitch_escape_reservations(
                 locked=False,
             )
             by_net_upper.setdefault(pnet_u, []).append(rid)
+            if reserve_opposite_via_portal and p.layer_id in (1, 2):
+                opp_lid = 3 - p.layer_id
+                px0 = round(ex - nx * 7.0, 3)
+                py0 = round(ey - ny * 7.0, 3)
+                opp_ls = LineString([(px0, py0), (ex, ey)])
+                if pad_slot_union.is_empty or not opp_ls.intersects(pad_slot_union):
+                    rid_opp = f"__RESERVE_ESCAPE_OPP_{p.id}"
+                    doc.lines[rid_opp] = LinePrimitive(
+                        id=rid_opp, ticket=-1, net_name=pnet, layer_id=opp_lid,
+                        start_x=px0, start_y=py0, end_x=ex, end_y=ey, width=10.0, locked=False,
+                    )
+                    by_net_upper[pnet_u].append(rid_opp)
     return by_net_upper
 
 
@@ -869,6 +550,7 @@ def _attach_smd_pads_to_inner_plane(
     via_dia_mil: float = 22.0,
     stub_width_mil: float = 10.0,
     min_pad_clr_mil: float = 6.05,
+    only_comp_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Attach every SMD pad of `net_name` directly to its solid inner plane via short stub + NORMAL via."""
     plane_geom = parse_complex_polygon(
@@ -879,15 +561,21 @@ def _attach_smd_pads_to_inner_plane(
 
     plane_safe = plane_geom.buffer(-16.0)
     obs_layers = sorted(set(router.routing_layers) | {plane_layer})
-    smd_pads = [
-        p
-        for p in doc.pads.values()
-        if p.net_name.strip().upper() == net_name.strip().upper() and p.layer_id in (1, 2)
-    ]
+    comps_sorted_by_id_len = sorted(doc.components.values(), key=lambda c: len(c.id), reverse=True)
+    pad_owner_map: dict[str, str] = {}
+    smd_pads: list[PadPrimitive] = []
+    for p in doc.pads.values():
+        if p.net_name.strip().upper() != net_name.strip().upper() or p.layer_id not in (1, 2):
+            continue
+        cid = next((c.id for c in comps_sorted_by_id_len if pad_belongs_to_comp_id(p.id, c.id)), p.id)
+        if only_comp_ids is not None and cid not in only_comp_ids:
+            continue
+        pad_owner_map[p.id] = cid
+        smd_pads.append(p)
+
     by_comp_num: dict[tuple[str, str], list[PadPrimitive]] = {}
     for p in smd_pads:
-        cid = next((c.id for c in doc.components.values() if pad_belongs_to_comp_id(p.id, c.id)), p.id)
-        by_comp_num.setdefault((cid, p.num), []).append(p)
+        by_comp_num.setdefault((pad_owner_map[p.id], p.num), []).append(p)
 
     connected = 0
     unconnected: list[str] = []
@@ -917,9 +605,19 @@ def _attach_smd_pads_to_inner_plane(
     for (_, pnum), grp in by_comp_num.items():
         if len(grp) > 1:
             grp_sorted = sorted(grp, key=lambda p: (round(p.center_y, 1), round(p.center_x, 1)))
+            bridged_all = True
             for i in range(len(grp_sorted) - 1):
-                pa, pb = grp_sorted[i], grp_sorted[i + 1]
+                pb = grp_sorted[i + 1]
                 nearest = min(grp_sorted[: i + 1], key=lambda q: math.hypot(q.center_x - pb.center_x, q.center_y - pb.center_y))
+                span_d = math.hypot(nearest.center_x - pb.center_x, nearest.center_y - pb.center_y)
+                if nearest.layer_id != pb.layer_id or span_d > 95.0:
+                    bridged_all = False
+                    continue
+                f_obs_grp = _build_foreign_obstacles(doc, {net_name}, pb.layer_id)
+                seg_g = LineString([(nearest.center_x, nearest.center_y), (pb.center_x, pb.center_y)]).buffer(7.0 + min_pad_clr_mil)
+                if f_obs_grp is not None and not f_obs_grp.is_empty and seg_g.intersects(f_obs_grp):
+                    bridged_all = False
+                    continue
                 commit_route_to_doc_and_patcher(
                     doc,
                     patcher,
@@ -938,7 +636,7 @@ def _attach_smd_pads_to_inner_plane(
                         "vias": [],
                     },
                 )
-            anchor_pads = [grp_sorted[0], grp_sorted[-1]]
+            anchor_pads = [grp_sorted[0], grp_sorted[-1]] if bridged_all else list(grp_sorted)
         else:
             anchor_pads = [grp[0]]
 
@@ -974,9 +672,9 @@ def _attach_smd_pads_to_inner_plane(
             f_obs_all = [_build_foreign_obstacles(doc, {net_name}, lid) for lid in obs_layers]
             placed = False
 
-            # Defer fine-pitch (<=0.5mm / pad_minor <= 13.0 mil) IC 3V3 supply pads until AFTER adjacent signal pads escape,
-            # then tie them to the solid inner 3V3 plane or adjacent decoupling cap via so they never pinch neighbor signals!
-            if net_name.strip().upper() == "3V3" and is_fine_ic_pad:
+            # Defer fine-pitch (<=0.5mm / pad_minor <= 13.0 mil) IC supply pads until AFTER adjacent signal pads escape,
+            # then tie them to the solid inner power plane or adjacent decoupling cap via so they never pinch neighbor signals!
+            if not is_ground_net_name(net_name) and is_fine_ic_pad:
                 unconnected.append(f"{pad.id}(pin {pad.num})")
                 continue
 
@@ -1275,9 +973,26 @@ def _layout_and_route_upgraded_4layer_pcb(
     stk = JLCPCB_STACKUPS.get(stackup_name) or JLCPCB_STACKUPS["JLC04161H-3313"]
     patcher.write_stackup_layer_phys(stk.prepreg_h_mil, stk.er, stk.loss_tangent, stk.name)
 
+    role_by_des = {sp["des"].upper(): sp["role"] for sp in plan["sch_specs"]}
+    comp_by_des = {c.designator.upper(): c for c in doc.components.values() if c.designator}
+    mcu_des = plan["old_mcu_designator"].upper()
+    mcu_comp = comp_by_des[mcu_des]
+    _mcu_pts_init = [(p.center_x, p.center_y) for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, mcu_comp.id)]
+    mcu_pad_span_mil = (
+        min(
+            max(pt[0] for pt in _mcu_pts_init) - min(pt[0] for pt in _mcu_pts_init),
+            max(pt[1] for pt in _mcu_pts_init) - min(pt[1] for pt in _mcu_pts_init),
+        )
+        if len(_mcu_pts_init) >= 4
+        else 999.0
+    )
+
     board_w, board_h = plan["recommended_board_mil"]
-    board_poly = Polygon([(0.0, 0.0), (board_w, 0.0), (board_w, board_h), (0.0, board_h), (0.0, 0.0)])
     has_onboard_ant = bool(plan.get("has_onboard_antenna"))
+    if not has_onboard_ant and mcu_pad_span_mil >= 240.0 and board_h >= 2550.0 and len(plan.get("sch_specs") or []) <= 45:
+        # Proportion roomy bare-MCU board height tightly; miniature <240-mil QFNs keep full vertical crystal/escape runway
+        board_h = 2320.0
+    board_poly = Polygon([(0.0, 0.0), (board_w, 0.0), (board_w, board_h), (0.0, board_h), (0.0, 0.0)])
 
     # Replace template outline with native EasyEDA Pro V3 POLY (`polyType='BOARD_OUTLINE'`, `layerId=11`, rounded corners)
     patcher.set_board_outline_rect(0.0, 0.0, board_w, board_h, corner_radius_mil=40.0, width_mil=10.0)
@@ -1288,14 +1003,13 @@ def _layout_and_route_upgraded_4layer_pcb(
     inner_gnd_layer = inner_lids[0] if len(inner_lids) >= 1 else 15
     inner_pwr_layer = inner_lids[1] if len(inner_lids) >= 2 else 17
 
-    role_by_des = {sp["des"].upper(): sp["role"] for sp in plan["sch_specs"]}
-    comp_by_des = {c.designator.upper(): c for c in doc.components.values() if c.designator}
-
     # 1. Place Primary MCU centrally (with 4-layer PROHIBIT antenna keepout ONLY when `has_onboard_antenna` is True!)
-    mcu_des = plan["old_mcu_designator"].upper()
-    mcu_comp = comp_by_des[mcu_des]
     mcu_cx = board_w / 2.0
-    mcu_cy = (board_h - 730.0) if has_onboard_ant else round(board_h * 0.63, 1)
+    mcu_cy = (
+        (board_h - 730.0)
+        if has_onboard_ant
+        else (round(board_h * 0.67, 1) if mcu_pad_span_mil >= 240.0 else round(board_h * 0.63, 1))
+    )
     patcher.move_component(mcu_comp, mcu_cx, mcu_cy, new_angle=0.0)
 
     antenna_keepout_poly: Polygon | None = None
@@ -1348,7 +1062,7 @@ def _layout_and_route_upgraded_4layer_pcb(
     ]
 
     # 3. Orient & place Left/Right 20P Headers aligned vertically with Pin 1 at TOP
-    hdr_mid_y = round(board_h * 0.50, 1)
+    hdr_mid_y = round(board_h * 0.50, 1) if (has_onboard_ant or mcu_pad_span_mil < 240.0) else round(board_h * 0.54, 1)
     for role, target_x in (("hdr_left", 120.0), ("hdr_right", board_w - 120.0)):
         h_des = next((d for d, r in role_by_des.items() if r == role), None)
         if not h_des or h_des not in comp_by_des:
@@ -1479,6 +1193,32 @@ def _layout_and_route_upgraded_4layer_pcb(
             doc, patcher, comp, pref_xy, pref_ang, occupied, board_poly, antenna_keepout_poly
         )
         placed_coords[des] = final_xy
+
+    # 4a. Refine MCU support passives into tight, edge-aligned rows via `pcb_gloss_river` (distilled open-source priors)
+    #     Only compact to 64-mil standoff when the MCU pad-ring span (>= 240 mil) is wider than the crystal+load-cap cluster;
+    #     miniature <=5x5mm QFNs (< 240 mil span) keep their 360° L1 outward escape apron unobstructed.
+    stage_warnings: list[str] = []
+    if mcu_pad_span_mil >= 240.0:
+        try:
+            from .pcb_gloss_river import place_mcu_tight_passive_macrocell
+
+            macro_groups: list[dict[str, Any]] = []
+            for sp in ordered_specs:
+                if sp["role"] in ("mcu_crystal", "mcu_crystal_cap", "mcu_special_passive", "mcu_cap"):
+                    des_m = sp["des"].upper()
+                    if des_m in comp_by_des:
+                        ancs = [str(sp[k]) for k in ("anchor_mcu_pin", "anchor_mcu_pin_b") if sp.get(k)]
+                        macro_groups.append(
+                            {"comp": comp_by_des[des_m], "role": sp["role"], "anchor_mcu_pins": ancs}
+                        )
+            if macro_groups:
+                mc_res = place_mcu_tight_passive_macrocell(
+                    doc, patcher, mcu_comp, macro_groups, standoff_mil=64.0, row_pitch_mil=74.0
+                )
+                for p_it in mc_res.get("placed") or mc_res.get("placements") or []:
+                    placed_coords[str(p_it["designator"]).upper()] = (float(p_it["x"]), float(p_it["y"]))
+        except Exception as exc:
+            stage_warnings.append(f"place_mcu_tight_passive_macrocell: {type(exc).__name__}: {exc}")
 
     # 4b. STAGE 1 GATE (Placement Gate): Verify 0 out-of-outline, 0 antenna keepout intrusions, & decoupling cap proximity!
     pad_to_comp_s1 = _match_pad_to_comp(doc)
@@ -2279,8 +2019,86 @@ def _layout_and_route_upgraded_4layer_pcb(
             committed[spec["net"]] = res_uf
             return res_uf
 
+        # Route high-priority short local / crystal / power nets (priority < 3) FIRST before planar breakout River-Routing!
         for spec in net_specs:
-            if spec["net"] in locked_coupled_nets:
+            if spec["priority"] >= 3:
+                break
+            if spec["net"] in locked_coupled_nets or committed.get(spec["net"], {}).get("routed"):
+                _release_escape_reservation(spec["net"])
+                continue
+            _route_with_adaptive_grid(spec)
+
+        # Route planar Left/Right 20P Breakout Header banks (priority == 3) via parallel 45° River-Routing
+        # when MCU pad-ring span >= 240 mil (roomy LQFP/QFN/module); miniature EPAD QFNs use L1/L2 multi-layer escape.
+        river_summary: dict[str, Any] = {"bundles": 0, "routed_nets": []}
+        if mcu_pad_span_mil >= 240.0:
+            try:
+                from .pcb_gloss_river import route_bus_river_bundle
+
+                for hdr_role in ("hdr_left", "hdr_right"):
+                    h_sp = next((s for s in plan["sch_specs"] if s["role"] == hdr_role), None)
+                    if not h_sp:
+                        continue
+                    cand_bnets = [
+                        n for n in dict.fromkeys((h_sp.get("nets") or {}).values())
+                        if n
+                        and n.upper() not in ("GND", "3V3", "5V")
+                        and n not in locked_coupled_nets
+                        and n.upper() not in diff_upper_set
+                        and n in spec_by_net
+                        and spec_by_net[n]["priority"] == 3
+                        and not committed.get(n, {}).get("routed")
+                    ]
+                    if len(cand_bnets) >= 3:
+                        for bn in cand_bnets:
+                            _release_escape_reservation(bn)
+                        rv_w = 5.5 if any(bn.upper() in tight_ic_nets_upper for bn in cand_bnets) else 6.8
+                        rv_res = route_bus_river_bundle(
+                            doc,
+                            patcher,
+                            cand_bnets,
+                            layer_id=1,
+                            trace_width_mil=rv_w,
+                            lane_gap_mil=7.5,
+                            min_clearance_mil=6.2,
+                            ref_gnd_layer=inner_gnd_layer,
+                        )
+                        for rn in rv_res.get("routed_nets") or []:
+                            rn_lids = [ln.id for ln in doc.lines.values() if ln.net_name == rn]
+                            committed[rn] = {
+                                "routed": True,
+                                "net": rn,
+                                "width_mil": rv_w,
+                                "high_speed": False,
+                                "segments": [
+                                    {
+                                        "net": rn,
+                                        "layer": ln.layer_id,
+                                        "start_x": ln.start_x,
+                                        "start_y": ln.start_y,
+                                        "end_x": ln.end_x,
+                                        "end_y": ln.end_y,
+                                        "width_mil": ln.width,
+                                    }
+                                    for ln in doc.lines.values()
+                                    if ln.net_name == rn
+                                ],
+                                "vias": [],
+                                "return_gnd_vias": [],
+                                "line_ids": rn_lids,
+                                "via_ids": [],
+                                "failed_pairs": [],
+                            }
+                        if rv_res.get("routed_nets"):
+                            river_summary["bundles"] += int(rv_res.get("bundle_count", 1))
+                            river_summary["routed_nets"].extend(rv_res["routed_nets"])
+                if river_summary["routed_nets"]:
+                    _invalidate_all_router_caches()
+            except Exception as exc:
+                stage_warnings.append(f"route_bus_river_bundle: {type(exc).__name__}: {exc}")
+
+        for spec in net_specs:
+            if spec["net"] in locked_coupled_nets or committed.get(spec["net"], {}).get("routed"):
                 _release_escape_reservation(spec["net"])
                 continue
             _route_with_adaptive_grid(spec)
@@ -2323,7 +2141,7 @@ def _layout_and_route_upgraded_4layer_pcb(
             for pn, pr in committed.items():
                 if pn == fn or pn in locked_coupled_nets or not pr.get("segments"):
                     continue
-                if spec_by_net[pn].get("is_power") or spec_by_net[pn]["priority"] == 0:
+                if spec_by_net[pn].get("is_power") or (mcu_pad_span_mil < 240.0 and spec_by_net[pn]["priority"] == 0):
                     continue
                 segs_ls = [LineString([(s["start_x"], s["start_y"]), (s["end_x"], s["end_y"])]) for s in pr["segments"]]
                 vias_pts = [Point(v["x"], v["y"]).buffer(11.0) for v in (pr.get("vias") or [])]
@@ -2374,6 +2192,22 @@ def _layout_and_route_upgraded_4layer_pcb(
     deferred_pwr_res.clear()
     _invalidate_all_router_caches()
     _tie_unconnected_power_pads()
+
+    # Post-route Glossing: collapse residual A* staircase jogs & chamfer unobstructed 90° turns (protecting coupled diff pairs!)
+    gloss_summary: dict[str, Any] = {}
+    try:
+        from .pcb_gloss_river import gloss_pcb_routes
+
+        gloss_summary = gloss_pcb_routes(
+            doc,
+            patcher,
+            protected_nets=set(locked_coupled_nets) | {"GND", "3V3"},
+            min_clearance_mil=6.3,
+            ref_gnd_layer=inner_gnd_layer,
+        )
+    except Exception as exc:
+        stage_warnings.append(f"gloss_pcb_routes: {type(exc).__name__}: {exc}")
+        gloss_summary = {}
 
     # Post-routing IPC-2152 3V3 widening pass (runs after all temporary escape sentinels are removed so open-space 3V3 segments widen to 15 mil!)
     v33_pad_pts = [(p.center_x, p.center_y) for p in doc.pads.values() if p.net_name.strip().upper() == "3V3"]
@@ -2489,8 +2323,8 @@ def _layout_and_route_upgraded_4layer_pcb(
                     rpt["neg_length_mil"] = dr1.neg_length_mil
                     rpt["skew_mil"] = dr1.length_skew_mil
                     rpt["missing_return_vias"] = s2_diff_after[pk]["missing_return_vias"]
-        except Exception:
-            pass
+        except Exception as exc:
+            stage_warnings.append(f"stage2_diff_pair_gate({pk}): {type(exc).__name__}: {exc}")
 
     stage2_gate = {
         "stage": "stage2_routing_diff_gate",
@@ -2586,10 +2420,11 @@ def _layout_and_route_upgraded_4layer_pcb(
 
         _refine_pcb_silkscreen_aesthetics(out_epcb2)
         doc = parse_epcb2(out_epcb2)
-    except Exception:
-        pass
+    except Exception as exc:
+        stage_warnings.append(f"refine_pcb_silkscreen_aesthetics: {type(exc).__name__}: {exc}")
 
     return {
+        "stage_warnings": stage_warnings,
         "output_epcb2": str(out_epcb2),
         "board_size_mm": (round(board_w * 0.0254, 1), round(board_h * 0.0254, 1)),
         "board_size_mil": (board_w, board_h),
@@ -2752,6 +2587,57 @@ def _write_upgrade_deliverables(
     }
 
 
+def _should_use_island_preserving_mode(
+    src_epcb2: Path,
+    doc: PcbDocument,
+    dropped_periphs: list[dict[str, str]],
+    preserve_peripheral_islands: str | bool,
+    engineer_requirements: dict[str, Any] | None,
+) -> bool:
+    """Decide whether to invoke Frozen-Island incremental MCU surgery vs blank dev-board skeleton synthesis."""
+    if isinstance(preserve_peripheral_islands, bool):
+        return preserve_peripheral_islands
+    mode_s = str(preserve_peripheral_islands or "auto").strip().lower()
+    if mode_s in ("true", "1", "yes", "force", "islands", "preserve"):
+        return True
+    if mode_s in ("false", "0", "no", "devboard", "skeleton"):
+        return False
+    if engineer_requirements:
+        return True
+    # "auto": in-place Frozen-Island surgery requires an existing schematic (.esch2) + routed copper traces (.epcb2),
+    # plus at least one multi-pin (>=4 pads) non-passive custom peripheral IC/module/interface carrying >=2 signal nets.
+    if not doc.lines:
+        return False
+    from ..eprj3.sch_parser import find_esch2_files
+
+    proj_root = src_epcb2.parent.parent if src_epcb2.parent.name.lower() == "pcb" else src_epcb2.parent
+    try:
+        if not find_esch2_files(proj_root):
+            return False
+    except FileNotFoundError:
+        return False
+    comp_by_des = {(c.designator or "").strip().upper(): c for c in doc.components.values()}
+    pwr_re = re.compile(r"^([+\-]?\d+V\d*|VCC.*|VDD.*|VBUS.*|VIN.*|VBAT.*|AVDD.*|DVDD.*)$", re.IGNORECASE)
+    for dp_it in dropped_periphs:
+        des = str(dp_it.get("designator") or "").strip().upper()
+        if re.match(r"^(R|C|L|FB|D|LED|F|TP|MH|FID|DC|BAT|PWR)\d+", des):
+            continue
+        c = comp_by_des.get(des)
+        if c is None:
+            continue
+        c_pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, c.id)]
+        sig_nets = {
+            p.net_name.strip().upper()
+            for p in c_pads
+            if (p.net_name or "").strip()
+            and not is_ground_net_name(p.net_name)
+            and not pwr_re.match(p.net_name.strip())
+        }
+        if len(c_pads) >= 4 and len(sig_nets) >= 2:
+            return True
+    return False
+
+
 def upgrade_mcu_cross_package(
     project_path: str | Path,
     target_mcu: str,
@@ -2760,6 +2646,8 @@ def upgrade_mcu_cross_package(
     mcu_designator: str = "",
     allow_board_expand: bool = True,
     stackup_name: str = "JLC04161H-3313",
+    preserve_peripheral_islands: str | bool = "auto",
+    engineer_requirements: dict[str, Any] | None = None,
     confirmed: bool = False,
     validate_erc_drc: bool = True,
 ) -> dict[str, Any]:
@@ -2767,10 +2655,12 @@ def upgrade_mcu_cross_package(
 
     Safety contract:
     - Always backs up source intact (never mutates source project!).
-    - When `confirmed=False`: runs pure read-only topology analysis & returns `status="CONFIRMATION_REQUIRED"`
-      with full BOM diff, pin migration table, dropped unmodeled peripherals disclosure, board expansion geometry, and `board_pins_draft_h`.
-    - When `confirmed=True`: builds brand-new editable `.eprj3` Schematic + 4-layer PCB via headless EasyEDA Pro +
-      custom PhysicsAwareAStarRouter, verifies official `ERC + DRC` + 86-rule `preflight_check`, and exports deliverables.
+    - Automatically detects custom peripheral islands (`preserve_peripheral_islands="auto"` / `True`) and runs
+      topology-preserving Frozen-Island incremental MCU surgery (+ optional `engineer_requirements`) so real product
+      boards retain 100% of their business peripherals and internal copper traces!
+    - When `confirmed=False`: runs pure read-only topology analysis & returns `status="CONFIRMATION_REQUIRED"`.
+    - When `confirmed=True`: builds framed directly-wired `.eprj3` Schematic + River-Routed/Glossed 4-layer PCB,
+      verifies official `ERC + DRC` + 87-rule `preflight_check`, and exports deliverables.
     """
     src_epcb2 = _resolve_input_epcb2(project_path)
     doc = parse_epcb2(src_epcb2)
@@ -2784,6 +2674,23 @@ def upgrade_mcu_cross_package(
     target_profile = ingest_mcu_datasheet(target_mcu, allow_live_lcsc=True)
     contract = extract_mcu_hardware_contract(target_profile)
     plan = synthesize_universal_upgrade_plan(doc, target_profile, contract, explicit_mcu_des=mcu_designator)
+    dropped_periphs = list(plan.get("dropped_unmodeled_peripherals") or [])
+
+    if _should_use_island_preserving_mode(src_epcb2, doc, dropped_periphs, preserve_peripheral_islands, engineer_requirements):
+        from .circuit_islands import execute_island_preserving_mcu_upgrade
+
+        eff_reqs = dict(engineer_requirements or {})
+        eff_reqs.setdefault("allow_board_expansion", bool(allow_board_expand))
+        return execute_island_preserving_mcu_upgrade(
+            project_path,
+            target_mcu,
+            output_dir=output_dir,
+            mcu_designator=mcu_designator,
+            engineer_requirements=eff_reqs,
+            confirmed=confirmed,
+            validate_erc_drc=validate_erc_drc,
+            allow_live_lcsc=True,
+        )
     rec_w_mm = round(plan["recommended_board_mil"][0] * 0.0254, 1)
     rec_h_mm = round(plan["recommended_board_mil"][1] * 0.0254, 1)
 
@@ -2933,6 +2840,8 @@ def upgrade_mcu_cross_package(
                 }
             )
 
+    exec_stage_warnings: list[str] = []
+
     def _audit_diff_pairs_live(fdoc: PcbDocument) -> list[dict[str, Any]]:
         out_aud: list[dict[str, Any]] = []
         for dp_item in (pcb_res.get("constraints", {}).get("diff_pairs") or []):
@@ -2956,8 +2865,8 @@ def upgrade_mcu_cross_package(
                         "ref_gnd_splits": sum(1 for d in dr.defects if d.code == "REF_GND_SPLIT"),
                     }
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                exec_stage_warnings.append(f"audit_diff_pairs_live({pn}/{nn}): {type(exc).__name__}: {exc}")
         return out_aud
 
     self_heal_rounds: list[dict[str, Any]] = [pcb_res["stage1_gate"], pcb_res["stage2_gate"]]
@@ -3027,10 +2936,8 @@ def upgrade_mcu_cross_package(
                         try:
                             heal_patcher.reshape_pour(pr, full_rect, outline_inset_mil=18.0)
                             repairs_here.append(f"expanded L{pr.layer_id} pour {pr.name or pr.id} to full board minus PROHIBIT")
-                        except Exception:
-                            pass
-
-        # Branch: BOARD_EDGE_RADIATION_NO_FENCE -> add collision-safe outer perimeter SUTURE GND shielding fence vias
+                        except Exception as exc:
+                            exec_stage_warnings.append(f"reshape_pour(L{pr.layer_id}): {type(exc).__name__}: {exc}")
         if fixable_codes & {"BOARD_EDGE_RADIATION_NO_FENCE", "BOARD_EDGE_RADIATION"}:
             fb_poly = _board_bounds_polygon(final_doc)
             if fb_poly is not None and not fb_poly.is_empty:
@@ -3175,8 +3082,8 @@ def upgrade_mcu_cross_package(
                         )
                         if st_h.get("applied"):
                             repairs_here.append(f"{pn}/{nn}: serpentine skew {st_h['skew_before_mil']}->{st_h['skew_after_mil']}mil")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    exec_stage_warnings.append(f"stage3_diff_pair_heal({pn}/{nn}): {type(exc).__name__}: {exc}")
         round_rec["repairs_applied"] = repairs_here
         if not repairs_here:
             break
@@ -3202,10 +3109,21 @@ def upgrade_mcu_cross_package(
 
     # Step E: Export BOM, board_pins.h, ECO.md, and SVG report_upgrade.html
     deliverables = _write_upgrade_deliverables(out_root, plan, sch_res, pcb_res, validation, pf_summary)
+    aesthetic_score: dict[str, Any] = {}
+    try:
+        from ..eprj3.sch_parser import parse_esch2
+        from .open_pattern_distill import compute_board_aesthetic_score
+
+        aesthetic_score = compute_board_aesthetic_score(pcb_doc=final_doc, sch_doc=parse_esch2(sch_file))
+    except Exception as exc:
+        exec_stage_warnings.append(f"compute_board_aesthetic_score: {type(exc).__name__}: {exc}")
+        aesthetic_score = {}
 
     return {
+        "stage_warnings": list(pcb_res.get("stage_warnings") or []) + exec_stage_warnings,
         "ok": True,
         "status": "APPLIED",
+        "mode": "full_board_framed_reconstruction",
         "applied": True,
         "needs_confirmation": False,
         "output_project_dir": str(proj_dir),
@@ -3214,6 +3132,7 @@ def upgrade_mcu_cross_package(
         "output_epcb2": str(pcb_file),
         "deliverables": deliverables,
         "hardware_contract": contract.to_dict(),
+        "aesthetic_score": aesthetic_score,
         "summary": {
             "old_mcu": f"{plan['old_mcu_designator']} {plan['old_mcu_part']} ({plan['old_mcu_package']})",
             "target_mcu": f"{target_profile.part_number} ({target_profile.package}, {target_profile.lcsc_id})",

@@ -31,7 +31,7 @@ from shapely.geometry import LineString, Point
 
 from ..eda.lceda_cli import LcedaCli, detect_lceda_executable
 from ..eprj3.geometry import is_ground_net_name, line_to_geometry, pad_to_geometry, parse_complex_polygon
-from ..eprj3.parser import LinePrimitive, PcbDocument, SafeEpcb2Patcher, ViaPrimitive, parse_epcb2
+from ..eprj3.parser import LinePrimitive, PcbDocument, SafeEpcb2Patcher, ViaPrimitive, pad_belongs_to_comp_id, parse_epcb2
 from .constraints import extract_board_constraints
 from .diff_pair import analyze_diff_pair
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
@@ -176,60 +176,196 @@ def transactional_ripup_and_reroute_net(
     }
 
 
+def _join_v3_records_clean(records: list[str]) -> bytes:
+    """Serialize pipe-delimited V3 `.esch2`/`.epcb2` records ensuring non-last lines end with `|`
+    and the final record has no trailing `|` or trailing newline (prevents EOF tombstone `||\\n` HEAD_NOT_JSON)."""
+    cleaned = [r.strip() for r in records if r.strip() and r.strip() != "|"]
+    if not cleaned:
+        return b""
+    out: list[str] = []
+    last_idx = len(cleaned) - 1
+    for i, rec in enumerate(cleaned):
+        if i < last_idx:
+            if not rec.endswith("|"):
+                rec = rec + "|"
+        else:
+            # Final record must NOT have the inter-record `|` separator; preserve `||` if tombstone (`|||` -> `||`)
+            if rec.endswith("|||"):
+                rec = rec[:-1]
+            elif rec.endswith("|") and not rec.endswith("||"):
+                rec = rec[:-1]
+        out.append(rec)
+    return "\n".join(out).encode("utf-8")
+
+
 def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> None:
-    """Fix minor EasyEDA Pro v4.1 serializer omissions so `lceda-pro format validate` reports 0 schema errors (LF)."""
+    """Fix EasyEDA Pro v3.2/v4.1 serializer omissions so `lceda-pro format validate` reports 0 schema errors (LF)."""
     if sch_file is not None and sch_file.is_file():
-        out_sch: list[str] = []
         raw_bytes = sch_file.read_bytes()
-        changed = b"\r\n" in raw_bytes
-        for raw in raw_bytes.decode("utf-8").splitlines():
-            if "||" in raw and ('"NO_CONNECT"' in raw or '"type":"TEXT"' in raw):
+        lines_s = raw_bytes.decode("utf-8").splitlines()
+        blob_ids: set[str] = set()
+        seen_by_doc: dict[int, set[str]] = {}
+        live_by_doc: dict[int, set[str]] = {}
+        scan_doc_idx = -1
+        for raw in lines_s:
+            if "||" not in raw:
+                continue
+            h_s, r_s = raw.split("||", 1)
+            try:
+                hd_b = json.loads(h_s)
+            except Exception:
+                continue
+            tp_b = hd_b.get("type")
+            if tp_b == "DOCHEAD":
+                scan_doc_idx += 1
+                seen_by_doc.setdefault(scan_doc_idx, set())
+                live_by_doc.setdefault(scan_doc_idx, set())
+                continue
+            rid_b = hd_b.get("id")
+            is_del_s = r_s.strip() in ("", "|")
+            if tp_b == "BLOB" and rid_b and not is_del_s:
+                blob_ids.add(str(rid_b))
+            if scan_doc_idx >= 0 and rid_b is not None:
+                rid_key = rid_b if isinstance(rid_b, str) else json.dumps(rid_b, separators=(",", ":"), ensure_ascii=False)
+                seen_by_doc[scan_doc_idx].add(str(rid_key))
+                if is_del_s:
+                    live_by_doc[scan_doc_idx].discard(str(rid_key))
+                else:
+                    live_by_doc[scan_doc_idx].add(str(rid_key))
+        deleted_by_doc = {di: (seen_by_doc[di] - live_by_doc.get(di, set())) for di in seen_by_doc}
+
+        out_sch: list[str] = []
+        needs_eof_fix = bool(lines_s and (lines_s[-1].endswith("|||") or raw_bytes.endswith((b"||\n", b"||\r\n", b"|\n"))))
+        changed = (b"\r\n" in raw_bytes) or needs_eof_fix
+        cur_doc_idx = -1
+        for raw in lines_s:
+            if not raw.strip() or raw.strip() == "|":
+                changed = True
+                continue
+            if "||" in raw and '"type":"DOCHEAD"' in raw:
+                try:
+                    if json.loads(raw.split("||", 1)[0]).get("type") == "DOCHEAD":
+                        cur_doc_idx += 1
+                except Exception:
+                    pass
+            if "||" in raw and not raw.split("||", 1)[1].strip() in ("", "|"):
                 h, rest = raw.split("||", 1)
-                tail = "|" if rest.endswith("|") else ""  # the last record of a file has no trailing `|`
+                tail = "|" if rest.endswith("|") else ""
                 try:
                     hd = json.loads(h)
-                    body = json.loads(rest.removesuffix("|"))
-                    is_nc = hd.get("type") == "ATTR" and isinstance(body, dict) and body.get("key") == "NO_CONNECT"
-                    # Page-level TEXT saved by v4.1.140 lacks the required `strikeout` (symbol TEXT has partId)
-                    is_page_text = hd.get("type") == "TEXT" and isinstance(body, dict) and "partId" not in body and "strikeout" not in body
-                    if is_nc:
-                        body.setdefault("keyVisible", False)
-                        body.setdefault("valueVisible", False)
-                        body.setdefault("rotation", 0)
-                        for nullable_k in ("align", "color", "fillColor", "fontFamily", "fontSize", "fontWeight", "italic", "underline"):
-                            body.setdefault(nullable_k, None)
-                    if is_page_text:
-                        body["strikeout"] = False
-                    if is_nc or is_page_text:
-                        out_sch.append(f"{h}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}{tail}")
-                        changed = True
-                        continue
+                    tp = hd.get("type")
+                    if tp in ("ATTR", "LINE", "TEXT", "CANVAS", "PREFERENCE", "OBJ"):
+                        body = json.loads(rest.removesuffix("|"))
+                        if isinstance(body, dict):
+                            del_set = deleted_by_doc.get(cur_doc_idx, set())
+                            live_set = live_by_doc.get(cur_doc_idx, set())
+                            if tp == "LINE" and del_set:
+                                lg_id = str(body.get("lineGroup") or "")
+                                if lg_id and lg_id in del_set:
+                                    changed = True
+                                    continue
+                            elif tp == "ATTR" and del_set:
+                                pid_a = str(body.get("parentId") or "")
+                                if pid_a and (
+                                    pid_a in del_set
+                                    or (pid_a not in live_set and any(pid_a.startswith(did) for did in del_set if len(did) >= 8))
+                                ):
+                                    changed = True
+                                    continue
+                            mod_s = False
+                            if tp == "OBJ":
+                                cont = str(body.get("content") or "")
+                                if cont.startswith("blob:") and cont[5:] not in blob_ids:
+                                    # Drop dangling image OBJ whose BLOB record was omitted by legacy .epro2 export
+                                    changed = True
+                                    continue
+                            elif tp == "ATTR":
+                                for k_def, v_def in (
+                                    ("keyVisible", False),
+                                    ("valueVisible", False),
+                                    ("rotation", 0),
+                                    ("strikeout", False),
+                                    ("underline", False),
+                                    ("italic", False),
+                                    ("fontWeight", False),
+                                    ("align", None),
+                                    ("color", None),
+                                    ("fillColor", None),
+                                    ("fontFamily", None),
+                                    ("fontSize", None),
+                                ):
+                                    if k_def not in body:
+                                        body[k_def] = v_def
+                                        mod_s = True
+                            elif tp == "TEXT" and "partId" not in body and "strikeout" not in body:
+                                body["strikeout"] = False
+                                mod_s = True
+                            elif tp == "CANVAS" and "layerBrightness" not in body:
+                                body["layerBrightness"] = "NORMAL"
+                                mod_s = True
+                            elif tp == "PREFERENCE" and "preferenceConfig" not in body:
+                                body["preferenceConfig"] = ""
+                                mod_s = True
+                            if mod_s:
+                                out_sch.append(f"{h}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}{tail}")
+                                changed = True
+                                continue
                 except Exception:
                     pass
             out_sch.append(raw)
         if changed:
-            sch_file.write_bytes(("\n".join(out_sch) + "\n").encode("utf-8"))
+            sch_file.write_bytes(_join_v3_records_clean(out_sch))
 
     if pcb_file is not None and pcb_file.is_file():
         raw_bytes = pcb_file.read_bytes()
         lines = raw_bytes.decode("utf-8").splitlines()
-        deleted_pours: set[str] = set()
+        active_pours: set[str] = set()
+        active_pcb_ids: set[str] = set()
+        pcb_blob_ids: set[str] = set()
+        in_pcb_doc = False
         for raw in lines:
-            if "|||" in raw and '"type":"POUR"' in raw:
+            if "||" not in raw:
+                continue
+            h_p, r_p = raw.split("||", 1)
+            try:
+                hd_p = json.loads(h_p)
+            except Exception:
+                continue
+            tp_p = hd_p.get("type")
+            if tp_p == "DOCHEAD":
                 try:
-                    hd = json.loads(raw.split("|||", 1)[0])
-                    if hd.get("type") == "POUR" and hd.get("id"):
-                        deleted_pours.add(str(hd["id"]))
+                    bd_dh = json.loads(r_p.removesuffix("|"))
+                    in_pcb_doc = bd_dh.get("docType") == "PCB"
                 except Exception:
-                    pass
+                    in_pcb_doc = False
+                continue
+            rid_p = hd_p.get("id")
+            is_del = r_p.strip() in ("", "|")
+            if tp_p == "BLOB" and rid_p and not is_del:
+                pcb_blob_ids.add(str(rid_p))
+            if in_pcb_doc and rid_p is not None:
+                rid_s = rid_p if isinstance(rid_p, str) else json.dumps(rid_p, separators=(",", ":"), ensure_ascii=False)
+                if is_del:
+                    active_pcb_ids.discard(str(rid_s))
+                    if tp_p == "POUR":
+                        active_pours.discard(str(rid_s))
+                else:
+                    active_pcb_ids.add(str(rid_s))
+                    if tp_p == "POUR":
+                        active_pours.add(str(rid_s))
+
         out_pcb: list[str] = []
-        changed = b"\r\n" in raw_bytes
+        needs_pcb_eof = bool(lines and (lines[-1].endswith("|||") or raw_bytes.endswith((b"||\n", b"||\r\n"))))
+        changed = (b"\r\n" in raw_bytes) or needs_pcb_eof
         for raw in lines:
+            if not raw.strip() or raw.strip() == "|":
+                changed = True
+                continue
             if "||" not in raw:
                 out_pcb.append(raw)
                 continue
             h, rest = raw.split("||", 1)
-            if rest.strip() == "|":
+            if rest.strip() in ("", "|"):
                 out_pcb.append(raw)
                 continue
             try:
@@ -238,24 +374,77 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
                 out_pcb.append(raw)
                 continue
             t = hd.get("type")
-            if t == "PRIMITIVE" and rest.endswith("|"):
+            tail = "|" if rest.endswith("|") else ""
+            if t == "POURED":
+                pid_raw = hd.get("id")
+                parent_id = ""
+                if isinstance(pid_raw, list) and len(pid_raw) >= 2:
+                    parent_id = str(pid_raw[1])
+                elif isinstance(pid_raw, str):
+                    try:
+                        arr_p = json.loads(pid_raw)
+                        if isinstance(arr_p, list) and len(arr_p) >= 2:
+                            parent_id = str(arr_p[1])
+                    except Exception:
+                        pass
+                if parent_id and parent_id not in active_pours:
+                    changed = True
+                    continue
+            elif t == "TEARDROP":
                 try:
-                    body = json.loads(rest[:-1])
-                    if isinstance(body, dict) and "display" not in body:
-                        body["display"] = True
-                        out_pcb.append(f"{h}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}|")
+                    td_body = json.loads(rest.removesuffix("|"))
+                    refs = td_body.get("refs") if isinstance(td_body, dict) else None
+                    if isinstance(refs, list) and any(str(rf) not in active_pcb_ids for rf in refs if rf):
                         changed = True
                         continue
                 except Exception:
                     pass
-            elif t == "POURED" and deleted_pours:
-                pid_raw = str(hd.get("id") or "")
-                if any(f'"{dp}"' in pid_raw for dp in deleted_pours):
-                    changed = True
-                    continue
+            elif t == "OBJ":
+                try:
+                    obj_body = json.loads(rest.removesuffix("|"))
+                    cont_p = str(obj_body.get("content") or "") if isinstance(obj_body, dict) else ""
+                    if cont_p.startswith("blob:") and cont_p[5:] not in pcb_blob_ids:
+                        changed = True
+                        continue
+                except Exception:
+                    pass
+            elif t in ("PRIMITIVE", "CANVAS", "PREFERENCE", "COMPONENT", "ATTR"):
+                try:
+                    body = json.loads(rest.removesuffix("|"))
+                    if isinstance(body, dict):
+                        mod_p = False
+                        if t == "PRIMITIVE" and "display" not in body:
+                            body["display"] = True
+                            mod_p = True
+                        elif t == "CANVAS" and "layerBrightness" not in body:
+                            body["layerBrightness"] = "NORMAL"
+                            mod_p = True
+                        elif t == "PREFERENCE" and "preferenceConfig" not in body:
+                            body["preferenceConfig"] = ""
+                            mod_p = True
+                        elif t == "COMPONENT" and "footprintPrimitives" not in body:
+                            body["footprintPrimitives"] = True
+                            mod_p = True
+                        elif t == "ATTR":
+                            for k_def, v_def in (
+                                ("italic", False),
+                                ("fontWeight", False),
+                                ("align", None),
+                                ("strikeout", False),
+                                ("underline", False),
+                            ):
+                                if k_def not in body:
+                                    body[k_def] = v_def
+                                    mod_p = True
+                        if mod_p:
+                            out_pcb.append(f"{h}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}{tail}")
+                            changed = True
+                            continue
+                except Exception:
+                    pass
             out_pcb.append(raw)
         if changed:
-            pcb_file.write_bytes(("\n".join(out_pcb) + "\n").encode("utf-8"))
+            pcb_file.write_bytes(_join_v3_records_clean(out_pcb))
 
 
 def _offline_clearance_violation_points(
@@ -340,6 +529,7 @@ def verify_and_self_heal_pcb(
     inner_pwr_layer: int | None = None,
     min_clearance_mil: float = 7.5,
     protected_nets: set[str] | None = None,
+    protected_line_ids: set[str] | None = None,
     auto_heal_silkscreen: bool = True,
     auto_heal_pour: bool = False,
     auto_heal_edge_vias: bool = True,
@@ -352,11 +542,14 @@ def verify_and_self_heal_pcb(
     proj_dir = Path(project_dir)
     eprj3_path = next(proj_dir.glob("*.eprj3"), None)
     pcb_file = next(proj_dir.rglob("*.epcb2"), None)
-    sch_file = next(proj_dir.rglob("*.esch2"), None)
+    sch_files_all = sorted(proj_dir.rglob("*.esch2"))
+    sch_file = sch_files_all[0] if sch_files_all else None
     if pcb_file is None:
         raise FileNotFoundError(f"未在 {proj_dir} 中找到 .epcb2 文件")
 
-    sanitize_v3_schema_files(sch_file, pcb_file)
+    for sf_it in sch_files_all:
+        sanitize_v3_schema_files(sf_it, None)
+    sanitize_v3_schema_files(None, pcb_file)
     has_lceda = bool(validate_erc_drc and detect_lceda_executable() is not None)
     cli = LcedaCli() if has_lceda else None
 
@@ -378,11 +571,14 @@ def verify_and_self_heal_pcb(
     pf_findings: list[dict[str, Any]] = []
     diff_pair_audit: list[dict[str, Any]] = []
     protected_u = {n.strip().upper() for n in (protected_nets or set()) if n}
+    prot_lids = set(protected_line_ids or set())
 
     native_drc_runs = 0
     total_round_cap = max(1, int(max_rounds)) + (1 if cli is not None else 0)
     for r_idx in range(1, total_round_cap + 1):
-        sanitize_v3_schema_files(sch_file, pcb_file)
+        for sf_it in sch_files_all:
+            sanitize_v3_schema_files(sf_it, None)
+        sanitize_v3_schema_files(None, pcb_file)
         drc_raw_dict: dict[str, Any] | None = None
         round_warnings: list[str] = []
 
@@ -472,18 +668,28 @@ def verify_and_self_heal_pcb(
         if run_native_now:
             native_drc_runs += 1
             fv_pcb = cli.format_validate(pcb_file)
-            fv_sch = cli.format_validate(sch_file) if sch_file else None
+            fv_sch_list = [cli.format_validate(sf_it) for sf_it in sch_files_all]
+            sch_err_sum = sum(f.error_count for f in fv_sch_list)
+            sch_all_ok = all(f.ok for f in fv_sch_list)
             validation["pcb_format_errors"] = fv_pcb.error_count
-            validation["sch_format_errors"] = fv_sch.error_count if fv_sch else 0
-            validation["format_ok"] = fv_pcb.ok and (fv_sch.ok if fv_sch else True)
-            if run_erc and sch_file is not None and eprj3_path is not None and (fv_sch is None or fv_sch.ok):
+            validation["sch_format_errors"] = sch_err_sum
+            validation["format_ok"] = fv_pcb.ok and sch_all_ok
+            if run_erc and sch_file is not None and eprj3_path is not None and sch_all_ok:
                 try:
                     erc = cli.run_native_erc(eprj3_path, headless=True)
+                    if not erc.ran:
+                        import time as _t_erc
+                        _t_erc.sleep(2.5)
+                        erc = cli.run_native_erc(eprj3_path, headless=True)
                     validation.update({"erc_ran": erc.ran, "erc_passed": erc.passed, "erc_errors": erc.error_count})
                 except Exception as exc:
                     _record_warn(f"run_native_erc: {type(exc).__name__}: {exc}")
             if fv_pcb.ok and eprj3_path is not None:
                 drc = cli.run_native_drc(eprj3_path, headless=True, rebuild_copper=True, save_after_rebuild=True)
+                if not drc.ran:
+                    import time as _t_drc
+                    _t_drc.sleep(2.5)
+                    drc = cli.run_native_drc(eprj3_path, headless=True, rebuild_copper=True, save_after_rebuild=True)
                 sanitize_v3_schema_files(sch_file, pcb_file)
                 drc_raw_dict = drc.raw if isinstance(drc.raw, dict) else None
                 validation.update(
@@ -491,6 +697,7 @@ def verify_and_self_heal_pcb(
                         "drc_ran": drc.ran,
                         "drc_passed": drc.passed,
                         "drc_clearance": drc.clearance_error_count,
+                        "drc_non_clearance": max(0, int(drc.total_leaf_errors) - int(drc.clearance_error_count)),
                         "drc_total": drc.total_leaf_errors,
                     }
                 )
@@ -498,8 +705,28 @@ def verify_and_self_heal_pcb(
                 doc, eff_gnd_l, eff_pwr_l, cset, pf_findings, crit_cnt, warn_cnt, diff_pair_audit, missing_ret_pairs, skew_pairs, offline_clr_hits, fixable_codes = _audit_offline()
                 validation["offline_clearance_count"] = len(offline_clr_hits)
 
+        inner_plane_by_net_u: dict[str, tuple[str, int]] = {}
+        if eff_gnd_l is not None:
+            inner_plane_by_net_u["GND"] = ("GND", eff_gnd_l)
+        for pr_ip in doc.pours.values():
+            if pr_ip.layer_id not in (1, 2) and pr_ip.net_name:
+                inner_plane_by_net_u[pr_ip.net_name.strip().upper()] = (pr_ip.net_name.strip(), pr_ip.layer_id)
+        has_gnd_unrouted = any(
+            str(f.get("code")) == "UNROUTED_NET"
+            and (
+                (is_ground_net_name(str(f.get("net_name") or "")) and eff_gnd_l is not None)
+                or str(f.get("net_name") or "").strip().upper() in inner_plane_by_net_u
+            )
+            for f in pf_findings
+        )
         has_drc_clearance = (validation["drc_clearance"] > 0) or (not validation["drc_ran"] and len(offline_clr_hits) > 0)
-        needs_heal = bool(fixable_codes or missing_ret_pairs or skew_pairs or (auto_heal_drc_clearance and has_drc_clearance))
+        needs_heal = bool(
+            fixable_codes
+            or has_gnd_unrouted
+            or missing_ret_pairs
+            or skew_pairs
+            or (auto_heal_drc_clearance and has_drc_clearance)
+        )
         round_rec: dict[str, Any] = {
             "round": r_idx,
             "critical_count": crit_cnt,
@@ -509,6 +736,7 @@ def verify_and_self_heal_pcb(
             "offline_clearance_count": len(offline_clr_hits),
             "fixable_codes_seen": sorted(
                 fixable_codes
+                | ({"UNROUTED_GND_ISLAND"} if has_gnd_unrouted else set())
                 | ({"MISSING_RETURN_VIA"} if missing_ret_pairs else set())
                 | ({"DRC_CLEARANCE"} if (auto_heal_drc_clearance and has_drc_clearance) else set())
             ),
@@ -526,6 +754,85 @@ def verify_and_self_heal_pcb(
         # ---- Execute Deterministic Self-Healing Repairs ----
         heal_patcher = SafeEpcb2Patcher(doc)
         repairs: list[str] = []
+
+        # 0. Post-repour pinched-off / orphan SMD plane pad (GND or inner power plane) -> stitch into inner plane or nearest same-net anchor
+        if has_gnd_unrouted:
+            comps_by_len = sorted(doc.components.values(), key=lambda c: len(c.id), reverse=True)
+            g_router = PhysicsAwareAStarRouter(
+                doc, grid_mil=2.5, routing_layers=(1, 2), ref_gnd_layer=eff_gnd_l or 2, min_clearance_mil=6.05, via_hole_mil=12.0, via_dia_mil=22.0
+            )
+            stitched_n = 0
+            plane_findings = [
+                f for f in pf_findings
+                if str(f.get("code")) == "UNROUTED_NET"
+                and (
+                    (is_ground_net_name(str(f.get("net_name") or "")) and eff_gnd_l is not None)
+                    or str(f.get("net_name") or "").strip().upper() in inner_plane_by_net_u
+                )
+            ]
+            handled_plane_nets: set[str] = set()
+            for f in plane_findings:
+                raw_pnet = str(f.get("net_name") or "GND").strip()
+                pnet_u = "GND" if is_ground_net_name(raw_pnet) else raw_pnet.upper()
+                if pnet_u in handled_plane_nets:
+                    continue
+                handled_plane_nets.add(pnet_u)
+                pnet_actual, plane_lid = ("GND", int(eff_gnd_l)) if pnet_u == "GND" else inner_plane_by_net_u[pnet_u]
+                des_set_p = {
+                    str(d).strip().upper()
+                    for fp in plane_findings
+                    if ("GND" if is_ground_net_name(str(fp.get("net_name") or "")) else str(fp.get("net_name") or "").strip().upper()) == pnet_u
+                    for d in (fp.get("designators") or [])
+                }
+                loc_pads = [
+                    p for fp in plane_findings
+                    if ("GND" if is_ground_net_name(str(fp.get("net_name") or "")) else str(fp.get("net_name") or "").strip().upper()) == pnet_u
+                    and fp.get("location_mil")
+                    for p in doc.pads.values()
+                    if (("GND" if is_ground_net_name(p.net_name) else (p.net_name or "").strip().upper()) == pnet_u)
+                    and math.hypot(p.center_x - float(fp["location_mil"][0]), p.center_y - float(fp["location_mil"][1])) <= 25.0
+                ]
+                cids_p = {c.id for c in comps_by_len if (c.designator or "").strip().upper() in des_set_p}
+                for lp in loc_pads:
+                    ow = next((c.id for c in comps_by_len if pad_belongs_to_comp_id(lp.id, c.id)), "")
+                    if ow:
+                        cids_p.add(ow)
+                if cids_p:
+                    try:
+                        from .cross_pkg_upgrade import _attach_smd_pads_to_inner_plane
+
+                        att_p = _attach_smd_pads_to_inner_plane(
+                            doc, heal_patcher, g_router, pnet_actual, plane_lid,
+                            stub_width_mil=7.5, min_pad_clr_mil=6.1, only_comp_ids=cids_p,
+                        )
+                        stitched_n += int(att_p.get("connected", 0))
+                    except Exception as exc:
+                        _record_warn(f"stitch_plane_island({pnet_actual}): {type(exc).__name__}: {exc}")
+                loc_pad_ids = {lp.id for lp in loc_pads}
+                anchors_xy: list[tuple[float, float, int]] = [
+                    (v.center_x, v.center_y, 12) for v in doc.vias.values()
+                    if (("GND" if is_ground_net_name(v.net_name) else (v.net_name or "").strip().upper()) == pnet_u)
+                ] + [
+                    (p.center_x, p.center_y, p.layer_id) for p in doc.pads.values()
+                    if p.id not in loc_pad_ids and (("GND" if is_ground_net_name(p.net_name) else (p.net_name or "").strip().upper()) == pnet_u)
+                ]
+                for lp in loc_pads:
+                    if anchors_xy:
+                        cands_a = sorted(anchors_xy, key=lambda a: math.hypot(a[0] - lp.center_x, a[1] - lp.center_y) + (0.0 if a[2] in (12, lp.layer_id) else 30.0))[:5]
+                        for ax_p, ay_p, al_p in cands_a:
+                            if math.hypot(ax_p - lp.center_x, ay_p - lp.center_y) < 1.0:
+                                continue
+                            g_router._spatial_rev = (-1, -1, -1, -1)
+                            rg = g_router.route_two_points(pnet_actual, (lp.center_x, lp.center_y), lp.layer_id, (ax_p, ay_p), al_p, trace_width_mil=5.8, allow_vias=True)
+                            if rg.get("routed"):
+                                from .layout_router import commit_route_to_doc_and_patcher
+
+                                commit_route_to_doc_and_patcher(doc, heal_patcher, rg)
+                                anchors_xy.append((lp.center_x, lp.center_y, lp.layer_id))
+                                stitched_n += 1
+                                break
+            if stitched_n > 0:
+                repairs.append(f"stitched {stitched_n} pinched-off inner-plane pad(s)")
 
         # 1. Silkscreen out-of-board / overlap pad
         if fixable_codes & {"SILKSCREEN_OUT_OF_BOARD", "SILKSCREEN_OVERLAP_PAD"}:
@@ -608,6 +915,8 @@ def verify_and_self_heal_pcb(
                     pnet = str(f["net_name"])
                     target_w = float(cset.power_min_widths_mil.get(pnet) or (f.get("metrics") or {}).get("recommended_min_width_mil") or 18.0)
                     for ln in list(doc.lines.values()):
+                        if ln.id in prot_lids:
+                            continue
                         if ln.net_name.upper() == pnet.upper() and ln.width < target_w - 0.5:
                             f_obs_w = _build_foreign_obstacles(doc, {pnet}, ln.layer_id)
                             ls = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
@@ -650,7 +959,12 @@ def verify_and_self_heal_pcb(
 
         # 6. DRC clearance errors (native or offline) -> transactional rip-up & reroute offending non-locked tracks at 7.5mil!
         if auto_heal_drc_clearance and has_drc_clearance:
-            locked_u = cset.diff_net_names_upper() | protected_u
+            prot_line_nets_u = {
+                doc.lines[lid_p].net_name.strip().upper()
+                for lid_p in prot_lids
+                if lid_p in doc.lines and doc.lines[lid_p].net_name
+            }
+            locked_u = cset.diff_net_names_upper() | protected_u | prot_line_nets_u
             offending_nets: list[str] = []
             for _, _, onet in offline_clr_hits:
                 if onet and not is_ground_net_name(onet) and onet.upper() not in locked_u and onet not in offending_nets:
@@ -712,8 +1026,11 @@ def verify_and_self_heal_pcb(
         shutil.move(str(heal_tmp), str(proj_dir))
         eprj3_path = next(proj_dir.glob("*.eprj3"), None)
         pcb_file = next(proj_dir.rglob("*.epcb2"), None)
-        sch_file = next(proj_dir.rglob("*.esch2"), None)
-        sanitize_v3_schema_files(sch_file, pcb_file)
+        sch_files_all = sorted(proj_dir.rglob("*.esch2"))
+        sch_file = sch_files_all[0] if sch_files_all else None
+        for sf_it in sch_files_all:
+            sanitize_v3_schema_files(sf_it, None)
+        sanitize_v3_schema_files(None, pcb_file)
 
     crit_final = sum(1 for f in pf_findings if str(f.get("severity")).upper() == "CRITICAL")
     warn_final = sum(1 for f in pf_findings if str(f.get("severity")).upper() == "WARNING")

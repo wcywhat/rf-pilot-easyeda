@@ -671,15 +671,32 @@ class PhysicsAwareAStarRouter:
             self.in_board = self.in_board & (~locked_mask)
             self.via_in_board = self.via_in_board & (~locked_mask)
 
-        # Vectorized solid reference GND plane map on ref_gnd_layer
-        gnd_geom = build_layer_copper_geometry(doc, self.ref_gnd_layer, "GND")
-        self.gnd_plane_geom = gnd_geom
-        if not gnd_geom.is_empty and not gnd_geom.buffer(-10.0).is_empty:
-            self.has_solid_gnd_plane = True
-            self.gnd_solid = self.in_board & contains_xy(gnd_geom.buffer(-10.0), xx, yy)
-        else:
-            self.has_solid_gnd_plane = False
-            self.gnd_solid = np.ones((self.ny, self.nx), dtype=bool)
+        # Vectorized solid reference plane map per routing layer (L1 references Inner1, L2 references Inner_{N-1})
+        cu_stack = doc.copper_layer_ids()
+        def _plane_solid_mask(plane_lid: int) -> tuple[bool, Any, Any]:
+            p_net = "GND"
+            if not any(pr.layer_id == plane_lid and is_ground_net_name(pr.net_name) for pr in doc.pours.values()):
+                alt = next((pr.net_name for pr in doc.pours.values() if pr.layer_id == plane_lid and pr.net_name), "")
+                if alt:
+                    p_net = alt
+            gm = build_layer_copper_geometry(doc, plane_lid, p_net)
+            if not gm.is_empty and not gm.buffer(-10.0).is_empty:
+                return True, gm, (self.in_board & contains_xy(gm.buffer(-10.0), xx, yy))
+            return False, gm, np.ones((self.ny, self.nx), dtype=bool)
+
+        self.has_solid_gnd_plane, self.gnd_plane_geom, self.gnd_solid = _plane_solid_mask(self.ref_gnd_layer)
+        self.ref_solid_by_layer: dict[int, Any] = {}
+        for r_lid in self.routing_layers:
+            adj_plane = self.ref_gnd_layer
+            if len(cu_stack) >= 4:
+                if r_lid == cu_stack[0]:
+                    adj_plane = cu_stack[1]
+                elif r_lid == cu_stack[-1]:
+                    adj_plane = cu_stack[-2]
+            if adj_plane == self.ref_gnd_layer:
+                self.ref_solid_by_layer[r_lid] = self.gnd_solid
+            else:
+                _, _, self.ref_solid_by_layer[r_lid] = _plane_solid_mask(adj_plane)
 
         # STRtree query window for O(log N) local obstacle extraction on huge 8-layer boards
         self._query_window = self.roi_poly.buffer(80.0)
@@ -787,6 +804,46 @@ class PhysicsAwareAStarRouter:
                     self._rasterize_geom(geom, half_w_clr, bmask)
                     self._rasterize_geom(geom, via_rad_clr, via_blocked)
 
+            # Crystal body same-layer keepout for all foreign non-GND nets (eliminates CRYSTAL_UNDERNEATH_ROUTING!)
+            if not is_ground_net_name(net_name):
+                for comp_x in self.doc.components.values():
+                    if comp_x.layer_id != lid:
+                        continue
+                    des_xu = (comp_x.designator or "").strip().upper()
+                    blob_xu = " ".join(
+                        str(v)
+                        for v in (
+                            comp_x.attrs.get("Name"),
+                            comp_x.attrs.get("Value"),
+                            comp_x.attrs.get("Manufacturer Part"),
+                            comp_x.attrs.get("DeviceName"),
+                            comp_x.attrs.get("FootprintName"),
+                        )
+                        if v
+                    ).upper()
+                    is_xtal_comp = bool(re.match(r"^(?:[YX]\d+|XTAL)", des_xu)) or (
+                        any(k in blob_xu for k in ("MHZ", "XTAL", "CRYSTAL"))
+                        and (
+                            not re.match(r"^(?:U|IC)\d+", des_xu)
+                            or any(k in blob_xu for k in ("XTAL", "CRYSTAL", "SMD3225", "SMD2016", "HC-49", "X3225"))
+                        )
+                    )
+                    if not is_xtal_comp:
+                        continue
+                    own_xtal_nets = {
+                        p.net_name.strip().upper()
+                        for p in self.doc.pads.values()
+                        if pad_belongs_to_comp_id(p.id, comp_x.id) and p.net_name
+                    }
+                    if not ignore_u.isdisjoint(own_xtal_nets):
+                        continue
+                    xbody_raw = component_body_box(self.doc, comp_x)
+                    xbody_geom = unary_union([shapely_box(*xbody_raw), Point(comp_x.x, comp_x.y).buffer(60.0)])
+                    if not xbody_geom.is_empty and xbody_geom.intersects(self._query_window):
+                        f_geoms.append(xbody_geom)
+                        self._rasterize_geom(xbody_geom, half_w_clr, bmask)
+                        self._rasterize_geom(xbody_geom, via_rad_clr, via_blocked)
+
             blocked[lid] = bmask
             xtalk[lid] = xmask
             foreign_unions[lid] = STRtree(f_geoms) if f_geoms else None
@@ -866,10 +923,20 @@ class PhysicsAwareAStarRouter:
     ) -> dict[str, Any]:
         """Run 8-direction (45°) multi-layer A* from `(start_xy, start_layer)` to `(end_xy, end_layer)`."""
         t0 = time.perf_counter()
-        if start_layer not in self.routing_layers:
-            start_layer = self.routing_layers[0]
-        if end_layer not in self.routing_layers:
-            end_layer = self.routing_layers[0]
+        start_is_th = (start_layer == 12)
+        end_is_th = (end_layer == 12)
+        if (not start_is_th and start_layer not in self.routing_layers) or (
+            not end_is_th and end_layer not in self.routing_layers
+        ):
+            return {
+                "routed": False,
+                "reason": "endpoint layer outside routing_layers",
+                "net": net_name,
+                "segments": [],
+                "vias": [],
+                "expansions": 0,
+                "elapsed_s": 0.0,
+            }
 
         blocked, via_blocked, xtalk, foreign_unions = self._build_layer_obstacles(
             net_name, trace_width_mil, high_speed=high_speed, ignore_nets=ignore_nets
@@ -877,40 +944,49 @@ class PhysicsAwareAStarRouter:
         sx, sy = self._xy_to_grid(start_xy[0], start_xy[1])
         ex, ey = self._xy_to_grid(end_xy[0], end_xy[1])
 
+        start_lids = list(self.routing_layers) if start_is_th else [start_layer]
+        end_lids = list(self.routing_layers) if end_is_th else [end_layer]
+
         # If outward launch directions are specified (e.g. coupled diff-pair cardinal stems), shield the back-side
         # stem corridors so A* always exits `start` forward (<=90°) and enters `end` toward the pads (<=90°).
-        for lx, gx, gy, dvec in ((start_layer, sx, sy, start_dir), (end_layer, ex, ey, end_dir)):
+        for lids_grp, gx, gy, dvec in ((start_lids, sx, sy, start_dir), (end_lids, ex, ey, end_dir)):
             if dvec is None:
                 continue
             dx_b, dy_b = -float(dvec[0]), -float(dvec[1])
             px_b, py_b = -dy_b, dx_b
-            bmask_l = blocked[lx]
             steps_back = max(4, int(round(36.0 / max(self.grid_mil, 1.0))))
             half_lat = max(1, int(round(10.0 / max(self.grid_mil, 1.0))))
-            for sb in range(1, steps_back + 1):
-                for lat in range(-half_lat, half_lat + 1):
-                    bx = int(round(gx + dx_b * sb + px_b * lat))
-                    by = int(round(gy + dy_b * sb + py_b * lat))
-                    if 0 <= bx < self.nx and 0 <= by < self.ny:
-                        bmask_l[by, bx] = True
+            for lx in lids_grp:
+                bmask_l = blocked[lx]
+                for sb in range(1, steps_back + 1):
+                    for lat in range(-half_lat, half_lat + 1):
+                        bx = int(round(gx + dx_b * sb + px_b * lat))
+                        by = int(round(gy + dy_b * sb + py_b * lat))
+                        if 0 <= bx < self.nx and 0 <= by < self.ny:
+                            bmask_l[by, bx] = True
 
-        # Unblock exact pad-center start/end grid cells (and 1-cell escape if pad sits slightly off-grid)
-        for lx, gx, gy in ((start_layer, sx, sy), (end_layer, ex, ey)):
-            blocked[lx][gy, gx] = False
+        # Unblock exact pad-center start/end grid cells on all layers connected by that pad/barrel
+        for lx in start_lids:
+            blocked[lx][sy, sx] = False
+        for lx in end_lids:
+            blocked[lx][ey, ex] = False
 
         layer_idx = {lid: i for i, lid in enumerate(self.routing_layers)}
-        s_li = layer_idx[start_layer]
-        e_li = layer_idx[end_layer]
+        start_lis = {layer_idx[lx] for lx in start_lids}
+        end_lis = {layer_idx[lx] for lx in end_lids}
 
         def _heur(ix: int, iy: int, li: int) -> float:
             dx, dy = abs(ix - ex), abs(iy - ey)
-            return (max(dx, dy) + 0.41421356 * min(dx, dy)) * self.grid_mil + (160.0 if li != e_li else 0.0)
+            return (max(dx, dy) + 0.41421356 * min(dx, dy)) * self.grid_mil + (0.0 if li in end_lis else 160.0)
 
         pq: list[tuple[float, float, int, int, int, int]] = []
-        start_state = (s_li, sx, sy)
-        heapq.heappush(pq, (_heur(sx, sy, s_li), 0.0, s_li, sx, sy, -1))
-        best_g: dict[tuple[int, int, int], float] = {start_state: 0.0}
-        parent: dict[tuple[int, int, int], tuple[int, int, int] | None] = {start_state: None}
+        best_g: dict[tuple[int, int, int], float] = {}
+        parent: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
+        for s_li_it in sorted(start_lis):
+            start_state = (s_li_it, sx, sy)
+            heapq.heappush(pq, (_heur(sx, sy, s_li_it), 0.0, s_li_it, sx, sy, -1))
+            best_g[start_state] = 0.0
+            parent[start_state] = None
 
         bend_penalty = 14.0
         via_penalty = 200.0 if not high_speed else 280.0
@@ -925,22 +1001,23 @@ class PhysicsAwareAStarRouter:
             if g_cur > best_g.get(st, 1e18) + 1e-6:
                 continue
             expansions += 1
-            if li == e_li and ix == ex and iy == ey:
+            if (li in end_lis) and ix == ex and iy == ey:
                 found_state = st
                 break
 
             lid = self.routing_layers[li]
             bmask = blocked[lid]
             xmask = xtalk[lid]
+            rmask = self.ref_solid_by_layer.get(lid, self.gnd_solid)
 
             for d_i, (ddx, ddy, dmult) in enumerate(_DIRS_8):
                 nx, ny = ix + ddx, iy + ddy
                 if not (0 <= nx < self.nx and 0 <= ny < self.ny) or bmask[ny, nx]:
                     continue
-                if start_dir is not None and li == s_li and ix == sx and iy == sy:
+                if start_dir is not None and (li in start_lis) and ix == sx and iy == sy:
                     if ddx * start_dir[0] + ddy * start_dir[1] < -1e-6:
                         continue
-                if end_dir is not None and li == e_li and nx == ex and ny == ey:
+                if end_dir is not None and (li in end_lis) and nx == ex and ny == ey:
                     # Entering end_xy toward pads moves along `-end_dir`
                     if ddx * (-end_dir[0]) + ddy * (-end_dir[1]) < -1e-6:
                         continue
@@ -949,7 +1026,7 @@ class PhysicsAwareAStarRouter:
                 step_c = dmult * self.grid_mil
                 if d_prev != -1 and d_prev != d_i:
                     step_c += bend_penalty
-                if split_penalty > 0.0 and not self.gnd_solid[ny, nx]:
+                if split_penalty > 0.0 and not rmask[ny, nx]:
                     step_c += split_penalty
                 if xtalk_penalty > 0.0 and xmask[ny, nx]:
                     step_c += xtalk_penalty
@@ -1132,6 +1209,7 @@ class PhysicsAwareAStarRouter:
         trace_width_mil: float = 8.0,
         high_speed: bool = False,
         add_hs_return_gnd_vias: bool = True,
+        max_expansions: int = 160000,
     ) -> dict[str, Any]:
         """Route all pads of `net_name` via multi-source Steiner 45° branching."""
         pads = [p for p in self.doc.pads.values() if p.net_name.strip().upper() == net_name.strip().upper()]
@@ -1154,7 +1232,7 @@ class PhysicsAwareAStarRouter:
             }
 
         p0 = pads[0]
-        tree_nodes: list[tuple[float, float, int]] = [(p0.center_x, p0.center_y, 1 if p0.layer_id == 12 else p0.layer_id)]
+        tree_nodes: list[tuple[float, float, int]] = [(p0.center_x, p0.center_y, p0.layer_id)]
         # Seed any surviving locked lines on this net into tree_nodes
         for ln in self.doc.lines.values():
             if ln.net_name.strip().upper() == net_name.strip().upper():
@@ -1178,7 +1256,7 @@ class PhysicsAwareAStarRouter:
                 key=lambda t: t[2],
             )
             (sx, sy, sla), pb, _ = best
-            lb = 1 if pb.layer_id == 12 else pb.layer_id
+            lb = pb.layer_id
             res = self.route_two_points(
                 net_name,
                 (sx, sy),
@@ -1188,6 +1266,7 @@ class PhysicsAwareAStarRouter:
                 trace_width_mil=trace_width_mil,
                 high_speed=high_speed,
                 allow_vias=True,
+                max_expansions=max_expansions,
             )
             tot_t += res.get("elapsed_s", 0.0)
             tot_exp += res.get("expansions", 0)
@@ -2158,8 +2237,7 @@ def auto_place_clean_silkscreen(
                 math.isfinite(near_d)
                 and (
                     own_d > 85.0
-                    or own_d + 10.0 >= near_d
-                    or (own_d > 16.0 and near_d < 55.0 and near_cd + 12.0 < own_cd)
+                    or (own_d > 16.0 and (own_d + 10.0 >= near_d or (near_d < 55.0 and near_cd + 12.0 < own_cd)))
                 )
             )
             return own_d, near_d, is_ambig
@@ -2222,7 +2300,7 @@ def auto_place_clean_silkscreen(
                     for dx_in in (0.0, -95.0, 95.0):
                         cands.append((round(cx - 0.5 * tw + dx_in, 1), round(cb[3] + dy_in, 1), 0.0, 0))
 
-            for ring in (7.0, 12.0, 18.0, 25.0, 34.0, 45.0, 58.0, 72.0, 84.0):
+            for ring in (3.8, 5.2, 7.0, 12.0, 18.0, 25.0, 34.0, 45.0, 58.0, 72.0, 84.0):
                 ring_pts = [
                     (cx - 0.5 * tw, cb[3] + ring),
                     (cx - 0.5 * tw, cb[1] - ring - th),
@@ -2230,8 +2308,12 @@ def auto_place_clean_silkscreen(
                     (cb[2] + ring, cy - 0.5 * th),
                     (cb[0], cb[3] + ring),
                     (cb[2] - tw, cb[3] + ring),
+                    (cb[0] - 0.45 * tw, cb[3] + ring),
+                    (cb[2] - 0.55 * tw, cb[3] + ring),
                     (cb[0], cb[1] - ring - th),
                     (cb[2] - tw, cb[1] - ring - th),
+                    (cb[0] - 0.45 * tw, cb[1] - ring - th),
+                    (cb[2] - 0.55 * tw, cb[1] - ring - th),
                     (cb[0] - ring - tw, cb[3] - th),
                     (cb[2] + ring, cb[3] - th),
                     (cb[0] - ring - tw, cb[1]),
@@ -2240,7 +2322,7 @@ def auto_place_clean_silkscreen(
                 for px, py in ring_pts:
                     cands.append((round(px, 1), round(py, 1), 0.0, 0))
 
-            for ring in (8.0, 15.0, 24.0, 36.0, 50.0, 68.0):
+            for ring in (4.0, 6.0, 8.0, 15.0, 24.0, 36.0, 50.0, 68.0):
                 cands.extend(
                     [
                         (round(cb[0] - ring, 1), round(cy - 0.5 * tw, 1), 90.0, 1),

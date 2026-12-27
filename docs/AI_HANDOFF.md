@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（301 项测试；34 个 MCP/Agent 工具；87 条确定性规则）
+## 二、当前已完成的核心架构与功能（321 项测试；34 个 MCP/Agent 工具；87 条确定性规则）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -61,7 +61,7 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 301 项自动化与实机测试
+# 1. 跑全套 321 项自动化与实机测试
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）
@@ -118,3 +118,21 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 1. **点亮多厂商大模型兼容性排行榜（`benchmarks/LEADERBOARD.md`）**：当前代码底座已锁定，配置 DeepSeek / 豆包（Volcengine Ark）/ 通义千问 / Kimi / GLM 的 `.env` API Key 或本地 Ollama 后，运行 `rf-pilot bench --vendors configured --out benchmarks`（或在 Trae / Claude Code / Cursor 宿主跑完后运行 `rf-pilot archive-host-bench`）将通过厂商数从 `1 / 12` 提升至 `4~6 / 12`。
 2. **补充视觉截图与实机演示视频**：将 `report_reshape_plan.html`、改版前后 SVG 对比图及嘉立创客户端飞镜头高亮/实时重塑录屏放入文档与赛事提交页。
 3. **实物 PCB 打样回板测试（2027-01）**：嘉立创打样改版前后对比板，补充上电与 VNA $S_{11}/S_{21}$ 实测数据。
+
+
+## 七、Wave-1 结项验收记录（保原板外设孤岛增量换芯 + 开源规范蒸馏颜值重塑，`Gemini Neon (XHigh)` 3 轮红军终审 `VERDICT: APPROVED`）
+
+- **Final Completed Checkpoint（已全部落盘、模块化重构并经 `Gemini Neon (XHigh)` 3 轮红军终审签收 `VERDICT: APPROVED`，全仓 321 项测试通过）**：
+  - **6 大新增模块化核心文件（外设孤岛模块严格 `<= 1,500` 行）**：
+    1. `src/rf_pilot/engine/island_partition.py`（`1,488` 行）：网表图分割 + 铜线图叶子剪枝，将定制工程切分为 `Surgery Island` 与 `Frozen Peripheral Islands`（`100%` 锁定外设器件坐标与内部铜线 `max Δxy=0.0 mil`），统一跨页多标签原理图网络别名，并在 L2 高速时钟下方保护内电层参考平面；
+    2. `src/rf_pilot/engine/island_pinmux.py`（`1,486` 行）：硬件外设实例级连贯匈牙利引脚复用匹配（`USB`、`I2C1/2/3`、`SPI1/2/3`、`I2S2/3`、`UART`、`ADC`、`DAC`、`PWM`、`TIM`、Camera 总线）及 `engineer_requirements` 约束注入；
+    3. `src/rf_pilot/engine/circuit_islands.py`（`1,489` 行）：保原板外设孤岛就地增量换芯执行器（`preserve_peripheral_islands="true"|"auto"`），与 `cross_pkg_upgrade.py`（`preserve_peripheral_islands="false"` 通用五域开发板重绘）无缝双模协同，全链路接入 `self_heal.py` 与 `visual_review.py::inspect_rendered_png_pixels`；
+    4. `src/rf_pilot/engine/open_pattern_distill.py` + `src/rf_pilot/data/distilled_open_priors.json`：从 10 块真实开源/工程板（13 页 `.esch2`）确定性蒸馏原理图与 PCB 审美先验（直连率中位数 `96.15%`、阻容正交率 `99.81%`、退耦间距分位数 `72.2/102.5/157.0 mil`）及 `0..100` 量化评分器 `compute_board_aesthetic_score`；
+    5. `src/rf_pilot/engine/sch_block_layout.py`：自适应双线工程图框 + 标题栏 + 功能分区虚线框 + 粗体标题 + `Power-up (+Y)/GND-down (-Y)` 直连走线与 16 种直连子电路拓扑；
+    6. `src/rf_pilot/engine/pcb_gloss_river.py`：主控紧耦合无源宏单元排阵、共线扇出过孔排、等距 45° 半角斜接 `River-Routing` 平行线束及路由后 `Glossing` 理线器 `gloss_pcb_routes`。
+  - **4 块实机基准验收签收指标（`Gemini Neon (XHigh)` 3 轮红军终审 `VERDICT: APPROVED`）**：
+    - **`WIFI3`**（27→37 器件，`ESP32-S3 -> STM32F405RGT6 C15742`）：25/25 (`100%`) 外设与 152/152 (`100%`) 内部铜线锁定（`max Δxy=0.0 mil`），`38/38` (`100%`) 布通，`0` 飞线，`format=0`、原生 `ERC=0`、原生 `DRC=0`、87 项预检 `0 CRITICAL`，美学评分 **`75.5 → 88.7`**；
+    - **`AD9833`**（DDS + 7 阶 Chebyshev 滤波器 + 4×SMA，`L2` 载板 → `STM32F405RGT6 C15742` + 2L→4L）：77/77 (`100%`) 外设与 336/336 (`100%`) 内部铜线锁定（`max Δxy=0.0 mil`），`33/33` (`100%`) 布通，`0` 飞线，`format=0`、原生 `ERC=0`、`drc_non_clearance=0`、`new_surgery_drc_clearance=0`、87 项预检 `0 CRITICAL`，美学评分 **`83.5`**；
+    - **开发板美学升级 `STM32 -> STM32F405RGT6`**：`format=0`、`ERC=0`、`DRC=0`、`0 CRITICAL / 0 WARNING`、`pixel_findings=0`，美学评分 **`92.7`**；
+    - **开发板美学升级 `STM32 -> ESP32-C3-WROOM-02D-N4`**：`format=0`、`ERC=0`、`DRC=0`、`0 CRITICAL / 0 WARNING`、`pixel_findings=0`，美学评分 **`88.7`**。
+  - **Wave-2 演进路线（`Gemini Neon (XHigh)` 红军终审备注的 4 项非阻断优化方向）**：① 背面高密板晶振赋予最高优先级抢占 `OSC_IN/OSC_OUT` 紧邻法向槽位（进一步压短 `AD9833` 背面晶振线长）；② 底层镜像位号丝印文字包围盒对未接线 `NC` 焊盘微距外扩避让；③ 异网参考面换层自动就近补缝合退耦电容与外设岛缺失 I2C 上拉电阻一键联动注入；④ `visual_review.py` 多页原理图导出 PNG 文件名后缀与 `lceda-pro` 实际标签页序严格对齐。

@@ -266,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     p_umcu.add_argument("--mcu-des", default="", help="Optional source MCU designator (auto-detected if omitted)")
     p_umcu.add_argument("--no-expand", action="store_true", help="Disallow automatic board outline expansion")
     p_umcu.add_argument("--stackup", default="JLC04161H-3313", help="Target 4-layer stackup preset (default: JLC04161H-3313)")
+    p_umcu.add_argument("--preserve-islands", default="auto", choices=["auto", "true", "false"], help="Preserve custom source peripheral islands and internal traces (default: auto)")
+    p_umcu.add_argument("--requirements-json", default="", help="Optional JSON string of engineer_requirements (e.g. '{\"upgrade_to_4layer\": true}')")
     p_umcu.add_argument("--confirm", action="store_true", help="Confirm execution (without --confirm runs read-only plan preview)")
     p_umcu.add_argument("--no-erc-drc", action="store_true", help="Skip official lceda-pro ERC/DRC validation")
     p_umcu.add_argument("--out", default="output/mcu_cross_upgrade", help="Output directory for upgraded .eprj3, BOM, board_pins.h, ECO.md & HTML report")
@@ -1076,6 +1078,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "upgrade-mcu":
         from rf_pilot.mcp_server import upgrade_mcu_cross_package_json
 
+        eng_reqs = json.loads(args.requirements_json) if getattr(args, "requirements_json", "") else None
         res_u = upgrade_mcu_cross_package_json(
             project_path=args.project,
             target_mcu=args.target,
@@ -1083,6 +1086,8 @@ def main(argv: list[str] | None = None) -> int:
             mcu_designator=args.mcu_des,
             allow_board_expand=not args.no_expand,
             stackup_name=args.stackup,
+            preserve_peripheral_islands=getattr(args, "preserve_islands", "auto"),
+            engineer_requirements=eng_reqs,
             confirmed=bool(args.confirm),
             validate_erc_drc=not args.no_erc_drc,
         )

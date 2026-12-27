@@ -1378,10 +1378,12 @@ def upgrade_mcu_cross_package_json(
     mcu_designator: str = "",
     allow_board_expand: bool = True,
     stackup_name: str = "JLC04161H-3313",
+    preserve_peripheral_islands: str = "auto",
+    engineer_requirements: dict[str, Any] | None = None,
     confirmed: bool = False,
     validate_erc_drc: bool = True,
 ) -> dict[str, Any]:
-    """Cross-package / cross-architecture MCU upgrade (Schematic rebuild + 4-layer board expansion + modular placement + custom 45° multi-layer A* routing + native ERC/DRC)."""
+    """Cross-package / cross-architecture MCU upgrade (Frozen-Island incremental surgery or framed full-board synthesis + River-Routing/Glossing + native ERC/DRC)."""
     try:
         return engine_upgrade_mcu_cross_package(
             project_path=project_path,
@@ -1390,6 +1392,8 @@ def upgrade_mcu_cross_package_json(
             mcu_designator=mcu_designator,
             allow_board_expand=allow_board_expand,
             stackup_name=stackup_name,
+            preserve_peripheral_islands=preserve_peripheral_islands,
+            engineer_requirements=engineer_requirements,
             confirmed=confirmed,
             validate_erc_drc=validate_erc_drc,
         )
@@ -1405,10 +1409,12 @@ def mcp_upgrade_mcu_cross_package(
     mcu_designator: str = "",
     allow_board_expand: bool = True,
     stackup_name: str = "JLC04161H-3313",
+    preserve_peripheral_islands: str = "auto",
+    engineer_requirements: dict[str, Any] | None = None,
     confirmed: bool = False,
     validate_erc_drc: bool = True,
 ) -> str:
-    """Reusable cross-package / cross-architecture MCU upgrade engine (e.g. STM32F103C8T6 -> ESP32-S3-WROOM-1-N16R8): analyzes source peripherals, removes obsolete support parts, upgrades undersized LDO/bulk caps, maps headers with zero crossing, rebuilds editable Schematic (ERC=0), imports real LCSC footprints to 4-layer PCB, expands outline with all-layer antenna keepout + inner GND/3V3 planes, routes all nets via custom 45° multi-layer A* router, and runs native EasyEDA ERC/DRC + 86-rule preflight. Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
+    """Reusable cross-package / cross-architecture MCU upgrade engine: automatically preserves custom source peripheral islands (`preserve_peripheral_islands="auto"` / `"true"`, freezing business peripherals & internal copper traces while executing hardware-capability pinmux + incremental surgery + optional `engineer_requirements` like `upgrade_to_4layer` / `power_swap` / `add_subcircuits`), or builds framed directly-wired hierarchical schematics + tight macro-cell River-Routed & Glossed 4-layer PCBs on dev boards, verified via native EasyEDA ERC/DRC + 87-rule preflight. Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
     kw = dict(
         project_path=project_path,
         target_mcu=target_mcu,
@@ -1416,6 +1422,8 @@ def mcp_upgrade_mcu_cross_package(
         mcu_designator=mcu_designator,
         allow_board_expand=allow_board_expand,
         stackup_name=stackup_name,
+        preserve_peripheral_islands=preserve_peripheral_islands,
+        engineer_requirements=engineer_requirements,
         confirmed=confirmed,
         validate_erc_drc=validate_erc_drc,
     )

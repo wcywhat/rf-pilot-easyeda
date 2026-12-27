@@ -285,6 +285,40 @@
 
 ---
 
+### 📋 提示词模板 8B：保原板外设孤岛增量跨封装换主控（`preserve_peripheral_islands="true"` + `engineer_requirements`，100% 锁定模拟/射频/传感器外设）
+
+> 适用场景：板子上已经有调好的模拟前端、射频链路、传感器或高压功率孤岛（如 DDS+Chebyshev 滤波器+SMA 射频口、Wi-Fi 传感器模组），只想**原地只换主控芯片+私有晶振/退耦/复位**，同时把外设器件坐标与内部铜线 `100%` 锁死不动（`max Δxy = 0.0 mil`）。
+
+**第 1 轮（只读分区、外设实例匈牙利引脚映射与约束预览，零文件修改）：**
+```text
+我想把 `<工程路径，例如 cases/wifi3_custom_board.eprj3>` 的主控原地跨封装升级为 `<目标主控型号或C编号，例如 STM32F405RGT6 / C15742>`，但必须 **100% 锁死原板外设电路与走线不动**。
+我的工程需求（`engineer_requirements`）是：`<例如：保留 USB、I2C1 传感器总线与 SPI1 射频模块各自独立硬件外设实例，2 层升 4 层并在 L2 高速时钟下方保护参考平面>`。
+第一步请调用 `upgrade_mcu_cross_package(project_path=..., target_mcu=..., preserve_peripheral_islands="true", engineer_requirements=..., confirmed=false)` 做只读预演，告诉我：
+1) 划分出的 `Surgery Island`（仅替换旧主控及私有晶振/退耦/复位）与 `Frozen Peripheral Islands`（锁定的外设器件数与内部铜线数）；
+2) 硬件外设实例连贯的引脚复用映射表（USB/I2C/SPI/UART/ADC/PWM 等）及跨页网络别名统一结果；
+3) 如需将 2 层载板升至 4 层或追加器件时的改动范围；
+先不要修改任何文件，等我确认后再动手。
+```
+
+**第 2 轮（确认后执行保孤岛增量换芯 + 45° River-Routing/Glossing + 自愈与像素级审板闭环）：**
+```text
+孤岛划分与引脚映射确认无误，请调用 `upgrade_mcu_cross_package(..., preserve_peripheral_islands="true", engineer_requirements=..., confirmed=true)` 执行增量手术：
+- 保持 `Frozen Peripheral Islands` 器件坐标与内部铜线 100% 零偏移（`max Δxy = 0.0 mil`）；
+- 生成带双线工程图框与 `Power-up/GND-down` 直连走线的层次化原理图、45° `River-Routing` + `Glossing` PCB 布线；
+- 跑完 `self_heal.py` 自愈、像素域视觉巡检 `inspect_rendered_png_pixels` 及官方 `format validate + ERC + DRC` 后，把冻结校验指标、布通率、美学前后评分与改版工程路径发给我。
+```
+
+**对应 CLI 命令：**
+```powershell
+# 1. 只读预演孤岛分区与匈牙利外设引脚复用（不传 --confirm，零落盘）
+.venv\Scripts\python.exe -m rf_pilot.cli upgrade-mcu <工程路径> --target STM32F405RGT6 --preserve-islands true --requirements-json requirements.json --out output/island_surgery
+
+# 2. 确认后执行保孤岛增量换芯（也支持 --preserve-islands auto 自动识别定制板 vs 开发板）
+.venv\Scripts\python.exe -m rf_pilot.cli upgrade-mcu <工程路径> --target STM32F405RGT6 --preserve-islands true --requirements-json requirements.json --confirm --out output/island_surgery
+```
+
+---
+
 ### 📋 提示词模板 9：通用声明式任意外设扩展（以给 ESP32-S3 板加 0.96 寸 I2C OLED 屏 + 状态 LED 为例，全局 81 项体检自动自愈）
 
 > 原理：**零外设硬编码**！无论是 OLED 屏、LED 指示灯、独立按键、蜂鸣器三极管驱动、温湿度/IMU 传感器、SD 卡槽还是 CAN/RS485，都走同一套通用声明式 `add_subcircuit` 引擎，并且改完自动过全局 81 项体检 + 嘉立创原生 DRC 自愈交卷门（`self_heal.py`）。
@@ -375,7 +409,7 @@
 | **一键生产包 (`export_manufacturing_pack`)** | 官方 Gerber ZIP（含钻孔）、官方与自产 BOM/坐标、`fab_notes.md`、可选 3D STEP；在临时副本里重新铺铜后导出，不修改源工程 | 格式错误、间距错误、未连通、器件本体重叠或原生 DRC 没跑成时拒绝导出（`BLOCKED_BY_DRC`）；其余 DRC 类别只在 `drc_total` 中报告；不代替下单 |
 | **安全 GPIO 重映射 (场景 C)** | ESP32-S3/ESP32/STM32 全系列/RP2040 安全空闲脚识别（含 STM32 SWD/BOOT0/JTAG/PC13~15 防呆）；原理图剥离与重连；先清 PCB 旧焊盘走线再改 `PAD_NET`；尝试防撞折线拉线；生成 `board_pins.h` 与 `ECO.md` | 剩余 0 个安全空闲 GPIO 时绝不强占 Flash/PSRAM/Strapping/SWD/BOOT0/已占用脚；局部走线过密受阻时保留干净 `PAD_NET` 飞线并在 `ECO.md` 提醒人工拉线，不推挤全板其它信号总线 |
 | **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册、内置库或立创系统库在线抓取原厂 PDF；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔 + `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
-| **主控换芯：跨架构 / 跨封装重绘 (`mcu_contract.py` + `upgrade_mcu_cross_package`)** | **零芯片型号硬编码**！面向最小系统/开发板跨厂商换芯（已实测乐鑫 `ESP32-C3` 模组、ST `STM32F405RGT6` LQFP-64 `U1.1+U1.2` 双单元+双 `VCAP`+外部 `8MHz` 晶振、沁恒 `CH32V203G6U6` `0.4mm` QFN-28 RISC-V 及虚构芯片盲测）：五域契约提取 → 多单元符号全放置与电源脚连通硬校验 → 错峰无叠字原理图（`ERC=0`）→ 4 层 PCB 耦合差分 45° 蛇形 + 100% 布通 + 丝印零压盘/零压孔/零归属错乱 + 原生 `DRC=0` + 87 项体检 `0 CRITICAL / 0 WARNING` | 本质是**通用最小系统/开发板跨主控重构器**而非任意商用整机保拓扑局部换芯器：原板上的非标行业外设（如电机桥、专用模拟前端、摄像头座）不会静默假装保留，而是显式列入预览与 `ECO.md` 第四节 `dropped_unmodeled_peripherals`；对 500 器件 8 层 DDR4/BGA 大板诚实转 `MANUAL_REVIEW` |
+| **主控换芯：双模跨封装重构（`upgrade_mcu_cross_package`）** | **模式 ① 保原板外设孤岛增量换芯**（`preserve_peripheral_islands="true"\|"auto"` + `engineer_requirements`）：`island_partition.py` + `island_pinmux.py` + `circuit_islands.py` 将定制板切分为 `Surgery Island` 与 `Frozen Peripheral Islands`（**`100%` 锁定外设器件坐标与内部铜线 `max Δxy=0.0 mil`**），执行外设实例级匈牙利引脚映射、跨页网名统一、开源美学蒸馏层次化直连原理图（`sch_block_layout.py`）与 45° `River-Routing` + `Glossing`（`pcb_gloss_river.py`）及 L2 高速时钟参考面屏蔽；**模式 ② 通用五域开发板重绘**（`preserve_peripheral_islands="false"`，`mcu_contract.py`）：零芯片硬编码提取 5 域契约、多单元符号全放置与电源脚连通校验、4 层耦合差分 45° 蛇形等长 + 100% 布通 + `self_heal.py` + `inspect_rendered_png_pixels` + 原生 `ERC=0 / DRC=0` | 在 `preserve_peripheral_islands="false"` 模式下，原板非标行业外设（如电机桥、专用模拟前端、摄像头座）不会静默假装保留，而是显式列入预览与 `ECO.md` 第四节 `dropped_unmodeled_peripherals`（若需保留定制模拟/射频/传感器外设，请使用 `preserve_peripheral_islands="true"` 或 `"auto"`）；对 500 器件 8 层 DDR4/BGA 大板诚实转 `MANUAL_REVIEW` |
 | **多模态看图审板与 V1/V2 工程 Diff (`visual_board_review` + `diff_project_versions`)** | 导出真实 `lceda-pro` 顶层 WebGL PCB 与原理图高清 PNG（6L/8L 大板原生极速出图），抓原理图叠字与 PCB 丝印压孔/归属不清/倒置并在 `confirmed=True` 下执行零压孔退化的 1 轮自动精修；通用对比任意 V1 vs V2 工程的 BOM/换料费、引脚迁移、走线/皮秒时序、禁布区与风险消长 | `visual_board_review` 在未传 `confirmed=True` 时绝不修改工程；无外部多模态视觉 API Key 时自动使用内置高精几何版面美学规则稳定运行（不伪造大模型视觉评语） |
 | **6~8+ 层 Linux SoC 大板审计与核心锁区局部外科手术 (`audit_highspeed_bus_and_pmic` + `tune_bus_group_delay`)** | 1 秒内完成 16 组高速总线皮秒 `ToF`（区分外层微带/内层带状线/过孔 Z 延时）与跨层速度陷阱检出、8 层双参考面跨分割、Via Stub $\lambda/4$ 谐振、多路 PMIC 电源树/过孔阵列载流/BGA 背面高频退耦审计；自动硬锁定 BGA/DDR/PMIC/eMMC 核心区（0 破坏），在外围宽敞走廊完成局部安全 45° 皮秒级蛇形等长（如 RK3566 `RGMII_PHY_RX` `35.32→24.52 ps PASS`）、耐压修复与异网换层缝合电容补齐，过官方 `format validate` 0 新增错与 8 层 0 碰撞复验 | **绝不宣称全自动推倒重画 565 球 BGA / LPDDR4 扇出与 8 层全板布线**：所有位于核心锁定区内的 DDR/BGA 走线保持 100% 哈希零改动；外围走廊确实无碰撞空位时诚实保留并汇报，绝不强塞引发短路 |
 | **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件与 `auto_lock_core_zones` 保护、小阻容推挤）；自研 `STRtree` 加速 45° 任意 N 层（`routing_layers="auto"` + `roi_bbox`）Steiner A\* 与耦合差分 45° 蛇形等长重布；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版中小板全板布线与 6~8 层大板 ROI 锁区局部修正**，不是 500 器件 8 层 DDR4/BGA 全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
