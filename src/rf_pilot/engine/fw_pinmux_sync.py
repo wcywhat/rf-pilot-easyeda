@@ -186,19 +186,19 @@ TIM1_TRIG:D2S0=6,D2S4=6 | TIM1_CH1:D2S1=6,D2S3=6,D2S6=0 | TIM1_CH2:D2S2=6,D2S6=0
 TIM8_UP:D2S1=7 | TIM8_CH1:D2S2=7,D2S2=0 | TIM8_CH2:D2S3=7,D2S2=0 | TIM8_CH3:D2S4=7,D2S2=0 | TIM8_CH4:D2S7=7 | TIM8_TRIG:D2S7=7 | TIM8_COM:D2S7=7
 """)
 
-# STM32F4 AF Table (DS8626 Table 9 / DS10314 Table 9)
+# STM32F405/F407 AF Table (DS8626 Table 9) + F411 overlay (DS10314 Table 9)
 _STM32F4_SIG_PINS: dict[str, dict[str, str]] = _parse_af_spec("""
-I2C1_SCL:PB6=AF4,PB8=AF4 | I2C1_SDA:PB7=AF4,PB9=AF4 | I2C1_SMBA:PB5=AF4 | I2C2_SCL:PB10=AF4,PF1=AF4,PH4=AF4 | I2C2_SDA:PB11=AF4,PF0=AF4,PH5=AF4,PB3=AF9,PB9=AF9
-I2C3_SCL:PA8=AF4,PH7=AF4 | I2C3_SDA:PC9=AF4,PH8=AF4,PB4=AF9,PB8=AF9 | SPI1_NSS:PA4=AF5,PA15=AF5 | SPI1_SCK:PA5=AF5,PB3=AF5 | SPI1_MISO:PA6=AF5,PB4=AF5 | SPI1_MOSI:PA7=AF5,PB5=AF5
+I2C1_SCL:PB6=AF4,PB8=AF4 | I2C1_SDA:PB7=AF4,PB9=AF4 | I2C1_SMBA:PB5=AF4 | I2C2_SCL:PB10=AF4,PF1=AF4,PH4=AF4 | I2C2_SDA:PB11=AF4,PF0=AF4,PH5=AF4
+I2C3_SCL:PA8=AF4,PH7=AF4 | I2C3_SDA:PC9=AF4,PH8=AF4 | SPI1_NSS:PA4=AF5,PA15=AF5 | SPI1_SCK:PA5=AF5,PB3=AF5 | SPI1_MISO:PA6=AF5,PB4=AF5 | SPI1_MOSI:PA7=AF5,PB5=AF5
 SPI2_NSS:PB9=AF5,PB12=AF5,PI0=AF5 | SPI2_SCK:PB10=AF5,PB13=AF5,PC7=AF5,PD3=AF5,PI1=AF5 | SPI2_MISO:PB14=AF5,PC2=AF5,PI2=AF5 | SPI2_MOSI:PB15=AF5,PC3=AF5,PI3=AF5
 I2S2_WS:PB9=AF5,PB12=AF5,PI0=AF5 | I2S2_CK:PB10=AF5,PB13=AF5,PC7=AF5,PD3=AF5,PI1=AF5 | I2S2_SD:PB15=AF5,PC3=AF5,PI3=AF5 | I2S2_MCK:PC6=AF5
-SPI3_NSS:PA4=AF6,PA15=AF6 | SPI3_SCK:PB3=AF6,PC10=AF6 | SPI3_MISO:PB4=AF6,PC11=AF6 | SPI3_MOSI:PB5=AF6,PC12=AF6,PD6=AF5
-I2S3_WS:PA4=AF6,PA15=AF6 | I2S3_CK:PB3=AF6,PC10=AF6 | I2S3_SD:PB5=AF6,PC12=AF6,PD6=AF5 | I2S3_MCK:PC7=AF6
+SPI3_NSS:PA4=AF6,PA15=AF6 | SPI3_SCK:PB3=AF6,PC10=AF6 | SPI3_MISO:PB4=AF6,PC11=AF6 | SPI3_MOSI:PB5=AF6,PC12=AF6
+I2S3_WS:PA4=AF6,PA15=AF6 | I2S3_CK:PB3=AF6,PC10=AF6 | I2S3_SD:PB5=AF6,PC12=AF6 | I2S3_MCK:PC7=AF6
 SPI4_NSS:PE4=AF5,PE11=AF5 | SPI4_SCK:PE2=AF5,PE12=AF5 | SPI4_MISO:PE5=AF5,PE13=AF5 | SPI4_MOSI:PE6=AF5,PE14=AF5
-USART1_TX:PA9=AF7,PB6=AF7,PA15=AF7 | USART1_RX:PA10=AF7,PB7=AF7,PB3=AF7 | USART1_CK:PA8=AF7 | USART1_CTS:PA11=AF7 | USART1_RTS:PA12=AF7
+USART1_TX:PA9=AF7,PB6=AF7 | USART1_RX:PA10=AF7,PB7=AF7 | USART1_CK:PA8=AF7 | USART1_CTS:PA11=AF7 | USART1_RTS:PA12=AF7
 USART2_CTS:PA0=AF7,PD3=AF7 | USART2_RTS:PA1=AF7,PD4=AF7 | USART2_TX:PA2=AF7,PD5=AF7 | USART2_RX:PA3=AF7,PD6=AF7 | USART2_CK:PA4=AF7,PD7=AF7
 USART3_TX:PB10=AF7,PC10=AF7,PD8=AF7 | USART3_RX:PB11=AF7,PC11=AF7,PD9=AF7 | USART3_CK:PB12=AF7,PC12=AF7,PD10=AF7 | USART3_CTS:PB13=AF7,PD11=AF7 | USART3_RTS:PB14=AF7,PD12=AF7
-UART4_TX:PA0=AF8,PC10=AF8 | UART4_RX:PA1=AF8,PC11=AF8 | UART5_TX:PC12=AF8 | UART5_RX:PD2=AF8 | USART6_TX:PC6=AF8,PG14=AF8,PA11=AF8 | USART6_RX:PC7=AF8,PG9=AF8,PA12=AF8
+UART4_TX:PA0=AF8,PC10=AF8 | UART4_RX:PA1=AF8,PC11=AF8 | UART5_TX:PC12=AF8 | UART5_RX:PD2=AF8 | USART6_TX:PC6=AF8,PG14=AF8 | USART6_RX:PC7=AF8,PG9=AF8
 CAN1_RX:PA11=AF9,PB8=AF9,PD0=AF9,PI9=AF9 | CAN1_TX:PA12=AF9,PB9=AF9,PD1=AF9,PH13=AF9 | CAN2_RX:PB5=AF9,PB12=AF9 | CAN2_TX:PB6=AF9,PB13=AF9
 USB_DM:PA11=AF10 | USB_DP:PA12=AF10 | DAC_OUT1:PA4=ANALOG | DAC_OUT2:PA5=ANALOG
 TIM1_CH1:PA8=AF1,PE9=AF1 | TIM1_CH2:PA9=AF1,PE11=AF1 | TIM1_CH3:PA10=AF1,PE13=AF1 | TIM1_CH4:PA11=AF1,PE14=AF1
@@ -212,28 +212,71 @@ SYS_JTMS-SWDIO:PA13=AF0 | SYS_JTCK-SWCLK:PA14=AF0 | SYS_JTDI:PA15=AF0 | SYS_JTDO
 RCC_OSC_IN:PH0=OSC,PD0=OSC | RCC_OSC_OUT:PH1=OSC,PD1=OSC | RCC_OSC32_IN:PC14=OSC32 | RCC_OSC32_OUT:PC15=OSC32
 """)
 
-_STM32F1_SIG_PINS: dict[str, dict[str, str]] = {k: dict(v) for k, v in _STM32F4_SIG_PINS.items() if not k.startswith(("I2C3_", "SPI4_", "USART6_", "CAN2_"))}
-_STM32F1_SIG_PINS.update(_parse_af_spec("""
-I2C1_SCL:PB6=DEFAULT,PB8=REMAP | I2C1_SDA:PB7=DEFAULT,PB9=REMAP | I2C2_SCL:PB10=DEFAULT | I2C2_SDA:PB11=DEFAULT
-SPI2_NSS:PB12=DEFAULT | SPI2_SCK:PB13=DEFAULT | SPI2_MISO:PB14=DEFAULT | SPI2_MOSI:PB15=DEFAULT | I2S2_WS:PB12=DEFAULT | I2S2_CK:PB13=DEFAULT | I2S2_SD:PB15=DEFAULT
-SPI3_MOSI:PB5=DEFAULT,PC12=REMAP | USART1_TX:PA9=DEFAULT,PB6=REMAP | USART1_RX:PA10=DEFAULT,PB7=REMAP | UART4_TX:PC10=DEFAULT | UART4_RX:PC11=DEFAULT
-TIM2_CH1:PA0=DEFAULT,PA15=REMAP | RCC_OSC_IN:PD0=OSC | RCC_OSC_OUT:PD1=OSC
+_STM32F411_SIG_PINS: dict[str, dict[str, str]] = {k: dict(v) for k, v in _STM32F4_SIG_PINS.items()}
+_STM32F411_SIG_PINS.update(_parse_af_spec("""
+I2C2_SDA:PB11=AF4,PB3=AF9,PB9=AF9 | I2C3_SDA:PC9=AF4,PB4=AF9,PB8=AF9
+SPI3_MOSI:PB5=AF6,PC12=AF6,PD6=AF5 | I2S3_SD:PB5=AF6,PC12=AF6,PD6=AF5
+USART1_TX:PA9=AF7,PB6=AF7,PA15=AF7 | USART1_RX:PA10=AF7,PB7=AF7,PB3=AF7
+USART6_TX:PC6=AF8,PA11=AF8 | USART6_RX:PC7=AF8,PA12=AF8
 """))
 
-_STM32G4_SIG_PINS: dict[str, dict[str, str]] = {k: dict(v) for k, v in _STM32F4_SIG_PINS.items()}
-_STM32G4_SIG_PINS.update(_parse_af_spec("""
-I2C1_SCL:PA13=AF4,PA15=AF4,PB8=AF4 | I2C1_SDA:PA14=AF4,PB7=AF4,PB9=AF4 | I2C2_SCL:PA9=AF4,PC4=AF4,PF6=AF4 | I2C2_SDA:PA8=AF4,PF0=AF4
-I2C3_SCL:PA8=AF2,PC8=AF8 | I2C3_SDA:PB5=AF8,PC9=AF8,PC11=AF8 | RCC_OSC_IN:PF0=OSC | RCC_OSC_OUT:PF1=OSC
+# STM32F103 Independent AF/Remap Table (DS5319 / RM0008 — no Ports H/I, no F4 AFx numbers)
+_STM32F1_SIG_PINS: dict[str, dict[str, str]] = _parse_af_spec("""
+I2C1_SCL:PB6=DEFAULT,PB8=REMAP | I2C1_SDA:PB7=DEFAULT,PB9=REMAP | I2C1_SMBA:PB5=DEFAULT | I2C2_SCL:PB10=DEFAULT | I2C2_SDA:PB11=DEFAULT
+SPI1_NSS:PA4=DEFAULT,PA15=REMAP | SPI1_SCK:PA5=DEFAULT,PB3=REMAP | SPI1_MISO:PA6=DEFAULT,PB4=REMAP | SPI1_MOSI:PA7=DEFAULT,PB5=REMAP
+SPI2_NSS:PB12=DEFAULT | SPI2_SCK:PB13=DEFAULT | SPI2_MISO:PB14=DEFAULT | SPI2_MOSI:PB15=DEFAULT
+I2S2_WS:PB12=DEFAULT | I2S2_CK:PB13=DEFAULT | I2S2_SD:PB15=DEFAULT | I2S2_MCK:PC6=DEFAULT
+SPI3_NSS:PA15=DEFAULT,PA4=REMAP | SPI3_SCK:PB3=DEFAULT,PC10=REMAP | SPI3_MISO:PB4=DEFAULT,PC11=REMAP | SPI3_MOSI:PB5=DEFAULT,PC12=REMAP
+I2S3_WS:PA15=DEFAULT,PA4=REMAP | I2S3_CK:PB3=DEFAULT,PC10=REMAP | I2S3_SD:PB5=DEFAULT,PC12=REMAP | I2S3_MCK:PC7=DEFAULT
+USART1_TX:PA9=DEFAULT,PB6=REMAP | USART1_RX:PA10=DEFAULT,PB7=REMAP | USART1_CK:PA8=DEFAULT | USART1_CTS:PA11=DEFAULT | USART1_RTS:PA12=DEFAULT
+USART2_CTS:PA0=DEFAULT,PD3=REMAP | USART2_RTS:PA1=DEFAULT,PD4=REMAP | USART2_TX:PA2=DEFAULT,PD5=REMAP | USART2_RX:PA3=DEFAULT,PD6=REMAP | USART2_CK:PA4=DEFAULT,PD7=REMAP
+USART3_TX:PB10=DEFAULT,PC10=REMAP,PD8=REMAP | USART3_RX:PB11=DEFAULT,PC11=REMAP,PD9=REMAP | USART3_CK:PB12=DEFAULT,PC12=REMAP,PD10=REMAP | USART3_CTS:PB13=DEFAULT,PD11=REMAP | USART3_RTS:PB14=DEFAULT,PD12=REMAP
+UART4_TX:PC10=DEFAULT | UART4_RX:PC11=DEFAULT | UART5_TX:PC12=DEFAULT | UART5_RX:PD2=DEFAULT
+CAN1_RX:PA11=DEFAULT,PB8=REMAP,PD0=REMAP | CAN1_TX:PA12=DEFAULT,PB9=REMAP,PD1=REMAP
+USB_DM:PA11=DEFAULT | USB_DP:PA12=DEFAULT | DAC_OUT1:PA4=ANALOG | DAC_OUT2:PA5=ANALOG
+TIM1_CH1:PA8=DEFAULT,PE9=REMAP | TIM1_CH2:PA9=DEFAULT,PE11=REMAP | TIM1_CH3:PA10=DEFAULT,PE13=REMAP | TIM1_CH4:PA11=DEFAULT,PE14=REMAP
+TIM1_CH1N:PB13=DEFAULT,PA7=REMAP,PE8=REMAP | TIM1_CH2N:PB14=DEFAULT,PB0=REMAP,PE10=REMAP | TIM1_CH3N:PB15=DEFAULT,PB1=REMAP,PE12=REMAP
+TIM2_CH1:PA0=DEFAULT,PA15=REMAP | TIM2_CH2:PA1=DEFAULT,PB3=REMAP | TIM2_CH3:PA2=DEFAULT,PB10=REMAP | TIM2_CH4:PA3=DEFAULT,PB11=REMAP
+TIM3_CH1:PA6=DEFAULT,PB4=REMAP,PC6=REMAP | TIM3_CH2:PA7=DEFAULT,PB5=REMAP,PC7=REMAP | TIM3_CH3:PB0=DEFAULT,PC8=REMAP | TIM3_CH4:PB1=DEFAULT,PC9=REMAP
+TIM4_CH1:PB6=DEFAULT,PD12=REMAP | TIM4_CH2:PB7=DEFAULT,PD13=REMAP | TIM4_CH3:PB8=DEFAULT,PD14=REMAP | TIM4_CH4:PB9=DEFAULT,PD15=REMAP
+TIM5_CH1:PA0=DEFAULT | TIM5_CH2:PA1=DEFAULT | TIM5_CH3:PA2=DEFAULT | TIM5_CH4:PA3=DEFAULT
+TIM8_CH1:PC6=DEFAULT | TIM8_CH2:PC7=DEFAULT | TIM8_CH3:PC8=DEFAULT | TIM8_CH4:PC9=DEFAULT
+SDIO_D0:PC8=DEFAULT | SDIO_D1:PC9=DEFAULT | SDIO_D2:PC10=DEFAULT | SDIO_D3:PC11=DEFAULT | SDIO_D4:PB8=DEFAULT | SDIO_D5:PB9=DEFAULT | SDIO_D6:PC6=DEFAULT | SDIO_D7:PC7=DEFAULT | SDIO_CK:PC12=DEFAULT | SDIO_CMD:PD2=DEFAULT
+SYS_JTMS-SWDIO:PA13=DEFAULT | SYS_JTCK-SWCLK:PA14=DEFAULT | SYS_JTDI:PA15=DEFAULT | SYS_JTDO-SWO:PB3=DEFAULT | SYS_JTRST:PB4=DEFAULT
+RCC_OSC_IN:PD0=OSC | RCC_OSC_OUT:PD1=OSC | RCC_OSC32_IN:PC14=OSC32 | RCC_OSC32_OUT:PC15=OSC32
+""")
+
+# STM32G4 Independent AF Table (DS12589 Table 13 — accurate TIM1=AF6/AF2, TIM8=AF4, UART4/5=AF5, USB=ANALOG)
+_STM32G4_SIG_PINS: dict[str, dict[str, str]] = _parse_af_spec("""
+I2C1_SCL:PA13=AF4,PA15=AF4,PB8=AF4 | I2C1_SDA:PA14=AF4,PB7=AF4,PB9=AF4 | I2C1_SMBA:PB5=AF4
+I2C2_SCL:PA9=AF4,PC4=AF4,PF6=AF4 | I2C2_SDA:PA8=AF4,PF0=AF4 | I2C3_SCL:PA8=AF2,PC8=AF8 | I2C3_SDA:PB5=AF8,PC9=AF8,PC11=AF8
+SPI1_NSS:PA4=AF5,PA15=AF5 | SPI1_SCK:PA5=AF5,PB3=AF5 | SPI1_MISO:PA6=AF5,PB4=AF5 | SPI1_MOSI:PA7=AF5,PB5=AF5
 SPI2_NSS:PB12=AF5,PF0=AF5 | SPI2_SCK:PB13=AF5,PF1=AF5,PF9=AF5,PF10=AF5 | SPI2_MISO:PA10=AF5,PB14=AF5 | SPI2_MOSI:PA11=AF5,PB15=AF5
-USART1_TX:PA9=AF7,PB6=AF7,PC4=AF7 | USART1_RX:PA10=AF7,PB7=AF7,PC5=AF7 | USART2_TX:PA2=AF7,PA14=AF7,PB3=AF7,PD5=AF7 | USART2_RX:PA3=AF7,PA15=AF7,PB4=AF7,PD6=AF7
-USART3_TX:PB9=AF7,PB10=AF7,PC10=AF7,PD8=AF7 | USART3_RX:PB8=AF7,PB11=AF7,PC11=AF7,PD9=AF7,PE15=AF7
-"""))
+SPI3_NSS:PA4=AF6,PA15=AF6 | SPI3_SCK:PB3=AF6,PC10=AF6 | SPI3_MISO:PB4=AF6,PC11=AF6 | SPI3_MOSI:PB5=AF6,PC12=AF6
+USART1_TX:PA9=AF7,PB6=AF7,PC4=AF7 | USART1_RX:PA10=AF7,PB7=AF7,PC5=AF7 | USART1_CK:PA8=AF7 | USART1_CTS:PA11=AF7 | USART1_RTS:PA12=AF7
+USART2_CTS:PA0=AF7,PD3=AF7 | USART2_RTS:PA1=AF7,PD4=AF7 | USART2_TX:PA2=AF7,PA14=AF7,PB3=AF7,PD5=AF7 | USART2_RX:PA3=AF7,PA15=AF7,PB4=AF7,PD6=AF7 | USART2_CK:PA4=AF7,PB5=AF7,PD7=AF7
+USART3_TX:PB9=AF7,PB10=AF7,PC10=AF7,PD8=AF7 | USART3_RX:PB8=AF7,PB11=AF7,PC11=AF7,PD9=AF7,PE15=AF7 | USART3_CK:PB12=AF7,PC12=AF7,PD10=AF7 | USART3_CTS:PA13=AF7,PB13=AF7,PD11=AF7 | USART3_RTS:PB14=AF7,PD12=AF7
+UART4_TX:PC10=AF5 | UART4_RX:PC11=AF5 | UART5_TX:PC12=AF5 | UART5_RX:PD2=AF5
+FDCAN1_RX:PA11=AF9,PB8=AF9,PD0=AF9 | FDCAN1_TX:PA12=AF9,PB9=AF9,PD1=AF9 | CAN1_RX:PA11=AF9,PB8=AF9,PD0=AF9 | CAN1_TX:PA12=AF9,PB9=AF9,PD1=AF9
+USB_DM:PA11=ANALOG | USB_DP:PA12=ANALOG | DAC_OUT1:PA4=ANALOG | DAC_OUT2:PA5=ANALOG
+TIM1_CH1:PA8=AF6,PC0=AF2,PE9=AF2 | TIM1_CH2:PA9=AF6,PC1=AF2,PE11=AF2 | TIM1_CH3:PA10=AF6,PC2=AF2,PE13=AF2 | TIM1_CH4:PA11=AF11,PC3=AF2,PE14=AF2
+TIM1_CH1N:PA7=AF6,PA11=AF6,PB13=AF6,PC13=AF4,PE8=AF2 | TIM1_CH2N:PA12=AF6,PB0=AF6,PB14=AF6,PE10=AF2 | TIM1_CH3N:PB1=AF6,PB9=AF12,PB15=AF4,PE12=AF2
+TIM2_CH1:PA0=AF1,PA5=AF1,PA15=AF1,PD3=AF2 | TIM2_CH2:PA1=AF1,PB3=AF1,PD4=AF2 | TIM2_CH3:PA2=AF1,PA9=AF10,PB10=AF1,PD7=AF2 | TIM2_CH4:PA3=AF1,PA10=AF10,PB11=AF1,PD6=AF2
+TIM3_CH1:PA6=AF2,PB4=AF2,PC6=AF2,PE2=AF2 | TIM3_CH2:PA4=AF2,PA7=AF2,PB5=AF2,PC7=AF2,PE3=AF2 | TIM3_CH3:PB0=AF2,PC8=AF2,PE4=AF2 | TIM3_CH4:PB1=AF2,PB7=AF10,PC9=AF2,PE5=AF2
+TIM4_CH1:PA11=AF10,PB6=AF2,PD12=AF2 | TIM4_CH2:PA12=AF10,PB7=AF2,PD13=AF2 | TIM4_CH3:PA13=AF10,PB8=AF2,PD14=AF2 | TIM4_CH4:PB9=AF2,PD15=AF2
+TIM8_CH1:PA15=AF2,PB6=AF5,PC6=AF4 | TIM8_CH2:PA14=AF5,PB8=AF10,PC7=AF4 | TIM8_CH3:PB9=AF10,PC8=AF4 | TIM8_CH4:PC9=AF4,PD1=AF4
+SYS_JTMS-SWDIO:PA13=AF0 | SYS_JTCK-SWCLK:PA14=AF0 | SYS_JTDI:PA15=AF0 | SYS_JTDO-SWO:PB3=AF0 | SYS_JTRST:PB4=AF0
+RCC_OSC_IN:PF0=OSC | RCC_OSC_OUT:PF1=OSC | RCC_OSC32_IN:PC14=OSC32 | RCC_OSC32_OUT:PC15=OSC32
+""")
 
+# STM32H7 Independent AF Table (DS12556 — USART6=AF7, SPI3_MOSI PB5=AF7, I2C4, no F411 PB3/PB9 I2C2_SDA)
 _STM32H7_SIG_PINS: dict[str, dict[str, str]] = {k: dict(v) for k, v in _STM32F4_SIG_PINS.items()}
 _STM32H7_SIG_PINS.update(_parse_af_spec("""
 I2C4_SCL:PB6=AF6,PB8=AF6,PD12=AF4,PF14=AF4,PH11=AF4 | I2C4_SDA:PB7=AF6,PB9=AF6,PD13=AF4,PF15=AF4,PH12=AF4
 USART1_TX:PA9=AF7,PB6=AF7,PB14=AF4 | USART1_RX:PA10=AF7,PB7=AF7,PB15=AF4
+USART6_TX:PC6=AF7,PG14=AF7 | USART6_RX:PC7=AF7,PG9=AF7
 SPI1_NSS:PA4=AF5,PA15=AF5,PG10=AF5 | SPI1_SCK:PA5=AF5,PB3=AF5,PG11=AF5 | SPI1_MISO:PA6=AF5,PB4=AF5,PG9=AF5 | SPI1_MOSI:PA7=AF5,PB5=AF5,PD7=AF5
+SPI3_MOSI:PB5=AF7,PB2=AF7,PC12=AF6,PD6=AF5 | I2S3_SD:PB5=AF7,PB2=AF7,PC12=AF6,PD6=AF5
 """))
 
 _STM32F1_F4_ADC_CH_PIN: dict[int, str] = {i: f"PA{i}" for i in range(8)} | {8: "PB0", 9: "PB1"} | {10 + i: f"PC{i}" for i in range(6)}
@@ -552,7 +595,9 @@ def _enclosing_dts_node(
     return eff_name, f_path, s_off, e_off
 
 
-def _stm32_af_table_for_family(eff_fam: str) -> dict[str, dict[str, str]]:
+def _stm32_af_table_for_family(eff_fam: str, eff_mcu: str = "") -> dict[str, dict[str, str]]:
+    if eff_fam == "STM32F4" and "F411" in eff_mcu.upper():
+        return _STM32F411_SIG_PINS
     return {
         "STM32F1": _STM32F1_SIG_PINS,
         "STM32F4": _STM32F4_SIG_PINS,
@@ -787,8 +832,8 @@ def _parse_devicetree_dts(text: str, source_path: str, target_mcu: str) -> Firmw
                 extra={"dts_kind": "generic_pins", "node_path": node_path, "inner_span": (inner_s, inner_e), "function": fn_val},
             ))
 
-    # 4) GPIO property bindings `<prop>-gpios = <&gpio... pin flags>;` and `gpios = <&gpio...>;`
-    gpio_prop_re = re.compile(r"(?<![A-Za-z0-9_,-])([A-Za-z0-9_,]+-gpios|gpios)\s*=\s*(<[^;]+>)\s*;")
+    # 4) GPIO property bindings `<prop>-gpios = <&gpio... pin flags>;`, `<prop>-gpio = <...>;`, and `gpios = <&gpio...>;`
+    gpio_prop_re = re.compile(r"(?<![A-Za-z0-9_,-])([A-Za-z0-9_,-]+-gpios?|gpios)\s*=\s*(<[^;]+>)\s*;")
     phandle_re = re.compile(r"<\s*&([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)(?:\s+([^>]+?))?\s*>")
     prop_counts: dict[str, int] = defaultdict(int)
     raw_gpio_hits: list[tuple[str, str, str, re.Match[str], str, int]] = []
@@ -922,7 +967,8 @@ def _classify_c_pin_value(ident: str, raw_rhs: str, rhs_base_off: int, eff_fam: 
 
 
 def _parse_c_header(text: str, source_path: str, target_mcu: str) -> FirmwarePinmuxSpec:
-    masked = _mask_comments_preserve_offsets(text)
+    # Preserve offsets even if caller passed raw text with leading UTF-8 BOM
+    masked = _mask_comments_preserve_offsets((" " + text[1:]) if text.startswith("\ufeff") else text)
     line_starts = [0] + [m.end() for m in re.finditer(r"\n", masked)]
     eff_mcu = target_mcu.strip()
     eff_fam = _infer_mcu_family(eff_mcu)
@@ -949,7 +995,8 @@ def _parse_c_header(text: str, source_path: str, target_mcu: str) -> FirmwarePin
         return max(1, bisect.bisect_right(line_starts, off))
 
     candidates: list[tuple[int, str, str, int, str]] = []
-    def_re = re.compile(r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?![ \t]*\()[ \t]+([^\r\n]+)")
+    # Match object-like `#define MACRO (18)` or `(gpio_num_t)19`; line below filters true function-like `#define MACRO(x)` (no space before `(`)
+    def_re = re.compile(r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+([^\r\n]+)")
     for m in def_re.finditer(masked):
         if m.end(1) < len(masked) and masked[m.end(1)] == "(":
             continue
@@ -1156,7 +1203,22 @@ def validate_pinmux_and_dma(
             cp = canonicalize_pin_name(p_spec.pin_name.split("/")[0], eff_fam)
             if cp:
                 ds_pin_by_canon[cp] = p_spec
-        if datasheet_profile.pin_count > 0 and len(datasheet_profile.pins) >= datasheet_profile.pin_count:
+        # Only enforce exact package pin-bonding when target MCU package/pin-count actually matches the loaded profile!
+        _STM32_PIN_LETTER = {"F": 20, "G": 28, "K": 32, "T": 36, "C": 48, "R": 64, "M": 81, "V": 100, "Z": 144, "I": 176}
+        inferred_target_pins: int | None = None
+        if spec.mcu_package and (m_pkg_n := re.search(r"(\d{2,3})", spec.mcu_package)):
+            inferred_target_pins = int(m_pkg_n.group(1))
+        elif m_st_let := re.search(r"STM32[A-Z]\d{3}([FGKTCRMVZI])[0-9A-Z]", eff_mcu.upper()):
+            inferred_target_pins = _STM32_PIN_LETTER.get(m_st_let.group(1))
+        pkg_matches_profile = (
+            inferred_target_pins is not None
+            and datasheet_profile.pin_count > 0
+            and inferred_target_pins == datasheet_profile.pin_count
+        ) or (
+            inferred_target_pins is None
+            and eff_mcu.upper() == datasheet_profile.part_number.upper()
+        )
+        if pkg_matches_profile and len(datasheet_profile.pins) >= datasheet_profile.pin_count:
             complete_pkg_pins = set(ds_pin_by_canon.keys())
 
     # 1. FW_PIN_DOUBLE_ASSIGNED check
@@ -1186,7 +1248,7 @@ def validate_pinmux_and_dma(
             ))
 
     # 2. FW_PIN_AF_INCOMPATIBLE & Datasheet Trap Checks
-    fam_table = _stm32_af_table_for_family(eff_fam)
+    fam_table = _stm32_af_table_for_family(eff_fam, eff_mcu)
     pin_reverse_caps: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for sig_name, p_map in fam_table.items():
         for p_k, af_v in p_map.items():
@@ -1324,7 +1386,7 @@ def validate_pinmux_and_dma(
             else:
                 safe_esp = ["GPIO16", "GPIO17", "GPIO18", "GPIO19", "GPIO21", "GPIO22", "GPIO23", "GPIO25", "GPIO26", "GPIO27", "GPIO32", "GPIO33"]
                 if g_idx < 0 or g_idx > 39 or g_idx in (20, 24, 28, 29, 30, 31):
-                    findings.append(_af_err(b.signal, b.pin, f"Pin {b.pin} is not an unbonded/valid GPIO on ESP32.", safe_esp[:6]))
+                    findings.append(_af_err(b.signal, b.pin, f"Pin {b.pin} is not a valid GPIO on ESP32.", safe_esp[:6]))
                 elif 6 <= g_idx <= 11:
                     findings.append(_af_err(
                         b.signal, b.pin,
@@ -1499,27 +1561,44 @@ def validate_pinmux_and_dma(
                         ))
                         continue
 
-                # Check stream collision resolved by bipartite matching
-                if cur_st and len(by_cur_stream.get(cur_st, [])) >= 2 and assigned is not None:
+                # Check stream collision OR augmenting-path displacement resolved by bipartite matching
+                if cur_st and assigned is not None:
                     new_st, new_ch = assigned
                     if new_st != cur_st or (cur_ch and new_ch != cur_ch):
-                        peers = [spec.dma_bindings[j].request for j in by_cur_stream[cur_st] if j != idx_d]
+                        peers = [spec.dma_bindings[j].request for j in by_cur_stream.get(cur_st, []) if j != idx_d]
+                        is_direct_coll = len(peers) >= 1
                         dma_resolutions.append({
                             "request": d.request, "index": d.index,
                             "old_stream": cur_st, "old_channel": cur_ch,
                             "new_stream": new_st, "new_channel": new_ch,
-                            "colliding_with": peers, "reason": "stream_collision_reallocated",
+                            "colliding_with": peers,
+                            "reason": "stream_collision_reallocated" if is_direct_coll else "stream_displaced_for_collision_resolution",
                         })
-                        findings.append(_dma_err(
-                            req, cur_st,
-                            f"DMA stream collision on {cur_st} between {', '.join([*peers, d.request])}; reallocate {req} to {new_st} ({new_ch}).",
-                            [f"{new_st} ({new_ch})"],
-                            auto_fixable=True, stream=new_st, channel=new_ch,
-                            metrics={"colliding_with": peers},
-                        ))
+                        if is_direct_coll:
+                            findings.append(_dma_err(
+                                req, cur_st,
+                                f"DMA stream collision on {cur_st} between {', '.join([*peers, d.request])}; reallocate {req} to {new_st} ({new_ch}).",
+                                [f"{new_st} ({new_ch})"],
+                                auto_fixable=True, stream=new_st, channel=new_ch,
+                                metrics={"colliding_with": peers},
+                            ))
+                        else:
+                            findings.append(PinmuxValidationFinding(
+                                code="FW_DMA_CHANNEL_CONFLICT",
+                                severity="WARNING",
+                                signal=req,
+                                pin=cur_st,
+                                message=f"Augmenting-path DMA reallocation: shift {req} from {cur_st} to {new_st} ({new_ch}) to make room for colliding stream neighbor.",
+                                suggestions=[f"{new_st} ({new_ch})"],
+                                auto_fixable=True,
+                                suggested_dma_stream=new_st,
+                                suggested_dma_channel=new_ch,
+                                metrics={"reason": "stream_displaced_for_collision_resolution"},
+                            ))
 
         else:
             # STM32G4 / STM32H7 (DMAMUX) & ESP32-S3 / ESP32-C3 (GDMA)
+            _H7_D3_BDMA_PREFIXES = ("LPUART1", "SPI6", "I2C4", "ADC3", "SAI4", "BDMA")
             cap_info: tuple[int, list[str]] | None = None
             if eff_fam == "STM32G4":
                 max_ch = 12 if "G431" in eff_mcu.upper() else 16
@@ -1527,8 +1606,9 @@ def validate_pinmux_and_dma(
                 pool = [f"DMA{c}_Channel{i}" for c in (1, 2) for i in range(1, per_ctrl + 1)]
                 cap_info = (max_ch, pool)
             elif eff_fam == "STM32H7":
-                pool = [f"DMA{c}_Stream{i}" for c in (1, 2) for i in range(8)] + [f"BDMA_Channel{i}" for i in range(8)]
-                cap_info = (24, pool)
+                h7_dma_pool = [f"DMA{c}_Stream{i}" for c in (1, 2) for i in range(8)]
+                h7_bdma_pool = [f"BDMA_Channel{i}" for i in range(8)]
+                cap_info = (24, h7_dma_pool + h7_bdma_pool)
             elif eff_fam in ("ESP32-S3", "ESP32-C3"):
                 max_g = 5 if eff_fam == "ESP32-S3" else 3
                 pool = [f"GDMA_Channel{i}" for i in range(max_g)]
@@ -1543,30 +1623,71 @@ def validate_pinmux_and_dma(
                         [], auto_fixable=False,
                     ))
                 by_mux_st: dict[str, list[FirmwareDmaBinding]] = defaultdict(list)
+                used_set: set[str] = set()
                 for d in spec.dma_bindings:
                     st_c = _canonicalize_dma_stream(d.controller_stream)
-                    if st_c:
-                        if valid_pool and st_c not in valid_pool:
-                            findings.append(_dma_err(
-                                d.request, st_c,
-                                f"DMA stream/channel {st_c} is out of range on {eff_mcu or eff_fam}.",
-                                valid_pool[:4], auto_fixable=False,
-                            ))
-                        else:
-                            by_mux_st[st_c].append(d)
-                used_set = set(by_mux_st.keys())
+                    if not st_c:
+                        continue
+                    if valid_pool and st_c not in valid_pool:
+                        findings.append(_dma_err(
+                            d.request, st_c,
+                            f"DMA stream/channel {st_c} is out of range on {eff_mcu or eff_fam}.",
+                            valid_pool[:4], auto_fixable=False,
+                        ))
+                        continue
+                    if eff_fam == "STM32H7" and st_c.startswith("BDMA_") and not d.request.strip().upper().startswith(_H7_D3_BDMA_PREFIXES):
+                        findings.append(_dma_err(
+                            d.request, st_c,
+                            f"On STM32H7, {st_c} (DMAMUX2/D3 domain) cannot service D1/D2 peripheral {d.request}; use DMA1/DMA2_Stream0..7.",
+                            [f"DMA1_Stream{i}" for i in range(4)], auto_fixable=False,
+                        ))
+                        continue
+                    if eff_fam in ("ESP32-S3", "ESP32-C3") and re.fullmatch(r"GDMA_Channel\d+", st_c):
+                        used_set.update({st_c, f"{st_c}_TX", f"{st_c}_RX"})
+                        by_mux_st[f"{st_c}_TX"].append(d)
+                        by_mux_st[f"{st_c}_RX"].append(d)
+                    else:
+                        used_set.add(st_c)
+                        if m_gdir := re.fullmatch(r"(GDMA_Channel\d+)_(TX|RX)", st_c):
+                            used_set.add(m_gdir.group(1))
+                        by_mux_st[st_c].append(d)
+                reallocated_ids: set[int] = set()
                 for st_c, grp in sorted(by_mux_st.items()):
                     if len(grp) >= 2:
                         for extra_d in grp[1:]:
-                            free_cands = [p for p in valid_pool if p not in used_set and ("_" not in p or p.endswith(extra_d.request.upper()[-2:]))]
-                            if not free_cands:
+                            if id(extra_d) in reallocated_ids:
+                                continue
+                            reallocated_ids.add(id(extra_d))
+                            req_u = extra_d.request.strip().upper()
+                            if eff_fam == "STM32H7":
+                                eligible = (
+                                    [f"BDMA_Channel{i}" for i in range(8)]
+                                    if req_u.startswith(_H7_D3_BDMA_PREFIXES)
+                                    else [f"DMA{c}_Stream{i}" for c in (1, 2) for i in range(8)]
+                                )
+                                free_cands = [p for p in eligible if p not in used_set]
+                            elif eff_fam in ("ESP32-S3", "ESP32-C3"):
+                                max_g = 5 if eff_fam == "ESP32-S3" else 3
+                                if req_u.endswith("_TX") or st_c.endswith("_TX"):
+                                    free_cands = [f"GDMA_Channel{i}_TX" for i in range(max_g) if f"GDMA_Channel{i}_TX" not in used_set]
+                                elif req_u.endswith("_RX") or st_c.endswith("_RX"):
+                                    free_cands = [f"GDMA_Channel{i}_RX" for i in range(max_g) if f"GDMA_Channel{i}_RX" not in used_set]
+                                else:
+                                    free_cands = [
+                                        f"GDMA_Channel{i}" for i in range(max_g)
+                                        if f"GDMA_Channel{i}_TX" not in used_set and f"GDMA_Channel{i}_RX" not in used_set
+                                    ]
+                            else:
                                 free_cands = [p for p in valid_pool if p not in used_set]
                             if free_cands:
                                 chosen_free = free_cands[0]
                                 used_set.add(chosen_free)
+                                if eff_fam in ("ESP32-S3", "ESP32-C3") and re.fullmatch(r"GDMA_Channel\d+", chosen_free):
+                                    used_set.update({f"{chosen_free}_TX", f"{chosen_free}_RX"})
                                 dma_resolutions.append({
                                     "request": extra_d.request, "index": extra_d.index,
-                                    "old_stream": st_c, "old_channel": extra_d.channel,
+                                    "old_stream": _canonicalize_dma_stream(extra_d.controller_stream) or st_c,
+                                    "old_channel": extra_d.channel,
                                     "new_stream": chosen_free, "new_channel": extra_d.channel,
                                     "reason": "dmamux_duplicate_channel",
                                 })
@@ -1578,7 +1699,7 @@ def validate_pinmux_and_dma(
                             else:
                                 findings.append(_dma_err(
                                     extra_d.request, st_c,
-                                    f"Duplicate explicit DMAMUX/GDMA channel {st_c} with no free channels remaining.",
+                                    f"Duplicate explicit DMAMUX/GDMA channel {st_c} with no free compatible channels remaining.",
                                     [], auto_fixable=False,
                                 ))
 
@@ -1664,9 +1785,10 @@ def _extract_pcb_mcu_pin_map(
     for cid, comp in doc.components.items():
         des = (comp.designator or "").strip().upper()
         val = str(comp.attrs.get("Value") or "").strip()
-        dev_raw = str(comp.attrs.get("DeviceName") or "").strip()
-        fp_name = str(comp.attrs.get("FootprintName") or "").strip()
-        blob = f"{des} {val} {dev_raw} {fp_name}".upper()
+        mpn = str(comp.attrs.get("Manufacturer Part") or comp.attrs.get("LCSC Part Name") or "").strip()
+        dev_raw = str(comp.attrs.get("DeviceName") or comp.attrs.get("Device") or comp.attrs.get("Name") or "").strip()
+        fp_name = str(comp.attrs.get("FootprintName") or comp.attrs.get("Footprint") or "").strip()
+        blob = f"{des} {val} {mpn} {dev_raw} {fp_name}".upper()
         pin_cnt = max(
             len(doc.component_pin_meta.get(cid, {})),
             sum(1 for pid in doc.pads if pad_belongs_to_comp_id(pid, cid)),
@@ -1683,7 +1805,7 @@ def _extract_pcb_mcu_pin_map(
         if score > best_score:
             best_score = score
             best_cid = cid
-            best_part = val or fp_name or des
+            best_part = mpn or val or dev_raw or fp_name or des
 
     if not best_cid:
         return "", {}, {}, {}
@@ -1869,11 +1991,22 @@ def _patch_ioc_text(
         if m_ch := re.match(r"^Dma\.([^.=]+)\.(\d+)\.Channel=", ln):
             has_channel_line.add((m_ch.group(1).upper(), m_ch.group(2)))
 
+    dom_eol = "\r\n" if "\r\n" in orig_lf else "\n"
+    migrated_dest_pins_u = {
+        canonicalize_pin_name(new_p, eff_fam).upper()
+        for new_p, _, _ in raw_pin_map.values()
+        if new_p
+    }
     out_lines: list[str] = []
     for raw_ln in orig_lf.splitlines(keepends=True):
-        has_nl = raw_ln.endswith("\n")
-        body = raw_ln[:-1] if has_nl else raw_ln
-        nl = "\n" if has_nl else ""
+        if raw_ln.endswith("\r\n"):
+            body, nl = raw_ln[:-2], "\r\n"
+        elif raw_ln.endswith("\n"):
+            body, nl = raw_ln[:-1], "\n"
+        elif raw_ln.endswith("\r"):
+            body, nl = raw_ln[:-1], "\r"
+        else:
+            body, nl = raw_ln, ""
         m_kv = _IOC_KV_RE.match(body)
         if not m_kv or body.lstrip().startswith("#"):
             out_lines.append(raw_ln)
@@ -1890,6 +2023,8 @@ def _patch_ioc_text(
             if v_canon in canon_pin_map:
                 out_lines.append(f"{raw_k}={_escape_ioc_pin_key(canon_pin_map[v_canon])}{nl}")
                 continue
+            if v_canon.upper() in migrated_dest_pins_u:
+                continue
 
         if m_sh := re.match(r"^SH\.GPXTI(\d+)\.(\d+)$", raw_k):
             old_ex = m_sh.group(1)
@@ -1903,9 +2038,12 @@ def _patch_ioc_text(
             req_raw, idx_s, prop_d = m_dm.group(1), m_dm.group(2), m_dm.group(3)
             if (res := dma_by_req_idx.get((req_raw.upper(), idx_s))) is not None:
                 if prop_d == "Instance" and res.get("new_stream"):
-                    out_lines.append(f"Dma.{req_raw}.{idx_s}.Instance={res['new_stream']}{nl}")
                     if res.get("new_channel") and (req_raw.upper(), idx_s) not in has_channel_line:
-                        out_lines.append(f"Dma.{req_raw}.{idx_s}.Channel={res['new_channel']}\n")
+                        sep_nl = nl or dom_eol
+                        out_lines.append(f"Dma.{req_raw}.{idx_s}.Instance={res['new_stream']}{sep_nl}")
+                        out_lines.append(f"Dma.{req_raw}.{idx_s}.Channel={res['new_channel']}{nl}")
+                    else:
+                        out_lines.append(f"Dma.{req_raw}.{idx_s}.Instance={res['new_stream']}{nl}")
                     continue
                 if prop_d == "Channel" and res.get("new_channel"):
                     out_lines.append(f"Dma.{req_raw}.{idx_s}.Channel={res['new_channel']}{nl}")
@@ -1921,11 +2059,19 @@ def _patch_ioc_text(
                         new_v = str(mig_d["new_signal"])
                     elif (m_ex_v := re.match(r"^(GPXTI|GPIO_EXTI)(\d+)$", raw_v.strip())) and (m_np := re.match(r"^P[A-K](\d+)$", new_p)):
                         new_v = f"{m_ex_v.group(1)}{m_np.group(2)}"
-                    elif (m_ad_v := re.match(r"^(ADC\d*_IN)(\d+)$", raw_v.strip())) and new_p in _ADC_PIN_TO_F1_F4_CH:
+                    elif (
+                        eff_fam in ("STM32F1", "STM32F4")
+                        and (m_ad_v := re.match(r"^(ADC([12]?)_IN)(\d+)$", raw_v.strip()))
+                        and new_p in _ADC_PIN_TO_F1_F4_CH
+                    ):
                         new_v = f"{m_ad_v.group(1)}{_ADC_PIN_TO_F1_F4_CH[new_p]}"
                 out_lines.append(f"{_escape_ioc_pin_key(new_p)}.{prop}={new_v}{nl}")
                 _ = b_obj
                 continue
+            if _is_ioc_physical_pin_key(p_raw):
+                p_canon_u = canonicalize_pin_name(_unescape_ioc(p_raw), eff_fam).upper()
+                if p_canon_u in migrated_dest_pins_u:
+                    continue
 
         out_lines.append(raw_ln)
 
@@ -1940,7 +2086,7 @@ def _patch_dts_text(
 ) -> tuple[str, list[dict[str, Any]]]:
     edits: list[tuple[int, int, str]] = []
     applied_list: list[dict[str, Any]] = []
-    fam_tbl = _stm32_af_table_for_family(eff_fam)
+    fam_tbl = _stm32_af_table_for_family(eff_fam, spec.mcu_name)
 
     for idx_b, mig in migrations.items():
         b = spec.bindings[idx_b]
@@ -1959,7 +2105,10 @@ def _patch_dts_text(
                 rk_map = _RK3566_PERIPH_PINS.get(per_k) or _RK3566_PERIPH_PINS.get(per_k.split("_", 1)[0], {})
                 new_af = rk_map.get(new_pin, b.af)
             raw_fn_orig = str(b.extra.get("raw_func") or "")
-            fn_tok = f"RK_FUNC_{new_af}" if raw_fn_orig.upper().startswith("RK_FUNC_") and new_af.isdigit() else new_af
+            if raw_fn_orig.upper().startswith("RK_FUNC_") and new_af.isdigit():
+                fn_tok = "RK_FUNC_GPIO" if new_af == "0" else f"RK_FUNC_{new_af}"
+            else:
+                fn_tok = new_af
             edits.append((bp_s, bp_e, f"{m_rk.group(1)} RK_P{m_rk.group(2)}{m_rk.group(3)}"))
             if fn_tok and fn_tok != orig_text[fn_s:fn_e]:
                 edits.append((fn_s, fn_e, fn_tok))
@@ -1973,7 +2122,8 @@ def _patch_dts_text(
             a_s, a_e = b.extra["af_span"]
             if not new_af and fam_tbl:
                 hw_s = _normalize_stm32_signal_for_lookup(b.peripheral_signal or b.signal, fam_tbl)
-                new_af = fam_tbl.get(hw_s, {}).get(new_pin, b.af)
+                cand_af = fam_tbl.get(hw_s, {}).get(new_pin, b.af)
+                new_af = b.af if cand_af in ("DEFAULT", "REMAP") else cand_af
             new_af = new_af or b.af
             port_repl = f"'{m_st.group(1)}'" if b.extra.get("quoted_port", True) else m_st.group(1)
             edits.append((p_s, p_e, port_repl))
@@ -2098,16 +2248,20 @@ def _generate_board_pins_header(spec: FirmwarePinmuxSpec) -> str:
     return "\n".join(lines)
 
 
-def _build_git_unified_diff(orig_lf: str, patched_lf: str, rel_filename: str) -> str:
-    if orig_lf == patched_lf:
+def _build_git_unified_diff(orig_raw: str, patched_raw: str, rel_filename: str) -> str:
+    """Build a standard `git apply`-compatible unified diff preserving exact per-line LF/CRLF endings."""
+    if orig_raw == patched_raw:
         return ""
+    orig_lines = orig_raw.splitlines(keepends=True)
+    patched_lines = patched_raw.splitlines(keepends=True)
     diff_iter = difflib.unified_diff(
-        orig_lf.splitlines(keepends=True),
-        patched_lf.splitlines(keepends=True),
+        orig_lines,
+        patched_lines,
         fromfile=f"a/{rel_filename}",
         tofile=f"b/{rel_filename}",
+        lineterm="\n",
     )
-    out_chunks: list[str] = []
+    out_chunks: list[str] = [f"diff --git a/{rel_filename} b/{rel_filename}\n"]
     for chunk in diff_iter:
         if chunk.endswith("\n"):
             out_chunks.append(chunk)
@@ -2181,10 +2335,11 @@ def sync_firmware_pinmux(
 
     orig_bytes = fw_path.read_bytes()
     orig_text = orig_bytes.decode("utf-8", errors="replace")
-    uses_crlf = b"\r\n" in orig_bytes
-    orig_lf = orig_text.replace("\r\n", "\n")
+    has_bom = orig_text.startswith("\ufeff")
+    orig_body = orig_text[1:] if has_bom else orig_text
 
-    pre_spec = parse_firmware_pinmux(orig_lf, format_hint=fw_path.suffix.lstrip("."), target_mcu=target_mcu)
+    # Parse & patch directly on `orig_body` to preserve exact per-line mixed LF/CRLF endings!
+    pre_spec = parse_firmware_pinmux(orig_body, format_hint=fw_path.suffix.lstrip("."), target_mcu=target_mcu)
     eff_mcu = target_mcu.strip() or pre_spec.mcu_name
     eff_fam = _infer_mcu_family(eff_mcu) or pre_spec.mcu_family
 
@@ -2195,18 +2350,18 @@ def sync_firmware_pinmux(
 
     applied_dma_res = list(pre_report.dma_resolutions) if pre_spec.format_kind == "stm32_ioc" else []
     if pre_spec.format_kind == "stm32_ioc":
-        patched_lf, applied_migrations = _patch_ioc_text(orig_lf, pre_spec, eff_fam, accepted_migs, applied_dma_res)
+        patched_body, applied_migrations = _patch_ioc_text(orig_body, pre_spec, eff_fam, accepted_migs, applied_dma_res)
     elif pre_spec.format_kind == "devicetree_dts":
-        # Parse on `orig_lf` guarantees exact 1:1 offsets with `orig_lf`
-        patched_lf, applied_migrations = _patch_dts_text(orig_lf, pre_spec, eff_fam, accepted_migs)
+        patched_body, applied_migrations = _patch_dts_text(orig_body, pre_spec, eff_fam, accepted_migs)
     else:
-        patched_lf, applied_migrations = _patch_c_header_text(orig_lf, pre_spec, accepted_migs)
+        patched_body, applied_migrations = _patch_c_header_text(orig_body, pre_spec, accepted_migs)
 
-    post_spec = parse_firmware_pinmux(patched_lf, format_hint=pre_spec.format_kind, target_mcu=eff_mcu)
+    patched_text = ("\ufeff" if has_bom else "") + patched_body
+    post_spec = parse_firmware_pinmux(patched_body, format_hint=pre_spec.format_kind, target_mcu=eff_mcu)
     post_report = validate_pinmux_and_dma(post_spec, target_mcu=eff_mcu)
 
     rel_name = _resolve_git_rel_path(fw_path)
-    patch_text = _build_git_unified_diff(orig_lf, patched_lf, rel_name)
+    patch_text = _build_git_unified_diff(orig_text, patched_text, rel_name)
     board_pins_h = _generate_board_pins_header(post_spec)
     report_md = _render_sync_markdown_report(
         fw_path, post_spec, applied_migrations, applied_dma_res, skipped_locked, pre_report, post_report
@@ -2223,8 +2378,7 @@ def sync_firmware_pinmux(
 
         patch_file.write_bytes(patch_text.encode("utf-8"))
         hdr_file.write_bytes(board_pins_h.encode("utf-8"))
-        disk_patched = patched_lf.replace("\n", "\r\n") if uses_crlf else patched_lf
-        patched_file.write_bytes(disk_patched.encode("utf-8"))
+        patched_file.write_bytes(patched_text.encode("utf-8"))
         rep_file.write_bytes(report_md.encode("utf-8"))
         artifacts = {
             "patch_path": str(patch_file),
@@ -2235,9 +2389,8 @@ def sync_firmware_pinmux(
 
     critical_count = sum(1 for f in post_report.findings if f.severity == "CRITICAL")
     applied_in_place = False
-    if apply_in_place and critical_count == 0 and orig_lf != patched_lf:
-        disk_out = patched_lf.replace("\n", "\r\n") if uses_crlf else patched_lf
-        fw_path.write_bytes(disk_out.encode("utf-8"))
+    if apply_in_place and critical_count == 0 and orig_text != patched_text:
+        fw_path.write_bytes(patched_text.encode("utf-8"))
         applied_in_place = True
 
     return {
@@ -2247,7 +2400,7 @@ def sync_firmware_pinmux(
         "mcu_family": post_report.mcu_family or eff_fam,
         "valid": post_report.valid,
         "critical_count": critical_count,
-        "changed": orig_lf != patched_lf,
+        "changed": orig_text != patched_text,
         "applied_in_place": applied_in_place,
         "applied_migrations": applied_migrations,
         "dma_resolutions": applied_dma_res,
@@ -2256,7 +2409,7 @@ def sync_firmware_pinmux(
         "post_validation": post_report.to_dict(),
         "pre_spec": pre_spec.to_dict(),
         "post_spec": post_spec.to_dict(),
-        "patched_text": patched_lf,
+        "patched_text": patched_text,
         "patch_text": patch_text,
         "board_pins_h": board_pins_h,
         "artifacts": artifacts,

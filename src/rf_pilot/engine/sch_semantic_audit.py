@@ -18,7 +18,7 @@ from typing import Any
 from rf_pilot.eprj3.parser import PcbDocument
 from rf_pilot.eprj3.sch_parser import SchematicDocument
 from .datasheet_ingest import McuDatasheetProfile, ingest_mcu_datasheet
-from .rlc_audit import format_capacitance, format_resistance
+from .rlc_audit import format_resistance
 from .sch_semantic_graph import (
     RULE_ANALOG_FRONTEND,
     RULE_CROSS_DOMAIN,
@@ -36,13 +36,10 @@ from .sch_semantic_graph import (
     _INTEGRATED_PMIC_RE,
     _LEVEL_SHIFTER_OR_IOFF_RE,
     _STRICT_NON_FT_FAMILIES_RE,
-    _VREF_IC_RE,
     _WIDE_VIN_REG_RE,
     _device_capacitance_farad,
-    _device_resistor_ohm,
     _extract_resistor_pairs,
     _find_regulator_pins,
-    _is_gnd_rail_name,
     build_cross_page_schematic_graph,
 )
 
@@ -104,16 +101,22 @@ def _is_pin_5v_tolerant(
     ):
         return True, "Regulator/switch high-voltage input/enable pin"
 
-    # 2. Check built-in verified MCU datasheet profile (STM32F103, STM32G431, STM32F411, STM32H750, ESP32-S3)
+    # 2. Check built-in verified MCU datasheet profile (match pin NAME first to avoid LQFP-48 vs LQFP-64 pin-number mismatch!)
     prof = _load_offline_mcu_profile(dev.part_name, profile_cache)
     if prof is not None and prof.pins:
-        pspec = prof.pins.get(pnum)
-        if pspec is None:
-            pin_tok = up_pin.split("/")[0].strip()
+        pin_tok = up_pin.split("/")[0].split("-")[0].strip()
+        pspec = None
+        if pin_tok and pin_tok != pnum.strip().upper():
             pspec = next(
-                (ps for ps in prof.pins.values() if ps.pin_name.upper().split("/")[0].strip() == pin_tok),
+                (ps for ps in prof.pins.values() if ps.pin_name.upper().split("/")[0].split("-")[0].strip() == pin_tok),
                 None,
             )
+        if pspec is None and (len(dev.pin_nets) <= prof.pin_count + 4):
+            cand_ps = prof.pins.get(pnum)
+            if cand_ps is not None:
+                cand_tok = cand_ps.pin_name.upper().split("/")[0].split("-")[0].strip()
+                if (not pin_tok) or pin_tok == pnum.strip().upper() or cand_tok == pin_tok:
+                    pspec = cand_ps
         if pspec is not None:
             return pspec.five_volt_tolerant, pspec.citation or prof.part_number
 
@@ -125,11 +128,11 @@ def _is_pin_5v_tolerant(
         base_tok = up_pin.split("/")[0].split("-")[0].strip()
         if base_tok in ("NRST", "BOOT0", "OSC_IN", "OSC_OUT", "OSC32_IN", "OSC32_OUT", "VDDA", "VREF+", "PC13", "PC14", "PC15"):
             return False, f"{dev.part_name} {base_tok} is NOT 5V-tolerant (max VDD + 0.3V)"
-        if re.search(r"(?:STM32|GD32)F[247]", up_part):
-            if base_tok in ("PA4", "PA5"):
+        if re.search(r"(?:STM32|GD32)(?:F[247]|H7)", up_part):
+            if base_tok in ("PA4", "PA5") and "F411" not in up_part:
                 return False, f"{dev.part_name} DAC TTa pin {base_tok} is NOT 5V-tolerant"
-        elif re.fullmatch(r"PA[0-7]|PB[01]|PC[0-5]", base_tok):
-            return False, f"{dev.part_name} analog-capable pin {base_tok} (TC/TTa) is NOT 5V-tolerant"
+        elif re.fullmatch(r"PA[0-7]|PB[015]|PC[0-5]", base_tok):
+            return False, f"{dev.part_name} analog/TC pin {base_tok} is NOT 5V-tolerant"
         if re.fullmatch(r"P[A-I]\d{1,2}", base_tok):
             return True, f"{dev.part_name} digital FT I/O {base_tok}"
 
@@ -248,7 +251,7 @@ def _audit_rule1_cross_domain_and_backpower(graph: CrossPageSemanticGraph) -> li
 
         # Gather active IC signal pins on this net
         active_pins: list[tuple[SemanticDevice, str, str, list[float]]] = []
-        has_inline_translator_or_clamp = False
+        has_3v3_clamp_diode = False
         for des, pnum, pname in cnet.pins:
             dev = graph.devices.get(des)
             if dev is None:
@@ -256,7 +259,7 @@ def _audit_rule1_cross_domain_and_backpower(graph: CrossPageSemanticGraph) -> li
             if dev.role in ("diode", "tvs_esd") and any(
                 graph.rail_voltages.get(on, 0.0) in (3.3,) for on in dev.pin_nets.values() if on != nname
             ):
-                has_inline_translator_or_clamp = True
+                has_3v3_clamp_diode = True
             if dev.role not in ("ic", "adc", "dac", "pmic", "level_shifter"):
                 continue
             if _is_exempt_phy_or_power_pin(dev, pnum, pname, nname):
@@ -268,20 +271,24 @@ def _audit_rule1_cross_domain_and_backpower(graph: CrossPageSemanticGraph) -> li
         if not active_pins:
             continue
 
-        # Check pull-up / pull-down resistors attached to this net
+        # Check pull-up / pull-down / series current-limiting resistors attached to this net
         pullups: list[tuple[str, float, str, float]] = []  # (r_des, r_ohm, rail_net, rail_v)
         pulldowns: list[tuple[str, float]] = []
+        has_series_r_ge_1k = False
         for rdes, rohm, other_net, _ in r_by_net.get(nname, []):
             eff_r = rohm if rohm is not None else 4700.0
-            if eff_r > 150_000.0:
-                continue
             ov = graph.rail_voltages.get(other_net)
             if ov is None:
+                if eff_r >= 1000.0:
+                    has_series_r_ge_1k = True
+                continue
+            if eff_r > 150_000.0:
                 continue
             if ov == 0.0:
                 pulldowns.append((rdes, eff_r))
             elif ov > 0.5:
                 pullups.append((rdes, eff_r, other_net, ov))
+        has_current_limited_3v3_clamp = has_3v3_clamp_diode and has_series_r_ge_1k
 
         # (1a) & (1b-direct): Pairwise active IC I/O level checks on `nname`
         for i in range(len(active_pins)):
@@ -291,7 +298,7 @@ def _audit_rule1_cross_domain_and_backpower(graph: CrossPageSemanticGraph) -> li
                 if dev_a.designator == dev_b.designator:
                     continue
                 min_diff = min(abs(va - vb) for va in vs_a for vb in vs_b)
-                if min_diff >= 1.1 and not has_inline_translator_or_clamp:
+                if min_diff >= 1.1:
                     # Identify higher-voltage side and lower-voltage side
                     max_a, max_b = max(vs_a), max(vs_b)
                     if max_a >= max_b:
@@ -301,12 +308,19 @@ def _audit_rule1_cross_domain_and_backpower(graph: CrossPageSemanticGraph) -> li
                         hi_dev, hi_pnum, hi_pname, hi_v = dev_b, pnum_b, pname_b, max_b
                         lo_dev, lo_pnum, lo_pname, lo_v = dev_a, pnum_a, pname_a, min(vs_a)
 
-                    # Skip if lower-voltage receiver is an overvoltage-tolerant 74LVC / AVC / translator input
-                    if _LEVEL_SHIFTER_OR_IOFF_RE.search(f"{lo_dev.part_name} {lo_dev.value}"):
+                    # Skip overvoltage-tolerant single-supply 74LVC / 74AVC / isolator inputs (NOT dual-supply level_shifter port mismatches!)
+                    is_5v_to_3v3 = (4.5 <= hi_v <= 5.6 and 2.9 <= lo_v <= 3.6)
+                    if is_5v_to_3v3 and has_current_limited_3v3_clamp:
+                        continue
+                    if (
+                        lo_dev.role != "level_shifter"
+                        and not (is_5v_to_3v3 and _is_pure_input_pin(hi_dev, hi_pnum, hi_pname))
+                        and _LEVEL_SHIFTER_OR_IOFF_RE.search(f"{lo_dev.part_name} {lo_dev.value}")
+                    ):
                         continue
 
                     # Special handling for (5.0V <-> 3.3V) interface
-                    if 4.5 <= hi_v <= 5.6 and 2.9 <= lo_v <= 3.6:
+                    if is_5v_to_3v3:
                         if _is_pure_input_pin(hi_dev, hi_pnum, hi_pname):
                             # 3.3V output -> 5.0V TTL-compatible input is safe unless strict CMOS 74HC (not 74HCT)
                             u_hi_part = hi_dev.part_name.upper()
@@ -387,47 +401,47 @@ def _audit_rule1_cross_domain_and_backpower(graph: CrossPageSemanticGraph) -> li
                                 )
                             )
 
-        # (1b-pullup): Pull-up resistor to >= 4.5V rail into non-FT 3.3V-only or 1.8V-only pin (without divider pulldown)
+        # (1b-pullup): Pull-up resistor to higher-voltage rail (e.g. 5V -> 3.3V non-FT, or 3.3V -> 1.8V!)
         for rdes, rohm, pu_rail, pu_v in pullups:
             # Check if a pulldown resistor forms a safe voltage divider
             eff_thevenin_v = pu_v
             if pulldowns:
                 r_pd = min(rp for _, rp in pulldowns)
-                eff_thevenin_v = pu_v * (r_pd / (rohm + r_pd))
-            if eff_thevenin_v >= 4.5 and not has_inline_translator_or_clamp:
-                for dev, pnum, pname, p_vs in active_pins:
-                    max_pv = max(p_vs)
-                    if max_pv <= 3.6:
-                        is_ft, ft_reason = (
-                            _is_pin_5v_tolerant(dev, pnum, pname, nname, profile_cache)
-                            if max_pv >= 2.8
-                            else (False, f"{dev.part_name} @ {max_pv:.2g}V LV CMOS")
-                        )
-                        if not is_ft:
-                            key = ("1b_pu", nname, dev.designator)
-                            if key not in seen_keys:
-                                seen_keys.add(key)
-                                issues.append(
-                                    SemanticAuditIssue(
-                                        code=RULE_CROSS_DOMAIN,
-                                        severity="CRITICAL",
-                                        confidence="CONFIRMED",
-                                        message=(
-                                            f"5V 上拉电阻直灌非耐压引脚：网络 '{nname}' 通过上拉电阻 {rdes} ({format_resistance(rohm)}) "
-                                            f"上拉至 '{pu_rail}' ({pu_v:.1f}V)，直接灌入非 5V 耐压的 {dev.designator}.{pname} "
-                                            f"({max_pv:.2g}V 域；依据：{ft_reason})！"
-                                        ),
-                                        designators=[rdes, dev.designator],
-                                        net_name=nname,
-                                        location_mil=dev.location_mil,
-                                        metrics={
-                                            "sub_rule": "5v_pullup_into_non_ft",
-                                            "pullup_rail": pu_rail,
-                                            "pullup_v": pu_v,
-                                            "pin_domain_v": max_pv,
-                                        },
-                                    )
+                if (rohm + r_pd) > 0.0:
+                    eff_thevenin_v = pu_v * (r_pd / (rohm + r_pd))
+            for dev, pnum, pname, p_vs in active_pins:
+                max_pv = max(p_vs)
+                if eff_thevenin_v >= max_pv + 0.6 and not (has_current_limited_3v3_clamp and max_pv >= 2.8 and eff_thevenin_v <= 5.6):
+                    is_ft, ft_reason = (
+                        _is_pin_5v_tolerant(dev, pnum, pname, nname, profile_cache)
+                        if (2.8 <= max_pv <= 3.6 and eff_thevenin_v <= 5.6)
+                        else (False, f"{dev.part_name} @ {max_pv:.2g}V LV CMOS (max Vin <= {max_pv + 0.3:.2g}V)")
+                    )
+                    if not is_ft:
+                        key = ("1b_pu", nname, dev.designator)
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            issues.append(
+                                SemanticAuditIssue(
+                                    code=RULE_CROSS_DOMAIN,
+                                    severity="CRITICAL",
+                                    confidence="CONFIRMED",
+                                    message=(
+                                        f"跨压上拉电阻直灌非耐压引脚：网络 '{nname}' 通过上拉电阻 {rdes} ({format_resistance(rohm)}) "
+                                        f"上拉至 '{pu_rail}' ({pu_v:.2g}V)，直接灌入 {dev.designator}.{pname} "
+                                        f"({max_pv:.2g}V 域；依据：{ft_reason})！"
+                                    ),
+                                    designators=[rdes, dev.designator],
+                                    net_name=nname,
+                                    location_mil=dev.location_mil,
+                                    metrics={
+                                        "sub_rule": "5v_pullup_into_non_ft" if pu_v >= 4.5 else "higher_rail_pullup_into_lv_domain",
+                                        "pullup_rail": pu_rail,
+                                        "pullup_v": pu_v,
+                                        "pin_domain_v": max_pv,
+                                    },
                                 )
+                            )
 
         # (1c): Power-Off Back-Powering Leakage (`ALWAYS_ON -> SWITCHED`)
         switched_targets = [
@@ -479,10 +493,12 @@ def _audit_rule1_cross_domain_and_backpower(graph: CrossPageSemanticGraph) -> li
                         )
                     )
             elif ao_drivers:
-                ao_dev, ao_pnum, ao_pname = ao_drivers[0]
-                if ao_dev.designator == sw_dev.designator:
+                valid_ao = [(d, pn, pnm) for d, pn, pnm in ao_drivers if d.designator != sw_dev.designator]
+                if not valid_ao:
                     continue
-                is_hard_pushpull = _is_active_driver_pin(ao_dev, ao_pnum, ao_pname)
+                hard_ao = next(((d, pn, pnm) for d, pn, pnm in valid_ao if _is_active_driver_pin(d, pn, pnm)), None)
+                ao_dev, ao_pnum, ao_pname = hard_ao if hard_ao is not None else valid_ao[0]
+                is_hard_pushpull = hard_ao is not None
                 sev = "CRITICAL" if is_hard_pushpull else "WARNING"
                 key = ("1c_drv", nname, f"{ao_dev.designator}:{sw_dev.designator}")
                 if key not in seen_keys:
@@ -672,7 +688,7 @@ def _resolve_device_i2c_address(
 
     # EEPROMs (AT24Cxx / 24LCxx / BL24Cxx / CAT24Cxx / FM24Cxx)
     if re.search(r"(?:AT|BL|CAT|FM|M|BR)?24(?:C|LC|AA)\d{1,3}", u):
-        if re.search(r"24(?:C|LC|AA)16\b", u):
+        if re.search(r"24(?:C|LC|AA)16(?![0-9])", u):
             return 0x50, "24C16(0x50..0x57)", "24C16 occupies all 8 block addresses 0x50..0x57 (A0..A2 are NC)"
         b0, d0 = _bit(("A0", "E0"), "GND")
         b1, d1 = _bit(("A1", "E1"), "GND")
@@ -746,20 +762,26 @@ def _resolve_device_i2c_address(
         return 0x20, "fixed", "Rockchip RK809/RK817 PMIC fixed 0x20"
     if "RK808" in u:
         return 0x1B, "fixed", "Rockchip RK808 PMIC fixed 0x1B"
-    if "TCS4525" in u or "FAN53555" in u:
-        return 0x1C, "fixed", "TCS4525/FAN53555 DVS Buck fixed 0x1C"
+    if "TCS4525" in u:
+        return 0x1C, "fixed", "TCS4525 DVS Buck fixed 0x1C"
+    if "FAN53555" in u:
+        return 0x60, "fixed", "ON Semi FAN53555 DVS Buck default 0x60 (Option 04 = 0x40)"
     if any(k in u for k in ("AXP192", "AXP2101", "AXP209")):
         return 0x34, "fixed", "X-Powers AXP192/AXP2101 PMIC fixed 0x34"
 
     return None
 
 
-def _device_i2c_bus_pair(dev: SemanticDevice, graph: CrossPageSemanticGraph) -> tuple[str, str] | None:
+def _device_i2c_bus_pair(
+    dev: SemanticDevice,
+    graph: CrossPageSemanticGraph,
+    r_by_net: dict[str, list[tuple[str, float | None, str, bool]]] | None = None,
+) -> tuple[str, str] | None:
     """Return `(scl_net, sda_net)` if `dev` attaches to an I2C bus (excluding SPI buses with `CS`/`DC`/`RES`!)."""
     if dev.role in ("resistor", "resistor_array", "capacitor", "inductor", "ferrite_bead", "crystal", "led", "diode", "tvs_esd", "transistor"):
         return None
 
-    # Exclude SPI mode: active signal on CS/CS#/CSB/NSS (not tied to VDD) or presence of DC+RES SPI display nets
+    # Exclude SPI mode: active signal on CS/CS#/CSB/NSS (not tied or pulled up to VDD) or presence of DC+RES SPI display nets
     has_spi_dc_or_res = False
     for pnum, net in dev.pin_nets.items():
         if not net:
@@ -772,6 +794,22 @@ def _device_i2c_bus_pair(dev: SemanticDevice, graph: CrossPageSemanticGraph) -> 
             has_spi_dc_or_res = True
         if up in ("CS", "CS#", "CSB", "NSS", "~CS"):
             v_cs = graph.rail_voltages.get(net)
+            if v_cs is None and r_by_net is not None:
+                # Recognize I2C-mode pull-up resistor (<= 100kΩ) on CSB/CS# when no active MCU drives it
+                cnet_cs = graph.nets.get(net)
+                has_active_cs_drv = bool(
+                    cnet_cs
+                    and any(
+                        d_des != dev.designator and (graph.devices.get(d_des) is not None and graph.devices[d_des].role in ("ic", "pmic"))
+                        for d_des, _, _ in cnet_cs.pins
+                    )
+                )
+                if not has_active_cs_drv:
+                    for _, rohm, onet, _ in r_by_net.get(net, []):
+                        ov_cs = graph.rail_voltages.get(onet)
+                        if ov_cs is not None and ov_cs > 0.5 and (rohm is None or rohm <= 100_000.0):
+                            v_cs = ov_cs
+                            break
             if v_cs is None or v_cs == 0.0:
                 # Driven by SPI chip-select signal or tied low -> device is in SPI mode, not I2C!
                 return None
@@ -852,7 +890,7 @@ def _audit_rule2_i2c_collisions(
     bus_masters: dict[tuple[str, str], list[str]] = defaultdict(list)
 
     for des, dev in sorted(graph.devices.items()):
-        bpair = _device_i2c_bus_pair(dev, graph)
+        bpair = _device_i2c_bus_pair(dev, graph, r_by_net=r_by_net)
         if bpair is None:
             continue
         scl_net, sda_net = bpair
@@ -868,12 +906,14 @@ def _audit_rule2_i2c_collisions(
                 if (dev.pin_names.get(pnum) or "").strip().upper() in ("XSHUT", "XSDN", "SHDN"):
                     xshut_net = net
                     break
+        addr_span = list(range(0x50, 0x58)) if strap_desc == "24C16(0x50..0x57)" else [addr]
         buses[bpair].append(
             {
                 "designator": des,
                 "part_name": dev.part_name,
                 "address_7bit": f"0x{addr:02X}",
                 "address_int": addr,
+                "address_ints": addr_span,
                 "strap": strap_desc,
                 "datasheet_note": note,
                 "xshut_net": xshut_net,
@@ -890,7 +930,8 @@ def _audit_rule2_i2c_collisions(
             continue
         by_addr: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for sl in slaves:
-            by_addr[int(sl["address_int"])].append(sl)
+            for a_i in sl.get("address_ints", [int(sl["address_int"])]):
+                by_addr[int(a_i)].append(sl)
 
         collisions_hex: list[str] = []
         for addr_int, group in sorted(by_addr.items()):
@@ -899,10 +940,20 @@ def _audit_rule2_i2c_collisions(
             addr_hex = f"0x{addr_int:02X}"
             des_list = [str(g["designator"]) for g in group]
 
-            # Special VL53L0X / VL53L1X independent XSHUT GPIO boot reassignment check
+            # Special VL53L0X / VL53L1X independent XSHUT GPIO boot reassignment check (must be actively driven by an IC/MCU pin!)
             all_vl53 = all("VL53L" in str(g["part_name"]).upper() for g in group)
-            xshut_nets = [str(g["xshut_net"]) for g in group if g["xshut_net"] and graph.rail_voltages.get(str(g["xshut_net"])) is None]
-            if all_vl53 and len(set(xshut_nets)) == len(group):
+            driven_xshuts: list[str] = []
+            for g in group:
+                xn = str(g["xshut_net"] or "")
+                if xn and graph.rail_voltages.get(xn) is None:
+                    x_cnet = graph.nets.get(xn)
+                    if x_cnet and any(
+                        od != str(g["designator"]) and (graph.devices.get(od) is not None and graph.devices[od].role in ("ic", "pmic"))
+                        for od, _, _ in x_cnet.pins
+                    ):
+                        driven_xshuts.append(xn)
+            if all_vl53 and len(driven_xshuts) == len(group) and len(set(driven_xshuts)) == len(group):
+                xshut_nets = driven_xshuts
                 issues.append(
                     SemanticAuditIssue(
                         code=RULE_I2C_COLLISION,
@@ -1075,11 +1126,15 @@ def _audit_rule3_pmic_sequencing(
             b_en_set = set(b_info["en_nets"])
             b_vin_set = set(b_info["vins"])
 
-            # 1) PG -> EN (direct or through series/divider resistor)
+            # 1) PG -> EN (direct or through series/divider resistor — never bridge through a power rail!)
             pg_to_en = bool(a_pg_set & b_en_set)
             if not pg_to_en and a_pg_set and b_en_set:
                 for pgn in a_pg_set:
-                    if any(onet in b_en_set for _, rohm, onet, _ in r_by_net.get(pgn, []) if rohm is None or rohm <= 100_000.0):
+                    if any(
+                        onet in b_en_set and onet not in graph.rail_voltages
+                        for _, rohm, onet, _ in r_by_net.get(pgn, [])
+                        if rohm is None or rohm <= 100_000.0
+                    ):
                         pg_to_en = True
                         break
             if pg_to_en:
@@ -1137,7 +1192,7 @@ def _audit_rule3_pmic_sequencing(
                 elif nxt not in path and len(path) < 6:
                     stack.append((nxt, path + [nxt], mechs + [mech]))
 
-    # (3b-1) Enable-Before-Input Overvoltage Hazard (`V_EN > V_IN + 0.5V` on LV CMOS regulator fed by another rail)
+    # (3b-1) Enable-Before-Input / EN Overvoltage Hazard on LV CMOS regulators (`V_EN > V_IN + 0.5V` or `V_EN > 6.0V` on 5.5V-max buck/LDO)
     for des, rinfo in reg_nodes.items():
         dev = rinfo["dev"]
         if dev.role == "load_switch" or _WIDE_VIN_REG_RE.search(f"{dev.part_name} {dev.value}"):
@@ -1146,12 +1201,14 @@ def _audit_rule3_pmic_sequencing(
         if not vin_vs:
             continue
         v_in = max(vin_vs)
-        if v_in > 3.7:
-            continue  # Wide-input >= 5V buck/LDO, not a 3.6V abs-max LV CMOS post-regulator
+        if v_in > 5.6:
+            continue  # Wide-input >= 6V buck/LDO
         vin_rail = rinfo["vins"][0]
-        vin_is_downstream = (vin_rail in rail_to_source_reg) or (graph.rail_domains.get(vin_rail) == "SWITCHED")
-        if not vin_is_downstream:
-            continue
+        vin_is_downstream = any(
+            (n in rail_to_source_reg) or (graph.rail_domains.get(n) == "SWITCHED")
+            for n in rinfo["vins"]
+        )
+        is_5v_lv_reg = v_in > 3.7
 
         for _, epname, enet in rinfo["en_pins"]:
             act_low = epname.strip().upper().startswith(("~", "/")) or epname.strip().upper().endswith("#")
@@ -1169,7 +1226,11 @@ def _audit_rule3_pmic_sequencing(
                             v_en = ov
                             en_rail = on
                             break
-            if v_en is not None and v_en > v_in + 0.5 and graph.rail_domains.get(en_rail) == "ALWAYS_ON":
+            if v_en is None:
+                continue
+            ov_5v_part = is_5v_lv_reg and v_en > 6.0
+            ov_lv_part = (not is_5v_lv_reg) and (v_en > v_in + 0.5) and (vin_is_downstream or v_en > 6.0) and graph.rail_domains.get(en_rail) == "ALWAYS_ON"
+            if ov_5v_part or ov_lv_part:
                 issues.append(
                     SemanticAuditIssue(
                         code=RULE_PMIC_SEQUENCE,
@@ -1264,20 +1325,29 @@ def _audit_rule3_pmic_sequencing(
 
 def _recommend_e24_divider(v_src: float, v_ref: float, r_bot_target: float = 10_000.0) -> tuple[float, float, float]:
     """Choose standard E24 `(r_top_ohm, r_bot_ohm, v_out_max)` placing full-scale output in `[0.78*V_ref, 0.92*V_ref]`."""
-    decades = (1e3, 1e4, 1e5)
-    e24_vals = [m * d for d in decades for m in _E24_MANTISSAS]
-    r_bot = min(e24_vals, key=lambda r: abs(r - max(1e3, min(r_bot_target, 1e5))))
+    bot_vals = [m * d for d in (1e3, 1e4, 1e5) for m in _E24_MANTISSAS]
+    top_vals = [m * d for d in (1e3, 1e4, 1e5, 1e6) for m in _E24_MANTISSAS]
+    r_bot_pref = min(bot_vals, key=lambda r: abs(r - max(1e3, min(r_bot_target, 1e5))))
     v_goal = 0.86 * v_ref
-    best_pair = (e24_vals[-1], r_bot, v_src * r_bot / (e24_vals[-1] + r_bot))
-    best_err = 999.0
-    for rt in e24_vals:
-        v_out = v_src * (r_bot / (rt + r_bot))
-        if v_out <= 0.95 * v_ref:
-            err = abs(v_out - v_goal)
-            if err < best_err:
-                best_err = err
-                best_pair = (rt, r_bot, v_out)
-    return best_pair
+    # First try preferred r_bot; if even max r_top cannot keep v_out <= 0.95*v_ref, search across lower r_bot decades too
+    rb_cands = [r_bot_pref] + sorted((r for r in bot_vals if r != r_bot_pref), key=lambda r: abs(math.log10(r / r_bot_pref)))
+    best_pair: tuple[float, float, float] | None = None
+    best_score = (999.0, 999.0)
+    for rb in rb_cands:
+        found_for_rb = False
+        for rt in top_vals:
+            v_out = v_src * (rb / (rt + rb))
+            if v_out <= 0.95 * v_ref:
+                found_for_rb = True
+                score = (abs(v_out - v_goal) / max(v_ref, 0.1), abs(math.log10(rb / r_bot_pref)) * 0.05)
+                if score < best_score:
+                    best_score = score
+                    best_pair = (rt, rb, v_out)
+        if found_for_rb and rb == r_bot_pref and best_score[0] <= 0.08:
+            break
+    if best_pair is not None:
+        return best_pair
+    return (top_vals[-1], bot_vals[0], v_src * bot_vals[0] / (top_vals[-1] + bot_vals[0]))
 
 
 def _resolve_adc_vref(dev: SemanticDevice, graph: CrossPageSemanticGraph) -> float:
@@ -1323,10 +1393,22 @@ def _is_adc_sense_pin(
         return True
     prof = _load_offline_mcu_profile(dev.part_name, profile_cache)
     if prof is not None and prof.pins:
-        ps = prof.pins.get(pnum)
+        pin_tok = up.split("/")[0].split("-")[0].strip()
+        ps = None
+        if pin_tok and pin_tok != pnum.strip().upper():
+            ps = next(
+                (cand for cand in prof.pins.values() if cand.pin_name.upper().split("/")[0].split("-")[0].strip() == pin_tok),
+                None,
+            )
+        if ps is None and (len(dev.pin_nets) <= prof.pin_count + 4):
+            cand_ps = prof.pins.get(pnum)
+            if cand_ps is not None:
+                cand_tok = cand_ps.pin_name.upper().split("/")[0].split("-")[0].strip()
+                if (not pin_tok) or pin_tok == pnum.strip().upper() or cand_tok == pin_tok:
+                    ps = cand_ps
         if ps and "ADC" in ps.functions:
             return True
-    if re.search(r"PA[0-7]|PB[01]|PC[0-5]|IO[1-9]\b|GPIO2[6-9]", up):
+    if re.search(r"(?:^|[^A-Z0-9])(?:PA[0-7]|PB[01]|PC[0-5]|IO(?:[1-9]|1\d|20)|GPIO2[6-9])(?=$|[^A-Z0-9])", up):
         return True
     return False
 

@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import time
+import zipfile
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ from rf_pilot.engine.cross_pkg_upgrade import upgrade_mcu_cross_package as engin
 from rf_pilot.engine.datasheet_ingest import ingest_mcu_datasheet, list_builtin_mcu_profiles
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
+from rf_pilot.engine.fw_pinmux_sync import sync_firmware_pinmux as engine_sync_firmware_pinmux
 from rf_pilot.engine.layout_router import (
     _resolve_epcb2_path,
     relocate_and_route_pcb as engine_relocate_and_route_pcb,
@@ -48,6 +50,7 @@ from rf_pilot.engine.interface_expansion import (
 )
 from rf_pilot.engine.manufacturing import export_manufacturing_pack as engine_export_manufacturing_pack
 from rf_pilot.engine.mcu_swap import evaluate_mcu_swap as engine_evaluate_mcu_swap
+from rf_pilot.engine.pdn_impedance import analyze_pdn_impedance as engine_analyze_pdn_impedance
 from rf_pilot.engine.pmic_audit import audit_pmic_and_bga_power
 from rf_pilot.engine.power_topology import (
     execute_power_topology_swap as engine_execute_power_topology_swap,
@@ -56,6 +59,12 @@ from rf_pilot.engine.power_topology import (
 from rf_pilot.engine.preflight import run_preflight_audit
 from rf_pilot.engine.project_diff import diff_project_versions as engine_diff_project_versions
 from rf_pilot.engine.rf_chain import discover_rf_chains
+from rf_pilot.engine.supply_chain_alt import find_alternative_part as engine_find_alternative_part
+from rf_pilot.engine.thermal_mcad import (
+    render_thermal_mcad_png,
+    render_thermal_mcad_svg_html,
+    run_thermal_mcad_audit as engine_run_thermal_mcad_audit,
+)
 from rf_pilot.physics.impedance import (
     coupled_microstrip_impedance_mil,
     coupled_stripline_impedance_mil,
@@ -127,8 +136,8 @@ def _mcp_json_with_trace(tool_name: str, args: dict[str, Any], fn) -> str:
         }
         with trace_file.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except (OSError, TypeError, ValueError):
+        return json.dumps(res_obj, ensure_ascii=False, indent=2)
     return json.dumps(res_obj, ensure_ascii=False, indent=2)
 
 
@@ -1973,6 +1982,256 @@ def mcp_pull_workspace_project(
         session_id=session_id,
     )
     return _mcp_json_with_trace("pull_workspace_project", kw, lambda: pull_workspace_project_json(**kw))
+
+
+def find_alternative_part_json(
+    part_or_lcsc: str = "",
+    project_path: str = "",
+    designator: str = "",
+    prefer_domestic: bool = True,
+    prefer_basic_library: bool = True,
+    allow_non_pin_to_pin: bool = True,
+    board_qty: int = 5,
+    allow_live_lcsc: bool = False,
+) -> dict[str, Any]:
+    """Find verified pin-to-pin / domestic / JLCPCB Basic alternative parts, E24 passive retunes, and BOM MLCC DC-bias & supply-chain risks."""
+    try:
+        res = engine_find_alternative_part(
+            part_or_lcsc=part_or_lcsc,
+            project_path=(project_path or None),
+            designator=designator,
+            prefer_domestic=prefer_domestic,
+            prefer_basic_library=prefer_basic_library,
+            allow_non_pin_to_pin=allow_non_pin_to_pin,
+            board_qty=board_qty,
+            allow_live_lcsc=allow_live_lcsc,
+        )
+        return enrich_tool_response_with_recovery("find_alternative_part", res)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return enrich_tool_response_with_recovery("find_alternative_part", {"ok": False, "error": str(exc)})
+
+
+@mcp.tool(name="find_alternative_part")
+def mcp_find_alternative_part(
+    part_or_lcsc: str = "",
+    project_path: str = "",
+    designator: str = "",
+    prefer_domestic: bool = True,
+    prefer_basic_library: bool = True,
+    allow_non_pin_to_pin: bool = True,
+    board_qty: int = 5,
+    allow_live_lcsc: bool = False,
+) -> str:
+    """Strictly read-only Supply-Chain Alternative Part & MLCC DC-Bias Auditor (#35): ranks verified domestic/JLCPCB Basic drop-in and cross-topology substitutes (pinout diff, board Vin/Vout gating, Vref/fsw E24 feedback & inductor retuning, batch BOM + feeder fee delta CNY), and when `project_path` is provided also audits whole-board BOM supply-chain concentration and Class-II MLCC DC-bias derating (`MLCC_DC_BIAS_DERATING_CRITICAL`)."""
+    kw = dict(
+        part_or_lcsc=part_or_lcsc,
+        project_path=project_path,
+        designator=designator,
+        prefer_domestic=prefer_domestic,
+        prefer_basic_library=prefer_basic_library,
+        allow_non_pin_to_pin=allow_non_pin_to_pin,
+        board_qty=board_qty,
+        allow_live_lcsc=allow_live_lcsc,
+    )
+    return _mcp_json_with_trace("find_alternative_part", kw, lambda: find_alternative_part_json(**kw))
+
+
+def audit_thermal_and_mcad_json(
+    project_path: str,
+    ambient_temp_c: float = 25.0,
+    tj_max_c: float = 125.0,
+    tj_warn_c: float = 100.0,
+    rail_load_overrides_ma: dict[str, float] | None = None,
+    explicit_anchors: list[str] | None = None,
+    include_ui_controls: bool = True,
+    max_top_z_mm: float | None = None,
+    max_bottom_z_mm: float | None = None,
+    height_zones: list[dict[str, Any]] | None = None,
+    explicit_mating_envelopes: list[dict[str, Any]] | None = None,
+    forbid_board_overhang: bool = False,
+    output_dir: str = "",
+) -> dict[str, Any]:
+    """Run steady-state IC junction temperature (T_J) thermal physics, mechanical anchor lock, 3D Z-height, and plug-in overhang collision audit."""
+    try:
+        epcb2_path, _ = _resolve_epcb2_path(project_path)
+        doc = parse_epcb2(epcb2_path)
+        rep = engine_run_thermal_mcad_audit(
+            doc,
+            ambient_temp_c=ambient_temp_c,
+            tj_max_c=tj_max_c,
+            tj_warn_c=tj_warn_c,
+            rail_load_overrides_ma=rail_load_overrides_ma,
+            explicit_anchors=explicit_anchors,
+            include_ui_controls=include_ui_controls,
+            max_top_z_mm=max_top_z_mm,
+            max_bottom_z_mm=max_bottom_z_mm,
+            height_zones=height_zones,
+            explicit_mating_envelopes=explicit_mating_envelopes,
+            forbid_board_overhang=forbid_board_overhang,
+        )
+        data: dict[str, Any] = {"ok": True, "source_epcb2": str(epcb2_path), **rep.to_dict()}
+        artifacts: dict[str, str] = {}
+        if output_dir:
+            out_p = Path(output_dir)
+            out_p.mkdir(parents=True, exist_ok=True)
+            html_p = out_p / "report_thermal_mcad.html"
+            png_p = out_p / "thermal_mcad_overview.png"
+            json_p = out_p / "thermal_mcad_report.json"
+            render_thermal_mcad_svg_html(doc, rep, html_p)
+            render_thermal_mcad_png(doc, rep, png_p)
+            json_p.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            artifacts = {
+                "html": str(html_p.resolve()),
+                "png": str(png_p.resolve()),
+                "json": str(json_p.resolve()),
+            }
+        data["artifacts"] = artifacts
+        return enrich_tool_response_with_recovery("audit_thermal_and_mcad", data)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return enrich_tool_response_with_recovery("audit_thermal_and_mcad", {"ok": False, "error": str(exc)})
+
+
+@mcp.tool(name="audit_thermal_and_mcad")
+def mcp_audit_thermal_and_mcad(
+    project_path: str,
+    ambient_temp_c: float = 25.0,
+    tj_max_c: float = 125.0,
+    tj_warn_c: float = 100.0,
+    rail_load_overrides_ma: dict[str, float] | None = None,
+    explicit_anchors: list[str] | None = None,
+    include_ui_controls: bool = True,
+    max_top_z_mm: float | None = None,
+    max_bottom_z_mm: float | None = None,
+    height_zones: list[dict[str, Any]] | None = None,
+    explicit_mating_envelopes: list[dict[str, Any]] | None = None,
+    forbid_board_overhang: bool = False,
+    output_dir: str = "",
+) -> str:
+    """Strictly read-only Steady-State Thermal Physics & 3D MCAD / Daughterboard Overhang Auditor (#36): computes power IC copper heatsink area, thermal via counts, effective Theta_JA and steady-state junction temperature T_J (`THERMAL_RUNAWAY_RISK`), detects locked mechanical anchors (mounting holes, edge USB/SMA/DC jacks, buttons), audits 3D Z-height envelopes (`MCAD_Z_HEIGHT_EXCEEDED`), and checks 3D plug-in OLED/daughterboard overhang & UI actuation collisions (`MCAD_MATING_OVERHANG_COLLISION`, `UI_ACTUATION_BLOCKED_BY_OVERHANG`, `MCAD_CONNECTOR_MATING_BLOCKED`), optionally rendering dual-pane SVG HTML + Pillow PNG maps."""
+    kw = dict(
+        project_path=project_path,
+        ambient_temp_c=ambient_temp_c,
+        tj_max_c=tj_max_c,
+        tj_warn_c=tj_warn_c,
+        rail_load_overrides_ma=rail_load_overrides_ma,
+        explicit_anchors=explicit_anchors,
+        include_ui_controls=include_ui_controls,
+        max_top_z_mm=max_top_z_mm,
+        max_bottom_z_mm=max_bottom_z_mm,
+        height_zones=height_zones,
+        explicit_mating_envelopes=explicit_mating_envelopes,
+        forbid_board_overhang=forbid_board_overhang,
+        output_dir=output_dir,
+    )
+    return _mcp_json_with_trace("audit_thermal_and_mcad", kw, lambda: audit_thermal_and_mcad_json(**kw))
+
+
+def sync_firmware_pinmux_json(
+    firmware_path: str,
+    project_path: str = "",
+    before_project_path: str = "",
+    pin_migrations: list[dict[str, str]] | None = None,
+    target_mcu: str = "",
+    output_dir: str = "",
+    apply_in_place: bool = False,
+) -> dict[str, Any]:
+    """Validate and bidirectionally synchronize STM32 `.ioc`, Linux/Zephyr `.dts`/`.dtsi`, or ESP-IDF/C `pins.h` with PCB pin remaps and emit `git apply` patches."""
+    try:
+        res = engine_sync_firmware_pinmux(
+            firmware_path=firmware_path,
+            project_path=(project_path or None),
+            before_project_path=(before_project_path or None),
+            pin_migrations=pin_migrations,
+            target_mcu=target_mcu,
+            output_dir=(output_dir or None),
+            apply_in_place=apply_in_place,
+        )
+        return enrich_tool_response_with_recovery("sync_firmware_pinmux", {"ok": True, **res})
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return enrich_tool_response_with_recovery("sync_firmware_pinmux", {"ok": False, "error": str(exc)})
+
+
+@mcp.tool(name="sync_firmware_pinmux")
+def mcp_sync_firmware_pinmux(
+    firmware_path: str,
+    project_path: str = "",
+    before_project_path: str = "",
+    pin_migrations: list[dict[str, str]] | None = None,
+    target_mcu: str = "",
+    output_dir: str = "",
+    apply_in_place: bool = False,
+) -> str:
+    """Hardware-Firmware Bidirectional Pinmux, AF/DMA Conflict Validator & `git apply` Patch Engine (#37): parses STM32CubeMX `.ioc`, Linux/Zephyr DeviceTree `.dts`/`.dtsi`, and ESP-IDF/C `pins.h`, validates datasheet AF multiplexing (`FW_PIN_AF_INCOMPATIBLE`), double-assigned pins (`FW_PIN_DOUBLE_ASSIGNED`), bus instance splits (`FW_PERIPHERAL_INSTANCE_SPLIT`), and DMA stream/channel collisions (`FW_DMA_CHANNEL_CONFLICT`) with automatic collision-free stream reallocation, and emits `board_pins.h` + standard `git apply`-compatible `pinmux_diff.patch` (never mutates original firmware file unless `apply_in_place=True`)."""
+    kw = dict(
+        firmware_path=firmware_path,
+        project_path=project_path,
+        before_project_path=before_project_path,
+        pin_migrations=pin_migrations,
+        target_mcu=target_mcu,
+        output_dir=output_dir,
+        apply_in_place=apply_in_place,
+    )
+    return _mcp_json_with_trace("sync_firmware_pinmux", kw, lambda: sync_firmware_pinmux_json(**kw))
+
+
+def analyze_pdn_impedance_json(
+    project_path: str,
+    power_net: str = "",
+    vdd_override_v: float | None = None,
+    transient_current_a: float | None = None,
+    ripple_tolerance_pct: float = 5.0,
+    f_min_hz: float = 10000.0,
+    f_max_hz: float = 500000000.0,
+    num_points: int = 400,
+    apply_dc_bias_derating: bool = True,
+    output_dir: str = "",
+) -> dict[str, Any]:
+    """Solve 10 kHz - 500 MHz frequency-domain PDN target impedance |Z_PDN(f)|, detect parallel anti-resonance spikes, optimize decoupling, and render SVG/PNG curves."""
+    try:
+        res = engine_analyze_pdn_impedance(
+            project_path,
+            power_net=power_net,
+            vdd_override_v=vdd_override_v,
+            transient_current_a=transient_current_a,
+            ripple_tolerance_pct=ripple_tolerance_pct,
+            f_min_hz=f_min_hz,
+            f_max_hz=f_max_hz,
+            num_points=num_points,
+            apply_dc_bias_derating=apply_dc_bias_derating,
+            output_dir=(output_dir or None),
+        )
+        return enrich_tool_response_with_recovery("analyze_pdn_impedance", {"ok": True, **res})
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return enrich_tool_response_with_recovery("analyze_pdn_impedance", {"ok": False, "error": str(exc)})
+
+
+@mcp.tool(name="analyze_pdn_impedance")
+def mcp_analyze_pdn_impedance(
+    project_path: str,
+    power_net: str = "",
+    vdd_override_v: float | None = None,
+    transient_current_a: float | None = None,
+    ripple_tolerance_pct: float = 5.0,
+    f_min_hz: float = 10000.0,
+    f_max_hz: float = 500000000.0,
+    num_points: int = 400,
+    apply_dc_bias_derating: bool = True,
+    output_dir: str = "",
+) -> str:
+    """Strictly read-only 10 kHz – 500 MHz Frequency-Domain PDN Target Impedance & Anti-Resonance Solver (#38): extracts shunt decoupling capacitors with MLCC DC-bias derating C_eff(Vdd), ESR(f), mounting/via/spreading loop inductance L_loop, VRM RL branch, and inter-plane capacitance C_plane, locates parallel anti-resonance spikes (`PDN_ANTI_RESONANCE_SPIKE`, `PDN_TARGET_IMPEDANCE_EXCEEDED`), synthesizes LCSC Basic Part bridging decoupling plans, and optionally exports dark-mode SVG HTML + 1600x960 Pillow PNG impedance profiles. Note: `transient_current_a` is the dynamic step current `Delta_I_step` (A) used directly in `Z_target = Vdd * ripple_tolerance_pct% / Delta_I_step`."""
+    kw = dict(
+        project_path=project_path,
+        power_net=power_net,
+        vdd_override_v=vdd_override_v,
+        transient_current_a=transient_current_a,
+        ripple_tolerance_pct=ripple_tolerance_pct,
+        f_min_hz=f_min_hz,
+        f_max_hz=f_max_hz,
+        num_points=num_points,
+        apply_dc_bias_derating=apply_dc_bias_derating,
+        output_dir=output_dir,
+    )
+    return _mcp_json_with_trace("analyze_pdn_impedance", kw, lambda: analyze_pdn_impedance_json(**kw))
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

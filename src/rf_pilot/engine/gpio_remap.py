@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from shapely.geometry import LineString, Point
@@ -294,6 +295,8 @@ def find_safe_idle_gpios(
     signal_direction: str = "bidirectional",
     excluded_pins: set[str] | None = None,
     target_xy: tuple[float, float] | None = None,
+    firmware_constraints_path: str | Path | None = None,
+    firmware_constraints: dict[str, Any] | None = None,
 ) -> tuple[str, list[SafeGpioCandidate], list[str]]:
     """Return (mcu_family, safe_idle_candidates, blocked_reasons_summary) for mcu_cid."""
     comp_pins, _ = _build_comp_net_maps(doc)
@@ -304,6 +307,58 @@ def find_safe_idle_gpios(
     has_named_pmeta = any(bool(str(v.get("name") or "").strip()) for v in pmeta.values())
     fb_48 = infer_stm32_48pin_table(_comp_full_upper(doc.components[mcu_cid])) if (family == "stm32" and mcu_cid in doc.components) else None
     excl = {str(p).strip() for p in (excluded_pins or set())}
+
+    fw_cons = firmware_constraints
+    if fw_cons is None and firmware_constraints_path is not None:
+        from .fw_pinmux_sync import build_hardware_remap_constraints_from_firmware
+
+        fw_cons = build_hardware_remap_constraints_from_firmware(firmware_constraints_path)
+    fw_locked_canon: set[str] = set()
+    fw_pin_to_sig: dict[str, str] = {}
+    fw_fam = ""
+    canon_fn = None
+    if isinstance(fw_cons, dict):
+        from .fw_pinmux_sync import canonicalize_pin_name
+
+        canon_fn = canonicalize_pin_name
+        fw_fam = str(
+            fw_cons.get("mcu_family")
+            or (
+                "STM32F4"
+                if family == "stm32"
+                else (
+                    "ESP32-S3"
+                    if family in ("esp32_s3", "esp32s3")
+                    else ("ESP32-C3" if family in ("esp32_c3", "esp32c3") else ("ESP32" if family == "esp32" else ""))
+                )
+            )
+        )
+        for raw_p in fw_cons.get("locked_pins") or []:
+            sp = str(raw_p).strip()
+            if sp:
+                fw_locked_canon.add(canon_fn(sp, fw_fam).upper())
+                fw_locked_canon.add(sp.upper())
+        for raw_k, raw_v in (fw_cons.get("pin_to_signal") or {}).items():
+            sk = str(raw_k).strip()
+            if sk:
+                fw_pin_to_sig[canon_fn(sk, fw_fam).upper()] = str(raw_v)
+                fw_pin_to_sig[sk.upper()] = str(raw_v)
+
+    def _pin_canon_tokens(raw_name: str) -> set[str]:
+        toks: set[str] = set()
+        if canon_fn is None:
+            return toks
+        parts = [raw_name] + [t.strip() for t in re.split(r"[/|,\s]+", raw_name) if t.strip()]
+        for part in parts:
+            cp = canon_fn(part, fw_fam).upper()
+            if cp:
+                toks.add(cp)
+            toks.add(part.upper())
+        if (gnum := extract_gpio_number(raw_name)) is not None:
+            toks.add(f"GPIO{gnum}")
+        if (st_p := extract_stm32_port_pin(raw_name)) is not None:
+            toks.add(st_p.upper())
+        return toks
 
     pad_xy_by_num: dict[str, tuple[float, float]] = {}
     for pad in doc.pads.values():
@@ -328,6 +383,17 @@ def find_safe_idle_gpios(
         if _is_pin_occupied(doc, mcu_cid, pnum, comp_pins):
             blocked_notes.append(f"#{pnum}({pname}): 已被占用")
             continue
+        if canon_fn is not None:
+            ptoks = _pin_canon_tokens(pname)
+            hit_lock = next((tk for tk in ptoks if tk in fw_locked_canon), None)
+            if hit_lock is not None:
+                sig_note = fw_pin_to_sig.get(hit_lock, "locked")
+                blocked_notes.append(f"#{pnum}({pname}): 固件已锁定 ({sig_note})")
+                continue
+            hit_sig = next((tk for tk in ptoks if tk in fw_pin_to_sig), None)
+            if hit_sig is not None:
+                blocked_notes.append(f"#{pnum}({pname}): 固件已分配给信号 {fw_pin_to_sig[hit_sig]}")
+                continue
         safe, reason = _classify_pin_safety(
             family,
             pname,
@@ -428,11 +494,50 @@ def build_gpio_remap_reshape_items(
     new_signal_nets: list[str] | None = None,
     allow_uart0_pins: bool = False,
     usb_in_use: bool | None = None,
+    firmware_constraints_path: str | Path | None = None,
+    firmware_constraints: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], set[tuple[str, str, str]]]:
     """Generate Scenario C tiered ReshapeItems for pinmux conflicts, explicit remaps, and new peripheral nets."""
     items: list[dict[str, Any]] = []
     covered_keys: set[tuple[str, str, str]] = set()
     allocated_pins_by_mcu: dict[str, set[str]] = {}
+
+    fw_cons = firmware_constraints
+    if fw_cons is None and firmware_constraints_path is not None:
+        from .fw_pinmux_sync import build_hardware_remap_constraints_from_firmware
+
+        fw_cons = build_hardware_remap_constraints_from_firmware(firmware_constraints_path)
+    fw_fam = str((fw_cons or {}).get("mcu_family") or "")
+    fw_locked_canon: set[str] = set()
+    if isinstance(fw_cons, dict) and (fw_cons.get("locked_pins") or []):
+        from .fw_pinmux_sync import canonicalize_pin_name
+
+        for raw_lp in fw_cons.get("locked_pins") or []:
+            sp = str(raw_lp).strip()
+            if sp:
+                fw_locked_canon.add(canonicalize_pin_name(sp, fw_fam).upper())
+                fw_locked_canon.add(sp.upper())
+    fw_forbidden_dma: set[str] = {
+        str(r).strip().upper() for r in ((fw_cons or {}).get("forbidden_dma_requests") or []) if str(r).strip()
+    }
+
+    def _match_locked_source_pin(raw_pname: str) -> str | None:
+        if not fw_locked_canon:
+            return None
+        from .fw_pinmux_sync import canonicalize_pin_name
+
+        cand_toks = [raw_pname] + [t.strip() for t in re.split(r"[/|,\s]+", raw_pname) if t.strip()]
+        for tk in cand_toks:
+            cp = canonicalize_pin_name(tk, fw_fam).upper()
+            if cp in fw_locked_canon:
+                return cp
+            if tk.upper() in fw_locked_canon:
+                return tk.upper()
+        if (gnum := extract_gpio_number(raw_pname)) is not None and f"GPIO{gnum}" in fw_locked_canon:
+            return f"GPIO{gnum}"
+        if (stp := extract_stm32_port_pin(raw_pname)) is not None and stp.upper() in fw_locked_canon:
+            return stp.upper()
+        return None
 
     def _next_safe_pin(
         mcu_cid: str,
@@ -453,6 +558,7 @@ def build_gpio_remap_reshape_items(
             signal_direction=direction,
             excluded_pins=used,
             target_xy=target_xy,
+            firmware_constraints=fw_cons,
         )
         chosen: SafeGpioCandidate | None = None
         if explicit_to_pin:
@@ -522,6 +628,35 @@ def build_gpio_remap_reshape_items(
 
         covered_keys.add((f.code, mcu_des.upper(), signal_net.upper()))
         seen_remap_targets.add((mcu_cid, from_pin, signal_net.upper()))
+
+        if (locked_src := _match_locked_source_pin(from_pname)) is not None:
+            items.append(
+                {
+                    "tier": "MANUAL_REVIEW",
+                    "domain": "gpio_remap",
+                    "title": f"{resolved_des} 引脚 #{from_pin}({from_pname}) 已在固件中锁定，拒绝自动迁移 '{signal_net}'",
+                    "plain_summary": (
+                        f"主控 {resolved_des} 引脚 #{from_pin}({from_pname}, 网络 '{signal_net}') 命中了 {f.code}，"
+                        f"但固件约束已将 {locked_src} 标记为 Locked；如需强行迁移，请通过显式 remap_requests 传入 "
+                        f"override_firmware_lock=True 并同步调用 sync_firmware_pinmux 更新固件补丁。"
+                    ),
+                    "finding_codes": [f.code, "FW_PIN_LOCKED_BY_FIRMWARE"],
+                    "designators": [resolved_des],
+                    "nets": [signal_net],
+                    "automatable": False,
+                    "selected_by_default": False,
+                    "execution_mode": "manual_only",
+                    "params": {
+                        "mcu": resolved_des,
+                        "from_pin": from_pin,
+                        "from_pin_name": from_pname,
+                        "signal_net": signal_net,
+                        "firmware_locked_pin": locked_src,
+                    },
+                    "adjustable_fields": [],
+                }
+            )
+            continue
 
         family, cand, blocked = _next_safe_pin(mcu_cid, signal_net=signal_net, from_pin=from_pin)
         if cand is None:
@@ -606,6 +741,43 @@ def build_gpio_remap_reshape_items(
             continue
         seen_remap_targets.add((mcu_cid, from_pin, signal_net.upper()))
 
+        if fw_locked_canon and not bool(req.get("override_firmware_lock")):
+            if (src_canon := _match_locked_source_pin(from_pname)) is not None:
+                items.append(
+                    {
+                        "tier": "MANUAL_REVIEW",
+                        "domain": "gpio_remap",
+                        "title": f"{resolved_des} 引脚 #{from_pin}({from_pname}) 已在固件中锁定，拒绝自动迁移 '{signal_net}'",
+                        "plain_summary": (
+                            f"固件约束已将 {src_canon} ({signal_net}) 标记为 Locked；如需强行迁移，请显式传入 "
+                            f"override_firmware_lock=True 并同步调用 sync_firmware_pinmux 更新固件补丁。"
+                        ),
+                        "finding_codes": ["FW_PIN_LOCKED_BY_FIRMWARE"],
+                        "designators": [resolved_des],
+                        "nets": [signal_net],
+                        "automatable": False,
+                        "selected_by_default": False,
+                        "execution_mode": "manual_only",
+                        "params": {
+                            "mcu": resolved_des,
+                            "from_pin": from_pin,
+                            "from_pin_name": from_pname,
+                            "signal_net": signal_net,
+                            "firmware_locked_pin": src_canon,
+                        },
+                        "adjustable_fields": [],
+                    }
+                )
+                continue
+
+        dma_warn = ""
+        req_dma_tok = str(req.get("dma_request") or "").strip().upper()
+        if fw_forbidden_dma:
+            sig_u = signal_net.upper()
+            hit_dma = [r for r in sorted(fw_forbidden_dma) if (req_dma_tok and r == req_dma_tok) or (r in sig_u)]
+            if hit_dma:
+                dma_warn = f"注意：固件现有 DMA 占用与 {', '.join(hit_dma)} 冲突，迁移前请核对 DMA Stream/Channel。"
+
         family, cand, blocked = _next_safe_pin(
             mcu_cid,
             signal_net=signal_net,
@@ -658,8 +830,10 @@ def build_gpio_remap_reshape_items(
                     "to_gpio": cand.gpio_number,
                     "signal_net": signal_net,
                     "reason": str(req.get("reason") or "工程师显式请求重映射"),
+                    **({"firmware_dma_warning": dma_warn} if dma_warn else {}),
                 },
                 "adjustable_fields": ["to_pin", "signal_net"],
+                **({"risk_note": dma_warn} if dma_warn else {}),
             }
         )
 
@@ -1005,9 +1179,12 @@ def apply_gpio_remap_item(
                         lids_a, vids_a = commit_route_to_doc_and_patcher(doc, pcb_patcher, r_astar)
                         created_line_ids.extend(lids_a)
                         created_via_ids.extend(vids_a)
-                except Exception:
-                    pass
-            if not created_line_ids:
+                except (ValueError, RuntimeError, IndexError, KeyError) as exc:
+                    ratline_warning = (
+                        f"GPIO 重映射提示：{mcu_des} 新引脚 #{to_pin} ('{signal_net}') A* 自动布线异常 ({exc})，"
+                        f"已安全写入 PAD_NET 飞线，请在嘉立创EDA中手动微调拉线连通至 ({target_xy[0]:.1f}, {target_xy[1]:.1f}) mil。"
+                    )
+            if not created_line_ids and not ratline_warning:
                 ratline_warning = (
                     f"GPIO 重映射提示：{mcu_des} 新引脚 #{to_pin} ('{signal_net}') 周围高密度障碍阻挡自动走线，"
                     f"已安全写入 PAD_NET 飞线，请在嘉立创EDA中手动微调拉线连通至 ({target_xy[0]:.1f}, {target_xy[1]:.1f}) mil。"

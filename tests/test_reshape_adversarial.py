@@ -179,7 +179,13 @@ def test_patcher_write_to_project_rejects_self_and_nested_dirs(tmp_path: Path) -
             patcher_sub.write_to_project(bad)
 
     flat_dir = tmp_path / "flat_lab5"
-    shutil.copytree(REPO_ROOT / "output" / "user_labs" / "LAB5", flat_dir)
+    lab5_src = REPO_ROOT / "output" / "user_labs" / "LAB5"
+    if lab5_src.is_dir():
+        shutil.copytree(lab5_src, flat_dir)
+    else:
+        flat_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(find_epcb2_files(proj_sub)[0], flat_dir / "flat_board.epcb2")
+        (flat_dir / "flat_board.eprj3").write_text("{}", encoding="utf-8")
     patcher_flat = SafeEpcb2Patcher(parse_epcb2(find_epcb2_files(flat_dir)[0]))
     for bad in (flat_dir, flat_dir / "nested", tmp_path):
         with pytest.raises(ValueError):
@@ -393,6 +399,10 @@ def test_gpio_remap_zero_pin_exhaustion_and_esp32_s3_uart0_guard(tmp_path: Path)
 )
 def test_real_projects_plan_and_execute_stress(tmp_path: Path, rel_path: str) -> None:
     src = REPO_ROOT / rel_path
+    if not src.exists():
+        if rel_path.startswith("output/"):
+            pytest.skip(f"Optional untracked local fixture not present: {rel_path}")
+        raise FileNotFoundError(f"Tracked benchmark fixture missing: {src}")
     plan_dir = tmp_path / "plan"
     exec_dir = tmp_path / "exec"
     plan = plan_board_reshape(src, output_dir=plan_dir)

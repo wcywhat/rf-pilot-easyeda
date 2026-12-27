@@ -1447,7 +1447,13 @@ def execute_island_preserving_mcu_upgrade(
         "mechanical_anchor_violations": [i.to_dict() for i in anchor_issues], "z_height_violations": [i.to_dict() for i in z_issues],
         "preserved_line_total": len(locked_line_ids), "preserved_line_retained": retained_lines,
         "preserved_copper_retention_pct": round(100.0 * retained_lines / max(len(locked_line_ids), 1), 2) if locked_line_ids else 100.0,
-        "passed": (len(missing_frozen) == 0 and len(shifted_frozen) == 0 and len(anchor_issues) == 0 and retained_lines == len(locked_line_ids)),
+        "passed": (
+            len(missing_frozen) == 0
+            and len(shifted_frozen) == 0
+            and len(anchor_issues) == 0
+            and not any(i.severity == "CRITICAL" for i in z_issues)
+            and retained_lines == len(locked_line_ids)
+        ),
     }
     validation = dict(heal_res["validation"])
     validation.update(_compute_drc_clearance_attribution(before_doc, final_doc, frozen_cid_set, locked_line_ids, validation, _offline_clearance_violation_points))

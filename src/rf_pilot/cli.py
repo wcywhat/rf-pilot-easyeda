@@ -387,6 +387,63 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--host", default="all", help="Target MCP host ('all', 'antigravity', 'claude_code', 'cursor', 'trae')")
     p_init.add_argument("--write", default=None, help="Optional config file path to write/merge non-destructively")
 
+    p_falt = sub.add_parser(
+        "find-alt",
+        help="Find verified domestic / JLCPCB Basic alternative parts, E24 retunes, and BOM MLCC DC-bias & supply-chain risks",
+    )
+    p_falt.add_argument("part", nargs="?", default="", help="Part MPN or LCSC C-number (e.g. TPS54302DDCR, C8598, 10uF 0402)")
+    p_falt.add_argument("--project", default="", help="Optional .eprj3 / .epcb2 project path for board Vin/Vout & BOM risk audit")
+    p_falt.add_argument("--designator", default="", help="Optional component designator in --project (e.g. U2, C5)")
+    p_falt.add_argument("--no-domestic", action="store_true", help="Do not prioritize domestic Chinese manufacturers")
+    p_falt.add_argument("--no-basic", action="store_true", help="Do not prioritize JLCPCB Basic Parts")
+    p_falt.add_argument("--pin-to-pin-only", action="store_true", help="Exclude non-pin-to-pin redesign candidates")
+    p_falt.add_argument("--qty", type=int, default=5, help="Batch board quantity for total cost impact (default: 5)")
+    p_falt.add_argument("--live-lcsc", action="store_true", help="Allow live EasyEDA System Library enrichment")
+
+    p_tmcad = sub.add_parser(
+        "thermal-mcad",
+        help="Audit steady-state IC junction temperature T_J, mechanical anchor locks, 3D Z-height, and plug-in overhang collisions",
+    )
+    p_tmcad.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2 project")
+    p_tmcad.add_argument("--ambient", type=float, default=25.0, help="Ambient temperature in Celsius (default: 25.0)")
+    p_tmcad.add_argument("--tj-max", type=float, default=125.0, help="Critical junction temperature limit in Celsius (default: 125.0)")
+    p_tmcad.add_argument("--tj-warn", type=float, default=100.0, help="Warning junction temperature threshold in Celsius (default: 100.0)")
+    p_tmcad.add_argument("--rail-load", action="append", default=[], help="Override rail average load current 'NET=MA' (repeatable)")
+    p_tmcad.add_argument("--anchors", default="", help="Comma-separated explicit locked mechanical anchor designators")
+    p_tmcad.add_argument("--no-ui-controls", action="store_true", help="Do not treat buttons/switches as locked mechanical anchors")
+    p_tmcad.add_argument("--max-top-z", type=float, default=None, help="Maximum allowed top-side component height in mm")
+    p_tmcad.add_argument("--max-bottom-z", type=float, default=None, help="Maximum allowed bottom-side component height in mm")
+    p_tmcad.add_argument("--forbid-overhang", action="store_true", help="Forbid daughterboard/OLED overhang beyond board outline")
+    p_tmcad.add_argument("--out", default="", help="Optional output directory for report_thermal_mcad.html & thermal_mcad_overview.png")
+
+    p_sfw = sub.add_parser(
+        "sync-fw",
+        help="Validate and bidirectionally synchronize STM32 .ioc, Linux/Zephyr .dts/.dtsi, or C pins.h with git apply patch output",
+    )
+    p_sfw.add_argument("firmware", help="Path to firmware pinmux file (.ioc, .dts, .dtsi, pins.h)")
+    p_sfw.add_argument("--project", default="", help="Optional EasyEDA .eprj3 / .epcb2 project path to sync PCB pins from")
+    p_sfw.add_argument("--before-project", default="", help="Optional baseline EasyEDA project path before pin remap")
+    p_sfw.add_argument("--migrate", action="append", default=[], help="Explicit pin migration 'SIGNAL:NEW_PIN' or 'OLD_PIN->NEW_PIN' (repeatable)")
+    p_sfw.add_argument("--migrations-json", default="", help="Optional JSON list of pin migration dicts")
+    p_sfw.add_argument("--target-mcu", default="", help="Optional target MCU override (e.g. STM32F405RGT6, ESP32-S3, RK3566)")
+    p_sfw.add_argument("--out", default="", help="Optional output directory for pinmux_diff.patch, board_pins.h & markdown report")
+    p_sfw.add_argument("--apply-in-place", action="store_true", help="Apply validated patch in-place to the firmware source file")
+
+    p_pdn = sub.add_parser(
+        "pdn-analyze",
+        help="Solve 10 kHz - 500 MHz frequency-domain PDN target impedance |Z_PDN(f)|, locate anti-resonance spikes, and render charts",
+    )
+    p_pdn.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2 project")
+    p_pdn.add_argument("--net", default="", help="Optional specific power rail net name (analyzes all power rails if omitted)")
+    p_pdn.add_argument("--vdd", type=float, default=None, help="Optional supply voltage override in Volts")
+    p_pdn.add_argument("--transient-a", type=float, default=None, help="Optional transient step current Delta_I in Amps")
+    p_pdn.add_argument("--ripple-pct", type=float, default=5.0, help="Allowed voltage ripple tolerance percentage (default: 5.0)")
+    p_pdn.add_argument("--f-min-hz", type=float, default=10000.0, help="Sweep start frequency in Hz (default: 10000)")
+    p_pdn.add_argument("--f-max-hz", type=float, default=500000000.0, help="Sweep end frequency in Hz (default: 500000000)")
+    p_pdn.add_argument("--points", type=int, default=400, help="Number of log-spaced frequency points (default: 400)")
+    p_pdn.add_argument("--no-dc-bias", action="store_true", help="Disable Class-II MLCC DC-bias capacitance derating")
+    p_pdn.add_argument("--out", default="", help="Optional output directory for report_pdn_impedance.html & pdn_impedance_curve.png")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "diagnose":
@@ -1284,6 +1341,117 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(res_in, indent=2, ensure_ascii=False))
         return 0 if res_in.get("ok") else 1
+
+    if args.cmd == "find-alt":
+        from rf_pilot.mcp_server import find_alternative_part_json
+
+        res_fa = find_alternative_part_json(
+            part_or_lcsc=args.part,
+            project_path=args.project,
+            designator=args.designator,
+            prefer_domestic=not args.no_domestic,
+            prefer_basic_library=not args.no_basic,
+            allow_non_pin_to_pin=not args.pin_to_pin_only,
+            board_qty=args.qty,
+            allow_live_lcsc=bool(args.live_lcsc),
+        )
+        print(json.dumps(res_fa, indent=2, ensure_ascii=False))
+        return 0 if res_fa.get("ok") else 1
+
+    if args.cmd == "thermal-mcad":
+        from rf_pilot.mcp_server import audit_thermal_and_mcad_json
+
+        rail_loads: dict[str, float] = {}
+        for spec_rl in args.rail_load or []:
+            if "=" not in spec_rl:
+                print(f"错误：无效的 --rail-load 格式 '{spec_rl}'，期望 NET=MA", file=sys.stderr)
+                return 2
+            k, v = spec_rl.split("=", 1)
+            try:
+                rail_loads[k.strip()] = float(v.strip())
+            except ValueError:
+                print(f"错误：无效的电流数值 '{v}'", file=sys.stderr)
+                return 2
+        explicit_anc = [a.strip() for a in str(args.anchors or "").split(",") if a.strip()] or None
+        res_tm = audit_thermal_and_mcad_json(
+            project_path=args.project,
+            ambient_temp_c=args.ambient,
+            tj_max_c=args.tj_max,
+            tj_warn_c=args.tj_warn,
+            rail_load_overrides_ma=rail_loads or None,
+            explicit_anchors=explicit_anc,
+            include_ui_controls=not args.no_ui_controls,
+            max_top_z_mm=args.max_top_z,
+            max_bottom_z_mm=args.max_bottom_z,
+            forbid_board_overhang=bool(args.forbid_overhang),
+            output_dir=args.out,
+        )
+        print(json.dumps(res_tm, indent=2, ensure_ascii=False))
+        return 0 if res_tm.get("ok") else 1
+
+    if args.cmd == "sync-fw":
+        from rf_pilot.mcp_server import sync_firmware_pinmux_json
+
+        mig_list: list[dict[str, str]] = []
+        if args.migrations_json:
+            try:
+                parsed_m = json.loads(args.migrations_json)
+            except json.JSONDecodeError as exc:
+                print(f"错误：无效的 --migrations-json：{exc}", file=sys.stderr)
+                return 2
+            if isinstance(parsed_m, list):
+                mig_list.extend(dict(it) for it in parsed_m if isinstance(it, dict))
+            elif isinstance(parsed_m, dict):
+                mig_list.extend({"old_pin": str(k), "new_pin": str(v)} for k, v in parsed_m.items())
+            else:
+                print("错误：--migrations-json 必须为 JSON 对象数组或 {OLD_PIN: NEW_PIN} 字典", file=sys.stderr)
+                return 2
+        for raw_m in args.migrate or []:
+            s = str(raw_m).strip()
+            if not s:
+                continue
+            if ":" in s and "->" in s:
+                sig_p, rhs = s.split(":", 1)
+                old_p, new_p = rhs.split("->", 1)
+                mig_list.append({"signal": sig_p.strip(), "old_pin": old_p.strip(), "new_pin": new_p.strip()})
+            elif "->" in s:
+                old_p, new_p = s.split("->", 1)
+                mig_list.append({"old_pin": old_p.strip(), "new_pin": new_p.strip()})
+            elif ":" in s:
+                sig_p, new_p = s.split(":", 1)
+                mig_list.append({"signal": sig_p.strip(), "new_pin": new_p.strip()})
+            else:
+                print(f"错误：无效的 --migrate 格式 '{raw_m}'，期望 SIGNAL:NEW_PIN 或 OLD_PIN->NEW_PIN", file=sys.stderr)
+                return 2
+        res_fw = sync_firmware_pinmux_json(
+            firmware_path=args.firmware,
+            project_path=args.project,
+            before_project_path=args.before_project,
+            pin_migrations=mig_list or None,
+            target_mcu=args.target_mcu,
+            output_dir=args.out,
+            apply_in_place=bool(args.apply_in_place),
+        )
+        print(json.dumps(res_fw, indent=2, ensure_ascii=False))
+        return 0 if res_fw.get("ok") else 1
+
+    if args.cmd == "pdn-analyze":
+        from rf_pilot.mcp_server import analyze_pdn_impedance_json
+
+        res_pdn = analyze_pdn_impedance_json(
+            project_path=args.project,
+            power_net=args.net,
+            vdd_override_v=args.vdd,
+            transient_current_a=args.transient_a,
+            ripple_tolerance_pct=args.ripple_pct,
+            f_min_hz=args.f_min_hz,
+            f_max_hz=args.f_max_hz,
+            num_points=args.points,
+            apply_dc_bias_derating=not args.no_dc_bias,
+            output_dir=args.out,
+        )
+        print(json.dumps(res_pdn, indent=2, ensure_ascii=False))
+        return 0 if res_pdn.get("ok") else 1
 
     return 0
 

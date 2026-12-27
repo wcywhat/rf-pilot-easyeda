@@ -11,6 +11,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from rf_pilot.eda.lceda_cli import (
     ActiveProjectSnapshotResult,
     LcedaCli,
@@ -901,6 +903,8 @@ def test_r1_live_bridge_add_components_orientation_js_and_save_after(tmp_path: P
 
     monkeypatch.setattr(LcedaCli, "apply_live_schematic_operations", _cap_sch)
     monkeypatch.setattr(LcedaCli, "apply_live_canvas_operations", _cap_canvas)
+    monkeypatch.setattr("rf_pilot.eda.lceda_cli.detect_lceda_executable", lambda: fake_exe)
+    monkeypatch.setattr("rf_pilot.engine.reshape_planner.detect_lceda_executable", lambda: fake_exe)
 
     res_live = execute_board_reshape(
         proj,
@@ -927,7 +931,8 @@ def test_r3_full_board_reshape_4layer_end_to_end_format_erc_drc_zero_connection_
     -> format validate == 0, native ERC == 0, native DRC clearance == 0, Connection Error == 0.
     """
     assert FULL_BOARD_CASE_DIR.is_dir()
-    assert detect_lceda_executable() is not None, "lceda-pro binary required for R3 native ERC/DRC validation"
+    if detect_lceda_executable() is None:
+        pytest.skip("lceda-pro binary required for R3 native ERC/DRC validation")
 
     src_fp_before = compute_source_fingerprint(FULL_BOARD_CASE_DIR)
     case_copy = tmp_path / "full_board_reshape_4layer"

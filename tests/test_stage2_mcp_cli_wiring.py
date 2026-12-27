@@ -40,12 +40,20 @@ def test_stage2_34_tools_registered_across_mcp_agent_and_prompt() -> None:
     schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
     dispatch = _default_tool_dispatch()
 
-    assert len(mcp_names) == 34
-    assert len(TOOL_SCHEMAS) == 34
-    assert len(dispatch) == 34
+    assert len(mcp_names) == 38
+    assert len(TOOL_SCHEMAS) == 38
+    assert len(dispatch) == 38
     assert mcp_names == schema_names == set(dispatch.keys())
 
-    for new_tool in ("visual_board_review", "diff_project_versions", "pull_workspace_project"):
+    for new_tool in (
+        "visual_board_review",
+        "diff_project_versions",
+        "pull_workspace_project",
+        "find_alternative_part",
+        "audit_thermal_and_mcad",
+        "sync_firmware_pinmux",
+        "analyze_pdn_impedance",
+    ):
         assert new_tool in mcp_names
         assert new_tool in SYSTEM_PROMPT
 
@@ -158,12 +166,12 @@ def test_orchestrator_injects_recovery_hint_into_agent_tool_messages(tmp_path: P
 
 
 def test_mcp_and_orchestrator_tool_schemas_100pct_parity() -> None:
-    """RT-009a/c: Programmatically enforce 100% schema parity across all 34 tools and 86-rule count descriptions."""
+    """RT-009a/c: Programmatically enforce 100% schema parity across all 38 tools and rule count descriptions."""
     mcp_tools = {t.name: t for t in mcp._tool_manager.list_tools()}
     orch_tools = {s["function"]["name"]: s["function"] for s in TOOL_SCHEMAS}
 
-    assert len(mcp_tools) == 34
-    assert len(orch_tools) == 34
+    assert len(mcp_tools) == 38
+    assert len(orch_tools) == 38
     assert set(mcp_tools.keys()) == set(orch_tools.keys())
 
     # Explicit Red-Team drift regression checks

@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（321 项测试；34 个 MCP/Agent 工具；87 条确定性规则）
+## 二、当前已完成的核心架构与功能（334 项测试；38 个 MCP/Agent 工具；98 条前置体检 + 6 条 PDN/固件协同规则）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -61,7 +61,7 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 321 项自动化与实机测试
+# 1. 跑全套 334 项自动化与实机测试（无 lceda-pro 时实机项自动 skip）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）
@@ -136,3 +136,22 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
     - **开发板美学升级 `STM32 -> STM32F405RGT6`**：`format=0`、`ERC=0`、`DRC=0`、`0 CRITICAL / 0 WARNING`、`pixel_findings=0`，美学评分 **`92.7`**；
     - **开发板美学升级 `STM32 -> ESP32-C3-WROOM-02D-N4`**：`format=0`、`ERC=0`、`DRC=0`、`0 CRITICAL / 0 WARNING`、`pixel_findings=0`，美学评分 **`88.7`**。
   - **Wave-2 演进路线（`Gemini Neon (XHigh)` 红军终审备注的 4 项非阻断优化方向）**：① 背面高密板晶振赋予最高优先级抢占 `OSC_IN/OSC_OUT` 紧邻法向槽位（进一步压短 `AD9833` 背面晶振线长）；② 底层镜像位号丝印文字包围盒对未接线 `NC` 焊盘微距外扩避让；③ 异网参考面换层自动就近补缝合退耦电容与外设岛缺失 I2C 上拉电阻一键联动注入；④ `visual_review.py` 多页原理图导出 PNG 文件名后缀与 `lceda-pro` 实际标签页序严格对齐。
+
+---
+
+## 八、Wave-2 收尾开发与双独立红军对抗验签记录（`wip/wave2-handoff`，纯 Python 离线开发完成）
+
+- **交付状态**：全部 5 大 Wave-2 深度工程防线模块落地完毕，MCP / CLI / `agent/orchestrator.py` / `agent/recovery_hints.py` 扩展至 **38 个工具（100% Schema 对齐）**，全仓 **334 项测试**在离线无 `lceda-pro` 环境实测 **`307 passed, 27 skipped, 0 failed`**（`cases/` 零修改；6 大 Wave-2 新模块 `pyflakes` `0` 警告、`0` 静默 `except Exception: pass`）。待主力机拉回后跑 15 块野生板 + `lceda-pro` 实机终审，再合入 `main`。
+- **Wave-2 五大核心模块与新增工具（#35–#38）**：
+  1. `src/rf_pilot/engine/supply_chain_alt.py` + MCP `#35 find_alternative_part`（CLI `rf-pilot find-alt`）：Class-II/III MLCC 直流偏压有效容值降额物理模型（`MLCC_DC_BIAS_DERATING_CRITICAL`）与已验证嘉立创基础库/精确脚位芯片替料检索；
+  2. `src/rf_pilot/engine/pdn_impedance.py` + MCP `#38 analyze_pdn_impedance`（CLI `rf-pilot pdn-analyze`）：10 kHz–500 MHz 频域 PDN 目标阻抗求解、反谐振尖峰定位（`PDN_ANTI_RESONANCE_SPIKE` / `PDN_TARGET_IMPEDANCE_EXCEEDED`）、真实嘉立创基础库退耦方案合成及纯 Python SVG/PNG 渲染（`render_pdn_png`）；
+  3. `src/rf_pilot/engine/thermal_mcad.py` + MCP `#36 audit_thermal_and_mcad`（CLI `rf-pilot thermal-mcad`）：稳态热阻结温 `T_J` 估算（`THERMAL_RUNAWAY_RISK`）、连接器/安装孔机械锚点锁定（`MECHANICAL_ANCHOR_SHIFTED` 接入 `layout_router.py`/`circuit_islands.py`）、外壳限高（`MCAD_Z_HEIGHT_EXCEEDED`）与 3D 外设/OLED 插接悬挑立体碰撞避让（接入 `interface_expansion.py`）及纯 Python SVG/PNG 渲染（`render_thermal_mcad_png`）；
+  4. `src/rf_pilot/engine/sch_semantic_graph.py` + `sch_semantic_audit.py`：跨多页 `.esch2` 电气图谱 + 4 大电路语义规则（`CROSS_DOMAIN_LEVEL_OR_BACKPOWER_CONFLICT` / `I2C_SLAVE_ADDRESS_COLLISION` / `PMIC_POWER_SEQUENCING_VIOLATION` / `ANALOG_ADC_FRONTEND_LOGIC_ERROR`）接入 `preflight.py`；
+  5. `src/rf_pilot/engine/fw_pinmux_sync.py` + MCP `#37 sync_firmware_pinmux`（CLI `rf-pilot sync-fw`）：完整支持 STM32CubeMX `.ioc`、Linux/Zephyr `.dts`/`.dtsi` 与 ESP-IDF/C `pins.h` 解析、STM32F1/F4/G4/H7 + ESP32/S3/C3 + RK3566 AF/DMA 冲突检测与二分图增广路径自动重分配、`board_pins.h` + 实测通过 `git apply --check` / `git apply` 的标准统一 diff 补丁 `pinmux_diff.patch` 生成，并将可选 `firmware_constraints_path` / `firmware_constraints` 接入 `gpio_remap.py` 与 `island_pinmux.py`。
+- **双独立红军对抗审阅与当场修复闭环（18 项 P0 + 22 项 P1 全部根治并补 3 组高对抗回归测试）**：
+  - **供应链/MLCC**：修复 `_VERIFIED_XREF_DB` 芯片脚位与立创料号幻觉（`SCT2432STER` 修正真实脚位归为 `NON_PIN_TO_PIN_REDESIGN` 防电源短路、替换错误封装的 `ETA1471`/`JW5068` 为已核验 `SY8088AAC`/`SY8113BADC`、拆分 3.3V/5V CAN 收发器与 `TJA1050T` Pin 8）；移除模糊家族别名误匹配；无 `board_vin_v` 时仍校验耐压区间重叠并加入 MCU ISA 兼容性校验；守护 `C0G/NP0`、`≤1%` 精密电阻、60V 高压轨降容不截断、TDK 公制 `C0603→0201` 映射、显式 `Y5V` `<1nF` 不豁免、以及缺失路径立即抛 `FileNotFoundError` 防扫盘。
+  - **PDN 阻抗**：全面校准 `_LCSC_DECAP_CATALOG` 与基础库一致并补齐 50V 基础库（`C307331`/`C15849`/`C440198`）；修复 via-in-pad `dist=0.0` falsy 漏洞、4 层 PWR+GND 双过孔回路电感建模、`f_min > f_pdn_max` 空频段与 NaN 渲染崩溃、以及多轨覆写静默丢弃问题。
+  - **热阻与 3D MCAD**：修复 `TPS5430DDAR` `Vref=1.221V`；提取统一 `_resolve_overhang_polygon_unified` 并修正竖排排针 0°/180°/90°/270° 局部坐标系朝向判定；移除静默截断 LDO 电流掩盖 `XC6206` 过流热失控的钳位并上游折算 PMIC 输入电流；排除非连接器器件（如 `DC1` Buck、`ANT_L1` 电感）误锁锚点与 `CONN_H4` 误判限高；`circuit_islands.py` 冻结校验纳入 `CRITICAL` 限高失败。
+  - **跨页语义审计**：修复 Rule 4b 负压/运放越轨死代码（`LM358 +IN=-5V` 现必报 `CRITICAL`）；修复 Rule 3 经电源轨误桥接产生的 `PG→EN` 假死锁；Rule 1/4 改为按规范引脚名查数据手册解决 LQFP-48/64 错位；过滤 `3V3_I2C_SCL`/`VDD3V3_EN` 等带电压前缀信号网名；调整 `_EXTRA_DCDC_RE`/`_EXTRA_LDO_RE` 优先级并排除比较器 `TLV70x`；修复防反接 P-MOSFET（`G=GND`）误判、Rule 1 钳位二极管须带 `≥1kΩ` 串阻、Rule 2 `FAN53555`/`TCS4525` 地址分离与 `AT24C16C` 8 地址块碰撞、Rule 3b 低压 EN 过压、以及 Rule 4a ADC 正则边界与 E24 分压下调 `R_bot`。
+  - **固件同步与重映射联动**：修复 STM32F4 二分图 DMA 增广路径未回写被顶替请求导致 `post_validation` 失败；隔离 LQFP-48 内置引脚表避免误拒 LQFP-64/100 引脚；按官方手册重校 STM32F1/F405/F411/G4/H7 AF 表；修复 `.ioc` 文件尾无换行拼接损坏、混合 LF/CRLF 与 UTF-8 BOM 补丁；修复 C 宏括号/强转、DTS 连字符属性、Rockchip `RK_FUNC_GPIO`、ESP32 GDMA TX/RX 隔离与 STM32H7 D3 `BDMA` 隔离；加固 `gpio_remap.py`（字典键归一化、斜杠多令牌 `MTDO/IO40`、Section 1 自动迁移锁死与 `esp32_s3` 映射）及 `island_pinmux.py`（DMA 惩罚 `420→150` 防硬件 SPI 降级软模拟、Phase 1b 继承锁定总线外设实例）。
+  - **MCP / CLI / 自救提示**：补齐 `OSError`/`BadZipFile` 捕获、`cli.py sync-fw --migrations-json` 容错、清空剩余静默 `except Exception: pass` 并补齐 Wave-2 `recovery_hints.py` 恢复指引。

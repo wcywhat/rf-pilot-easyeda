@@ -61,13 +61,10 @@ from rf_pilot.eprj3.sch_parser import (
     parse_esch2,
     transform_symbol_pin,
 )
-from .datasheet_ingest import McuDatasheetProfile, ingest_mcu_datasheet
 from .ir_drop import infer_rail_nominal_voltage, is_positive_power_rail
-from .rf_chain import _build_comp_net_maps, _extract_device_name
+from .rf_chain import _build_comp_net_maps
 from .rlc_audit import (
     classify_component_role,
-    format_capacitance,
-    format_resistance,
     is_component_dnp,
     parse_capacitance_farad,
     parse_resistance_ohm,
@@ -111,6 +108,19 @@ _LEVEL_SHIFTER_OR_IOFF_RE = re.compile(
 
 _REG_NOT_OPAMP_RE = re.compile(
     r"(?:TLV1117|TLV7\d{2,4}|TLV6\d{3,4}|TLV8\d{2,3}|LM317|LM1117|AMS1117|LD1117|LT30\d{2})",
+    re.IGNORECASE,
+)
+
+_EXTRA_DCDC_RE = re.compile(
+    r"\b(?:TCS452\d|SYR8\d{3}|FAN53555|MP88\d{2}|MP21\d{2}|MP23\d{2}|MP24\d{2}|MP1584|"
+    r"TLV62\d{3}|TPS62\d{3}|TPS54\d{2,3}|TPS56\d{2,3}|LMR\d{4}|LM25\d{2}|"
+    r"SY80\d{2}|SY81\d{2}|SY82\d{2}|ETA34\d{2}|RT80\d{2}|RT62\d{2}|JW5\d{3}|SCT2\d{3}|AOZ12\d{2})",
+    re.IGNORECASE,
+)
+
+_EXTRA_LDO_RE = re.compile(
+    r"\b(?:TLV7(?!0[1-4]\d)\d{2,4}|TPS7\d{2,4}|LP5907|LP2985|SGM20\d{2}|RT9193|RT9013|XC62\d{2}|ME62\d{2}|"
+    r"AP2112|AP73\d{2}|MCP17\d{2}|MIC52\d{2}|LT30\d{2}|LD1117|L78\d{2}|78M\d{2})",
     re.IGNORECASE,
 )
 
@@ -1000,8 +1010,6 @@ def _classify_semantic_device_role(
     ):
         if not _DEVBOARD_3V3_MODULE_RE.search(combined) and not u_des.startswith("EVK"):
             return "connector"
-    if re.search(r"(?:TCS452\d|SYR8\d{3}|FAN53555|MP88\d{2})", combined):
-        return "dcdc"
 
     if base_role in ("resistor", "capacitor", "inductor", "ferrite_bead", "crystal", "led", "switch", "testpoint_or_jumper", "tvs_esd", "diode", "connector"):
         if base_role == "resistor" and (u_des.startswith(("RN", "RP")) or "排阻" in combined or len(pin_nets) >= 6):
@@ -1010,6 +1018,11 @@ def _classify_semantic_device_role(
 
     if u_des.startswith(("RN", "RP")) or ("排阻" in combined and len(pin_nets) >= 4):
         return "resistor_array"
+    mpn_only = " ".join(
+        str(x)
+        for x in (part_name, value, attrs.get("Manufacturer Part") or "", attrs.get("LCSC Part Name") or "")
+        if x
+    ).upper()
     if _INTEGRATED_PMIC_RE.search(combined):
         return "pmic"
     if _LOAD_SWITCH_RE.search(combined):
@@ -1018,6 +1031,10 @@ def _classify_semantic_device_role(
         return "level_shifter"
     if _VREF_IC_RE.search(combined):
         return "voltage_ref"
+    if _EXTRA_DCDC_RE.search(mpn_only):
+        return "dcdc"
+    if _EXTRA_LDO_RE.search(mpn_only):
+        return "ldo"
     if base_role in ("ldo", "dcdc"):
         return base_role
     if not _REG_NOT_OPAMP_RE.search(combined) and not _CURRENT_SENSE_AMP_RE.search(combined):
@@ -1029,6 +1046,19 @@ def _classify_semantic_device_role(
         return "dac"
     if base_role == "transistor":
         return "transistor"
+    # Pin-signature fallback for discrete buck/LDO symbols whose MPN is custom or unlisted
+    if u_des.startswith(("U", "IC", "VR", "REG")) and 3 <= len(pin_names) <= 12:
+        u_pnames = {pn.strip().upper() for pn in pin_names.values() if pn}
+        has_excl_pin = any(
+            p in ("SCL", "SDA", "TX", "RX", "TXD", "RXD", "MOSI", "MISO", "SCLK", "D+", "D-", "DP", "DM", "HO", "LO", "VS", "FLG", "FAULT", "OC")
+            for p in u_pnames
+        )
+        has_vin = any(p in ("VIN", "PVIN", "AVIN") for p in u_pnames)
+        has_sw = any(p in ("SW", "LX") for p in u_pnames)
+        has_vout = any(p in ("VOUT", "VO") for p in u_pnames)
+        has_reg_ctrl = any(p in ("FB", "VFB", "ADJ", "PG", "PGOOD") for p in u_pnames)
+        if not has_excl_pin and has_vin and has_reg_ctrl and (has_sw or has_vout):
+            return "dcdc" if has_sw else "ldo"
     if base_role == "ic" or u_des.startswith(("U", "IC", "EVK")):
         return "ic"
     return base_role
@@ -1076,11 +1106,14 @@ def _infer_signed_rail_voltage_from_name(net_name: str) -> float | None:
     if _is_gnd_rail_name(s):
         return 0.0
 
-    # Exclude obvious digital / analog signal names containing voltage substrings only when NOT a power rail
-    if any(
-        sig_tok in u
-        for sig_tok in ("_SCL", "_SDA", "SCL_", "SDA_", "_EN", "_PG", "PGOOD", "PWRGD", "_RST", "RESET", "_IRQ", "_INT", "ADC", "PWM", "TX", "RX", "CLK", "MOSI", "MISO")
-    ) and not u.startswith(("VCC", "VDD", "AVDD", "DVDD", "PVDD", "+", "3V3", "1V8", "5V")):
+    # Exclude obvious digital / analog signal names containing voltage substrings (e.g. 3V3_I2C_SCL, 5V_UART_RX, VDD3V3_EN, SENSOR_1V8_DAT)
+    has_sig_tok = bool(
+        re.search(
+            r"(?:^|_)(?:SCL|SDA|EN|ENABLE|PG|PGOOD|PWRGD|RST|NRST|RESET|IRQ|INT|ADC|PWM|TX|RX|TXD|RXD|UART|SPI|I2C|GPIO|CLK|MOSI|MISO|DAT|DATA|SIG|CTRL|DET|SENSE|LED)(?:_|\d|#|$)",
+            u,
+        )
+    )
+    if has_sig_tok:
         return None
 
     # 3. Exact decimal volt pattern (e.g. 4.096V, +3.3V, VCC+3.3V, 1.8V)
@@ -1115,7 +1148,9 @@ def _infer_signed_rail_voltage_from_name(net_name: str) -> float | None:
     if u_base in ("+VTT", "VTT", "VTT_DDR", "+VTT_DDR", "VCC0V6_DDR"):
         return 0.6
     if u_base.startswith(("+VCC", "+VDD")) and not any(k in u_base for k in ("EN", "PG", "PWRGD")):
-        return 1.05 if "IO" in u_base else 3.3
+        if "IO" in u_base:
+            return None  # Do not assume x86 1.05V for generic +VDDIO/+VCCIO without explicit voltage digits
+        return 3.3
     if "VBUS" in u_base and not any(k in u_base for k in ("DET", "SENSE", "EN", "FLT", "OC")):
         return 5.0
     if u_base in ("VBAT", "VSYS", "TG28_VSYS", "TG28_VBAT+", "LCD_VBAT"):
@@ -1974,7 +2009,7 @@ def build_cross_page_schematic_graph(
                     sv = rail_voltages.get(s_net)
                     if sv is not None and sv > 1.0 and not _is_gnd_rail_name(d_net) and _net_feeds_power_pin(d_net):
                         rail_voltages.setdefault(d_net, sv)
-                        if _is_net_controlled_by_gpio(g_net, {s_net}, active_low=True) or g_net != s_net:
+                        if _is_net_controlled_by_gpio(g_net, {s_net}, active_low=True):
                             rail_domains[d_net] = "SWITCHED"
 
             elif dev.role in ("ldo", "dcdc"):
@@ -2032,13 +2067,8 @@ def build_cross_page_schematic_graph(
             v = rail_voltages.get(nname)
             if v is None:
                 continue
-            if v <= 0.0:
-                if nname not in neg_or_gnd_rails:
-                    neg_or_gnd_rails.append(nname)
-                neg_vs.append(v)
-                continue
 
-            # Ignore signal/sense/enable/pull-up pins that happen to touch a power rail (e.g. I2C ADDR tied to VDD, VBUS_DET tied to 5V, EN tied to VIN!)
+            # Ignore signal/sense/enable/analog-input pins that happen to touch a power/negative rail (e.g. +IN=-5V, I2C ADDR=VDD, EN=VIN!)
             is_non_supply_pin = (
                 any(
                     pname_u == k or pname_u.startswith(k)
@@ -2052,6 +2082,25 @@ def build_cross_page_schematic_graph(
                 and ptype_u != "POWER"
             )
             if is_non_supply_pin:
+                continue
+
+            if v <= 0.0:
+                is_neg_supply_pin = (
+                    ptype_u == "POWER"
+                    or any(
+                        pname_u == k or pname_u.startswith(k)
+                        for k in (
+                            "GND", "AGND", "DGND", "PGND", "SGND", "VSS", "VSSA", "VSSD", "AVSS", "DVSS",
+                            "VEE", "VNEG", "V-", "-V", "-VS", "VS-", "VN", "EP", "EPAD",
+                        )
+                    )
+                    or (pname_u in ("", pnum.upper()) and (v == 0.0 or nets[nname].is_power_rail))
+                )
+                if not is_neg_supply_pin:
+                    continue
+                if nname not in neg_or_gnd_rails:
+                    neg_or_gnd_rails.append(nname)
+                neg_vs.append(v)
                 continue
 
             is_supply_pin = (

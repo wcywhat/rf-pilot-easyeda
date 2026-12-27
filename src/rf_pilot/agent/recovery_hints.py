@@ -61,6 +61,8 @@ def _extract_action_statuses(payload: dict[str, Any]) -> set[str]:
                 found.add("NO_SAFE_IDLE_GPIO")
             if "SPACE_EXHAUSTED" in err:
                 found.add("SPACE_EXHAUSTED")
+            if "MCAD_3D_OVERHANG_BLOCKED" in err:
+                found.add("MCAD_3D_OVERHANG_BLOCKED")
     return found
 
 
@@ -156,7 +158,19 @@ def _classify_recovery_state(tool_name: str, payload: dict[str, Any]) -> tuple[s
             "expander (e.g., `PCF8574`/`TCA9535`) via `execute_interface_expansion` `add_subcircuit` instead of stealing reserved pins.",
         )
 
-    # 7. Board placement space exhaustion / all-or-nothing NOT_APPLIED
+    # 7. 3D MCAD daughterboard overhang block & board placement space exhaustion / all-or-nothing NOT_APPLIED
+    if (
+        "MCAD_3D_OVERHANG_BLOCKED" in (raw_code, raw_status)
+        or "MCAD_3D_OVERHANG_BLOCKED" in nested_codes
+        or "MCAD_3D_OVERHANG_BLOCKED" in err_upper
+    ):
+        return (
+            "MCAD_3D_OVERHANG_BLOCKED",
+            "3D daughterboard/OLED plug-in overhang collided with tall components or blocked a UI control/connector corridor. "
+            "Call `audit_thermal_and_mcad(project_path=...)` to inspect 3D Z-heights and overhang envelopes, clear tall obstacles "
+            "via `relocate_and_route_pcb`, or retry `execute_interface_expansion` with a different placement/orientation.",
+        )
+
     if (
         "SPACE_EXHAUSTED" in (raw_code, raw_status)
         or "SPACE_EXHAUSTED" in nested_codes
@@ -255,13 +269,67 @@ def _classify_recovery_state(tool_name: str, payload: dict[str, Any]) -> tuple[s
             )
         )
     ):
+        if effective_tool == "sync_firmware_pinmux":
+            return (
+                "FILE_NOT_FOUND",
+                "Target firmware pinmux file was not found. Verify `firmware_path` points to a valid `.ioc`, `.dts`, "
+                "`.dtsi`, `.overlay`, or C/C++ `pins.h` file (and that optional `project_path` exists).",
+            )
         return (
             "FILE_NOT_FOUND",
             "Target project file was not found. Verify `project_path` points to a valid `.eprj3`, `.epcb2`, `.epru`, "
             "or `.epro2` path (or call `inspect_active_easyeda()` for an open GUI window, or run `rf-pilot init` to check setup).",
         )
 
-    # 13. Non-converged RF / DRC optimization loop
+    # 13. Wave-2 specific recovery states (firmware pinmux/DMA, supply chain alt, PDN, thermal/MCAD)
+    if effective_tool == "sync_firmware_pinmux" and payload.get("ok") is True and payload.get("valid") is False:
+        return (
+            "FW_PINMUX_VALIDATION_FAILED",
+            "Firmware pinmux/DMA validation reported CRITICAL conflicts (`FW_PIN_AF_INCOMPATIBLE`, "
+            "`FW_PIN_DOUBLE_ASSIGNED`, `FW_PERIPHERAL_INSTANCE_SPLIT`, or `FW_DMA_CHANNEL_CONFLICT`). "
+            "Inspect `post_validation.findings` for datasheet-valid alternate pins or DMA streams/channels and re-run "
+            "`sync_firmware_pinmux` with updated `pin_migrations`.",
+        )
+
+    if effective_tool == "find_alternative_part" and payload.get("ok") is False:
+        if payload.get("mode") == "no_verified_match":
+            return (
+                "NO_VERIFIED_ALTERNATIVE_PART",
+                "No offline verified cross-reference substitute matched this part. Retry `find_alternative_part` with "
+                "`allow_live_lcsc=True` and `allow_non_pin_to_pin=True`, or call `search_lcsc_part` with explicit electrical specs.",
+            )
+        if payload.get("mode") == "bom_audit_only":
+            return (
+                "MISSING_TARGET_PART_OR_PROJECT",
+                "Provide `part_or_lcsc` (e.g. 'TPS54302DDCR' or '10uF 0603 10V') and/or a valid `project_path` "
+                "(optionally with `designator`) when calling `find_alternative_part`.",
+            )
+
+    if (
+        effective_tool == "analyze_pdn_impedance"
+        and payload.get("ok") is True
+        and payload.get("passed") is False
+    ):
+        return (
+            "PDN_TARGET_IMPEDANCE_EXCEEDED",
+            "One or more power rails exceeded `Z_target` due to decoupling deficit or parallel anti-resonance spikes. "
+            "Inspect `optimization.recommended_additions` for LCSC Basic Part bridging capacitors and add them via "
+            "`execute_interface_expansion` or `plan_board_reshape`.",
+        )
+
+    if (
+        effective_tool == "audit_thermal_and_mcad"
+        and payload.get("ok") is True
+        and int(payload.get("critical_count") or 0) > 0
+    ):
+        return (
+            "THERMAL_OR_MCAD_CRITICAL",
+            "Critical steady-state IC junction temperature (`THERMAL_RUNAWAY_RISK`) or 3D MCAD clearance hazard detected. "
+            "For overheated LDOs call `plan_power_topology_swap` (LDO -> Buck DCDC) or enlarge copper heatsink/thermal vias; "
+            "for 3D Z-height or overhang collisions relocate conflicting tall components.",
+        )
+
+    # 14. Non-converged RF / DRC optimization loop
     if payload.get("converged") is False or payload.get("acceptance_passed") is False:
         return (
             "CONVERGENCE_INCOMPLETE",
@@ -471,6 +539,7 @@ def run_init_wizard(
     }
 
     written_file: str | None = None
+    config_warnings: list[str] = []
     if write_path is not None:
         out_file = Path(write_path)
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -489,8 +558,12 @@ def run_init_wizard(
                     merged_servers.update(cfg_to_write["mcpServers"])
                     merged["mcpServers"] = merged_servers
                     cfg_to_write = merged
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                backup_path = out_file.with_suffix(out_file.suffix + ".bak")
+                backup_path.write_bytes(out_file.read_bytes())
+                config_warnings.append(
+                    f"Existing MCP config '{out_file}' could not be parsed ({exc}); backed up to '{backup_path}' before writing."
+                )
         out_file.write_text(
             json.dumps(cfg_to_write, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -507,6 +580,7 @@ def run_init_wizard(
         "platform": sys.platform,
         "pythonpath": py_path_str,
         "env_pythonpath_active": bool(os.environ.get("PYTHONPATH")),
+        "warnings": config_warnings,
         "lceda_pro": lceda_report,
         "packages": packages_report,
         "all_core_packages_installed": all_pkgs_ok,

@@ -85,15 +85,20 @@ class _LcscCapSpec(NamedTuple):
 
 
 _LCSC_DECAP_CATALOG: tuple[_LcscCapSpec, ...] = (
-    _LcscCapSpec("C1523", "CL05B102KO5NNNC", "1nF", 1.0e-9, 16.0, "0402", "X7R", bonus_db=0.10),
+    _LcscCapSpec("C1523", "0402B102K500NT", "1nF", 1.0e-9, 50.0, "0402", "X7R", bonus_db=0.10),
     _LcscCapSpec("C15195", "CL05B103KO5NNNC", "10nF", 10.0e-9, 16.0, "0402", "X7R", bonus_db=0.25),
     _LcscCapSpec("C1525", "CL05B104KO5NNNC", "100nF", 100.0e-9, 16.0, "0402", "X7R", bonus_db=0.48),
+    _LcscCapSpec("C307331", "CL05B104KB54PNC", "100nF", 100.0e-9, 50.0, "0402", "X7R", bonus_db=0.35),
     _LcscCapSpec("C16772", "CL05B224KO5NNNC", "220nF", 220.0e-9, 16.0, "0402", "X7R", bonus_db=0.20),
     _LcscCapSpec("C29823", "CL05A474KA5NNNC", "470nF", 470.0e-9, 25.0, "0402", "X5R", bonus_db=0.20),
-    _LcscCapSpec("C52923", "CL05A105KA5NQNC", "1uF", 1.0e-6, 25.0, "0402", "X7R", bonus_db=0.48),
-    _LcscCapSpec("C19702", "CL05A225KQ5NNNC", "2.2uF", 2.2e-6, 6.3, "0402", "X5R", bonus_db=0.15),
-    _LcscCapSpec("C23733", "CL10A475KP8NNNC", "4.7uF", 4.7e-6, 10.0, "0603", "X5R", bonus_db=0.20),
-    _LcscCapSpec("C15850", "CL10A106KP8NNNC", "10uF", 10.0e-6, 10.0, "0603", "X5R", bonus_db=0.30),
+    _LcscCapSpec("C52923", "CL05A105KA5NQNC", "1uF", 1.0e-6, 25.0, "0402", "X5R", bonus_db=0.48),
+    _LcscCapSpec("C15849", "CL10A105KB8NNNC", "1uF", 1.0e-6, 50.0, "0603", "X5R", bonus_db=0.30),
+    _LcscCapSpec("C23630", "CL10A225KO8NNNC", "2.2uF", 2.2e-6, 16.0, "0603", "X5R", bonus_db=0.18),
+    _LcscCapSpec("C23733", "CL05A475MP5NRNC", "4.7uF", 4.7e-6, 10.0, "0402", "X5R", bonus_db=0.20),
+    _LcscCapSpec("C19666", "CL10A475KO8NNNC", "4.7uF", 4.7e-6, 16.0, "0603", "X5R", bonus_db=0.22),
+    _LcscCapSpec("C19702", "CL10A106KP8NNNC", "10uF", 10.0e-6, 10.0, "0603", "X5R", bonus_db=0.30),
+    _LcscCapSpec("C15850", "CL21A106KAYNNNE", "10uF", 10.0e-6, 25.0, "0805", "X5R", bonus_db=0.28),
+    _LcscCapSpec("C440198", "GRM21BR61H106KE43L", "10uF", 10.0e-6, 50.0, "0805", "X5R", bonus_db=0.24),
     _LcscCapSpec("C270435", "CL03B104KO3NNNC", "100nF", 100.0e-9, 16.0, "0201", "X7R", bonus_db=0.10, bga_only=True),
 )
 
@@ -673,7 +678,12 @@ def _extract_rail_model(
     pwr_via_pts = [(v.center_x, v.center_y) for v in pwr_vias]
     gnd_via_pts = [(v.center_x, v.center_y) for v in ctx.gnd_vias]
     avg_drill_mm = ((sum(max(v.hole_diameter, 6.0) for v in pwr_vias) / len(pwr_vias)) * MIL_TO_MM) if pwr_vias else 0.30
-    base_via_nh = via_loop_inductance_nh(ctx.h_plane_mm, avg_drill_mm)
+    if len(ctx.copper_layers) >= 4 and ctx.has_adjacent_gnd_plane:
+        # 4L+ stackup: GND via reaches L2 (h_plane_mm), PWR via reaches L3 (h_plane_mm + h_cavity_mm); ~28% mutual cancellation on adjacent via pair
+        h_pwr_via_mm = ctx.h_plane_mm + ctx.h_cavity_mm
+        base_via_nh = 0.72 * (via_loop_inductance_nh(ctx.h_plane_mm, avg_drill_mm) + via_loop_inductance_nh(h_pwr_via_mm, avg_drill_mm))
+    else:
+        base_via_nh = via_loop_inductance_nh(ctx.h_plane_mm, avg_drill_mm)
 
     cap_branches: list[CapacitorBranchModel] = []
     for cid in rail_cids:
@@ -716,8 +726,10 @@ def _extract_rail_model(
         stub_len_mm = max((min(min(dp_cands) * MIL_TO_MM, 5.0) if dp_cands else 0.45) + (min(min(dg_cands) * MIL_TO_MM, 5.0) if dg_cands else 0.45), 0.25)
         l_trace_nh = TRACE_STUB_IND_NH_PER_MM * stub_len_mm
 
-        dp_via_mm = (_nearest_dist_mil(p_pt[0], p_pt[1], pwr_via_pts) or 9999.0) * MIL_TO_MM
-        dg_via_mm = (_nearest_dist_mil(g_pt[0], g_pt[1], gnd_via_pts) or 9999.0) * MIL_TO_MM
+        d_p_mil = _nearest_dist_mil(p_pt[0], p_pt[1], pwr_via_pts)
+        d_g_mil = _nearest_dist_mil(g_pt[0], g_pt[1], gnd_via_pts)
+        dp_via_mm = (d_p_mil if d_p_mil is not None else 9999.0) * MIL_TO_MM
+        dg_via_mm = (d_g_mil if d_g_mil is not None else 9999.0) * MIL_TO_MM
         if not ctx.has_adjacent_gnd_plane and same_layer_ic and dist_ic_mm <= 3.0 and min(dp_via_mm, dg_via_mm) > 3.5:
             l_via_nh = 0.0
         elif ctx.has_adjacent_gnd_plane:
@@ -992,12 +1004,38 @@ def _fmt_z(z_ohm: float) -> str:
 
 
 def _prepare_chart_data(report: dict[str, Any], primary: dict[str, Any]) -> dict[str, Any]:
-    curve = primary["frequency_curve"]
-    freqs = np.array(curve["freqs_hz"], dtype=np.float64)
-    z_cur = np.array(curve["z_pdn_ohm"], dtype=np.float64)
-    z_opt = np.array(curve["z_pdn_opt_ohm"], dtype=np.float64)
-    f_min, f_max = float(report.get("f_min_hz", 10e3)), float(report.get("f_max_hz", 500e6))
-    z_min, z_max = 1.0e-3, 10.0 ** math.ceil(math.log10(min(max(100.0, float(np.max(z_cur)) * 1.35), 1000.0)))
+    curve = primary.get("frequency_curve") or {}
+    freqs_raw = np.array(curve.get("freqs_hz") or [], dtype=np.float64)
+    z_cur_raw = np.array(curve.get("z_pdn_ohm") or [], dtype=np.float64)
+    z_opt_raw = np.array(curve.get("z_pdn_opt_ohm") or [], dtype=np.float64)
+    f_min_cfg = float(report.get("f_min_hz", 10e3))
+    f_max_cfg = float(report.get("f_max_hz", 500e6))
+    f_min = f_min_cfg if (math.isfinite(f_min_cfg) and f_min_cfg > 0.0) else 10e3
+    f_max = f_max_cfg if (math.isfinite(f_max_cfg) and f_max_cfg > f_min) else max(f_min * 10.0, 500e6)
+
+    n_common = min(len(freqs_raw), len(z_cur_raw))
+    if n_common >= 2:
+        freqs_raw = freqs_raw[:n_common]
+        z_cur_raw = z_cur_raw[:n_common]
+        z_opt_raw = z_opt_raw[:n_common] if len(z_opt_raw) >= n_common else z_cur_raw.copy()
+        valid = np.isfinite(freqs_raw) & (freqs_raw > 0.0) & np.isfinite(z_cur_raw) & (z_cur_raw > 0.0)
+        freqs = freqs_raw[valid]
+        z_cur = z_cur_raw[valid]
+        z_opt = np.where(np.isfinite(z_opt_raw[valid]) & (z_opt_raw[valid] > 0.0), z_opt_raw[valid], z_cur)
+    else:
+        freqs = np.geomspace(f_min, f_max, 32, dtype=np.float64)
+        z_cur = np.full(32, max(float(primary.get("z_target_ohm") or 0.1), 1e-3), dtype=np.float64)
+        z_opt = z_cur.copy()
+
+    if len(freqs) < 2:
+        freqs = np.geomspace(f_min, f_max, 32, dtype=np.float64)
+        z_cur = np.full(32, max(float(primary.get("z_target_ohm") or 0.1), 1e-3), dtype=np.float64)
+        z_opt = z_cur.copy()
+
+    f_min = min(f_min, float(np.min(freqs)))
+    f_max = max(f_max, float(np.max(freqs)))
+    max_z_val = float(np.max(z_cur))
+    z_min, z_max = 1.0e-3, 10.0 ** math.ceil(math.log10(min(max(100.0, max_z_val * 1.35), 1000.0)))
     lf0, lf1, lz0, lz1 = math.log10(f_min), math.log10(f_max), math.log10(z_min), math.log10(z_max)
 
     x_ticks = [
@@ -1088,7 +1126,10 @@ def render_pdn_svg_html(report: dict[str, Any], output_path: str | Path | None =
     mx = lambda fv: ml + ((math.log10(min(max(fv, f_min), f_max)) - lf0) / max(lf1 - lf0, 1e-9)) * pw
     my = lambda zv: mt + ph - ((math.log10(min(max(zv, z_min), z_max)) - lz0) / max(lz1 - lz0, 1e-9)) * ph
 
-    z_tgt, f_pdn_max = float(primary["z_target_ohm"]), float(primary["f_pdn_max_hz"])
+    z_tgt_raw = float(primary.get("z_target_ohm", 0.1))
+    z_tgt = z_tgt_raw if (math.isfinite(z_tgt_raw) and z_tgt_raw > 0.0) else 0.1
+    f_pdn_raw = float(primary.get("f_pdn_max_hz", 100e6))
+    f_pdn_max = f_pdn_raw if (math.isfinite(f_pdn_raw) and f_pdn_raw > 0.0) else 100e6
     x_pdn, y_tgt = mx(f_pdn_max), my(z_tgt)
     els = [
         f'<rect x="0" y="0" width="{svg_w:.0f}" height="{svg_h:.0f}" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>',
@@ -1191,7 +1232,10 @@ def render_pdn_png(report: dict[str, Any], output_path: str | Path | None = None
     cd = _prepare_chart_data(report, primary)
     freqs, z_cur, z_opt = cd["freqs"], cd["z_cur"], cd["z_opt"]
     f_min, f_max, z_min, z_max, lf0, lf1, lz0, lz1 = cd["f_min"], cd["f_max"], cd["z_min"], cd["z_max"], cd["lf0"], cd["lf1"], cd["lz0"], cd["lz1"]
-    z_tgt, f_pdn_max = float(primary["z_target_ohm"]), float(primary["f_pdn_max_hz"])
+    z_tgt_raw = float(primary.get("z_target_ohm", 0.1))
+    z_tgt = z_tgt_raw if (math.isfinite(z_tgt_raw) and z_tgt_raw > 0.0) else 0.1
+    f_pdn_raw = float(primary.get("f_pdn_max_hz", 100e6))
+    f_pdn_max = f_pdn_raw if (math.isfinite(f_pdn_raw) and f_pdn_raw > 0.0) else 100e6
 
     draw.rounded_rectangle((28, 20, width - 28, 112), radius=12, fill=(17, 24, 39), outline=(31, 41, 55), width=2)
     draw.text((48, 34), f"PDN Target Impedance & Anti-Resonance Profile — Rail: {primary['power_net']}", fill=(248, 250, 252), font=f_title)
@@ -1267,15 +1311,17 @@ def render_pdn_png(report: dict[str, Any], output_path: str | Path | None = None
         draw.rounded_rectangle((bx, by, bx + bw, by + 28), radius=6, fill=(58, 12, 18), outline=p_col, width=2)
         draw.text((bx + 11, by + 5), txt, fill=(254, 202, 202), font=f_call)
 
-    draw.text((ml + pw // 2 - 110, mt + ph + 44), "Frequency (10 kHz — 500 MHz Log Scale)", fill=(203, 213, 225), font=f_axis)
+    draw.text((ml + pw // 2 - 125, mt + ph + 44), f"Frequency ({_fmt_freq(f_min)} — {_fmt_freq(f_max)} Log Scale)", fill=(203, 213, 225), font=f_axis)
     opt_d = primary["optimization"]
     if opt_d.get("recommended_additions"):
         b_z = opt_d["before_max_z_ohm"] if opt_d["before_max_z_ohm"] > z_tgt else opt_d["before_eval_peak_z_ohm"]
         a_z = opt_d["after_max_z_ohm"] if opt_d["before_max_z_ohm"] > z_tgt else opt_d["after_eval_peak_z_ohm"]
         p_str = ", ".join(f"{a['quantity']}x {a['value_label']} {a['package']} ({a['lcsc_part']})" for a in opt_d["recommended_additions"][:4])
         foot = f"Recommended Decoupling Fix (-{opt_d['peak_reduction_db']:.1f} dB, {_fmt_z(b_z)} -> {_fmt_z(a_z)}): Add {p_str} <= 60 mil from IC pins"
+    elif primary.get("meets_target"):
+        foot = f"Rail '{primary['power_net']}' meets target impedance across {_fmt_freq(f_min)} – {_fmt_freq(f_pdn_max)}."
     else:
-        foot = f"Rail '{primary['power_net']}' meets target impedance across 10 kHz – {_fmt_freq(f_pdn_max)}."
+        foot = f"Rail '{primary['power_net']}' EXCEEDS Z_target ({_fmt_z(z_tgt)}); add high-voltage low-ESL decoupling capacitors near load IC pins."
     draw.text((48, height - 38), foot, fill=(110, 231, 183) if not cd["has_violation"] else (253, 224, 71), font=f_sub)
 
     buf = io.BytesIO()
@@ -1308,15 +1354,23 @@ def analyze_pdn_impedance(
     doc = _resolve_pcb_document(project_or_doc)
     ctx = _build_board_pdn_context(doc)
     f_lo, f_hi, n_pts = max(float(f_min_hz), 100.0), max(float(f_max_hz), 1000.0), max(int(num_points), 32)
-    freqs = np.geomspace(f_lo, max(f_hi, f_lo * 10.0), n_pts, dtype=np.float64)
+    f_hi_eff = max(f_hi, f_lo * 10.0)
+    freqs = np.geomspace(f_lo, f_hi_eff, n_pts, dtype=np.float64)
 
     candidate_rails = _discover_candidate_power_rails(ctx, power_net)
     rail_dicts: list[dict[str, Any]] = []
     findings: list[PdnImpedanceFinding] = []
-    use_ov = bool(power_net.strip()) or len(candidate_rails) == 1
+    single_or_explicit = bool(power_net.strip()) or len(candidate_rails) == 1
+    override_note = ""
+    if not single_or_explicit and len(candidate_rails) > 1 and (vdd_override_v is not None or transient_current_a is not None):
+        override_note = (
+            f"Multi-rail board ({len(candidate_rails)} rails) without explicit power_net: "
+            f"applied overrides only to highest-priority rail '{candidate_rails[0]}'. Pass power_net='<RAIL>' to target another rail."
+        )
 
-    for r_net in candidate_rails:
-        rmodel = _extract_rail_model(ctx, r_net, vdd_override_v=vdd_override_v if use_ov else None, transient_current_a=transient_current_a if use_ov else None, ripple_tolerance_pct=ripple_tolerance_pct, f_max_hz=f_hi, apply_dc_bias_derating=apply_dc_bias_derating)
+    for idx_r, r_net in enumerate(candidate_rails):
+        apply_ov_here = single_or_explicit or idx_r == 0
+        rmodel = _extract_rail_model(ctx, r_net, vdd_override_v=vdd_override_v if apply_ov_here else None, transient_current_a=transient_current_a if apply_ov_here else None, ripple_tolerance_pct=ripple_tolerance_pct, f_max_hz=f_hi_eff, apply_dc_bias_derating=apply_dc_bias_derating)
         caps: list[CapacitorBranchModel] = rmodel["capacitors"]
         z_tgt, f_pdn_max = float(rmodel["z_target_ohm"]), float(rmodel["f_pdn_max_hz"])
         z_cplx, z_mag, y_tot, y_mat = solve_pdn_frequency_response(freqs, capacitors=caps, r_vrm_ohm=rmodel["r_vrm_ohm"], l_vrm_h=rmodel["l_vrm_h"], c_plane_f=rmodel["c_plane_f"], c_die_f=rmodel["c_die_f"], r_die_ohm=rmodel["r_die_ohm"], l_die_h=rmodel["l_die_h"], loss_tangent=rmodel["loss_tangent"])
@@ -1325,6 +1379,8 @@ def analyze_pdn_impedance(
         z_opt_mag: np.ndarray = opt_raw.pop("z_optimized_mag")
 
         band_idxs = np.where((freqs >= f_lo * 0.999) & (freqs <= f_pdn_max * 1.001))[0]
+        if len(band_idxs) == 0:
+            band_idxs = np.arange(len(freqs))
         worst_idx = int(band_idxs[int(np.argmax(z_mag[band_idxs]))])
         max_z_band, max_z_f_mhz = float(z_mag[worst_idx]), float(freqs[worst_idx]) * 1e-6
         meets_target = bool(max_z_band <= z_tgt)
@@ -1359,15 +1415,19 @@ def analyze_pdn_impedance(
     crit_cnt = sum(1 for f in findings if f.severity == "CRITICAL")
     warn_cnt = sum(1 for f in findings if f.severity == "WARNING")
 
+    empty_vdd = float(vdd_override_v if vdd_override_v is not None else 3.3)
+    empty_di = max(float(transient_current_a if transient_current_a is not None else 0.5), 1e-6)
+    empty_zt = round(empty_vdd * (float(ripple_tolerance_pct) / 100.0) / empty_di, 5)
     result: dict[str, Any] = {
         "project_path": str(doc.source_path), "stackup_name": ctx.stackup_res.stackup.name,
         "stackup_source": ctx.stackup_res.source, "stackup_warning": ctx.stackup_res.warning,
         "copper_layer_count": len(ctx.copper_layers), "has_adjacent_gnd_plane": ctx.has_adjacent_gnd_plane,
-        "h_plane_mm": round(ctx.h_plane_mm, 4), "f_min_hz": f_lo, "f_max_hz": f_hi, "num_points": n_pts,
+        "h_plane_mm": round(ctx.h_plane_mm, 4), "f_min_hz": f_lo, "f_max_hz": f_hi_eff, "num_points": n_pts,
         "ripple_tolerance_pct": float(ripple_tolerance_pct), "apply_dc_bias_derating": bool(apply_dc_bias_derating),
         "primary_rail": pr["power_net"] if pr else "", "power_net": pr["power_net"] if pr else power_net,
-        "vdd_v": pr["vdd_v"] if pr else (vdd_override_v or 3.3), "transient_current_a": pr["transient_current_a"] if pr else (transient_current_a or 0.5),
-        "z_target_ohm": pr["z_target_ohm"] if pr else 0.33, "z_target_mohm": pr["z_target_mohm"] if pr else 330.0,
+        "vdd_v": pr["vdd_v"] if pr else empty_vdd, "transient_current_a": pr["transient_current_a"] if pr else empty_di,
+        "z_target_ohm": pr["z_target_ohm"] if pr else empty_zt, "z_target_mohm": pr["z_target_mohm"] if pr else round(empty_zt * 1e3, 2),
+        "override_note": override_note,
         "f_pdn_max_hz": pr["f_pdn_max_hz"] if pr else 100.0e6, "f_pdn_max_mhz": pr["f_pdn_max_mhz"] if pr else 100.0,
         "capacitor_count": pr["capacitor_count"] if pr else 0, "plane_capacitance_pf": pr["plane_capacitance_pf"] if pr else 0.0,
         "total_nominal_capacitance_uf": pr["total_nominal_capacitance_uf"] if pr else 0.0,

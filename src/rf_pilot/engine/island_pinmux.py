@@ -4,6 +4,7 @@ from __future__ import annotations
 import math, re
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 from shapely.geometry import LineString, Point, box as shapely_box
 from shapely.ops import unary_union
@@ -370,6 +371,8 @@ def _select_bus_group_instances(
     pin_ang_side: dict[str, tuple[float, str]],
     cav_cx: float,
     cav_cy: float,
+    *,
+    forbidden_instances: set[str] | None = None,
 ) -> dict[str, str]:
     """Select one coherent hardware peripheral instance per bus_group (`SPI1`/`SPI2`/`I2C2`/`I2S2` etc.)
     covering 100% of that group's required core sub-roles with optimal spatial alignment and minimal
@@ -431,7 +434,9 @@ def _select_bus_group_instances(
             if tot >= 5e5:
                 continue
             chosen_pins = {cand_pnums[ci] for ci in assign}
-            cands_here.append((tot / max(len(core_bps), 1), inst, chosen_pins))
+            # Keep DMA soft-avoidance penalty (150.0) above angular+cross-instance cost (133) but strictly below GPIO_SOFT_* (240+)!
+            dma_pen = 150.0 if (forbidden_instances and inst in forbidden_instances) else 0.0
+            cands_here.append((tot / max(len(core_bps), 1) + dma_pen, inst, chosen_pins))
 
         cands_here.sort(key=lambda t: (t[0], t[1]))
         if cands_here:
@@ -500,11 +505,41 @@ def match_island_ports_to_mcu_contract(
     *,
     target_layer: int | None = None,
     mcu_angle_deg: float = 0.0,
+    firmware_constraints_path: str | Path | None = None,
+    firmware_constraints: dict[str, Any] | None = None,
 ) -> PinmuxSolveResult:
     """Solve optimal capability-respecting, instance-coherent, minimum-crossing pin assignment."""
     hw = contract or extract_mcu_hardware_contract(target_profile)
     eff_layer = target_layer if target_layer is not None else partition.old_mcu_layer_id
     mirror_x = (eff_layer == 2)
+
+    fw_cons = firmware_constraints
+    if fw_cons is None and firmware_constraints_path is not None:
+        from .fw_pinmux_sync import build_hardware_remap_constraints_from_firmware
+
+        fw_cons = build_hardware_remap_constraints_from_firmware(firmware_constraints_path)
+    fw_locked_pins: set[str] = set()
+    fw_sig_to_pin: dict[str, str] = {}
+    fw_dma_blocked_insts: set[str] = set()
+    fw_fam = ""
+    if isinstance(fw_cons, dict):
+        from .fw_pinmux_sync import canonicalize_pin_name
+
+        fw_fam = str(fw_cons.get("mcu_family") or "")
+        for raw_p in fw_cons.get("locked_pins") or []:
+            sp = str(raw_p).strip()
+            if sp:
+                fw_locked_pins.add(canonicalize_pin_name(sp, fw_fam).upper())
+                fw_locked_pins.add(sp.upper())
+        for raw_k, raw_v in (fw_cons.get("signal_to_pin") or {}).items():
+            sk, sv = str(raw_k).strip(), str(raw_v).strip()
+            if sk and sv:
+                fw_sig_to_pin[sk.upper()] = canonicalize_pin_name(sv, fw_fam).upper()
+        for dma_req in fw_cons.get("forbidden_dma_requests") or []:
+            ru = str(dma_req).strip().upper()
+            if m_inst := re.match(r"^(SPI\d+|I2C\d+|I2S\d+|US?ART\d+)", ru):
+                tok = m_inst.group(1)
+                fw_dma_blocked_insts.add(f"UART{tok[5:]}" if tok.startswith("USART") else tok)
 
     cav_cx = 0.5 * (partition.surgery_cavity_mil[0] + partition.surgery_cavity_mil[2])
     cav_cy = 0.5 * (partition.surgery_cavity_mil[1] + partition.surgery_cavity_mil[3])
@@ -576,6 +611,55 @@ def match_island_ports_to_mcu_contract(
             unmatched_ports.append({**bp.to_dict(), "reason": f"TARGET_MCU_NO_NATIVE_{req_u}"})
         assigned_nets.add(bp.net_name)
 
+    # --- Phase 1b: Honor firmware-locked pins & shield unrelated locked pins from reassignment ---
+    fw_reserved_pnums: set[str] = set()
+    locked_group_instance: dict[str, str] = {}
+    if fw_locked_pins:
+        from .fw_pinmux_sync import canonicalize_pin_name
+
+        canon_to_spec: dict[str, PinCapabilitySpec] = {}
+        for sp in usable_specs:
+            # Index ALL `/`-separated pin tokens (e.g. `MTDO/IO40` -> `MTDO` and `GPIO40`)
+            for tok in [sp.pin_name] + [t.strip() for t in re.split(r"[/|,\s]+", sp.pin_name) if t.strip()]:
+                cp = canonicalize_pin_name(tok, fw_fam).upper()
+                if cp:
+                    canon_to_spec.setdefault(cp, sp)
+                canon_to_spec.setdefault(tok.upper(), sp)
+        for bp in partition.boundary_ports:
+            if bp.net_name in assigned_nets:
+                continue
+            cand_pin = fw_sig_to_pin.get(bp.net_name.strip().upper(), "")
+            if cand_pin and cand_pin in fw_locked_pins and cand_pin in canon_to_spec:
+                sp = canon_to_spec[cand_pin]
+                if sp.pin_number not in used_pin_nums:
+                    _, side = pin_ang_side.get(sp.pin_number, (0.0, sp.physical_side))
+                    irmap_sp = pin_inst_roles.get(sp.pin_number, {})
+                    hw_inst = next(
+                        (inst for inst, roles_set in sorted(irmap_sp.items()) if bp.required_capability in roles_set),
+                        "FLEX_MATRIX" if pin_is_flex.get(sp.pin_number) else "FW_LOCKED",
+                    )
+                    if bp.bus_group and hw_inst not in ("", "FW_LOCKED", "FLEX_MATRIX"):
+                        locked_group_instance.setdefault(bp.bus_group, hw_inst)
+                    assignments.append(
+                        PinAssignment(
+                            net_name=bp.net_name,
+                            target_pin_number=sp.pin_number,
+                            target_pin_name=sp.pin_name,
+                            required_capability=bp.required_capability,
+                            matched_capability=bp.required_capability,
+                            bus_group=bp.bus_group,
+                            island_id=bp.island_id,
+                            target_side=side,
+                            cost=0.0,
+                            peripheral_instance=hw_inst,
+                        )
+                    )
+                    used_pin_nums.add(sp.pin_number)
+                    assigned_nets.add(bp.net_name)
+        for cp, sp in canon_to_spec.items():
+            if cp in fw_locked_pins and sp.pin_number not in used_pin_nums:
+                fw_reserved_pnums.add(sp.pin_number)
+
     # --- Phase 2: Min-Cost Hungarian Bipartite Assignment with Strict Sub-Roles & Same-Instance Binding ---
     rem_ports = [bp for bp in partition.boundary_ports if bp.net_name not in assigned_nets]
     rem_ports.sort(
@@ -586,7 +670,7 @@ def match_island_ports_to_mcu_contract(
             bp.net_name,
         )
     )
-    rem_pins = [sp for sp in usable_specs if sp.pin_number not in used_pin_nums]
+    rem_pins = [sp for sp in usable_specs if sp.pin_number not in used_pin_nums and sp.pin_number not in fw_reserved_pnums]
 
     overflow_ports: list[BoundaryPort] = []
     if len(rem_ports) > len(rem_pins):
@@ -614,8 +698,11 @@ def match_island_ports_to_mcu_contract(
 
     # Pre-bind each multi-signal serial bus_group (`SPI_*`, `I2C_*`, `I2S_*`, `UART_*`) to ONE coherent HW instance!
     preferred_group_instance = _select_bus_group_instances(
-        rem_ports, rem_pins, pin_inst_roles, pin_ang_side, cav_cx, cav_cy
+        rem_ports, rem_pins, pin_inst_roles, pin_ang_side, cav_cx, cav_cy,
+        forbidden_instances=fw_dma_blocked_insts or None,
     )
+    # Honor hardware peripheral instances anchored by Phase-1b firmware-locked bus pins (prevents cross-instance splits!)
+    preferred_group_instance.update(locked_group_instance)
 
     def _matched_instance_for(bp: BoundaryPort, sp: PinCapabilitySpec) -> str:
         req = bp.required_capability
@@ -742,6 +829,8 @@ def match_island_ports_to_mcu_contract(
 
         if bp.voltage_domain_v >= 4.5 and not sp.five_volt_tolerant:
             cap_cost += 12.0
+        if fw_dma_blocked_insts and matched_inst in fw_dma_blocked_insts:
+            cap_cost += 150.0
 
         return (ang_cost + cap_cost, matched_cap, matched_inst)
 

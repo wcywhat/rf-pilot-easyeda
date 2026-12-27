@@ -5,16 +5,18 @@ from __future__ import annotations
 import json
 import subprocess
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from rf_pilot.agent.recovery_hints import enrich_tool_response_with_recovery
 from rf_pilot.mcp_server import (
+    analyze_pdn_impedance_json,
     apply_board_fix_json,
     apply_diff_pair_fix_json,
     apply_rf_fix_json,
     audit_highspeed_bus_and_pmic_json,
+    audit_thermal_and_mcad_json,
     calculate_transmission_line,
     diagnose_diff_pair_json,
     diagnose_rf_pcb_json,
@@ -26,6 +28,7 @@ from rf_pilot.mcp_server import (
     execute_power_topology_swap_json,
     export_manufacturing_pack_json,
     extract_circuit_digest_json,
+    find_alternative_part_json,
     highlight_in_easyeda_json,
     ingest_mcu_datasheet_json,
     inspect_active_easyeda_json,
@@ -40,6 +43,7 @@ from rf_pilot.mcp_server import (
     relocate_and_route_pcb_json,
     search_lcsc_part_json,
     sync_bom_and_run_erc_json,
+    sync_firmware_pinmux_json,
     trace_rf_chain_json,
     tune_bus_group_delay_json,
     upgrade_mcu_cross_package_json,
@@ -93,8 +97,13 @@ SYSTEM_PROMPT = """你是 RF-Pilot for EasyEDA 的首席硬件总工 AI Agent（
    - 如需修补偏斜总线组，先调用 `tune_bus_group_delay(..., confirmed=False)` 做核心区硬锁定下的皮秒级蛇形等长内存预演，确认后再传 `confirmed=True` 落盘输出修补工程、`report_bus_tune.html` 与 `ECO.md`。
 15. 多模态“人眼看图审板”、V1/V2 工程改版对比与嘉立创工作区安全拉取工作流（`visual_board_review` / `diff_project_versions` / `pull_workspace_project`）：
    - 当用户需要从已打开的嘉立创EDA 客户端按名称拉取云端或团队开源工程到本地隔离目录时，调用 `pull_workspace_project`（可先传 `list_only=True` 列出工作区全部工程，绝不覆盖用户未保存画布）；
-   - 当需要对比改版前 V1 与改版后 V2 的 BOM/换料费、网表引脚迁移、铜线长度/线宽/皮秒延时及 86 项体检收敛变化时，调用只读工具 `diff_project_versions` 输出 `report_project_diff.html` 与 `project_diff_visual.png`；
+   - 当需要对比改版前 V1 与改版后 V2 的 BOM/换料费、网表引脚迁移、铜线长度/线宽/皮秒延时及体检收敛变化时，调用只读工具 `diff_project_versions` 输出 `report_project_diff.html` 与 `project_diff_visual.png`；
    - 当电学 DRC 全部通过后需要排查“原理图字压线、PCB 位号丝印飞太远/朝向杂乱”等人眼美学瑕疵时，先调用 `visual_board_review(..., confirmed=False)` 导出真实高清 PNG 并预览美学问题，确认后再传 `confirmed=True` 自动执行 1 轮版面精修并输出前后对比放大图 `before_vs_after_closeup.png`。
+16. Wave-2 深度工程防御工作流（`find_alternative_part` / `audit_thermal_and_mcad` / `sync_firmware_pinmux` / `analyze_pdn_impedance`）：
+   - **供应链国产/基础库替代选型与 MLCC 直流偏压降容审计（`find_alternative_part`）**：面对缺货、降本或 II 类 MLCC 偏压降容风险，调用只读 `find_alternative_part` 获取 Pin-to-Pin 与跨拓扑替代候选、引脚差异、E24 分压/电感同步改参、批量成本与换料费差额及全板 BOM 供应风险；
+   - **稳态热阻结温 `T_J` 与 3D MCAD/插接悬挑审计（`audit_thermal_and_mcad`）**：检查功率 IC 散热铜皮/热过孔与稳态结温（`THERMAL_RUNAWAY_RISK`）、定位孔/板边接口/按键等机械锚点锁死、3D 限高与 OLED/子板插接悬挑立体干涉，并可输出双栏热力/3D 悬挑 HTML 与 PNG 图；
+   - **硬件-固件双向 Pinmux/AF/DMA 校验与补丁同步（`sync_firmware_pinmux`）**：解析 STM32 `.ioc`、Linux/Zephyr `.dts`/`.dtsi` 或 ESP-IDF/C `pins.h`，校验引脚 AF 复用与 DMA Stream/Channel 冲突并给出替代通道，默认只读输出 `board_pins.h` 与可直接 `git apply` 的 `pinmux_diff.patch`（仅在用户明确允许时才传 `apply_in_place=True`）；
+   - **10 kHz–500 MHz 频域 PDN 阻抗与反谐振诊断（`analyze_pdn_impedance`）**：计算真实直流偏压降容、寄生环路电感 `L_loop`、平面电容与 VRM 模型下的频域阻抗曲线，定位并联反谐振尖峰并合成嘉立创基础库桥接退耦方案，可输出 SVG HTML 与 1600×960 PNG 图表。
 """
 
 
@@ -783,6 +792,95 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_alternative_part",
+            "description": "只读供应链国产/嘉立创基础库替代料检索与 MLCC 直流偏压降容审计（#35）：支持按型号/立创 C 编号或工程位号检索 Pin-to-Pin 与跨拓扑替代候选，对比引脚与耐压极限、给出 E24 反馈分压/电感改参及批量含换料费成本差额，并在传入工程时同步审计全板 BOM 供应风险与 MLCC 偏压降容。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "part_or_lcsc": {"type": "string", "default": ""},
+                    "project_path": {"type": "string", "default": ""},
+                    "designator": {"type": "string", "default": ""},
+                    "prefer_domestic": {"type": "boolean", "default": True},
+                    "prefer_basic_library": {"type": "boolean", "default": True},
+                    "allow_non_pin_to_pin": {"type": "boolean", "default": True},
+                    "board_qty": {"type": "integer", "default": 5},
+                    "allow_live_lcsc": {"type": "boolean", "default": False},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_thermal_and_mcad",
+            "description": "只读稳态热阻结温 T_J 与 3D MCAD/子板悬挑碰撞审计（#36）：结合真实散热铜皮面积与热过孔数量计算功率 IC 稳态结温（THERMAL_RUNAWAY_RISK），识别定位孔/板边接口/按键等锁定机械锚点，校验 3D 限高与 OLED/外设插接悬挑干涉，并可选渲染双栏热力/3D 悬挑 SVG HTML 与 PNG 图。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "ambient_temp_c": {"type": "number", "default": 25.0},
+                    "tj_max_c": {"type": "number", "default": 125.0},
+                    "tj_warn_c": {"type": "number", "default": 100.0},
+                    "rail_load_overrides_ma": {"type": "object"},
+                    "explicit_anchors": {"type": "array", "items": {"type": "string"}},
+                    "include_ui_controls": {"type": "boolean", "default": True},
+                    "max_top_z_mm": {"type": "number"},
+                    "max_bottom_z_mm": {"type": "number"},
+                    "height_zones": {"type": "array", "items": {"type": "object"}},
+                    "explicit_mating_envelopes": {"type": "array", "items": {"type": "object"}},
+                    "forbid_board_overhang": {"type": "boolean", "default": False},
+                    "output_dir": {"type": "string", "default": ""},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sync_firmware_pinmux",
+            "description": "硬件-固件双向 Pinmux/AF/DMA 冲突校验与 git apply 补丁生成器（#37）：解析 STM32CubeMX `.ioc`、Linux/Zephyr `.dts`/`.dtsi` 与 ESP-IDF/C `pins.h`，校验引脚 AF 复用、重分配与 DMA 通道冲突并给出自动重排建议，生成 `board_pins.h` 与可直接 `git apply` 的标准统一 diff 补丁 `pinmux_diff.patch`（`pin_migrations` 元素格式：`{\"signal\": ..., \"old_pin\": ..., \"new_pin\": ..., \"new_af\": ...}`）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "firmware_path": {"type": "string"},
+                    "project_path": {"type": "string", "default": ""},
+                    "before_project_path": {"type": "string", "default": ""},
+                    "pin_migrations": {"type": "array", "items": {"type": "object"}},
+                    "target_mcu": {"type": "string", "default": ""},
+                    "output_dir": {"type": "string", "default": ""},
+                    "apply_in_place": {"type": "boolean", "default": False},
+                },
+                "required": ["firmware_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_pdn_impedance",
+            "description": "只读 10 kHz–500 MHz 频域 PDN 目标阻抗与并联反谐振分析器（#38）：综合 MLCC 直流偏压降容、ESR、安装/过孔/扩展环路电感 L_loop、VRM 与内层平面电容求解 |Z_PDN(f)| 曲线，定位并联反谐振尖峰并合成嘉立创基础库退耦优化方案，可选导出 SVG HTML 与 1600×960 PNG 图表（`transient_current_a` 为动态跃变电流 ΔI_step，直接代入 Z_target = Vdd × ripple% / ΔI_step）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "power_net": {"type": "string", "default": ""},
+                    "vdd_override_v": {"type": "number"},
+                    "transient_current_a": {"type": "number"},
+                    "ripple_tolerance_pct": {"type": "number", "default": 5.0},
+                    "f_min_hz": {"type": "number", "default": 10000.0},
+                    "f_max_hz": {"type": "number", "default": 500000000.0},
+                    "num_points": {"type": "integer", "default": 400},
+                    "apply_dc_bias_derating": {"type": "boolean", "default": True},
+                    "output_dir": {"type": "string", "default": ""},
+                },
+                "required": ["project_path"],
+            },
+        },
+    },
 ]
 
 
@@ -822,6 +920,10 @@ def _default_tool_dispatch() -> dict[str, Callable[..., dict[str, Any]]]:
         "visual_board_review": visual_board_review_json,
         "diff_project_versions": diff_project_versions_json,
         "pull_workspace_project": pull_workspace_project_json,
+        "find_alternative_part": find_alternative_part_json,
+        "audit_thermal_and_mcad": audit_thermal_and_mcad_json,
+        "sync_firmware_pinmux": sync_firmware_pinmux_json,
+        "analyze_pdn_impedance": analyze_pdn_impedance_json,
     }
 
 

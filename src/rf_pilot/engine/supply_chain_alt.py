@@ -163,18 +163,26 @@ def _normalize_mlcc_package(raw_pkg: str, mpn_hint: str = "") -> str:
     blob = f"{raw_pkg} {mpn_hint}".strip().upper()
     if not blob or any(tok in blob for tok in ("CASE-", "CASE_", "7343", "6032", "3528", "CAP-SMD_BD", "CAP-TH_BD", "C_ELE")):
         return ""
-    for eia in ("01005", "0201", "0402", "0603", "0805", "1206", "1210", "1812", "2220"):
-        if re.search(rf"(?<![0-9]){eia}(?![0-9])", blob):
-            return eia
+    # Check metric & vendor MPN prefixes FIRST so TDK C0603 (EIA 0201) is not misread as EIA 0603!
     s_mpn = re.sub(r"_C\d+$", "", mpn_hint.strip().upper()) if mpn_hint else ""
-    for token in (s_mpn, re.sub(r"_C\d+$", "", raw_pkg.strip().upper())):
-        if not token:
-            continue
+    raw_u = re.sub(r"_C\d+$", "", raw_pkg.strip().upper())
+    cand_tokens = [t for t in (s_mpn, raw_u) if t]
+    for tok in re.split(r"[\s,;()/]+", blob):
+        clean_t = re.sub(r"_C\d+$", "", tok)
+        if clean_t and clean_t not in cand_tokens:
+            cand_tokens.append(clean_t)
+    for token in cand_tokens:
         for pref, eia in _MPN_PACKAGE_PREFIXES:
             if token.startswith(pref):
+                # Guard against plain EasyEDA footprint names like "C0603" (no trailing MPN suffix)
+                if pref == "C0603" and len(token) <= 6:
+                    continue
                 return eia
         if m_ty := re.match(r"^[AJLETGUHQ]MK(063|105|107|212|316|325)", token):
             return {"063": "0201", "105": "0402", "107": "0603", "212": "0805", "316": "1206", "325": "1210"}[m_ty.group(1)]
+    for eia in ("01005", "0201", "0402", "0603", "0805", "1206", "1210", "1812", "2220"):
+        if re.search(rf"(?<![0-9]){eia}(?![0-9])", blob):
+            return eia
     if m_lw := re.search(r"L(\d+(?:\.\d+)?)\s*[-X×_]\s*W(\d+(?:\.\d+)?)", blob):
         l_mm, w_mm = float(m_lw.group(1)), float(m_lw.group(2))
         for ref_l, ref_w, eia in _METRIC_LW_TO_EIA:
@@ -236,7 +244,8 @@ def classify_capacitor_technology(comp: ComponentPrimitive) -> dict[str, Any]:
     diel = _parse_dielectric(comp)
     diel = "C0G" if diel == "NP0/C0G" else (diel or _decode_dielectric_from_text(blob))
     mpn_hint = _clean_attr_text(comp.attrs.get("Manufacturer Part")) or dev_name
-    pkg = "" if exempt_tech else (_extract_smd_package(comp) or _normalize_mlcc_package(blob, mpn_hint))
+    fp_raw = _clean_attr_text(comp.attrs.get("Package") or comp.attrs.get("Supplier Footprint") or comp.attrs.get("FootprintName"))
+    pkg = "" if exempt_tech else (_normalize_mlcc_package(fp_raw, mpn_hint) or _extract_smd_package(comp) or _normalize_mlcc_package(blob, mpn_hint))
     v_rated, c_nom_f = parse_capacitor_voltage_rating(comp), parse_capacitance_farad(comp)
 
     if exempt_tech:
@@ -272,7 +281,13 @@ def estimate_mlcc_dc_bias_retention(
             "cap_technology": exempt_tech or cap_technology or "UNKNOWN", "is_class2_mlcc": False, "v50_knee_v": None,
         }
 
-    is_exempt = bool(exempt_tech) or diel in ("C0G", "NP0", "NPO", "U2J") or "C0G" in raw_blob.upper() or "NP0" in raw_blob.upper() or (c_nom < 10e-9 and diel not in _DIELECTRIC_ALPHA) or c_nom < 1e-9
+    is_exempt = (
+        bool(exempt_tech)
+        or diel in ("C0G", "NP0", "NPO", "U2J")
+        or "C0G" in raw_blob.upper()
+        or "NP0" in raw_blob.upper()
+        or (c_nom < 10e-9 and diel not in _DIELECTRIC_ALPHA)
+    )
     if is_exempt:
         ret = 1.0 if abs_v < 1e-6 else round(max(0.99, 1.0 - 0.001 * min(abs_v, 10.0)), 4)
         return {
@@ -289,7 +304,12 @@ def estimate_mlcc_dc_bias_retention(
     alpha = _DIELECTRIC_ALPHA.get(diel, _DIELECTRIC_ALPHA["X5R"])
     vc_ratio = _MLCC_PKG_EFF_VOLUME[eff_pkg] / max(c_uf, 1e-4)
     vr_eff = float(v_rated) if (v_rated is not None and v_rated > 0) else 10.0
-    m_vr = 0.68 if (vr_eff <= 6.5 and c_uf >= 15.0) else (1.0 + 0.30 * min(1.8, (vr_eff - 10.0) / 15.0) * min(1.0, vc_ratio / 0.04) if vr_eff >= 16.0 else 1.0)
+    if vr_eff >= 10.0:
+        m_vr = 1.0 + 0.30 * min(1.8, (vr_eff - 10.0) / 15.0) * min(1.0, vc_ratio / 0.04)
+    else:
+        low_v_frac = max(0.0, min(1.0, (10.0 - vr_eff) / 3.7))
+        hi_c_frac = max(0.0, min(1.0, (c_uf - 4.7) / 15.3))
+        m_vr = 1.0 - 0.32 * low_v_frac * hi_c_frac
     v50 = 9.5 * (vc_ratio ** 0.31) * m_vr
     ret = 1.0 if abs_v < 1e-6 else round(max(_DC_BIAS_FLOOR, min(1.0, 1.0 / (1.0 + alpha * ((abs_v / max(v50, 0.15)) ** _DC_BIAS_BETA)))), 4)
     return {
@@ -373,7 +393,8 @@ def _infer_ldo_fixed_vout(comp: ComponentPrimitive, dev_name: str) -> float | No
 
 
 def _recommend_dc_bias_safe_mlccs(c_nom_f: float, abs_v_rail: float, min_eff_target_uf: float = 0.0) -> list[dict[str, Any]]:
-    c_uf, req_v = c_nom_f * 1e6, max(16.0, round(abs_v_rail * 2.0, 1))
+    c_uf = c_nom_f * 1e6
+    min_safe_vr = max(16.0, round(abs_v_rail * 1.5, 1))
     target_uf = max(c_uf, min_eff_target_uf)
     pool = (
         ("C28323", "CL21B105KBFNNNE", "0805", 1.0, 50.0, "X7R"),
@@ -385,7 +406,7 @@ def _recommend_dc_bias_safe_mlccs(c_nom_f: float, abs_v_rail: float, min_eff_tar
     )
     recs: list[dict[str, Any]] = []
     for lcsc, mpn, pkg, nom_uf, vr, diel in pool:
-        if vr + 1e-6 < min(req_v, 50.0) or (nom_uf + 1e-6 < min(c_uf, 22.0) and nom_uf < target_uf):
+        if vr + 1e-6 < min_safe_vr or (nom_uf + 1e-6 < min(c_uf, 22.0) and nom_uf < target_uf):
             continue
         est = estimate_mlcc_dc_bias_retention(nom_uf * 1e-6, abs_v_rail, pkg, dielectric=diel, v_rated=vr)
         recs.append({
@@ -580,15 +601,15 @@ def audit_mlcc_dc_bias(doc: PcbDocument, pad_to_comp: dict[str, str] | None = No
         sum_nom_uf, sum_eff_uf = round(sum_nom_f * 1e6, 3), round(sum_eff_f * 1e6, 3)
         severe_mlccs = [
             r for r in rail_cap_records
-            if r["is_class2_mlcc"] and r["package"] in _SMALL_MLCC_PACKAGES and r["c_nom_uf"] >= 1.0
-            and (r["retention_ratio"] < 0.30 or (req_info is not None and r["retention_ratio"] < 0.62))
+            if r["is_class2_mlcc"] and r["c_nom_uf"] >= 1.0
+            and (r["retention_ratio"] < 0.30 or (req_info is not None and r["package"] in _SMALL_MLCC_PACKAGES and r["retention_ratio"] < 0.62))
         ]
 
         rail_crit_emitted = False
         if (
             req_info is not None and not has_unparsed_or_unknown_bulk
             and sum_nom_uf + 1e-6 >= req_info["min_paper_nom_uf"] and sum_eff_uf < req_info["min_eff_uf"]
-            and any(r["is_class2_mlcc"] and r["package"] in _SMALL_MLCC_PACKAGES and r["c_nom_uf"] >= 1.0 for r in rail_cap_records)
+            and any(r["is_class2_mlcc"] and r["c_nom_uf"] >= 1.0 and (r["package"] in _SMALL_MLCC_PACKAGES or r["retention_ratio"] < 0.45) for r in rail_cap_records)
         ):
             rail_crit_emitted = True
             worst = min((r for r in rail_cap_records if r["is_class2_mlcc"] and r["c_nom_uf"] >= 1.0), key=lambda r: r["retention_ratio"])
@@ -616,8 +637,7 @@ def audit_mlcc_dc_bias(doc: PcbDocument, pad_to_comp: dict[str, str] | None = No
         if not rail_crit_emitted:
             warn_caps = [
                 r for r in rail_cap_records
-                if r["is_class2_mlcc"] and r["package"] in _SMALL_MLCC_PACKAGES
-                and ((r["c_nom_uf"] >= 1.0 and r["retention_ratio"] < 0.30) or (abs_v >= 5.0 and r["c_nom_uf"] >= 4.7 and r["retention_ratio"] <= 0.28))
+                if r["is_class2_mlcc"] and r["c_nom_uf"] >= 1.0 and r["retention_ratio"] < 0.30
             ]
             if warn_caps:
                 worst_w = min(warn_caps, key=lambda r: r["retention_ratio"])
@@ -706,6 +726,7 @@ _P_SOT23_3_LDO = (("1", "GND"), ("2", "VOUT"), ("3", "VIN"))
 _P_SOT89_HT73 = (("1", "GND"), ("2", "VIN"), ("3", "VOUT"))
 _P_SOT23_5_LDO = (("1", "VIN"), ("2", "GND"), ("3", "EN"), ("4", "NC"), ("5", "VOUT"))
 _P_SOIC8_5430 = (("1", "BOOT"), ("2", "NC"), ("3", "NC"), ("4", "FB"), ("5", "EN"), ("6", "GND"), ("7", "VIN"), ("8", "SW"), ("9", "EP_GND"))
+_P_SOIC8_SCT2432 = (("1", "BOOT"), ("2", "VIN"), ("3", "EN"), ("4", "RT_CLK"), ("5", "FB"), ("6", "SS"), ("7", "GND"), ("8", "SW"), ("9", "EP_GND"))
 _P_SOIC8_54331 = (("1", "BOOT"), ("2", "VIN"), ("3", "EN"), ("4", "SS"), ("5", "FB"), ("6", "COMP"), ("7", "GND"), ("8", "SW"), ("9", "EP_GND"))
 _P_SOIC8_1584 = (("1", "SW"), ("2", "EN"), ("3", "COMP"), ("4", "FB"), ("5", "GND"), ("6", "FREQ"), ("7", "VIN"), ("8", "BOOT"), ("9", "EP_GND"))
 _P_SOT23_6_2492 = (("1", "BOOT"), ("2", "GND"), ("3", "FB"), ("4", "EN"), ("5", "VIN"), ("6", "SW"))
@@ -719,6 +740,7 @@ _P_LQFP64_AT32 = (("1", "VBAT"), ("7", "NRST"), ("12", "VSSA"), ("13", "VDDA"), 
 _P_SOP16_CH340G = (("1", "GND"), ("2", "TXD"), ("3", "RXD"), ("4", "V3"), ("5", "UD+"), ("6", "UD-"), ("7", "XI"), ("8", "XO"), ("13", "DTR#"), ("14", "RTS#"), ("16", "VCC"))
 _P_SOP16_CH340C = (("1", "GND"), ("2", "TXD"), ("3", "RXD"), ("4", "V3"), ("5", "UD+"), ("6", "UD-"), ("7", "NC"), ("8", "NC"), ("13", "DTR#"), ("14", "RTS#"), ("16", "VCC"))
 _P_SOIC8_CAN230 = (("1", "TXD"), ("2", "GND"), ("3", "VCC"), ("4", "RXD"), ("5", "VREF"), ("6", "CANL"), ("7", "CANH"), ("8", "RS"))
+_P_SOIC8_CAN1050 = (("1", "TXD"), ("2", "GND"), ("3", "VCC"), ("4", "RXD"), ("5", "VREF"), ("6", "CANL"), ("7", "CANH"), ("8", "S"))
 _P_SOIC8_CAN1051 = (("1", "TXD"), ("2", "GND"), ("3", "VCC"), ("4", "RXD"), ("5", "VIO"), ("6", "CANL"), ("7", "CANH"), ("8", "S"))
 _P_SOIC8_RS485 = (("1", "RO"), ("2", "RE_N"), ("3", "DE"), ("4", "DI"), ("5", "GND"), ("6", "A"), ("7", "B"), ("8", "VCC"))
 _P_SOT23_MOS = (("1", "G"), ("2", "S"), ("3", "D"))
@@ -727,53 +749,53 @@ _P_SOT23_6_USBLC6 = (("1", "IO1"), ("2", "GND"), ("3", "IO2"), ("4", "IO2"), ("5
 
 _VERIFIED_XREF_DB: tuple[CrossRefPartSpec, ...] = (
     # --- 3.3V Linear LDOs ---
-    CrossRefPartSpec("AMS1117-3.3", "C6186", "AMS", False, "Basic Part", "LDO_3V3", "ldo", "SOT-223", 480000, 0.32, 4.5, 15.0, 1.0, 3.3, None, None, True, None, 65.0, False, 0, _P_SOT223_1117, ("AMS1117", "LM1117-3.3"), "经典 1A SOT-223 线性稳压器，静态电流 ~5mA，输出需 C_eff >= 4.7uF"),
+    CrossRefPartSpec("AMS1117-3.3", "C6186", "AMS", False, "Basic Part", "LDO_3V3", "ldo", "SOT-223", 480000, 0.32, 4.5, 15.0, 1.0, 3.3, None, None, True, None, 65.0, False, 0, _P_SOT223_1117, ("LM1117-3.3", "AMS1117-3.3V"), "经典 1A SOT-223 线性稳压器，静态电流 ~5mA，输出需 C_eff >= 4.7uF"),
     CrossRefPartSpec("UMW AMS1117-3.3", "C347222", "UMW (友台半导体)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-223", 310000, 0.22, 4.5, 15.0, 1.0, 3.3, None, None, True, None, 65.0, False, 0, _P_SOT223_1117, ("AMS1117-3.3-UMW",), "国产友台 100% Pin-to-Pin 嘉立创基础库直替"),
-    CrossRefPartSpec("ME6211C33M5G-N", "C82942", "MICRONE (南京微盟)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 620000, 0.24, 3.6, 6.0, 0.5, 3.3, None, None, True, None, 200.0, False, 0, _P_SOT23_5_LDO, ("ME6211C33M5G", "ME6211"), "国产低功耗 CMOS LDO (Iq=40uA)，1uF MLCC 即可稳定"),
-    CrossRefPartSpec("RT9013-33GB", "C47773", "Richtek (立锜)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 190000, 0.42, 3.6, 5.5, 0.5, 3.3, None, None, True, None, 210.0, False, 0, _P_SOT23_5_LDO, ("RT9013-33", "RT9013"), "低噪高 PSRR CMOS LDO (Iq=25uA)，与 ME6211/AP2112 原位兼容"),
-    CrossRefPartSpec("AP2112K-3.3TRG1", "C51118", "Diodes Inc", False, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 145000, 0.36, 3.6, 6.0, 0.6, 3.3, None, None, True, None, 190.0, False, 0, _P_SOT23_5_LDO, ("AP2112K-3.3", "AP2112"), "600mA SOT-23-5 CMOS LDO"),
-    CrossRefPartSpec("TLV75533PDBVR", "C134077", "Texas Instruments", False, "Extended Part", "LDO_3V3", "ldo", "SOT-23-5", 28000, 1.15, 3.6, 5.5, 0.5, 3.3, None, None, True, None, 200.0, False, 0, _P_SOT23_5_LDO, ("TLV75533",), "TI 500mA SOT-23-5 LDO (扩展库，可由国产 ME6211 基础库直替)"),
-    CrossRefPartSpec("XC6206P332MR", "C5446", "Torex", False, "Basic Part", "LDO_3V3", "ldo", "SOT-23-3", 540000, 0.18, 3.6, 6.0, 0.2, 3.3, None, None, True, None, 250.0, False, 0, _P_SOT23_3_LDO, ("XC6206",), "1uA 超低静态电流 200mA SOT-23-3 LDO"),
-    CrossRefPartSpec("CJ6206P332MR", "C9900", "CJ (江苏长晶)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-3", 410000, 0.11, 3.6, 6.0, 0.25, 3.3, None, None, True, None, 250.0, False, 0, _P_SOT23_3_LDO, ("CJ6206", "ME6206A33M3G"), "国产长晶 100% Pin-to-Pin 替代 XC6206P332MR (SMT基础库)"),
+    CrossRefPartSpec("ME6211C33M5G-N", "C82942", "MICRONE (南京微盟)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 620000, 0.24, 3.6, 6.0, 0.5, 3.3, None, None, True, None, 200.0, False, 0, _P_SOT23_5_LDO, ("ME6211C33M5G", "ME6211C33"), "国产低功耗 CMOS LDO (Iq=40uA)，1uF MLCC 即可稳定"),
+    CrossRefPartSpec("RT9013-33GB", "C47773", "Richtek (立锜)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 190000, 0.42, 3.6, 5.5, 0.5, 3.3, None, None, True, None, 210.0, False, 0, _P_SOT23_5_LDO, ("RT9013-33",), "低噪高 PSRR CMOS LDO (Iq=25uA)，与 ME6211/AP2112 原位兼容"),
+    CrossRefPartSpec("AP2112K-3.3TRG1", "C51118", "Diodes Inc", False, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 145000, 0.36, 3.6, 6.0, 0.6, 3.3, None, None, True, None, 190.0, False, 0, _P_SOT23_5_LDO, ("AP2112K-3.3",), "600mA SOT-23-5 CMOS LDO"),
+    CrossRefPartSpec("TLV75533PDBVR", "C134077", "Texas Instruments", False, "Extended Part", "LDO_3V3", "ldo", "SOT-23-5", 28000, 1.15, 3.6, 5.5, 0.5, 3.3, None, None, True, None, 200.0, False, 0, _P_SOT23_5_LDO, ("TLV75533P",), "TI 500mA SOT-23-5 LDO (扩展库，可由国产 ME6211 基础库直替)"),
+    CrossRefPartSpec("XC6206P332MR", "C5446", "Torex", False, "Basic Part", "LDO_3V3", "ldo", "SOT-23-3", 540000, 0.18, 3.6, 6.0, 0.2, 3.3, None, None, True, None, 250.0, False, 0, _P_SOT23_3_LDO, ("XC6206P332",), "1uA 超低静态电流 200mA SOT-23-3 LDO"),
+    CrossRefPartSpec("CJ6206P332MR", "C9900", "CJ (江苏长晶)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-3", 410000, 0.11, 3.6, 6.0, 0.25, 3.3, None, None, True, None, 250.0, False, 0, _P_SOT23_3_LDO, ("ME6206A33M3G",), "国产长晶 100% Pin-to-Pin 替代 XC6206P332MR (SMT基础库)"),
     CrossRefPartSpec("HT7333-A", "C21583", "Holtek (合泰)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-89", 230000, 0.38, 3.5, 30.0, 0.25, 3.3, None, None, True, None, 130.0, False, 0, _P_SOT89_HT73, ("HT7333",), "宽输入 30V 耐压 4uA 超低静态电流 SOT-89 LDO"),
     # --- Step-Down Buck & Boost DC-DCs ---
-    CrossRefPartSpec("TPS5430DDAR", "C9864", "Texas Instruments", False, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 22000, 4.85, 5.5, 36.0, 3.0, None, 1.221, 500.0, False, 110.0, 42.0, False, 0, _P_SOIC8_5430, ("TPS5430", "TPS5430DDA"), "TI 36V 3A 非同步降压 Buck (Vref=1.221V, 500kHz, 扩展库)"),
-    CrossRefPartSpec("UMW TPS5430DDAR", "C2930175", "UMW (友台半导体)", True, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 46000, 1.65, 5.5, 36.0, 3.0, None, 1.221, 500.0, False, 110.0, 42.0, False, 0, _P_SOIC8_5430, ("HGSEMI TPS5430DDAR",), "国产 100% Pin-to-Pin 同 Vref(1.221V) 原位直替 TPS5430DDAR"),
-    CrossRefPartSpec("SCT2432STER", "C2686964", "SCT (芯洲科技)", True, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 35000, 1.75, 4.5, 40.0, 3.5, None, 0.800, 570.0, False, 90.0, 42.0, False, 0, _P_SOIC8_5430, ("SCT2432",), "国产 40V 3.5A 同封装引脚兼容 Buck，Vref=0.80V 需重算 FB 分压电阻"),
+    CrossRefPartSpec("TPS5430DDAR", "C9864", "Texas Instruments", False, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 22000, 4.85, 5.5, 36.0, 3.0, None, 1.221, 500.0, False, 110.0, 42.0, False, 0, _P_SOIC8_5430, ("TPS5430DDA",), "TI 36V 3A 非同步降压 Buck (Vref=1.221V, 500kHz, 扩展库)"),
+    CrossRefPartSpec("UMW TPS5430DDAR", "", "UMW (友台半导体)", True, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 46000, 1.65, 5.5, 36.0, 3.0, None, 1.221, 500.0, False, 110.0, 42.0, False, 0, _P_SOIC8_5430, ("HGSEMI TPS5430DDAR",), "国产 100% Pin-to-Pin 同 Vref(1.221V) 原位直替 TPS5430DDAR（请以立创实时库核对料号）"),
+    CrossRefPartSpec("SCT2432STER", "", "SCT (芯洲科技)", True, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 35000, 1.75, 4.5, 40.0, 3.5, None, 0.800, 570.0, True, 90.0, 42.0, False, 0, _P_SOIC8_SCT2432, ("SCT2432",), "国产 40V 3.5A 同步降压 SOIC-8-EP（Pin2=VIN/Pin7=GND，与 TPS5430DDAR 非 P2P，需改线并重算 Vref=0.80V 分压）"),
     CrossRefPartSpec("TPS54331DR", "C9865", "Texas Instruments", False, "Basic Part", "BUCK_DCDC", "buck", "SOIC-8", 68000, 2.35, 3.5, 28.0, 3.0, None, 0.800, 570.0, False, 80.0, 75.0, False, 0, _P_SOIC8_54331, ("TPS54331",), "嘉立创 SMT 基础库 28V 3A Buck (Vref=0.80V, 非P2P需改线+重算分压)"),
-    CrossRefPartSpec("MP1584EN", "C43106", "MPS", False, "Basic Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 94000, 1.95, 4.5, 28.0, 3.0, None, 0.800, 900.0, False, 120.0, 50.0, False, 0, _P_SOIC8_1584, ("MP1584", "MP1584EN-LF-Z"), "嘉立创 SMT 基础库 28V 3A 900kHz Buck (Vref=0.80V, 非P2P)"),
-    CrossRefPartSpec("JW5068A", "C2838219", "JoulWatt (杰华特)", True, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-6", 52000, 0.62, 4.0, 23.0, 3.0, None, 0.600, 500.0, True, 75.0, 120.0, False, 0, _P_SOT23_6_2492, ("JW5068",), "国产 23V 3A 同步降压 SOT-23-6 (省续流肖特基二极管, Vref=0.60V)"),
-    CrossRefPartSpec("MT2492", "C89358", "Aerosemi (西安航天民芯)", True, "Basic Part", "BUCK_DCDC", "buck", "SOT-23-6", 320000, 0.48, 4.5, 16.0, 2.0, None, 0.600, 600.0, True, 95.0, 130.0, False, 0, _P_SOT23_6_2492, ("MT2492-SOT23",), "国产 SMT 基础库 16V 2A 同步降压 SOT-23-6 (与 JW5068A P2P, Vref=0.60V)"),
-    CrossRefPartSpec("TPS54302DDCR", "C8598", "Texas Instruments", False, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-6", 18000, 2.95, 4.5, 28.0, 3.0, None, 0.596, 400.0, True, 85.0, 115.0, False, 0, _P_SOT23_6_54302, ("TPS54302",), "TI 28V 3A 同步降压 SOT-23-6 (Vref=0.596V)"),
-    CrossRefPartSpec("SY8089AAAC", "C78989", "Silergy (矽力杰)", True, "Basic Part", "BUCK_DCDC", "buck", "SOT-23-5", 450000, 0.35, 2.7, 5.5, 2.0, None, 0.600, 1500.0, True, 80.0, 140.0, False, 0, _P_SOT23_5_8089, ("SY8089", "SY8088"), "国产 SMT 基础库 5.5V 2A 1.5MHz 同步降压 (严禁用于 >5.5V 输入轨!)"),
-    CrossRefPartSpec("ETA1471E2F", "C387544", "ETA (钰泰半导体)", True, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-5", 85000, 0.32, 2.6, 5.5, 2.0, None, 0.600, 1500.0, True, 80.0, 140.0, False, 0, _P_SOT23_5_8089, ("ETA1471",), "国产 5.5V 2A 同步降压，与 SY8089AAAC / TLV62569 100% P2P"),
-    CrossRefPartSpec("TLV62569DBVR", "C131026", "Texas Instruments", False, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-5", 31000, 1.65, 2.5, 5.5, 2.0, None, 0.600, 1500.0, True, 75.0, 140.0, False, 0, _P_SOT23_5_8089, ("TLV62569",), "TI 5.5V 2A 同步降压 SOT-23-5 (可由国产基础库 SY8089AAAC 原位直替)"),
+    CrossRefPartSpec("MP1584EN", "", "MPS", False, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 94000, 1.95, 4.5, 28.0, 3.0, None, 0.800, 900.0, False, 120.0, 50.0, False, 0, _P_SOIC8_1584, ("MP1584EN-LF-Z",), "MPS 28V 3A 900kHz Buck (Vref=0.80V, 非P2P；请以立创实时库核对料号)"),
+    CrossRefPartSpec("SY8113BADC", "", "Silergy (矽力杰)", True, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-6", 95000, 0.58, 4.5, 18.0, 3.0, None, 0.600, 500.0, True, 80.0, 120.0, False, 0, _P_SOT23_6_2492, ("SY8113B",), "国产矽力杰 18V 3A 同步降压 SOT-23-6 (与 MT2492 100% P2P, Vref=0.60V)"),
+    CrossRefPartSpec("MT2492", "C89358", "Aerosemi (西安航天民芯)", True, "Basic Part", "BUCK_DCDC", "buck", "SOT-23-6", 320000, 0.48, 4.5, 16.0, 2.0, None, 0.600, 600.0, True, 95.0, 130.0, False, 0, _P_SOT23_6_2492, ("MT2492-SOT23",), "国产 SMT 基础库 16V 2A 同步降压 SOT-23-6 (与 SY8113BADC P2P, Vref=0.60V)"),
+    CrossRefPartSpec("TPS54302DDCR", "C8598", "Texas Instruments", False, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-6", 18000, 2.95, 4.5, 28.0, 3.0, None, 0.596, 400.0, True, 85.0, 115.0, False, 0, _P_SOT23_6_54302, ("TPS54302DDC", "TPS54302"), "TI 28V 3A 同步降压 SOT-23-6 (Vref=0.596V)"),
+    CrossRefPartSpec("SY8089AAAC", "C78989", "Silergy (矽力杰)", True, "Basic Part", "BUCK_DCDC", "buck", "SOT-23-5", 450000, 0.35, 2.7, 5.5, 2.0, None, 0.600, 1500.0, True, 80.0, 140.0, False, 0, _P_SOT23_5_8089, ("SY8089A", "SY8089"), "国产 SMT 基础库 5.5V 2A 1.5MHz 同步降压 (严禁用于 >5.5V 输入轨!)"),
+    CrossRefPartSpec("SY8088AAC", "", "Silergy (矽力杰)", True, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-5", 180000, 0.28, 2.5, 5.5, 1.0, None, 0.600, 1500.0, True, 110.0, 140.0, False, 0, _P_SOT23_5_8089, ("SY8088A", "SY8088"), "国产矽力杰 5.5V 1A 同步降压 SOT-23-5，与 SY8089AAAC / TLV62569 100% P2P（注意最大输出电流 1A）"),
+    CrossRefPartSpec("TLV62569DBVR", "C131026", "Texas Instruments", False, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-5", 31000, 1.65, 2.5, 5.5, 2.0, None, 0.600, 1500.0, True, 75.0, 140.0, False, 0, _P_SOT23_5_8089, ("TLV62569DBV", "TLV62569"), "TI 5.5V 2A 同步降压 SOT-23-5 (可由国产基础库 SY8089AAAC 原位直替)"),
     CrossRefPartSpec("MT3608", "C84817", "Aerosemi (西安航天民芯)", True, "Basic Part", "BOOST_DCDC", "boost", "SOT-23-6", 380000, 0.36, 2.0, 24.0, 2.0, None, 0.600, 1200.0, False, 85.0, 135.0, False, 0, _P_SOT23_6_3608, ("MT3608B",), "国产 SMT 基础库 24V 2A 1.2MHz 升压 Boost (Vref=0.60V)"),
     CrossRefPartSpec("SX1308", "C78162", "Suosemi (硕芯科技)", True, "Basic Part", "BOOST_DCDC", "boost", "SOT-23-6", 260000, 0.33, 2.0, 24.0, 2.0, None, 0.600, 1200.0, False, 85.0, 135.0, False, 0, _P_SOT23_6_3608, ("SDB628",), "国产 SMT 基础库 100% Pin-to-Pin 直替 MT3608"),
     # --- 32-bit MCUs (LQFP-48 & LQFP-64) ---
     CrossRefPartSpec("STM32F103C8T6", "C8734", "STMicroelectronics", False, "Basic Part", "MCU_F103_48", "mcu", "LQFP-48", 160000, 8.50, 2.0, 3.6, 0.15, None, None, 72000.0, None, None, 55.0, True, 0, _P_LQFP48_F103, ("STM32F103C8", "STM32F103CBT6"), "ST 72MHz Cortex-M3 64KB Flash MCU"),
     CrossRefPartSpec("APM32F103C8T6", "C529315", "Geehy (极海半导体)", True, "Basic Part", "MCU_F103_48", "mcu", "LQFP-48", 140000, 3.80, 2.0, 3.6, 0.15, None, None, 96000.0, None, None, 55.0, True, 0, _P_LQFP48_F103, ("APM32F103CBT6",), "国产极海 96MHz Cortex-M3，SMT基础库 100% 软硬件 P2P 直替 STM32F103C8T6"),
     CrossRefPartSpec("GD32F103C8T6", "C24530", "GigaDevice (兆易创新)", True, "Extended Part", "MCU_F103_48", "mcu", "LQFP-48", 110000, 4.60, 2.6, 3.6, 0.15, None, None, 108000.0, None, None, 55.0, True, 0, _P_LQFP48_F103, ("GD32F103CBT6",), "国产兆易 108MHz Cortex-M3 硬件 100% P2P (注意 VDD_min=2.6V 及零等待周期软件延时)"),
-    CrossRefPartSpec("CH32V203C8T6", "C3030519", "WCH (南京沁恒)", True, "Extended Part", "MCU_F103_48", "mcu", "LQFP-48", 95000, 2.95, 2.5, 3.6, 0.12, None, None, 144000.0, None, None, 55.0, True, 0, _P_LQFP48_F103, ("CH32V203",), "国产沁恒 144MHz RISC-V 硬件引脚 100% P2P 替代 STM32F103C8T6 (需重编译固件)"),
-    CrossRefPartSpec("STM32G431CBT6", "C529332", "STMicroelectronics", False, "Extended Part", "MCU_F103_48", "mcu", "LQFP-48", 42000, 9.80, 1.71, 3.6, 0.15, None, None, 170000.0, None, None, 55.0, True, 0, _P_LQFP48_G431, ("STM32G431",), "170MHz Cortex-M4F+CORDIC 升级款 (Pin44 为 PB8-BOOT0 复用，需核查外围上拉)"),
+    CrossRefPartSpec("CH32V203C8T6", "C3030519", "WCH (南京沁恒)", True, "Extended Part", "MCU_F103_48", "mcu", "LQFP-48", 95000, 2.95, 2.5, 3.6, 0.12, None, None, 144000.0, None, None, 55.0, True, 0, _P_LQFP48_F103, ("CH32V203C8",), "国产沁恒 144MHz RISC-V 硬件引脚 100% P2P 替代 STM32F103C8T6 (指令集不同，需重编译固件)"),
+    CrossRefPartSpec("STM32G431CBT6", "C529332", "STMicroelectronics", False, "Extended Part", "MCU_F103_48", "mcu", "LQFP-48", 42000, 9.80, 1.71, 3.6, 0.15, None, None, 170000.0, None, None, 55.0, True, 0, _P_LQFP48_G431, ("STM32G431C8T6",), "170MHz Cortex-M4F+CORDIC 升级款 (Pin44 为 PB8-BOOT0 复用，需核查外围上拉)"),
     CrossRefPartSpec("ESP32-S3-WROOM-1-N16R8", "C2913202", "Espressif (乐鑫科技)", True, "Extended Part", "MCU_F103_48", "mcu", "ESP32-S3-WROOM-1", 125000, 15.50, 3.0, 3.6, 0.50, None, None, 240000.0, None, None, 35.0, False, 0, (("1", "GND"), ("2", "3V3"), ("3", "EN"), ("13", "IO19_USBDM"), ("14", "IO20_USBDP")), ("ESP32-S3-WROOM-1",), "国产乐鑫双核 240MHz Wi-Fi/BLE5 无线模组跨封装升级 (需重绘封装与天线净空)"),
-    CrossRefPartSpec("STM32F405RGT6", "C15742", "STMicroelectronics", False, "Extended Part", "MCU_F405_64", "mcu", "LQFP-64", 38000, 18.50, 1.8, 3.6, 0.20, None, None, 168000.0, None, None, 46.0, True, 2, _P_LQFP64_F405, ("STM32F405",), "ST 168MHz Cortex-M4F 1MB Flash (Pin31/47 需外接 2x 2.2uF VCAP 电容)"),
-    CrossRefPartSpec("GD32F405RGT6", "C108620", "GigaDevice (兆易创新)", True, "Extended Part", "MCU_F405_64", "mcu", "LQFP-64", 44000, 12.80, 2.6, 3.6, 0.20, None, None, 168000.0, None, None, 46.0, True, 2, _P_LQFP64_F405, ("GD32F405",), "国产兆易 168MHz Cortex-M4F 100% Pin-to-Pin 含 VCAP 引脚兼容"),
-    CrossRefPartSpec("AT32F403ARGT7", "C5122553", "Artery (雅特力)", True, "Extended Part", "MCU_F405_64", "mcu", "LQFP-64", 36000, 9.20, 2.6, 3.6, 0.18, None, None, 240000.0, None, None, 46.0, True, 0, _P_LQFP64_AT32, ("AT32F403A",), "国产雅特力 240MHz M4F 高主频替代 (内置 LDO 免外置 VCAP，Pin31/47 改接 VSS/省去 2x2.2uF)"),
+    CrossRefPartSpec("STM32F405RGT6", "C15742", "STMicroelectronics", False, "Extended Part", "MCU_F405_64", "mcu", "LQFP-64", 38000, 18.50, 1.8, 3.6, 0.20, None, None, 168000.0, None, None, 46.0, True, 2, _P_LQFP64_F405, ("STM32F405RG",), "ST 168MHz Cortex-M4F 1MB Flash (Pin31/47 需外接 2x 2.2uF VCAP 电容)"),
+    CrossRefPartSpec("GD32F405RGT6", "C108620", "GigaDevice (兆易创新)", True, "Extended Part", "MCU_F405_64", "mcu", "LQFP-64", 44000, 12.80, 2.6, 3.6, 0.20, None, None, 168000.0, None, None, 46.0, True, 2, _P_LQFP64_F405, ("GD32F405RG",), "国产兆易 168MHz Cortex-M4F 100% Pin-to-Pin 含 VCAP 引脚兼容"),
+    CrossRefPartSpec("AT32F403ARGT7", "C5122553", "Artery (雅特力)", True, "Extended Part", "MCU_F405_64", "mcu", "LQFP-64", 36000, 9.20, 2.6, 3.6, 0.18, None, None, 240000.0, None, None, 46.0, True, 0, _P_LQFP64_AT32, ("AT32F403ARG",), "国产雅特力 240MHz M4F 高主频替代 (内置 LDO 免外置 VCAP，Pin31/47 改接 VSS/省去 2x2.2uF)"),
     # --- USB-UART, CAN, RS-485, MOSFETs, OpAmps & ESD ---
-    CrossRefPartSpec("CP2102N-A02-GQFN28R", "C6568", "Silicon Labs", False, "Extended Part", "USB_UART", "usb_uart", "QFN-28", 34000, 9.50, 3.0, 5.25, 0.10, None, None, None, None, None, 38.0, False, 0, (("3", "GND"), ("4", "D+"), ("5", "D-"), ("6", "VDD"), ("7", "VREGIN"), ("25", "RXD"), ("26", "TXD")), ("CP2102N", "CP2102"), "Silicon Labs QFN-28 免晶振 USB 转串口"),
-    CrossRefPartSpec("FT232RL-REEL", "C8690", "FTDI", False, "Basic Part", "USB_UART", "usb_uart", "SSOP-28", 55000, 13.80, 3.3, 5.25, 0.10, None, None, None, None, None, 60.0, False, 0, (("1", "TXD"), ("5", "RXD"), ("7", "GND"), ("15", "USBDP"), ("16", "USBDM"), ("20", "VCC")), ("FT232RL", "FT232R"), "FTDI SSOP-28 工业级 USB 转串口 (单价高)"),
-    CrossRefPartSpec("CH340G", "C14267", "WCH (南京沁恒)", True, "Basic Part", "USB_UART", "usb_uart", "SOP-16", 420000, 1.85, 3.3, 5.3, 0.05, None, None, None, None, None, 85.0, True, 0, _P_SOP16_CH340G, ("CH340",), "国产沁恒 SOP-16 USB 转串口 (Pin7/8 需外置 12MHz 晶振 + 2x22pF 电容)"),
+    CrossRefPartSpec("CP2102N-A02-GQFN28R", "C6568", "Silicon Labs", False, "Extended Part", "USB_UART", "usb_uart", "QFN-28", 34000, 9.50, 3.0, 5.25, 0.10, None, None, None, None, None, 38.0, False, 0, (("3", "GND"), ("4", "D+"), ("5", "D-"), ("6", "VDD"), ("7", "VREGIN"), ("25", "RXD"), ("26", "TXD")), ("CP2102N-A02", "CP2102"), "Silicon Labs QFN-28 免晶振 USB 转串口"),
+    CrossRefPartSpec("FT232RL-REEL", "C8690", "FTDI", False, "Basic Part", "USB_UART", "usb_uart", "SSOP-28", 55000, 13.80, 3.3, 5.25, 0.10, None, None, None, None, None, 60.0, False, 0, (("1", "TXD"), ("5", "RXD"), ("7", "GND"), ("15", "USBDP"), ("16", "USBDM"), ("20", "VCC")), ("FT232RL",), "FTDI SSOP-28 工业级 USB 转串口 (单价高)"),
+    CrossRefPartSpec("CH340G", "C14267", "WCH (南京沁恒)", True, "Basic Part", "USB_UART", "usb_uart", "SOP-16", 420000, 1.85, 3.3, 5.3, 0.05, None, None, None, None, None, 85.0, True, 0, _P_SOP16_CH340G, (), "国产沁恒 SOP-16 USB 转串口 (Pin7/8 需外置 12MHz 晶振 + 2x22pF 电容)"),
     CrossRefPartSpec("CH340C", "C84681", "WCH (南京沁恒)", True, "Basic Part", "USB_UART", "usb_uart", "SOP-16", 510000, 1.95, 3.3, 5.3, 0.05, None, None, None, None, None, 85.0, False, 0, _P_SOP16_CH340C, (), "国产沁恒内置时钟 SOP-16 (与 CH340G 原位兼容，直接省去 12MHz 晶振 + 2x22pF!)"),
     CrossRefPartSpec("CH340N", "C2977767", "WCH (南京沁恒)", True, "Basic Part", "USB_UART", "usb_uart", "SOP-8", 390000, 1.65, 3.3, 5.3, 0.05, None, None, None, None, None, 110.0, False, 0, (("1", "UD+"), ("2", "UD-"), ("3", "GND"), ("4", "RTS#"), ("5", "VCC"), ("6", "TXD"), ("7", "RXD"), ("8", "V3")), (), "国产沁恒超小 SOP-8 免晶振 USB 转串口 (SMT基础库极简降本)"),
-    CrossRefPartSpec("CH343P", "C2847813", "WCH (南京沁恒)", True, "Extended Part", "USB_UART", "usb_uart", "QFN-16", 110000, 2.40, 3.0, 5.5, 0.05, None, None, None, None, None, 55.0, False, 0, (("1", "VIO"), ("4", "GND"), ("5", "UD+"), ("6", "UD-"), ("11", "TXD"), ("12", "RXD"), ("16", "VCC")), ("CH343",), "国产沁恒 6Mbps 高速免晶振 QFN-16 USB-UART (独立 VIO 支持 1.8V/3.3V MCU)"),
-    CrossRefPartSpec("SN65HVD230DR", "C12084", "Texas Instruments", False, "Basic Part", "CAN_XCVR", "can", "SOIC-8", 92000, 3.90, 3.0, 3.6, 0.08, None, None, None, None, None, 110.0, False, 0, _P_SOIC8_CAN230, ("SN65HVD230", "VP230"), "TI 3.3V 1Mbps CAN 收发器 SOIC-8"),
-    CrossRefPartSpec("SIT65HVD230DR", "C387373", "SIT (湖南芯力特)", True, "Extended Part", "CAN_XCVR", "can", "SOIC-8", 130000, 1.45, 3.0, 3.6, 0.08, None, None, None, None, None, 110.0, False, 0, _P_SOIC8_CAN230, ("SIT65HVD230",), "国产芯力特 3.3V CAN 收发器 100% Pin-to-Pin 直替 SN65HVD230DR"),
-    CrossRefPartSpec("TJA1050T", "C8716", "NXP", False, "Extended Part", "CAN_XCVR", "can", "SOIC-8", 41000, 3.50, 4.75, 5.25, 0.09, None, None, None, None, None, 115.0, False, 0, _P_SOIC8_CAN230, ("TJA1050", "TJA1050T/CM,118"), "NXP 5V 供电 1Mbps CAN 收发器"),
-    CrossRefPartSpec("SIT1051T/3", "C2688547", "SIT (湖南芯力特)", True, "Extended Part", "CAN_XCVR", "can", "SOIC-8", 115000, 1.55, 4.5, 5.5, 0.09, None, None, None, None, None, 110.0, False, 0, _P_SOIC8_CAN1051, ("SIT1051", "TJA1051T/3"), "国产芯力特 5Mbps CAN-FD 收发器 (Pin5 为 VIO 电平适配脚，接 3.3V/5V I/O 电源)"),
+    CrossRefPartSpec("CH343P", "C2847813", "WCH (南京沁恒)", True, "Extended Part", "USB_UART", "usb_uart", "QFN-16", 110000, 2.40, 3.0, 5.5, 0.05, None, None, None, None, None, 55.0, False, 0, (("1", "VIO"), ("4", "GND"), ("5", "UD+"), ("6", "UD-"), ("11", "TXD"), ("12", "RXD"), ("16", "VCC")), ("CH343P-QFN16",), "国产沁恒 6Mbps 高速免晶振 QFN-16 USB-UART (独立 VIO 支持 1.8V/3.3V MCU)"),
+    CrossRefPartSpec("SN65HVD230DR", "C12084", "Texas Instruments", False, "Basic Part", "CAN_XCVR_3V3", "can", "SOIC-8", 92000, 3.90, 3.0, 3.6, 0.08, None, None, None, None, None, 110.0, False, 0, _P_SOIC8_CAN230, ("SN65HVD230", "VP230"), "TI 3.3V 1Mbps CAN 收发器 SOIC-8"),
+    CrossRefPartSpec("SIT65HVD230DR", "C387373", "SIT (湖南芯力特)", True, "Extended Part", "CAN_XCVR_3V3", "can", "SOIC-8", 130000, 1.45, 3.0, 3.6, 0.08, None, None, None, None, None, 110.0, False, 0, _P_SOIC8_CAN230, ("SIT65HVD230",), "国产芯力特 3.3V CAN 收发器 100% Pin-to-Pin 直替 SN65HVD230DR"),
+    CrossRefPartSpec("TJA1050T", "C8716", "NXP", False, "Extended Part", "CAN_XCVR_5V", "can", "SOIC-8", 41000, 3.50, 4.75, 5.25, 0.09, None, None, None, None, None, 115.0, False, 0, _P_SOIC8_CAN1050, ("TJA1050", "TJA1050T/CM,118"), "NXP 5V 供电 1Mbps CAN 收发器"),
+    CrossRefPartSpec("SIT1051T/3", "C2688547", "SIT (湖南芯力特)", True, "Extended Part", "CAN_XCVR_5V", "can", "SOIC-8", 115000, 1.55, 4.5, 5.5, 0.09, None, None, None, None, None, 110.0, False, 0, _P_SOIC8_CAN1051, ("SIT1051T/3", "TJA1051T/3"), "国产芯力特 5Mbps CAN-FD 收发器 (Pin5 为 VIO 电平适配脚，接 3.3V/5V I/O 电源)"),
     CrossRefPartSpec("MAX3485ESA+T", "C19738", "Analog Devices / Maxim", False, "Extended Part", "RS485_XCVR", "rs485", "SOIC-8", 29000, 7.20, 3.0, 3.6, 0.08, None, None, None, None, None, 115.0, False, 0, _P_SOIC8_RS485, ("MAX3485", "MAX3485ESA"), "ADI/Maxim 3.3V 10Mbps RS-485 收发器 (扩展库高价进口料)"),
     CrossRefPartSpec("SIT3485EESA", "C2849803", "SIT (湖南芯力特)", True, "Basic Part", "RS485_XCVR", "rs485", "SOIC-8", 280000, 1.35, 3.0, 3.6, 0.08, None, None, None, None, None, 110.0, False, 0, _P_SOIC8_RS485, ("SIT3485",), "国产芯力特 ±15kV ESD 12Mbps RS-485，SMT基础库 100% P2P 直替 MAX3485"),
-    CrossRefPartSpec("SP3485EN-L/TR", "C8963", "MaxLinear", False, "Basic Part", "RS485_XCVR", "rs485", "SOIC-8", 175000, 2.10, 3.0, 3.6, 0.08, None, None, None, None, None, 115.0, False, 0, _P_SOIC8_RS485, ("SP3485",), "SMT 基础库 3.3V 10Mbps RS-485 100% P2P"),
+    CrossRefPartSpec("SP3485EN-L/TR", "C8963", "MaxLinear", False, "Basic Part", "RS485_XCVR", "rs485", "SOIC-8", 175000, 2.10, 3.0, 3.6, 0.08, None, None, None, None, None, 115.0, False, 0, _P_SOIC8_RS485, ("SP3485EN",), "SMT 基础库 3.3V 10Mbps RS-485 100% P2P"),
     CrossRefPartSpec("AO3400A", "C20917", "Alpha & Omega (AOS)", False, "Basic Part", "NMOS_SOT23", "nmos", "SOT-23", 860000, 0.28, 0.0, 30.0, 5.7, None, None, None, None, 26.5, 125.0, False, 0, _P_SOT23_MOS, ("AO3400",), "30V 5.7A 低开启电压 SOT-23 N-MOSFET"),
     CrossRefPartSpec("CJ3400", "C727119", "CJ (江苏长晶)", True, "Basic Part", "NMOS_SOT23", "nmos", "SOT-23", 640000, 0.16, 0.0, 30.0, 5.8, None, None, None, None, 26.0, 125.0, False, 0, _P_SOT23_MOS, (), "国产长晶 SMT 基础库 30V 5.8A N-MOS，100% P2P 直替 AO3400A"),
     CrossRefPartSpec("SI2302CDS", "C10487", "Vishay", False, "Basic Part", "NMOS_SOT23", "nmos", "SOT-23", 410000, 0.32, 0.0, 20.0, 2.9, None, None, None, None, 57.0, 130.0, False, 0, _P_SOT23_MOS, ("SI2302", "SI2302CDS-T1-GE3"), "20V 2.9A SOT-23 N-MOS (100% P2P，需核对 20V 耐压与电流裕量)"),
@@ -792,23 +814,62 @@ def _norm_part_lookup_key(raw: str) -> str:
     return re.sub(r"[\s]+", " ", re.sub(r"_C\d+$", "", (raw or "").strip().upper()))
 
 
+def _extract_query_fixed_vout_hint(q: str) -> float | None:
+    u = (q or "").upper()
+    if m := re.search(r"[-_](1\.2|1\.5|1\.8|2\.5|2\.8|3\.0|3\.3|5\.0|5)(?:V|[^0-9.]|$)", u):
+        return float(m.group(1))
+    if "ADJ" in u:
+        return -1.0  # Sentinel for adjustable variant (never match a fixed-voltage LDO!)
+    if m2 := re.search(r"(?:ME6211|ME6206|XC6206|CJ6206)[A-Z](12|15|18|25|28|30|33|50)", u):
+        c = m2.group(1)
+        return float(f"{c[0]}.{c[1]}")
+    if m3 := re.search(r"(?:RT9013|TLV755|AP2112K?)[-_]?(12|15|18|25|28|30|33|50)(?![0-9])", u):
+        c = m3.group(1)
+        return float(f"{c[0]}.{c[1]}")
+    return None
+
+
 def _lookup_xref_part(query: str) -> CrossRefPartSpec | None:
     q = _norm_part_lookup_key(query)
     if not q:
         return None
     q_compact = re.sub(r"[^A-Z0-9.+/-]", "", q)
     for sp in _VERIFIED_XREF_DB:
-        if q in (sp.lcsc_id.upper(), sp.mpn.upper()) or any(q == al.upper() for al in sp.aliases):
+        if (sp.lcsc_id and q == sp.lcsc_id.upper()) or q == sp.mpn.upper() or any(q == al.upper() for al in sp.aliases):
             return sp
+
+    # Guard against matching a wrong fixed-voltage LDO (e.g. AMS1117-5.0 -> AMS1117-3.3)
+    q_vout = _extract_query_fixed_vout_hint(q)
     if len(q_compact) >= 5:
+        matches: list[tuple[int, CrossRefPartSpec]] = []
         for sp in _VERIFIED_XREF_DB:
-            mpn_c = re.sub(r"[^A-Z0-9.+/-]", "", sp.mpn.upper())
-            if q_compact == mpn_c or mpn_c.startswith(q_compact) or q_compact.startswith(mpn_c):
-                return sp
-            for al in sp.aliases:
-                al_c = re.sub(r"[^A-Z0-9.+/-]", "", al.upper())
-                if len(al_c) >= 5 and (q_compact == al_c or q_compact.startswith(al_c)):
+            if q_vout is not None and sp.vout_fixed_v is not None:
+                if q_vout < 0 or abs(q_vout - sp.vout_fixed_v) > 0.05:
+                    continue
+            keys = [sp.mpn.upper(), *(al.upper() for al in sp.aliases)]
+            for k in keys:
+                kc = re.sub(r"[^A-Z0-9.+/-]", "", k)
+                if len(kc) < 5:
+                    continue
+                if q_compact == kc:
                     return sp
+                if q_compact.startswith(kc):
+                    rest = q_compact[len(kc):]
+                    # Never cross a numeric model boundary (e.g. TPS5430 -> TPS54302)
+                    if kc[-1].isdigit() and rest[0].isdigit():
+                        continue
+                    # Only allow benign reel/grade/packaging suffixes (never package/pin-count shifts like RGT vs VGT or CH340G vs CH340E)
+                    if re.fullmatch(r"(?:[-/+]?(?:TR|TRG1|T1|GE3|REEL|LFZ|LF|N|R|T|G|P|B|E|V|118|CM118))*", rest):
+                        matches.append((len(kc), sp))
+                elif kc.startswith(q_compact) and len(q_compact) >= 6:
+                    rest = kc[len(q_compact):]
+                    if q_compact[-1].isdigit() and rest[0].isdigit():
+                        continue
+                    if re.fullmatch(r"(?:[-/+]?(?:TR|TRG1|T1|GE3|REEL|LFZ|LF|N|R|T|G|RGT6|C8T6|CBT6|DBVR|DDCR|DDAR|DR|SR|IDR|EESA|ESA\+T|SC6|GB|MR|AAAC|AAC|M5G-N|M5G|A02-GQFN28R))*", rest):
+                        matches.append((len(q_compact), sp))
+        if matches:
+            matches.sort(key=lambda item: item[0], reverse=True)
+            return matches[0][1]
     return None
 
 
@@ -833,6 +894,8 @@ def _extract_comp_lcsc_id(comp: ComponentPrimitive | Any) -> str:
 
 def _load_project_pcb_and_sch(project_path: str | Path) -> tuple[PcbDocument | None, list[SchematicDocument], list[str]]:
     p = Path(project_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Project path does not exist: {p}")
     notes, pcb_doc, sch_docs = [], None, []
     search_root = p.parent if (p.is_file() and p.suffix.lower() == ".eprj3") else p
     try:
@@ -840,13 +903,19 @@ def _load_project_pcb_and_sch(project_path: str | Path) -> tuple[PcbDocument | N
             pcb_doc = parse_epcb2(epcb_files[0])
     except (FileNotFoundError, ValueError, OSError) as exc:
         notes.append(f"PCB load note: {exc}")
-    sch_dir = search_root if search_root.is_dir() else search_root.parent
-    if sch_dir.is_dir():
-        for esch in sorted(sch_dir.rglob("*.esch2"))[:40]:
-            try:
-                sch_docs.append(parse_esch2(esch))
-            except (ValueError, OSError, json.JSONDecodeError) as exc:
-                notes.append(f"SCH load note ({esch.name}): {exc}")
+    if p.is_file() and p.suffix.lower() == ".esch2":
+        try:
+            sch_docs.append(parse_esch2(p))
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            notes.append(f"SCH load note ({p.name}): {exc}")
+    else:
+        sch_dir = search_root if search_root.is_dir() else (p.parent if p.is_file() else None)
+        if sch_dir is not None and sch_dir.is_dir():
+            for esch in sorted(sch_dir.rglob("*.esch2"))[:40]:
+                try:
+                    sch_docs.append(parse_esch2(esch))
+                except (ValueError, OSError, json.JSONDecodeError) as exc:
+                    notes.append(f"SCH load note ({esch.name}): {exc}")
     return pcb_doc, sch_docs, notes
 
 
@@ -906,6 +975,7 @@ def audit_bom_supply_chain_risk(project_path: str | Path | PcbDocument) -> dict[
             pkg = _extract_smd_package(comp) or _clean_attr_text(comp.attrs.get("Package") or comp.attrs.get("FootprintName"))
             _record_item(des, role, mpn, _clean_attr_text(comp.attrs.get("Value")) or mpn, pkg, lcsc, pclass, _clean_attr_text(comp.attrs.get("Manufacturer")))
 
+    cat_basic_ids = {str(it["lcsc_id"]).upper() for it in _OFFLINE_VERIFIED_JLCPCB_CATALOG if it.get("is_basic_part")}
     for sdoc in sch_docs:
         for scomp in sdoc.components.values():
             if scomp.is_net_flag or scomp.is_drawing_frame:
@@ -919,7 +989,16 @@ def audit_bom_supply_chain_risk(project_path: str | Path | PcbDocument) -> dict[
             lcsc = _extract_comp_lcsc_id(scomp)
             pcls_raw = str(scomp.attrs.get("JLCPCB Part Class") or "").lower()
             xref_s = _lookup_xref_part(lcsc) if lcsc else None
-            pclass = "Basic Part" if ("basic" in pcls_raw or "基础" in pcls_raw) else ("Extended Part" if ("extended" in pcls_raw or "扩展" in pcls_raw) else (xref_s.part_class if xref_s is not None else ("Extended Part" if lcsc else "Unset / Missing Supplier Part")))
+            if "basic" in pcls_raw or "基础" in pcls_raw:
+                pclass = "Basic Part"
+            elif "extended" in pcls_raw or "扩展" in pcls_raw:
+                pclass = "Extended Part"
+            elif xref_s is not None:
+                pclass = xref_s.part_class
+            elif lcsc and lcsc.upper() in cat_basic_ids:
+                pclass = "Basic Part"
+            else:
+                pclass = "Extended Part" if lcsc else "Unset / Missing Supplier Part"
             mpn = _clean_attr_text(scomp.attrs.get("Manufacturer Part")) or scomp.name
             pkg = _clean_attr_text(scomp.attrs.get("Package") or scomp.attrs.get("Supplier Footprint"))
             role_guess = "ic" if des.upper().startswith("U") else ("capacitor" if des.upper().startswith("C") else "other")
@@ -1089,7 +1168,16 @@ def _compare_pinouts_and_tier(target: CrossRefPartSpec, cand: CrossRefPartSpec) 
 
 def _compare_limit_params(target: CrossRefPartSpec, cand: CrossRefPartSpec, board_ctx: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     b_vin = board_ctx.get("board_vin_v")
-    vin_ok = not (b_vin is not None and (b_vin > cand.vin_max_v + 0.05 or (cand.vin_min_v > 0 and b_vin < cand.vin_min_v - 0.1)))
+    ranges_disjoint = (cand.vin_max_v < target.vin_min_v - 0.05) or (cand.vin_min_v > target.vin_max_v + 0.05)
+    vout_mismatch = (
+        target.vout_fixed_v is not None
+        and cand.vout_fixed_v is not None
+        and abs(target.vout_fixed_v - cand.vout_fixed_v) > 0.05
+    )
+    if b_vin is not None:
+        vin_ok = (not vout_mismatch) and not (b_vin > cand.vin_max_v + 0.05 or (cand.vin_min_v > 0 and b_vin < cand.vin_min_v - 0.1))
+    else:
+        vin_ok = (not ranges_disjoint) and (not vout_mismatch)
     vin_verdict = (
         "INCOMPATIBLE_FOR_BOARD" if not vin_ok else
         "BETTER" if (cand.vin_max_v > target.vin_max_v + 0.2 and cand.vin_min_v <= target.vin_min_v + 0.05) else
@@ -1102,12 +1190,18 @@ def _compare_limit_params(target: CrossRefPartSpec, cand: CrossRefPartSpec, boar
     fsw_verdict = "EQUAL" if (target.fsw_khz is None or cand.fsw_khz is None or abs(cand.fsw_khz - target.fsw_khz) / max(target.fsw_khz, 1.0) <= 0.20) else ("BETTER" if (target.sub_role == "mcu" and (cand.fsw_khz or 0) > (target.fsw_khz or 0)) else "TIGHTER_CHECK_MARGIN")
     subs = [vin_verdict, iout_cmp["verdict"], rds_cmp["verdict"], tja_cmp["verdict"]]
     overall = "INCOMPATIBLE_FOR_BOARD" if "INCOMPATIBLE_FOR_BOARD" in subs else ("TIGHTER_CHECK_MARGIN" if "TIGHTER_CHECK_MARGIN" in subs else ("BETTER" if "BETTER" in subs else "EQUAL"))
+    isa_compat: bool | None = None
+    if target.sub_role == "mcu" and cand.sub_role == "mcu":
+        t_isa = "RISCV" if target.mpn.upper().startswith(("CH32V", "ESP32-C")) else ("XTENSA" if target.mpn.upper().startswith("ESP32") else "ARM")
+        c_isa = "RISCV" if cand.mpn.upper().startswith(("CH32V", "ESP32-C")) else ("XTENSA" if cand.mpn.upper().startswith("ESP32") else "ARM")
+        isa_compat = (t_isa == c_isa)
     return vin_ok, {
         "overall_verdict": overall,
         "vin_range_v": {"target": [target.vin_min_v, target.vin_max_v], "candidate": [cand.vin_min_v, cand.vin_max_v], "board_vin_v": b_vin, "verdict": vin_verdict},
         "iout_or_id_max_a": iout_cmp, "vref_v": {"target": target.vref_v, "candidate": cand.vref_v, "verdict": vref_verdict},
         "fsw_khz": {"target": target.fsw_khz, "candidate": cand.fsw_khz, "verdict": fsw_verdict},
         "rds_on_mohm": rds_cmp, "theta_ja_c_per_w": tja_cmp, "dc_bias_c_eff_uf": {"target": None, "candidate": None, "verdict": "EQUAL"},
+        **({"firmware_isa_compatible": isa_compat} if isa_compat is not None else {}),
     }
 
 
@@ -1226,7 +1320,14 @@ def _find_passive_alternatives(
     op_v = float(board_ctx.get("operating_rail_v") or (5.0 if (role == "capacitor" and (c_si or 0) >= 1e-6) else 3.3))
     target_c_eff_uf = round(estimate_mlcc_dc_bias_retention(c_si, op_v, pkg or "0603", dielectric=diel, v_rated=v_rated)["c_eff_f"] * 1e6, 3) if (role == "capacitor" and c_si is not None) else None
     val_si = c_si if role == "capacitor" else (r_si if role == "resistor" else l_si)
-    assert val_si is not None
+    if val_si is None:
+        return None
+    target_tol_pct: float | None = None
+    if role == "resistor":
+        tol_src = f"{query} {cur_mpn}" + (f" {_clean_attr_text(target_comp.attrs.get('Tolerance'))}" if target_comp is not None else "")
+        if m_tol := re.search(r"(?:±|\+/-)?\s*(0\.1|0\.25|0\.5|1|2|5|10)\s*%", tol_src):
+            target_tol_pct = float(m_tol.group(1))
+    target_is_class1 = (role == "capacitor" and diel in ("C0G", "NP0", "NPO", "U2J"))
     cards: list[dict[str, Any]] = []
 
     for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG:
@@ -1236,18 +1337,31 @@ def _find_passive_alternatives(
         it_si = _parse_catalog_si(role, it_val)
         if it_si is None or (val_si == 0.0 and it_si != 0.0):
             continue
-        if val_si > 0.0 and not ((0.95 <= (ratio := it_si / val_si) <= 1.05) or (role == "capacitor" and (c_si or 0) >= 1e-6 and 1.0 <= ratio <= 2.5 and str(item.get("package")) in ("0805", "1206"))):
+        same_val = (val_si == 0.0 and it_si == 0.0) or (val_si > 0.0 and 0.95 <= (it_si / val_si) <= 1.05)
+        if val_si > 0.0 and not (same_val or (role == "capacitor" and (c_si or 0) >= 1e-6 and 1.0 <= (it_si / val_si) <= 2.5 and str(item.get("package")) in ("0805", "1206"))):
             continue
         it_lcsc, it_pkg = str(item["lcsc_id"]).upper(), str(item.get("package") or "")
         same_pkg = (not pkg) or (it_pkg.upper() == pkg.upper())
-        if it_lcsc == cur_lcsc or (not same_pkg and not allow_non_pin_to_pin):
+        if it_lcsc == cur_lcsc or ((not same_pkg or not same_val) and not allow_non_pin_to_pin):
             continue
 
+        # Enforce Class-I dielectric preservation (never downgrade C0G/NP0 to X7R/X5R)
+        it_diel = str(item.get("dielectric") or "").upper()
+        if target_is_class1 and it_diel not in ("C0G", "NP0", "NPO", "U2J"):
+            continue
+        # Enforce resistor tolerance preservation (never downgrade ±1% precision resistor to ±5%)
+        if role == "resistor" and target_tol_pct is not None:
+            it_desc = str(item.get("description") or "")
+            if m_it_tol := re.search(r"(?:±|\+/-)?\s*(0\.1|0\.25|0\.5|1|2|5|10)\s*%", it_desc):
+                if float(m_it_tol.group(1)) > target_tol_pct + 1e-6:
+                    continue
+
         it_vr = float(item["voltage_v"]) if item.get("voltage_v") is not None else 50.0
-        vin_ok = op_v <= it_vr * 0.85
+        min_req_vr = max(v_rated or 0.0, op_v / 0.85)
+        vin_ok = (it_vr + 1e-6 >= min_req_vr) if role == "capacitor" else (op_v <= it_vr * 0.85)
         cand_c_eff_uf, dc_verdict = None, "EQUAL"
         if role == "capacitor":
-            cand_c_eff_uf = round(estimate_mlcc_dc_bias_retention(it_si, op_v, it_pkg, dielectric=str(item.get("dielectric") or ""), v_rated=it_vr)["c_eff_f"] * 1e6, 3)
+            cand_c_eff_uf = round(estimate_mlcc_dc_bias_retention(it_si, op_v, it_pkg, dielectric=it_diel, v_rated=it_vr)["c_eff_f"] * 1e6, 3)
             if target_c_eff_uf is not None:
                 dc_verdict = "BETTER" if cand_c_eff_uf > target_c_eff_uf * 1.15 else ("TIGHTER_CHECK_MARGIN" if cand_c_eff_uf < target_c_eff_uf * 0.90 else "EQUAL")
 
@@ -1255,17 +1369,17 @@ def _find_passive_alternatives(
         it_price_cny = round(float(item.get("price_usd") or 0.005) * USD_TO_CNY_REF, 4)
         unit_delta = round(it_price_cny - cur_price_cny, 4)
         feeder_delta = -EXTENDED_FEEDER_FEE_CNY if (cur_class != "Basic Part" and it_class == "Basic Part") else (EXTENDED_FEEDER_FEE_CNY if (cur_class == "Basic Part" and it_class != "Basic Part") else 0.0)
-        tier = "PIN_TO_PIN_DROP_IN" if (same_pkg and abs(it_si - val_si) <= max(1e-15, 0.05 * val_si)) else "NON_PIN_TO_PIN_REDESIGN"
+        tier = "PIN_TO_PIN_DROP_IN" if (same_pkg and same_val) else ("PIN_COMPATIBLE_PASSIVE_RETUNE" if same_pkg else "NON_PIN_TO_PIN_REDESIGN")
         cards.append({
             "lcsc_id": it_lcsc, "mpn": str(item.get("mpn") or ""), "manufacturer": str(item.get("manufacturer") or ""),
             "is_domestic": _is_domestic_manufacturer(str(item.get("manufacturer") or ""), str(item.get("mpn") or "")),
             "part_class": it_class, "stock": int(item.get("stock") or 0), "unit_price_cny": it_price_cny, "package": it_pkg, "value": it_val,
             "compatibility_tier": tier, "pin_compatibility_pct": 100.0 if same_pkg else 50.0,
-            "pin_diff_notes": ["2-Pin SMD 焊盘完全一致"] if same_pkg else [f"封装尺寸升级：{pkg} -> {it_pkg}，需扩大 PCB 焊盘与避让间距"],
+            "pin_diff_notes": (["2-Pin SMD 焊盘完全一致"] if same_val else [f"2-Pin SMD 焊盘一致，容值/阻值微调 ({it_val})"]) if same_pkg else [f"封装尺寸升级：{pkg} -> {it_pkg}，需扩大 PCB 焊盘与避让间距"],
             "vin_compatible": vin_ok,
             "limit_params_comparison": {
-                "overall_verdict": "INCOMPATIBLE_FOR_BOARD" if not vin_ok else ("BETTER" if dc_verdict == "BETTER" or it_vr > (v_rated or 0) else "EQUAL"),
-                "vin_range_v": {"target": [0.0, v_rated], "candidate": [0.0, it_vr], "board_vin_v": op_v, "verdict": "INCOMPATIBLE_FOR_BOARD" if not vin_ok else ("BETTER" if it_vr > (v_rated or it_vr) else "EQUAL")},
+                "overall_verdict": "INCOMPATIBLE_FOR_BOARD" if not vin_ok else ("TIGHTER_CHECK_MARGIN" if dc_verdict == "TIGHTER_CHECK_MARGIN" else ("BETTER" if dc_verdict == "BETTER" or (v_rated is not None and it_vr > v_rated) else "EQUAL")),
+                "vin_range_v": {"target": [0.0, v_rated], "candidate": [0.0, it_vr], "board_vin_v": op_v, "verdict": "INCOMPATIBLE_FOR_BOARD" if not vin_ok else ("BETTER" if (v_rated is not None and it_vr > v_rated) else "EQUAL")},
                 "iout_or_id_max_a": {"target": None, "candidate": None, "verdict": "EQUAL"}, "vref_v": {"target": None, "candidate": None, "verdict": "EQUAL"},
                 "fsw_khz": {"target": None, "candidate": None, "verdict": "EQUAL"}, "rds_on_mohm": {"target": None, "candidate": None, "verdict": "EQUAL"},
                 "theta_ja_c_per_w": {"target": None, "candidate": None, "verdict": "EQUAL"},
@@ -1332,7 +1446,16 @@ def find_alternative_part(
     board_ctx = _extract_board_target_context(pcb_doc, sch_docs, designator, part_or_lcsc)
     effective_query = (board_ctx["resolved_query"] or part_or_lcsc or "").strip()
     if not effective_query:
-        return {"ok": bom_audit is not None, "mode": "bom_audit_only", "bom_supply_chain_audit": bom_audit, "target_part": None, "board_context": board_ctx, "candidates": [], "live_lookup_notes": live_notes}
+        return {
+            "ok": bom_audit is not None,
+            "mode": "bom_audit_only",
+            "bom_supply_chain_audit": bom_audit,
+            "target_part": None,
+            "board_context": board_ctx,
+            "candidates": [],
+            "live_lookup_notes": live_notes,
+            **({} if bom_audit is not None else {"error": "Provide part_or_lcsc or a valid project_path (with optional designator) to run part lookup or BOM audit."}),
+        }
 
     target_spec = _lookup_xref_part(effective_query)
     if target_spec is not None:

@@ -5,9 +5,9 @@
 
 ---
 
-## 一、核心工作流：60+ 项体检 → 分级重塑方案 → 勾选改参 → 确认执行
+## 一、核心工作流：98 项前置体检 → 分级重塑方案 → 勾选改参 → 确认执行
 
-系统内置 **87 条确定性排雷规则代码**（覆盖连通性与多单元芯片漏接电源/地 `IC_MISSING_POWER_OR_GROUND_RAIL`、上电与电源耐压、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC，以及 **6~8+ 层高速总线皮秒级时序/双参考面跨分割/Via Stub 谐振与多路 PMIC/BGA 电源审计**）、**34 个标准 MCP 工具**（含多模态“人眼看图审板” `visual_board_review`、V1/V2 工程改版对比器 `diff_project_versions`、嘉立创工作区项目拉取 `pull_workspace_project`、8 层总线与 PMIC 审计 `audit_highspeed_bus_and_pmic`、核心锁区皮秒级蛇形等长 `tune_bus_group_delay`、双向单片电源拓扑替换 `plan/execute_power_topology_swap`、接口扩展与内联 ESD `plan/execute_interface_expansion`、2L→4L 升层 `plan/execute_2layer_to_4layer_upgrade`、立创在线 PDF 数据手册解析 `ingest_mcu_datasheet`、自研 45° 多层 A\* 与耦合差分蛇形等长 `relocate_and_route_pcb` 与零硬编码五域主控契约跨封装重构 `upgrade_mcu_cross_package`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
+系统内置 **98 条确定性前置排雷规则（外加 2 条频域 PDN 与 4 条固件引脚/DMA 协同审计规则，共 104 条）**（覆盖连通性与多单元芯片漏接电源/地 `IC_MISSING_POWER_OR_GROUND_RAIL`、上电与电源耐压、MLCC 直流偏压降容 `MLCC_DC_BIAS_DERATING_CRITICAL`、稳态热阻结温与 3D 机械锚点/限高/外设悬挑碰撞、跨多页原理图四大电路语义审计（跨电压域倒灌/I2C 地址碰撞/PMIC 时序/模拟与 ADC 前端）、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC，以及 **6~8+ 层高速总线皮秒级时序/双参考面跨分割/Via Stub 谐振与多路 PMIC/BGA 电源审计**）、**38 个标准 MCP 工具**（含 Wave-2 供应链替代与 MLCC 偏压审计 `find_alternative_part`、热阻结温与 3D MCAD 审计 `audit_thermal_and_mcad`、双向硬件↔固件引脚与 DMA 同步补丁 `sync_firmware_pinmux`、10 kHz–500 MHz 频域 PDN 阻抗与反谐振分析 `analyze_pdn_impedance`、多模态“人眼看图审板” `visual_board_review`、V1/V2 工程改版对比器 `diff_project_versions`、嘉立创工作区项目拉取 `pull_workspace_project`、8 层总线与 PMIC 审计 `audit_highspeed_bus_and_pmic`、核心锁区皮秒级蛇形等长 `tune_bus_group_delay`、双向单片电源拓扑替换 `plan/execute_power_topology_swap`、接口扩展与内联 ESD `plan/execute_interface_expansion`、2L→4L 升层 `plan/execute_2layer_to_4layer_upgrade`、立创在线 PDF 数据手册解析 `ingest_mcu_datasheet`、自研 45° 多层 A\* 与耦合差分蛇形等长 `relocate_and_route_pcb` 与零硬编码五域主控契约跨封装重构 `upgrade_mcu_cross_package`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
 
 调用 `plan_board_reshape`（或 `rf-pilot reshape-plan`）后，所有问题与改版建议会按风险与边界分成四级：
 
@@ -394,9 +394,34 @@
 .venv\Scripts\python.exe -m rf_pilot.cli pull-project --name "WIFI3" --out output/pulled_wifi3
 ```
 
+### 📋 提示词模板 13：Wave-2 五大工程深度防线（MLCC 直流偏压换料 / 10kHz–500MHz PDN 反谐振 / 稳态热阻与 3D 悬挑碰撞 / 固件 `.ioc`/`.dts`/`pins.h` 双向补丁）
+
+```text
+请对 `<工程路径>` 运行 Wave-2 深度工程体检与协同分析（全部只读，不修改原工程文件）：
+1) 调用 `analyze_pdn_impedance(project_path=..., output_dir="output/wave2_pdn", render_png=true)` 检查各电源轨 10 kHz–500 MHz 目标阻抗与并联反谐振尖峰，输出 `pdn_impedance_curve.png` 和嘉立创基础库退耦优化方案；
+2) 调用 `audit_thermal_and_mcad(project_path=..., enclosure_max_z_mm=12.0, output_dir="output/wave2_thermal", render_png=true)` 核算稳态结温 T_J、识别机械锚点（USB/SMA/安装孔）并检查外壳限高及 OLED/子板 3D 悬挑碰撞，输出 `thermal_mcad_overview.png`；
+3) 对需要替料或 MLCC 降容严重的器件调用 `find_alternative_part(target_part="AMS1117-3.3", project_path=...)`，按引脚精确匹配度（PIN_TO_PIN_DROP_IN / PIN_COMPATIBLE_PASSIVE_RETUNE / NON_PIN_TO_PIN_REDESIGN）推荐立创基础库或同脚位平替；
+4) 若项目配套了固件引脚文件（如 STM32CubeMX `.ioc`、Linux/Zephyr `.dts` 或 ESP-IDF `pins.h`），调用 `sync_firmware_pinmux(firmware_path=..., pin_migrations=[...], output_dir="output/wave2_fw")` 校核 AF 复用与 DMA 通道冲突，输出 `board_pins.h` 与可直接 `git apply` 的标准补丁 `pinmux_diff.patch`。
+```
+
+**对应 CLI 命令：**
+```powershell
+# 1. MLCC 直流偏压降容与供应链平替检索（支持按型号或叠加整板上下文）
+.venv\Scripts\python.exe -m rf_pilot.cli find-alt AMS1117-3.3 --project cases/full_board_reshape_4layer
+
+# 2. 10 kHz–500 MHz 频域 PDN 目标阻抗与反谐振求解（导出 SVG HTML + PNG 图表）
+.venv\Scripts\python.exe -m rf_pilot.cli pdn-analyze cases/full_board_reshape_4layer --out output/wave2_pdn --png
+
+# 3. 稳态热阻结温 T_J、机械锚点锁死与 3D 限高/悬挑碰撞审计（导出 SVG HTML + PNG 图表）
+.venv\Scripts\python.exe -m rf_pilot.cli thermal-mcad cases/full_board_reshape_4layer --max-z-mm 12.0 --out output/wave2_thermal --png
+
+# 4. 硬件↔固件引脚与 DMA 双向同步（支持 .ioc / .dts / pins.h，输出 board_pins.h 与可 git apply 的 pinmux_diff.patch）
+.venv\Scripts\python.exe -m rf_pilot.cli sync-fw path/to/project.ioc --migrations-json migrations.json --out output/wave2_fw
+```
+
 ---
 
-## 七、真实能力边界对照表 & 34 工具速查
+## 七、真实能力边界对照表 & 38 工具速查
 
 ### 1. 真实能力边界对照表（100% 对齐当前代码实测行为）
 
@@ -411,11 +436,12 @@
 | **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册、内置库或立创系统库在线抓取原厂 PDF；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔 + `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
 | **主控换芯：双模跨封装重构（`upgrade_mcu_cross_package`）** | **模式 ① 保原板外设孤岛增量换芯**（`preserve_peripheral_islands="true"\|"auto"` + `engineer_requirements`）：`island_partition.py` + `island_pinmux.py` + `circuit_islands.py` 将定制板切分为 `Surgery Island` 与 `Frozen Peripheral Islands`（**`100%` 锁定外设器件坐标与内部铜线 `max Δxy=0.0 mil`**），执行外设实例级匈牙利引脚映射、跨页网名统一、开源美学蒸馏层次化直连原理图（`sch_block_layout.py`）与 45° `River-Routing` + `Glossing`（`pcb_gloss_river.py`）及 L2 高速时钟参考面屏蔽；**模式 ② 通用五域开发板重绘**（`preserve_peripheral_islands="false"`，`mcu_contract.py`）：零芯片硬编码提取 5 域契约、多单元符号全放置与电源脚连通校验、4 层耦合差分 45° 蛇形等长 + 100% 布通 + `self_heal.py` + `inspect_rendered_png_pixels` + 原生 `ERC=0 / DRC=0` | 在 `preserve_peripheral_islands="false"` 模式下，原板非标行业外设（如电机桥、专用模拟前端、摄像头座）不会静默假装保留，而是显式列入预览与 `ECO.md` 第四节 `dropped_unmodeled_peripherals`（若需保留定制模拟/射频/传感器外设，请使用 `preserve_peripheral_islands="true"` 或 `"auto"`）；对 500 器件 8 层 DDR4/BGA 大板诚实转 `MANUAL_REVIEW` |
 | **多模态看图审板与 V1/V2 工程 Diff (`visual_board_review` + `diff_project_versions`)** | 导出真实 `lceda-pro` 顶层 WebGL PCB 与原理图高清 PNG（6L/8L 大板原生极速出图），抓原理图叠字与 PCB 丝印压孔/归属不清/倒置并在 `confirmed=True` 下执行零压孔退化的 1 轮自动精修；通用对比任意 V1 vs V2 工程的 BOM/换料费、引脚迁移、走线/皮秒时序、禁布区与风险消长 | `visual_board_review` 在未传 `confirmed=True` 时绝不修改工程；无外部多模态视觉 API Key 时自动使用内置高精几何版面美学规则稳定运行（不伪造大模型视觉评语） |
+| **Wave-2 深度工程防线（`find_alternative_part` / `analyze_pdn_impedance` / `audit_thermal_and_mcad` / `sync_firmware_pinmux` + 跨页语义审计）** | 核算 Class-II/III MLCC 直流偏压有效容值衰减并检索真实立创基础库/精确脚位芯片替代料（严禁错误引脚兼容替代，守住 `C0G`/`≤1%`/耐压裕量/ISA 边界）；10 kHz–500 MHz 频域 PDN 求解、反谐振定位与基础库退耦合成（导 SVG+PNG）；稳态热阻 `T_J` 估算、连接器/安装孔机械锚点锁定、外壳限高与 3D 子板/OLED 悬挑避让（导 SVG+PNG）；跨多页 `.esch2` 电气图谱 4 规则（跨电压域倒灌/I2C 地址碰撞/PMIC 时序/模拟 ADC 前端）；解析 `.ioc`/`.dts`/`pins.h` 校核 AF 与 DMA（含二分图增广路径冲突消解），输出可 `git apply` 统一 diff 与固件锁定约束接入硬件重映射 | PDN 为集总网络 + 平面腔体解析模型，不替代 3D 全波电源完整性 FEM 仿真（如 SIwave）；稳态热阻为单板铜皮+热过孔解析估算（未计入强制风冷/复杂 3D 散热器 CFD）；跨页原理图语义图谱依赖工程携带 `.esch2` 原理图页，缺页时自动降级并显式披露；固件同步只生成补丁文件与 `board_pins.h`，不直接覆写原固件源码仓库 |
 | **6~8+ 层 Linux SoC 大板审计与核心锁区局部外科手术 (`audit_highspeed_bus_and_pmic` + `tune_bus_group_delay`)** | 1 秒内完成 16 组高速总线皮秒 `ToF`（区分外层微带/内层带状线/过孔 Z 延时）与跨层速度陷阱检出、8 层双参考面跨分割、Via Stub $\lambda/4$ 谐振、多路 PMIC 电源树/过孔阵列载流/BGA 背面高频退耦审计；自动硬锁定 BGA/DDR/PMIC/eMMC 核心区（0 破坏），在外围宽敞走廊完成局部安全 45° 皮秒级蛇形等长（如 RK3566 `RGMII_PHY_RX` `35.32→24.52 ps PASS`）、耐压修复与异网换层缝合电容补齐，过官方 `format validate` 0 新增错与 8 层 0 碰撞复验 | **绝不宣称全自动推倒重画 565 球 BGA / LPDDR4 扇出与 8 层全板布线**：所有位于核心锁定区内的 DDR/BGA 走线保持 100% 哈希零改动；外围走廊确实无碰撞空位时诚实保留并汇报，绝不强塞引发短路 |
 | **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件与 `auto_lock_core_zones` 保护、小阻容推挤）；自研 `STRtree` 加速 45° 任意 N 层（`routing_layers="auto"` + `roi_bbox`）Steiner A\* 与耦合差分 45° 蛇形等长重布；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版中小板全板布线与 6~8 层大板 ROI 锁区局部修正**，不是 500 器件 8 层 DDR4/BGA 全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
 | **实机闭环与验签** | 连接 `lceda-pro v4.1.70+`；`.epru` 备份；单源真值 `importChanges` 同步；`format validate`；`rebuildAllCopperRegions()`；原生 `ERC + DRC` 验签 | 无桌面客户端纯服务器环境不运行原生 ERC/DRC（自动回退至离线 Shapely DRC）；实机同步途中遇错立即中止且不调用 `save()` |
 
-### 2. 34 个标准 MCP 工具速查
+### 2. 38 个标准 MCP 工具速查
 
 - **体检与摘要（5）**：`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`
 - **射频/差分物理求解与防撞调优（5）**：`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`
@@ -423,6 +449,7 @@
 - **人机协同整板重塑、数据手册换芯、45° 多层布局布线与通用五域主控跨封装重构（6）**：`plan_board_reshape`、`execute_board_reshape`、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）、`upgrade_mcu_cross_package`（#22）
 - **双向电源拓扑替换、接口扩展/内联 ESD 与 2L→4L 升层（6）**：`plan_power_topology_swap`（#23）、`execute_power_topology_swap`（#24）、`plan_interface_expansion`（#25）、`execute_interface_expansion`（#26）、`plan_2layer_to_4layer_upgrade`（#27）、`execute_2layer_to_4layer_upgrade`（#28）
 - **生产包导出、6~8 层 Linux SoC 高速总线/PMIC 审计调优、多模态看图审板与 V1/V2 工程 Diff（5）**：`export_manufacturing_pack`（#29）、`audit_highspeed_bus_and_pmic`（#30）、`tune_bus_group_delay`（#31）、`visual_board_review`（#32）、`diff_project_versions`（#33）
+- **Wave-2 深度工程防线：供应链替代/MLCC 直流偏压、热阻/3D MCAD、硬件↔固件引脚 DMA 同步与频域 PDN 阻抗（4）**：`find_alternative_part`（#35）、`audit_thermal_and_mcad`（#36）、`sync_firmware_pinmux`（#37）、`analyze_pdn_impedance`（#38）
 
 ---
 

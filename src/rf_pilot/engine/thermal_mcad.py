@@ -340,12 +340,14 @@ def measure_thermal_copper_and_vias(
     wx0, wy0, wx1, wy1 = window.bounds
 
     outer_area_mm2 = 0.0
+    used_any_gnd_outer = False
     for net in clean_nets:
         nu = net.upper()
         net_pads = [pad_to_geometry(p) for p in pads_here if p.net_name.strip().upper() == nu]
         pour_g = build_layer_copper_geometry(doc, mount_layer, net)
-        if pour_g.is_empty and is_ground_net_name(net):
+        if pour_g.is_empty and is_ground_net_name(net) and not used_any_gnd_outer:
             pour_g = build_layer_any_ground_geometry(doc, mount_layer)
+            used_any_gnd_outer = True
         geoms: list[BaseGeometry] = ([] if pour_g.is_empty else [pour_g]) + list(net_pads)
         geoms.extend(line_to_geometry(ln) for ln in doc.lines.values() if ln.layer_id == mount_layer and ln.width >= 18.0 and ln.net_name.strip().upper() == nu and max(ln.start_x, ln.end_x) >= wx0 and min(ln.start_x, ln.end_x) <= wx1 and max(ln.start_y, ln.end_y) >= wy0 and min(ln.start_y, ln.end_y) <= wy1)
         if geoms:
@@ -395,7 +397,11 @@ def _infer_fixed_regulator_vout(comp: ComponentPrimitive, search_txt: str) -> fl
 
 def _infer_regulator_vref(search_txt: str, reg_kind: str) -> float | None:
     u = search_txt.upper()
-    for keys, vr in ((("1117", "LM317", "LM337", "XL4015", "XL4005", "XL6009", "XL1509"), 1.25), (("LM2596", "LM2576"), 1.23), (("MP1584", "MP2307", "MP1482", "TPS5430 ", "TPS5430D", "LM2731"), 0.80), (("TPS54302", "TPS54202", "TPS56"), 0.596), (("SY80", "SY81", "SY82", "MT2492", "MT3608", "SX1308", "TLV62", "SCT2", "JW5", "ETA", "TCS452"), 0.60)):
+    if "TPS54302" in u or "TPS54202" in u or "TPS56" in u:
+        return 0.596
+    if "TPS5430" in u and "TPS54308" not in u and "TPS54302" not in u:
+        return 1.221
+    for keys, vr in ((("1117", "LM317", "LM337", "XL4015", "XL4005", "XL6009", "XL1509"), 1.25), (("LM2596", "LM2576"), 1.23), (("MP1584", "MP2307", "MP1482", "TPS54331", "LM2731"), 0.80), (("SY80", "SY81", "SY82", "MT2492", "MT3608", "SX1308", "TLV62", "SCT2", "JW5", "ETA", "TCS452"), 0.60)):
         if any(k in u for k in keys):
             return vr
     return 1.25 if reg_kind == "ldo" else None
@@ -570,9 +576,9 @@ def audit_board_thermals(
             pname = str(pmeta.get(pnum, {}).get("name") or "").strip().upper()
             if any(k in pname for k in ("SW", "LX", "PHASE")) or re.search(r"(?:^|_)(?:SW|LX|PH)\d*$", pnet.upper()):
                 sw_nets.add(pnet)
-            elif any(k in pname for k in ("VIN", "PVIN", "AVIN", "VBUS", "VSYS", "VCCIN")) or pname == "IN":
+            elif any(k in pname for k in ("VIN", "PVIN", "AVIN", "VBUS", "VSYS", "VCCIN")) or pname == "IN" or pname.endswith(("_IN", "LDOIN")):
                 pin_in_nets.append(pnet)
-            elif any(k in pname for k in ("VOUT", "LDO", "VREG")) or pname.startswith(("OUT", "VO")):
+            elif any(k in pname for k in ("VOUT", "VREG")) or ("LDO" in pname and not pname.endswith("IN")) or pname.startswith(("OUT", "VO")):
                 pin_out_nets.append(pnet)
 
         pos_nets = sorted({n for n in pmap.values() if n and not is_ground_net_name(n) and n not in sw_nets and (is_positive_power_rail(n) or n in pin_in_nets or n in pin_out_nets)})
@@ -676,8 +682,21 @@ def audit_board_thermals(
     for _ in range(2):
         refl_u: dict[str, list[tuple[str, float]]] = defaultdict(list)
         for reg in resolved_regs:
-            if (rk := reg["reg_kind"]) != "pmic":
-                cid = reg["cid"]
+            rk = reg["reg_kind"]
+            cid = reg["cid"]
+            if rk == "pmic":
+                vin_net_p = reg["in_rails"][0]
+                vin_vp = _infer_rail_voltage_with_upstream_hop(doc, vin_net_p, comp_pins, net_to_comps, roles) or 5.0
+                p_out_mw = 0.0
+                for orail in reg["out_rails"]:
+                    ovr_p = _lookup_load_override_ma(rail_load_overrides_ma, orail)
+                    rv_p = _infer_rail_voltage_with_upstream_hop(doc, orail, comp_pins, net_to_comps, roles) or 1.8
+                    rma_p = ovr_p if ovr_p is not None else rail_direct_cache.get(orail, (35.0, {}))[0]
+                    p_out_mw += rv_p * max(rma_p, 0.0)
+                if p_out_mw > 0.0:
+                    i_in_pmic = p_out_mw / max(0.88 * vin_vp, 0.5) + 2.5
+                    refl_u[vin_net_p.upper()].append((f"subreg:{reg['comp'].designator or cid}", round(i_in_pmic, 1)))
+            else:
                 i_out = reg_out_ma.get(cid, 0.0) or (90.0 if rk == "ldo" else 200.0)
                 i_in = (i_out + (5.0 if _BIPOLAR_HIGH_IQ_LDO_RE.search(reg["search_txt"]) else 0.1)) if rk == "ldo" else ((reg["vout_v"] * i_out) / max(0.89 * reg["vin_v"], 0.5) + 0.8)
                 refl_u[reg["in_rails"][0].upper()].append((f"subreg:{reg['comp'].designator or cid}", round(i_in, 1)))
@@ -697,7 +716,10 @@ def audit_board_thermals(
                 mbd["offboard_nominal"] = d_ma
             if rk == "ldo":
                 st = reg["search_txt"].upper()
-                d_ma = min(d_ma, 180.0 if "6206" in st else (420.0 if any(k in st for k in ("6211", "9013", "2112", "7333")) else 950.0))
+                ldo_rated_ma = 200.0 if "6206" in st else (500.0 if any(k in st for k in ("6211", "9013", "2112", "7333")) else 1000.0)
+                if d_ma > ldo_rated_ma:
+                    mbd["ldo_overcurrent_rated_ma"] = ldo_rated_ma
+                d_ma = min(d_ma, 3000.0)
             reg_out_ma[cid], reg_bd[cid] = round(d_ma, 2), mbd
 
     profiles: list[ComponentThermalProfile] = []
@@ -826,9 +848,16 @@ def detect_mechanical_anchors(
         is_locked = bool((comp.raw or {}).get("locked", False))
         kind, reason = None, ""
 
+        non_conn_roles = ("dcdc", "ldo", "ic", "inductor", "capacitor", "resistor", "tvs_esd", "diode", "transistor", "ferrite_bead", "crystal")
         if _is_mounting_hole_component(comp, pads, pin_cnt, stxt):
             kind, reason = "mounting_hole", "Mechanical mounting hole / chassis standoff"
-        elif des_u.startswith(("USB", "DC", "SMA", "BNC", "RJ", "ETH", "HDMI", "SD", "TF", "SIM", "FPC", "CAM", "ANT")) or (role == "connector" and bool(_EXT_IO_CONNECTOR_RE.search(stxt)) and not des_u.startswith(("U", "R", "C", "L", "Q", "D"))):
+        elif (
+            role not in non_conn_roles
+            and (
+                re.match(r"^(?:USB|DC|SMA|BNC|RJ|ETH|HDMI|SD|TF|SIM|FPC|CAM|ANT)\d*[A-Z]?$", des_u)
+                or (role == "connector" and bool(_EXT_IO_CONNECTOR_RE.search(stxt)) and not des_u.startswith(("U", "R", "C", "L", "Q", "D")))
+            )
+        ):
             if (not re.search(r"(?:FPC|FFC|CAM|CSI|DSI|MIPI)", f"{des_u} {stxt}", re.IGNORECASE)) or edge_dist is None or edge_dist <= float(edge_threshold_mil) or is_locked:
                 kind, reason = "board_edge_connector", (f"External I/O connector (edge_dist={edge_dist} mil)" if edge_dist is not None else "External I/O connector")
         elif (role == "connector" or re.match(r"^(?:H|J|CN|CON|P|HDR)\d+$", des_u)) and max(len(pads), pin_cnt) >= 2:
@@ -925,7 +954,10 @@ def estimate_component_z_height_detail(comp: ComponentPrimitive, doc: PcbDocumen
     if re.match(r"^(?:MH|HOLE|MTG)\d*$", des_u) or ("MOUNT" in txt and "HOLE" in txt):
         return (0.0, "package_catalog", "Mounting-Hole")
     for mkey in ("3D Model Title", "FootprintName", "Supplier Footprint"):
-        if (mh := _MODEL_H_MM_RE.search(str(comp.attrs.get(mkey) or ""))) and 0.2 <= float(mh.group(1)) <= 60.0:
+        raw_m = str(comp.attrs.get(mkey) or "")
+        if re.search(r"(?:CONN|HDR|HEADER|PIN)[-_]H\d+(?!\.\d)(?!MM)\b", raw_m, re.IGNORECASE):
+            continue
+        if (mh := _MODEL_H_MM_RE.search(raw_m)) and 0.2 <= float(mh.group(1)) <= 60.0:
             h_mm = round(float(mh.group(1)), 2)
             return (h_mm, "3d_model", f"3D-H{h_mm:.2f}mm")
     if "HDMI" in txt:
@@ -1090,15 +1122,61 @@ def _build_overhang_polygon_world(hx_mil: float, hy_mil: float, header_angle_deg
     return affinity.translate(poly, hx_mil, hy_mil), round((local_dir + float(header_angle_deg)) % 360.0, 2)
 
 
-def _detect_header_pin_row_axis(comp: ComponentPrimitive, pads: list[PadPrimitive]) -> tuple[tuple[float, float], float]:
+def _detect_header_pin_row_axis(comp: ComponentPrimitive, pads: list[PadPrimitive]) -> tuple[tuple[float, float], float, float]:
+    """Return `((cx, cy), world_row_angle_deg, local_row_axis_deg)` preserving 0°/180° and 90°/270° distinction for vertical-row headers."""
     if len(pads) >= 2:
         cx, cy = sum(p.center_x for p in pads) / len(pads), sum(p.center_y for p in pads) / len(pads)
         xs, ys = [p.center_x - cx for p in pads], [p.center_y - cy for p in pads]
-        sxx, syy, sxy = sum(x * x for x in xs), sum(y * y for y in ys), sum(x * y for x, y in zip(xs, ys))
-        if (sxx + syy) > 25.0:
-            axis_deg = math.degrees(0.5 * math.atan2(2.0 * sxy, sxx - syy)) % 360.0
-            return ((cx, cy), (axis_deg + 180.0) % 360.0 if _shortest_angle_delta_deg(axis_deg, comp.angle) > 90.0 else axis_deg)
-    return ((float(comp.x), float(comp.y)), float(comp.angle) % 360.0)
+        if (sum(x * x for x in xs) + sum(y * y for y in ys)) > 25.0:
+            # Rotate pad offsets into component local frame (-comp.angle) so vertical-pad headers get local_axis ~= 90° and preserve full 360° rotation!
+            rad_inv = math.radians(-float(comp.angle))
+            ca, sa = math.cos(rad_inv), math.sin(rad_inv)
+            lxs = [x * ca - y * sa for x, y in zip(xs, ys)]
+            lys = [x * sa + y * ca for x, y in zip(xs, ys)]
+            sxx, syy, sxy = sum(x * x for x in lxs), sum(y * y for y in lys), sum(x * y for x, y in zip(lxs, lys))
+            local_axis = (math.degrees(0.5 * math.atan2(2.0 * sxy, sxx - syy))) % 180.0
+            if local_axis > 135.0:
+                local_axis -= 180.0
+            world_row_angle = (float(comp.angle) + local_axis) % 360.0
+            return ((cx, cy), world_row_angle, local_axis % 180.0)
+    return ((float(comp.x), float(comp.y)), float(comp.angle) % 360.0, 0.0)
+
+
+def _resolve_overhang_polygon_unified(
+    hx: float,
+    hy: float,
+    row_angle_deg: float,
+    layer_id: int,
+    spec: dict[str, Any],
+    *,
+    board_poly: Polygon | None,
+    forbid_board_overhang: bool,
+    enclosure_outline_mil: Polygon | tuple[float, float, float, float] | None,
+    side_sign_override: float | None = None,
+) -> tuple[Polygon, float]:
+    """Single source of truth for overhang polygon & world direction shared by `infer_mating_overhang_envelopes` and `evaluate_candidate_mating_placement`."""
+    if "overhang_dir_deg" in spec and spec["overhang_dir_deg"] not in (None, ""):
+        t_dir = float(spec["overhang_dir_deg"]) % 360.0
+        p_p, d_p = _build_overhang_polygon_world(hx, hy, row_angle_deg, layer_id, spec, side_sign=1.0)
+        p_m, d_m = _build_overhang_polygon_world(hx, hy, row_angle_deg, layer_id, spec, side_sign=-1.0)
+        return (p_m, d_m) if _shortest_angle_delta_deg(d_m, t_dir) < _shortest_angle_delta_deg(d_p, t_dir) else (p_p, d_p)
+
+    side_sign, dir_resolved = (side_sign_override, True) if side_sign_override is not None else (1.0, False)
+    if not dir_resolved:
+        ov_side = str(spec.get("overhang_side") or "").strip().upper()
+        if ov_side in ("-Y", "-NORMAL", "SOUTH", "MINUS"):
+            side_sign, dir_resolved = -1.0, True
+        elif ov_side in ("+Y", "+NORMAL", "NORTH", "PLUS"):
+            side_sign, dir_resolved = 1.0, True
+
+    if not dir_resolved and board_poly is not None and not forbid_board_overhang and enclosure_outline_mil is None:
+        p_p, _ = _build_overhang_polygon_world(hx, hy, row_angle_deg, layer_id, spec, side_sign=1.0)
+        p_m, _ = _build_overhang_polygon_world(hx, hy, row_angle_deg, layer_id, spec, side_sign=-1.0)
+        in_p = p_p.intersection(board_poly).area / max(p_p.area, 1.0)
+        in_m = p_m.intersection(board_poly).area / max(p_m.area, 1.0)
+        if in_p < 0.45 and in_m >= in_p + 0.35:
+            side_sign = -1.0
+    return _build_overhang_polygon_world(hx, hy, row_angle_deg, layer_id, spec, side_sign=side_sign)
 
 
 def infer_mating_overhang_envelopes(
@@ -1124,45 +1202,42 @@ def infer_mating_overhang_envelopes(
         if "FEMALE" in _comp_search_text(comp).upper() and des_u not in explicit_by_des:
             spec = {**spec, "under_clearance_z_mm": max(float(spec["under_clearance_z_mm"]), 8.5), "top_z_mm": max(float(spec["top_z_mm"]), 16.5)}
 
-        (hx, hy), row_angle = _detect_header_pin_row_axis(comp, pads)
-        side_sign, dir_resolved = 1.0, False
+        (hx, hy), row_angle, local_axis = _detect_header_pin_row_axis(comp, pads)
+        side_override: float | None = None
         ov_side = str(spec.get("overhang_side") or comp.attrs.get("overhang_side") or "").strip().upper()
         if ov_side in ("-Y", "-NORMAL", "SOUTH", "MINUS"):
-            side_sign, dir_resolved = -1.0, True
+            side_override = -1.0
         elif ov_side in ("+Y", "+NORMAL", "NORTH", "PLUS"):
-            side_sign, dir_resolved = 1.0, True
-        if not dir_resolved:
+            side_override = 1.0
+        if side_override is None:
             fp_uuid = str(comp.attrs.get("Footprint") or "")
             fp_bb, pad_bb = (doc.footprint_shape_bboxes.get(fp_uuid) or doc.footprint_body_bboxes.get(fp_uuid)), doc.footprint_pad_bboxes.get(fp_uuid)
             if fp_bb is not None and pad_bb is not None:
-                if abs((pad_bb[1] - fp_bb[1]) - (fp_bb[3] - pad_bb[3])) > 220.0:
-                    side_sign, dir_resolved = (-1.0 if (pad_bb[1] - fp_bb[1]) > (fp_bb[3] - pad_bb[3]) else 1.0), True
-                    fp_back = (fp_bb[3] - pad_bb[3]) if side_sign < 0 else (pad_bb[1] - fp_bb[1])
+                # Check Y-asymmetry for horizontal-row headers, X-asymmetry for vertical-row headers
+                is_vert_local = abs(local_axis - 90.0) < 35.0
+                neg_ext = (pad_bb[0] - fp_bb[0]) if is_vert_local else (pad_bb[1] - fp_bb[1])
+                pos_ext = (fp_bb[2] - pad_bb[2]) if is_vert_local else (fp_bb[3] - pad_bb[3])
+                if abs(neg_ext - pos_ext) > 220.0:
+                    # For vertical local row (+normal is -X in local frame), +X corresponds to side_sign=-1.0
+                    side_override = (1.0 if neg_ext > pos_ext else -1.0) if is_vert_local else (-1.0 if neg_ext > pos_ext else 1.0)
+                    fp_back = min(neg_ext, pos_ext)
                     if des_u not in explicit_by_des and 20.0 <= fp_back < float(spec.get("back_mil", 95.0)):
                         spec = {**spec, "back_mil": round(fp_back, 1)}
-                elif des_u not in explicit_by_des and (fp_bb[3] - pad_bb[3]) > 10.0 and (pad_bb[1] - fp_bb[1]) > 10.0:
-                    fp_min_back = min(fp_bb[3] - pad_bb[3], pad_bb[1] - fp_bb[1])
+                elif des_u not in explicit_by_des and pos_ext > 10.0 and neg_ext > 10.0:
+                    fp_min_back = min(pos_ext, neg_ext)
                     if 20.0 <= fp_min_back < float(spec.get("back_mil", 95.0)):
                         spec = {**spec, "back_mil": round(fp_min_back, 1)}
-        if not dir_resolved:
+        if side_override is None:
             rad_n = math.radians(_build_overhang_polygon_world(hx, hy, row_angle, comp.layer_id, spec, side_sign=1.0)[1])
             proj_origin = (float(comp.x) - hx) * math.cos(rad_n) + (float(comp.y) - hy) * math.sin(rad_n)
             if abs(proj_origin) > 400.0:
-                side_sign, dir_resolved = (-1.0 if proj_origin < 0 else 1.0), True
-        if not dir_resolved and board_poly is not None and not forbid_board_overhang and enclosure_outline_mil is None:
-            p_p, _ = _build_overhang_polygon_world(hx, hy, row_angle, comp.layer_id, spec, side_sign=1.0)
-            p_m, _ = _build_overhang_polygon_world(hx, hy, row_angle, comp.layer_id, spec, side_sign=-1.0)
-            in_p, in_m = p_p.intersection(board_poly).area / max(p_p.area, 1.0), p_m.intersection(board_poly).area / max(p_m.area, 1.0)
-            if in_p < 0.45 and in_m >= in_p + 0.35:
-                side_sign = -1.0
+                side_override = -1.0 if proj_origin < 0 else 1.0
 
-        if "overhang_dir_deg" in spec:
-            t_dir = float(spec["overhang_dir_deg"]) % 360.0
-            p_p, d_p = _build_overhang_polygon_world(hx, hy, row_angle, comp.layer_id, spec, side_sign=1.0)
-            p_m, d_m = _build_overhang_polygon_world(hx, hy, row_angle, comp.layer_id, spec, side_sign=-1.0)
-            poly, w_dir = (p_m, d_m) if _shortest_angle_delta_deg(d_m, t_dir) < _shortest_angle_delta_deg(d_p, t_dir) else (p_p, d_p)
-        else:
-            poly, w_dir = _build_overhang_polygon_world(hx, hy, row_angle, comp.layer_id, spec, side_sign=side_sign)
+        poly, w_dir = _resolve_overhang_polygon_unified(
+            hx, hy, row_angle, comp.layer_id, spec,
+            board_poly=board_poly, forbid_board_overhang=forbid_board_overhang,
+            enclosure_outline_mil=enclosure_outline_mil, side_sign_override=side_override,
+        )
         bx0, by0, bx1, by1 = poly.bounds
         envelopes.append(MatingOverhangEnvelope(cid, des, str(spec["module_kind"]), _extract_device_name(comp) or str(spec.get("label") or des), "bottom" if comp.layer_id == 2 else "top", int(comp.layer_id), (round(hx, 2), round(hy, 2)), round(row_angle, 2), w_dir, float(spec["under_clearance_z_mm"]), float(spec["top_z_mm"]), (round(float(bx0), 2), round(float(by0), 2), round(float(bx1), 2), round(float(by1), 2)), poly, bool(spec.get("blocks_top_actuation", True))))
     return envelopes
@@ -1346,7 +1421,11 @@ def evaluate_candidate_mating_placement(
     roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
     board_poly, _ = _build_board_outline_geometry(doc)
     enclosure_poly = _coerce_enclosure_polygon(enclosure_outline_mil, board_poly, forbid_board_overhang)
-    rf_ant_zones, existing_envs, excl = _collect_rf_antenna_zones(doc), infer_mating_overhang_envelopes(doc), (exclude_comp_ids or set())
+    rf_ant_zones = _collect_rf_antenna_zones(doc)
+    existing_envs = infer_mating_overhang_envelopes(
+        doc, forbid_board_overhang=forbid_board_overhang, enclosure_outline_mil=enclosure_outline_mil
+    )
+    excl = exclude_comp_ids or set()
     comp_obs = [(comp.designator or cid, estimate_component_body_polygon(doc, comp, comp_pins=comp_pins, pad_to_comp=p2c, comp_pads=comp_pads)[0], estimate_component_z_height_mm(comp, doc), _is_ui_actuation_or_top_entry_part(comp, roles.get(cid, "other"), _comp_search_text(comp))[0]) for cid, comp in doc.components.items() if cid not in excl and not is_component_dnp(comp) and int(comp.layer_id) == hlid]
 
     base_ang = round(hang % 360.0, 2)
@@ -1354,7 +1433,11 @@ def evaluate_candidate_mating_placement(
     under_z, top_z, blocks_ui = float(spec["under_clearance_z_mm"]), float(spec["top_z_mm"]), bool(spec.get("blocks_top_actuation", True))
     best_tuple: tuple[int, float, float, list[str], Polygon] | None = None
     for cand_ang in cand_angles:
-        opoly, _ = _build_overhang_polygon_world(hx, hy, cand_ang, hlid, spec, side_sign=1.0)
+        opoly, _ = _resolve_overhang_polygon_unified(
+            hx, hy, cand_ang, hlid, spec,
+            board_poly=board_poly, forbid_board_overhang=forbid_board_overhang,
+            enclosure_outline_mil=enclosure_outline_mil,
+        )
         blockers = [des for des, bp, zh, ui_blk in comp_obs if opoly.intersects(bp) and opoly.intersection(bp).area > 4.0 and (zh > under_z - 0.3 or (blocks_ui and ui_blk))]
         blockers.extend(eenv.designator for eenv in existing_envs if eenv.comp_id not in excl and eenv.layer_id == hlid and opoly.intersects(eenv.overhang_polygon) and opoly.intersection(eenv.overhang_polygon).area > 10.0 and min(top_z, eenv.top_z_mm) >= max(under_z, eenv.under_clearance_z_mm) - 0.3)
         blockers.extend(f"ANTENNA:{al}" for al, ap in rf_ant_zones if opoly.intersects(ap) and opoly.intersection(ap).area >= 25.0)

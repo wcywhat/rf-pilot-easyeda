@@ -197,6 +197,16 @@ def _build_minimal_clean_esch2(path: Path) -> Path:
 
 def test_parse_official_esch2_and_pin_world_transform_against_wires() -> None:
     """Parse real P1.esch2, verify NetFlag wire net inheritance and SYMBOL PIN world transform order."""
+    # Explicit unit check for transform order: rotate CCW -> horizontal mirror -> translate
+    pin = SchSymbolPin("p1", x=20.0, y=10.0, length=10.0, rotation=0.0, pin_number="1", pin_name="1")
+    # Rotate 90 CCW: (20, 10) -> (-10, 20); horizontal mirror (x -> -x): (10, 20); translate (100, -50): (110, -30)
+    wx, wy = transform_symbol_pin(pin, comp_x=100.0, comp_y=-50.0, rotation=90.0, is_mirror=True)
+    assert math.isclose(wx, 110.0, abs_tol=1e-4)
+    assert math.isclose(wy, -30.0, abs_tol=1e-4)
+
+    if not OFFICIAL_SCH.is_file():
+        pytest.skip(f"Optional local fixture not present: {OFFICIAL_SCH}")
+
     doc = parse_esch2(OFFICIAL_SCH)
     assert doc.doc_uuid == "ea6d0c40a1576515"
     assert {"R1", "R2", "L1", "C1"} <= doc.all_designators()
@@ -209,13 +219,6 @@ def test_parse_official_esch2_and_pin_world_transform_against_wires() -> None:
     r1_nets = doc.get_component_pin_nets("R1")
     assert r1_nets["1"] == "VCC"
     assert r1_nets["2"] == "GND"
-
-    # Explicit unit check for transform order: rotate CCW -> horizontal mirror -> translate
-    pin = SchSymbolPin("p1", x=20.0, y=10.0, length=10.0, rotation=0.0, pin_number="1", pin_name="1")
-    # Rotate 90 CCW: (20, 10) -> (-10, 20); horizontal mirror (x -> -x): (10, 20); translate (100, -50): (110, -30)
-    wx, wy = transform_symbol_pin(pin, comp_x=100.0, comp_y=-50.0, rotation=90.0, is_mirror=True)
-    assert math.isclose(wx, 110.0, abs_tol=1e-4)
-    assert math.isclose(wy, -30.0, abs_tol=1e-4)
 
 
 def test_parse_lab5_root_esch2_and_lab1_epru_embedded_sch_page(tmp_path: Path) -> None:
