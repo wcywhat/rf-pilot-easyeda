@@ -1436,14 +1436,18 @@ def execute_island_preserving_mcu_upgrade(
         if disp >= 0.5 or fc.layer_id != blayer: shifted_frozen.append({"designator": fdes, "delta_mil": round(disp, 3), "layer_before": blayer, "layer_after": fc.layer_id})
         else: intact_frozen += 1
 
+    from .thermal_mcad import audit_z_height_limits, verify_mechanical_anchors_preserved
+    anchor_issues = verify_mechanical_anchors_preserved(before_doc, final_doc, explicit_anchors=eng_req.get("mechanical_anchors"))
+    _, z_issues = audit_z_height_limits(final_doc, max_top_z_mm=eng_req.get("max_top_z_mm"), max_bottom_z_mm=eng_req.get("max_bottom_z_mm"), height_zones=eng_req.get("height_zones"))
     retained_lines = sum(1 for lid in locked_line_ids if lid in final_doc.lines)
     frozen_integrity_audit = {
         "frozen_component_total": len(frozen_before_xy), "frozen_component_intact": intact_frozen,
         "frozen_component_retention_pct": round(100.0 * intact_frozen / max(len(frozen_before_xy), 1), 2),
         "max_frozen_displacement_mil": round(max_disp, 4), "missing_frozen_designators": missing_frozen, "shifted_frozen_components": shifted_frozen,
+        "mechanical_anchor_violations": [i.to_dict() for i in anchor_issues], "z_height_violations": [i.to_dict() for i in z_issues],
         "preserved_line_total": len(locked_line_ids), "preserved_line_retained": retained_lines,
         "preserved_copper_retention_pct": round(100.0 * retained_lines / max(len(locked_line_ids), 1), 2) if locked_line_ids else 100.0,
-        "passed": (len(missing_frozen) == 0 and len(shifted_frozen) == 0 and retained_lines == len(locked_line_ids)),
+        "passed": (len(missing_frozen) == 0 and len(shifted_frozen) == 0 and len(anchor_issues) == 0 and retained_lines == len(locked_line_ids)),
     }
     validation = dict(heal_res["validation"])
     validation.update(_compute_drc_clearance_attribution(before_doc, final_doc, frozen_cid_set, locked_line_ids, validation, _offline_clearance_violation_points))

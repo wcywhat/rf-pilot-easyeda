@@ -2844,6 +2844,8 @@ def relocate_and_route_pcb(
     min_clearance_mil: float = 7.0,
     roi_bbox: tuple[float, float, float, float] | list[float] | None = None,
     auto_lock_core_zones: bool = False,
+    lock_mechanical_anchors: bool = True,
+    explicit_anchors: list[str] | None = None,
     enable_ripup_and_reroute: bool = True,
     enable_congestion_push: bool = True,
     add_hs_return_gnd_vias: bool = True,
@@ -2871,6 +2873,22 @@ def relocate_and_route_pcb(
     for c in doc.components.values():
         if bool(c.raw.get("locked")) and c.designator:
             locked_set.add(c.designator.upper())
+
+    mech_anchor_set: set[str] = set()
+    if lock_mechanical_anchors:
+        from .thermal_mcad import detect_mechanical_anchors
+
+        explicit_unlocked_anchors = {
+            str(m.get("designator") or "").strip().upper()
+            for m in (component_moves or [])
+            if isinstance(m, dict) and bool(m.get("allow_move_mechanical_anchor"))
+        }
+        mech_anchor_set = {
+            a.designator.strip().upper()
+            for a in detect_mechanical_anchors(doc, explicit_anchors=explicit_anchors)
+            if a.designator and a.designator.strip().upper() not in explicit_unlocked_anchors
+        }
+        locked_set |= mech_anchor_set
 
     locked_zone_polys: list[Polygon] = []
     locked_zones_meta: list[dict[str, Any]] = []
@@ -2920,7 +2938,8 @@ def relocate_and_route_pcb(
             blocked_moves.append({"designator": des, "reason": "component_not_found"})
             continue
         if des.upper() in locked_set:
-            blocked_moves.append({"designator": des, "reason": "component_locked"})
+            reason_l = "mechanical_anchor_locked" if des.upper() in mech_anchor_set else "component_locked"
+            blocked_moves.append({"designator": des, "reason": reason_l})
             continue
 
         new_angle = float(raw_mv["angle"]) if raw_mv.get("angle") is not None else None

@@ -61,6 +61,9 @@ from .pi_emc import (
     check_power_trunk_capacity,
 )
 from .pmic_audit import check_pmic_and_bga_power
+from .sch_semantic_audit import check_schematic_semantics_for_preflight
+from .supply_chain_alt import check_mlcc_dc_bias_for_preflight
+from .thermal_mcad import check_thermal_mcad_for_preflight
 from .rlc_audit import (
     classify_component_role,
     is_component_dnp,
@@ -125,6 +128,8 @@ class PreflightReport:
     rlc_value_issue_count: int = 0
     hs_bus_timing_issue_count: int = 0
     pmic_power_issue_count: int = 0
+    sch_semantic_issue_count: int = 0
+    thermal_mcad_issue_count: int = 0
     confirmed_critical_count: int = 0
     needs_manual_check_count: int = 0
     bringup_ready: bool = True
@@ -1865,13 +1870,15 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
             build_layer_any_ground_geometry(doc, lid_w)
 
         ir_view = _build_pruned_ir_drop_doc_view(doc, pad_to_comp)
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
             fut_conn = pool.submit(_check_copper_connectivity, doc, pad_to_comp, out_cids)
             fut_ir = pool.submit(check_power_ir_drop, ir_view, pad_to_comp)
             fut_gnd = pool.submit(audit_multi_domain_grounding, doc)
             fut_ret = pool.submit(audit_high_speed_return_paths, doc)
             fut_bus = pool.submit(check_highspeed_bus_timing, doc)
             fut_pmic = pool.submit(check_pmic_and_bga_power, doc, pad_to_comp)
+            fut_sch = pool.submit(check_schematic_semantics_for_preflight, doc)
+            fut_thm = pool.submit(check_thermal_mcad_for_preflight, doc)
 
             pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
             xtal_findings = _check_crystal_layout(doc)
@@ -1881,7 +1888,7 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
             dcdc_issues = check_dcdc_sw_and_hot_loop(doc, pad_to_comp)
             esd_issues = check_esd_tvs_routing_order(doc, pad_to_comp)
             edge_issues = check_board_edge_radiation(doc)
-            raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp)
+            raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp) + check_mlcc_dc_bias_for_preflight(doc, pad_to_comp)
             diff_findings = _check_differential_pairs(doc)
             layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
             overlap_findings = _check_component_body_overlap(doc)
@@ -1892,6 +1899,8 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
             ret_issues = fut_ret.result()
             raw_bus = fut_bus.result()
             raw_pmic = fut_pmic.result()
+            raw_sch_sem = fut_sch.result()
+            raw_thm = fut_thm.result()
 
         conn_findings = outline_findings + inner_conn_findings
         mod_findings = [
@@ -1938,12 +1947,14 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
             + audit_multi_domain_grounding(doc)
             + audit_high_speed_return_paths(doc)
         )
-        raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp)
+        raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp) + check_mlcc_dc_bias_for_preflight(doc, pad_to_comp)
         diff_findings = _check_differential_pairs(doc)
         layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
         overlap_findings = _check_component_body_overlap(doc)
         raw_bus = check_highspeed_bus_timing(doc)
         raw_pmic = check_pmic_and_bga_power(doc, pad_to_comp)
+        raw_sch_sem = check_schematic_semantics_for_preflight(doc)
+        raw_thm = check_thermal_mcad_for_preflight(doc)
 
     pi_emc_findings = [
         PreflightFinding(
@@ -1997,6 +2008,8 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
 
     hs_bus_timing_findings = _convert_issues(raw_bus)
     pmic_power_findings = _convert_issues(raw_pmic)
+    sch_semantic_findings = _convert_issues(raw_sch_sem)
+    thermal_mcad_findings = _convert_issues(raw_thm)
 
     all_findings = (
         conn_findings
@@ -2008,6 +2021,8 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         + rlc_findings
         + hs_bus_timing_findings
         + pmic_power_findings
+        + sch_semantic_findings
+        + thermal_mcad_findings
     )
     confirmed_crit = sum(1 for f in all_findings if f.severity == "CRITICAL" and f.confidence == "CONFIRMED")
     manual_cnt = sum(1 for f in all_findings if f.confidence == "NEEDS_MANUAL_CHECK")
@@ -2028,6 +2043,8 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         rlc_value_issue_count=len(rlc_findings),
         hs_bus_timing_issue_count=len(hs_bus_timing_findings),
         pmic_power_issue_count=len(pmic_power_findings),
+        sch_semantic_issue_count=len(sch_semantic_findings),
+        thermal_mcad_issue_count=len(thermal_mcad_findings),
         confirmed_critical_count=confirmed_crit,
         needs_manual_check_count=manual_cnt,
         bringup_ready=(confirmed_crit == 0),

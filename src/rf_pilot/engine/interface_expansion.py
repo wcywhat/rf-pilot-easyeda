@@ -58,6 +58,11 @@ from .preflight import _match_pad_to_comp, run_preflight_audit
 from .rf_chain import _build_comp_net_maps
 from .rlc_audit import classify_component_role
 from .self_heal import verify_and_self_heal_pcb
+from .thermal_mcad import (
+    detect_mechanical_anchors,
+    evaluate_candidate_mating_placement,
+    infer_mating_spec_from_subcircuit,
+)
 
 
 _ESD_CATALOG: dict[str, dict[str, Any]] = {
@@ -462,6 +467,7 @@ def _try_safe_passive_push_for_box(
             continue
         comp_pad_map.setdefault(owner, []).append(p)
 
+    mech_locked_des = {a.designator.strip().upper() for a in detect_mechanical_anchors(doc) if a.designator}
     for cid, c in doc.components.items():
         if cid in exclude_comp_ids:
             continue
@@ -469,7 +475,7 @@ def _try_safe_passive_push_for_box(
         if not cpads:
             continue
         cgeom = unary_union([pad_to_geometry(p).buffer(24.0) for p in cpads] + [shapely_box(*component_body_box(doc, c))])
-        if _is_safe_pushable_passive(doc, c, protected_nets_upper):
+        if (c.designator or "").strip().upper() not in mech_locked_des and _is_safe_pushable_passive(doc, c, protected_nets_upper):
             safe_passives[cid] = (c, cgeom)
         else:
             immut_geoms.append(cgeom)
@@ -571,6 +577,9 @@ def _find_cluster_site(
     allow_passive_push: bool = True,
     pushed_out: list[dict[str, Any]] | None = None,
     pushed_nets_out: set[str] | None = None,
+    mating_spec: dict[str, Any] | None = None,
+    forbid_board_overhang: bool = False,
+    mating_blockers_out: list[str] | None = None,
 ) -> list[tuple[float, float, float]] | None:
     """Find guaranteed collision-free absolute `(x, y, angle)` placements for every component in ANY sub-circuit.
 
@@ -637,7 +646,20 @@ def _find_cluster_site(
                         continue
                     if not obs.is_empty and cbox.intersects(obs):
                         continue
-                    return [(round(cx + dx, 1), round(cy + dy, 1), ang) for dx, dy, ang in offsets]
+                    placed_cand = [(round(cx + dx, 1), round(cy + dy, 1), ang) for dx, dy, ang in offsets]
+                    if mating_spec is not None:
+                        hdr_idx = max(range(len(comp_specs)), key=lambda k: len(comp_specs[k].get("pins") or {}))
+                        hx0, hy0, hang0 = placed_cand[hdr_idx]
+                        ok_3d, best_3d_ang, blk_3d, _ = evaluate_candidate_mating_placement(
+                            doc, hx0, hy0, hang0, 1, mating_spec,
+                            test_orientations=False, forbid_board_overhang=forbid_board_overhang, exclude_comp_ids=excl,
+                        )
+                        if not ok_3d:
+                            if mating_blockers_out is not None and not mating_blockers_out:
+                                mating_blockers_out.extend(blk_3d)
+                            continue
+                        placed_cand[hdr_idx] = (hx0, hy0, best_3d_ang)
+                    return placed_cand
 
     # Phase B: Flexible pocket-by-pocket placement (anchor largest component first, tuck passives around it!)
     def _comp_wh(idx_c: int, cs: dict[str, Any], ang: float) -> tuple[float, float]:
@@ -660,7 +682,8 @@ def _find_cluster_site(
     for idx_i in order:
         cs = comp_specs[idx_i]
         explicit_ang = cs.get("angle")
-        ang_tries = [float(explicit_ang)] if explicit_ang is not None else [0.0, 90.0]
+        is_mating_anchor = (mating_spec is not None and idx_i == order[0])
+        ang_tries = [float(explicit_ang)] if explicit_ang is not None else ([0.0, 90.0, 180.0, 270.0] if is_mating_anchor else [0.0, 90.0])
         found_one: tuple[float, float, float, Polygon] | None = None
 
         for obs_base in (soft_u, hard_u):
@@ -691,6 +714,15 @@ def _find_cluster_site(
                         continue
                     if not cur_obs.is_empty and cbox.intersects(cur_obs):
                         continue
+                    if is_mating_anchor:
+                        ok_3d, _, blk_3d, _ = evaluate_candidate_mating_placement(
+                            doc, cx, cy, ang, 1, mating_spec,
+                            test_orientations=False, forbid_board_overhang=forbid_board_overhang, exclude_comp_ids=excl,
+                        )
+                        if not ok_3d:
+                            if mating_blockers_out is not None and (not mating_blockers_out or len(blk_3d) < len(mating_blockers_out)):
+                                mating_blockers_out[:] = blk_3d
+                            continue
                     found_one = (cx, cy, ang, shapely_box(cx - bw / 2.0 - 26.0, cy - bh / 2.0 - 26.0, cx + bw / 2.0 + 26.0, cy + bh / 2.0 + 26.0))
                     break
                 if found_one is not None:
@@ -984,6 +1016,8 @@ def execute_interface_expansion(
                     "local_allocs": lallocs,
                     "anchor_pts": apts,
                     "signal_nets": g_sig_nets,
+                    "mating_spec": infer_mating_spec_from_subcircuit(act_d),
+                    "forbid_board_overhang": bool(act_d.get("forbid_board_overhang", False)),
                 }
             )
 
@@ -1087,6 +1121,7 @@ def execute_interface_expansion(
             )
             grp_pushed: list[dict[str, Any]] = []
             grp_pushed_nets: set[str] = set()
+            mating_blk_live: list[str] = []
             unplaced_cids = all_imported_cids - placed_live_cids
             placements = _find_cluster_site(
                 doc,
@@ -1100,10 +1135,15 @@ def execute_interface_expansion(
                 allow_passive_push=True,
                 pushed_out=grp_pushed,
                 pushed_nets_out=grp_pushed_nets,
+                mating_spec=pg.get("mating_spec"),
+                forbid_board_overhang=bool(pg.get("forbid_board_overhang", False)),
+                mating_blockers_out=mating_blk_live,
             )
             if placements is None:
                 big = max(((w, h, d, cs.get("lcsc_id")) for (w, h), d, cs in zip(real_whs, des_list, comp_specs)), key=lambda t: t[0] * t[1])
-                action_logs.append({"type": "add_subcircuit", "name": sub_name, "ok": False, "status": "SPACE_EXHAUSTED", "error": f"板面无足够无障碍空位放置子电路 {sub_name}（含 {len(comp_specs)} 颗真实立创封装器件，最大 {big[2]} {big[3]} 焊盘外框 {big[0]:.0f}×{big[1]:.0f} mil，请核对料号是否选对）"})
+                st_code = "MCAD_3D_OVERHANG_BLOCKED" if mating_blk_live else "SPACE_EXHAUSTED"
+                ov_msg = f"（3D 插接悬挑干涉阻挡: {', '.join(mating_blk_live[:6])}）" if mating_blk_live else ""
+                action_logs.append({"type": "add_subcircuit", "name": sub_name, "ok": False, "status": st_code, "mating_3d_blockers": mating_blk_live, "error": f"板面无足够无障碍空位放置子电路 {sub_name}{ov_msg}（含 {len(comp_specs)} 颗真实立创封装器件，最大 {big[2]} {big[3]} 焊盘外框 {big[0]:.0f}×{big[1]:.0f} mil）"})
                 continue
             pin_allocations.extend(local_allocs)
             all_pushed_passives.extend(grp_pushed)
@@ -1318,6 +1358,8 @@ def execute_interface_expansion(
             )
             grp_pushed_off: list[dict[str, Any]] = []
             grp_pushed_nets_off: set[str] = set()
+            mating_spec_off = infer_mating_spec_from_subcircuit(act)
+            mating_blk_off: list[str] = []
             placements = _find_cluster_site(
                 doc,
                 bpoly,
@@ -1328,9 +1370,14 @@ def execute_interface_expansion(
                 allow_passive_push=True,
                 pushed_out=grp_pushed_off,
                 pushed_nets_out=grp_pushed_nets_off,
+                mating_spec=mating_spec_off,
+                forbid_board_overhang=bool(act.get("forbid_board_overhang", False)),
+                mating_blockers_out=mating_blk_off,
             )
             if placements is None:
-                action_logs.append({"type": atype, "name": sub_name, "ok": False, "status": "SPACE_EXHAUSTED", "error": f"板面无足够无障碍空位放置子电路 {sub_name}（含 {len(comp_specs)} 颗器件）"})
+                st_code = "MCAD_3D_OVERHANG_BLOCKED" if mating_blk_off else "SPACE_EXHAUSTED"
+                ov_msg = f"（3D 插接悬挑干涉阻挡: {', '.join(mating_blk_off[:6])}）" if mating_blk_off else ""
+                action_logs.append({"type": atype, "name": sub_name, "ok": False, "status": st_code, "mating_3d_blockers": mating_blk_off, "error": f"板面无足够无障碍空位放置子电路 {sub_name}{ov_msg}（含 {len(comp_specs)} 颗器件）"})
                 continue
             pin_allocations.extend(local_allocs)
             all_pushed_passives.extend(grp_pushed_off)
