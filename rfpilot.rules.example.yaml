@@ -1,0 +1,46 @@
+# RF-Pilot for EasyEDA — Project / Team Engineering Rules Charter Template
+# Copy this file to `<your_easyeda_project_dir>/rfpilot.rules.yaml` to enforce
+# team/factory rules automatically inside `BoardConstraintSet` and `preflight_check`.
+# Note: Team rules only TIGHTEN engineering limits; they never relax physical safety thresholds.
+
+schema_version: 1
+team_name: "Hardware Engineering Team Standard"
+
+# Disallowed component packages (case-insensitive token match, e.g. 0201 / 01005 / BGA / WLCSP)
+forbidden_packages:
+  - "01005"
+  - "0201"
+  - "WLCSP"
+
+# Default PCB fab process limits (all geometric values in mil; 1 mm = 39.37 mil)
+fab_process_limits:
+  default_fab: "JLCPCB"
+  min_trace_mil: 5.0
+  min_space_mil: 5.0
+  min_via_drill_mil: 11.8          # 0.30 mm standard mechanical drill
+  min_annular_ring_mil: 3.9        # 0.10 mm annular ring
+  min_edge_clearance_mil: 11.8     # 0.30 mm copper-to-board-edge clearance
+
+# Preferred parts whitelist (LCSC IDs or MPN patterns prioritized during cost-down / alt search)
+preferred_parts_whitelist:
+  - "C14663"                       # 0603 100nF 50V X7R Basic Part
+  - "C25804"                       # 0603 10k 1% Basic Part
+  - "C96446"                       # 0603 10uF 25V X5R Basic Part
+  - "C15850"                       # 0805 10uF 25V X5R Basic Part
+
+# Forbidden parts blacklist (EOL, high-failure, or banned LCSC IDs / MPN patterns)
+forbidden_parts_blacklist:
+  - "AMS1117-ADJ-FAKE"
+  - "C999999"
+
+# Silkscreen legibility minimums (mil)
+silkscreen:
+  min_font_size_mil: 30.0          # ~0.76 mm minimum readable silkscreen text height
+  min_line_width_mil: 5.0          # ~0.127 mm minimum silkscreen stroke width
+
+# Steady-state thermal envelope ceilings (Celsius)
+thermal:
+  ambient_c: 25.0
+  max_tj_warn_c: 95.0
+  max_tj_critical_c: 115.0
+  max_temp_rise_c: 65.0

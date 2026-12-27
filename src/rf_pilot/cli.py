@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Run official lceda-pro format validate + copper repour + native DRC check",
     )
 
-    p_mcp = sub.add_parser("mcp", help="Start RF-Pilot MCP Server (stdio) for Antigravity/Claude/Cursor/JLC Agent")
+    p_mcp = sub.add_parser("mcp", help="Start RF-Pilot MCP Server (stdio) for Antigravity/Claude/Cursor/EasyEDA Agent")
     p_mcp.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
 
     p_agent = sub.add_parser("agent", help="Run autonomous AI Agent with any of 12+ global LLM vendors")
@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ahost = sub.add_parser(
         "archive-host-bench",
-        help="Verify & archive authentic MCP Host (e.g. Google Antigravity / Trae / JLC Agent) runs across Cases 1-3 into LEADERBOARD.md",
+        help="Verify & archive authentic MCP Host (e.g. Google Antigravity / Trae / EasyEDA Agent) runs across Cases 1-3 into LEADERBOARD.md",
     )
     p_ahost.add_argument("--vendor", required=True, help="Vendor ID (e.g. google, anthropic, openai, bytedance_doubao)")
     p_ahost.add_argument("--host", required=True, help="Agent Host name (e.g. 'Google Antigravity')")
@@ -443,6 +443,51 @@ def main(argv: list[str] | None = None) -> int:
     p_pdn.add_argument("--points", type=int, default=400, help="Number of log-spaced frequency points (default: 400)")
     p_pdn.add_argument("--no-dc-bias", action="store_true", help="Disable Class-II MLCC DC-bias capacitance derating")
     p_pdn.add_argument("--out", default="", help="Optional output directory for report_pdn_impedance.html & pdn_impedance_curve.png")
+
+    p_insp = sub.add_parser("inspect", help="Inspect nets, components, copper layers, and stackup status of an EasyEDA project")
+    p_insp.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2 project")
+
+    sub.add_parser("list-stackups", help="List built-in verified JLCPCB and Rogers stackups and dielectric materials")
+
+    p_imp = sub.add_parser(
+        "calc-impedance",
+        help="Calculate PCB transmission-line impedance/width/loss (microstrip/cpwg/cpw/stripline/coupled)",
+    )
+    p_imp.add_argument(
+        "--mode",
+        default="cpwg",
+        choices=["microstrip", "cpwg", "cpw", "stripline", "coupled_microstrip", "coupled_stripline"],
+    )
+    p_imp.add_argument("--z0", type=float, default=50.0, help="Target single-ended impedance in Ohms (default: 50.0)")
+    p_imp.add_argument("--stackup", default="JLC04161H-7628", help="Stackup preset name (default: JLC04161H-7628)")
+    p_imp.add_argument("--freq-ghz", type=float, default=2.45, help="Operating frequency in GHz (default: 2.45)")
+    p_imp.add_argument("--gap-mil", type=float, default=8.0, help="Coplanar ground gap in mil for cpwg/cpw (default: 8.0)")
+    p_imp.add_argument("--width-mil", type=float, default=None, help="Trace width in mil (for coupled differential modes)")
+    p_imp.add_argument("--spacing-mil", type=float, default=6.0, help="Edge-to-edge pair spacing in mil (default: 6.0)")
+
+    p_ddiff = sub.add_parser("diagnose-diff", help="Diagnose high-speed differential pair (USB 90Ω / HDMI 100Ω) without mutating disk")
+    p_ddiff.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2 project")
+    p_ddiff.add_argument("--pos", default="USB_DP", help="Positive net name (default: USB_DP)")
+    p_ddiff.add_argument("--neg", default="USB_DM", help="Negative net name (default: USB_DM)")
+    p_ddiff.add_argument("--freq-ghz", type=float, default=0.48, help="Frequency in GHz (default: 0.48)")
+    p_ddiff.add_argument("--zdiff", type=float, default=90.0, help="Target differential impedance in Ohms (default: 90.0)")
+    p_ddiff.add_argument("--stackup", default=None, help="Optional stackup preset override")
+
+    p_vl = sub.add_parser(
+        "validate-lceda",
+        help="Run official EasyEDA Pro (lceda-pro) format validate, headless copper repour, and native DRC/ERC",
+    )
+    p_vl.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2 project")
+    p_vl.add_argument("--net", default="RF_ANT", help="Primary RF/high-speed net name (default: RF_ANT)")
+    p_vl.add_argument("--no-rebuild", action="store_true", help="Skip headless copper repour before native DRC")
+    p_vl.add_argument("--erc", action="store_true", help="Also run official native Schematic ERC check")
+
+    p_show = sub.add_parser(
+        "showcase",
+        help="Generate an offline zero-build interactive HTML5+SVG+CSS+JS judge showcase across bundled benchmark cases",
+    )
+    p_show.add_argument("--cases-dir", default="cases", help="Path to benchmark cases directory (default: cases)")
+    p_show.add_argument("--out", default="output/showcase", help="Output directory for showcase_index.html and visual assets")
 
     args = parser.parse_args(argv)
 
@@ -1452,6 +1497,103 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res_pdn, indent=2, ensure_ascii=False))
         return 0 if res_pdn.get("ok") else 1
+
+    if args.cmd == "inspect":
+        from rf_pilot.mcp_server import inspect_project_overview
+
+        try:
+            res_insp = inspect_project_overview(args.project)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+            return 2
+        print(json.dumps(res_insp, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "list-stackups":
+        from rf_pilot.mcp_server import list_stackups_and_materials
+
+        res_st = list_stackups_and_materials()
+        print(json.dumps(res_st, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "calc-impedance":
+        from rf_pilot.mcp_server import calculate_transmission_line
+
+        for flag_name, fval in (
+            ("--z0", args.z0),
+            ("--freq-ghz", args.freq_ghz),
+            ("--gap-mil", args.gap_mil),
+            ("--spacing-mil", args.spacing_mil),
+        ):
+            if fval is not None and float(fval) <= 0.0:
+                print(json.dumps({"ok": False, "error": f"{flag_name} must be > 0, got {fval}"}, indent=2, ensure_ascii=False))
+                return 2
+        if args.width_mil is not None and float(args.width_mil) <= 0.0:
+            print(json.dumps({"ok": False, "error": f"--width-mil must be > 0, got {args.width_mil}"}, indent=2, ensure_ascii=False))
+            return 2
+        res_imp = calculate_transmission_line(
+            mode=args.mode,
+            target_z0_ohm=args.z0,
+            stackup_name=args.stackup,
+            freq_ghz=args.freq_ghz,
+            coplanar_gap_mil=args.gap_mil,
+            width_mil=args.width_mil,
+            spacing_mil=args.spacing_mil,
+        )
+        print(json.dumps(res_imp, indent=2, ensure_ascii=False))
+        return 0 if "error" not in res_imp else 2
+
+    if args.cmd == "diagnose-diff":
+        from rf_pilot.mcp_server import diagnose_diff_pair_json
+
+        try:
+            res_dd = diagnose_diff_pair_json(
+                project_path=args.project,
+                pos_net=args.pos,
+                neg_net=args.neg,
+                freq_ghz=args.freq_ghz,
+                target_zdiff_ohm=args.zdiff,
+                stackup_name=args.stackup,
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+            return 2
+        print(json.dumps(res_dd, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "validate-lceda":
+        from rf_pilot.mcp_server import validate_with_lceda_json
+
+        try:
+            res_vl = validate_with_lceda_json(
+                project_path=args.project,
+                net_name=args.net,
+                rebuild_copper=not args.no_rebuild,
+                include_erc=bool(args.erc),
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+            return 2
+        print(json.dumps(res_vl, indent=2, ensure_ascii=False))
+        if res_vl.get("available") is False:
+            return 0
+        fv_ok = bool((res_vl.get("format_validate") or {}).get("ok"))
+        ndrc = res_vl.get("native_drc")
+        drc_ok = True if ndrc is None else (bool(ndrc.get("ran")) and bool(ndrc.get("passed")) and int(ndrc.get("clearance_error_count", 0)) == 0)
+        nerc = res_vl.get("native_erc")
+        erc_ok = True if nerc is None else (bool(nerc.get("ran")) and bool(nerc.get("passed")))
+        return 0 if (fv_ok and drc_ok and erc_ok) else 1
+
+    if args.cmd == "showcase":
+        from rf_pilot.report.showcase_report import generate_offline_showcase
+
+        try:
+            res_sh = generate_offline_showcase(cases_dir=args.cases_dir, output_dir=args.out)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+            return 2
+        print(json.dumps(res_sh, indent=2, ensure_ascii=False))
+        return 0 if res_sh.get("ok") else 1
 
     return 0
 

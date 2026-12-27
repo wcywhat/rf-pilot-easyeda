@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
 
 from shapely import affinity, make_valid
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
@@ -193,8 +195,8 @@ def parse_complex_polygon(complex_path: list[Any]) -> BaseGeometry | None:
                         cand = unary_union(poly_parts) if poly_parts else Polygon()
                 if not cand.is_empty:
                     return cand
-            except Exception:
-                pass
+            except (GEOSException, ValueError, TypeError) as exc:
+                logging.getLogger(__name__).debug("Compound pour polygon construction fell back to union: %s", exc)
 
     polys = [parse_single_polygon(sub) for sub in complex_path]
     polys = [p for p in polys if p is not None and not p.is_empty]
@@ -350,8 +352,8 @@ def fill_to_geometry(fill: FillPrimitive) -> BaseGeometry:
     try:
         setattr(fill, "_cached_geom", res)
         setattr(fill, "_cached_geom_key", ckey)
-    except Exception:
-        pass
+    except (AttributeError, TypeError) as exc:
+        logging.getLogger(__name__).debug("Unable to cache geometry on fill object: %s", exc)
     return res
 
 

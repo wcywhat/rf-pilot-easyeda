@@ -16,6 +16,8 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import logging
+import subprocess
 import math
 import re
 import shutil
@@ -173,11 +175,11 @@ REGULATOR_CATALOG: dict[str, RegulatorSpec] = {
         manufacturer="Silergy", typical_efficiency=0.93,
     ),
     "MP1584EN": RegulatorSpec(
-        part_number="MP1584EN", lcsc_id="C14259", package="SOIC-8", topology="BUCK",
+        part_number="MP1584EN", lcsc_id="C14259", package="SOIC-8-EP", topology="BUCK",
         is_synchronous=False, vin_min_v=4.5, vin_max_v=28.0, imax_a=3.0,
         vout_fixed_v=None, vref_v=0.800, f_sw_khz=1000.0, r_theta_ja_c_per_w=85.0,
         low_noise=False, part_class="Extended Part",
-        pins={"1": "SW", "2": "EN", "3": "COMP", "4": "FB", "5": "GND", "6": "FREQ", "7": "VIN", "8": "BST"},
+        pins={"1": "SW", "2": "EN", "3": "COMP", "4": "FB", "5": "GND", "6": "FREQ", "7": "VIN", "8": "BST", "9": "EP_GND"},
         manufacturer="MPS", typical_efficiency=0.89,
     ),
     "MT3608": RegulatorSpec(
@@ -231,7 +233,7 @@ _JLC_BASIC_RES_0603: dict[int, tuple[str, str]] = {
     39000: ("C23026", "0603WAF3902T5E"),
     43000: ("C23050", "0603WAF4302T5E"),
     47000: ("C25819", "0603WAF4702T5E"),
-    51000: ("C23182", "0603WAF5102T5E"),
+    51000: ("C23196", "0603WAF5102T5E"),
     56000: ("C23206", "0603WAF5602T5E"),
     62000: ("C23216", "0603WAF6202T5E"),
     68000: ("C23231", "0603WAF6802T5E"),
@@ -415,8 +417,8 @@ def resolve_regulator_spec(
                 m_fs = re.search(r"(\d{3,4})\s*kHz", raw_txt, re.IGNORECASE)
                 if m_fs:
                     f_sw = float(m_fs.group(1))
-        except Exception:
-            pass
+        except (FileNotFoundError, OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+            logging.getLogger(__name__).debug("Live regulator datasheet enrichment skipped (%s); using local specs.", exc)
 
     roles = {classify_regulator_pin_role(v, k) for k, v in pins.items()}
     if roles and "SW" not in roles and "VOUT" in roles:

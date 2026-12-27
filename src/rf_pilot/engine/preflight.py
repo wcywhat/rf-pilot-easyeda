@@ -19,6 +19,7 @@ Every finding explicitly labels `confidence`:
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,7 @@ from typing import Any
 
 import shapely
 from shapely import affinity
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.prepared import prep
 from shapely.strtree import STRtree
@@ -130,6 +132,8 @@ class PreflightReport:
     pmic_power_issue_count: int = 0
     sch_semantic_issue_count: int = 0
     thermal_mcad_issue_count: int = 0
+    team_rule_issue_count: int = 0
+    team_rules_applied: str | None = None
     confirmed_critical_count: int = 0
     needs_manual_check_count: int = 0
     bringup_ready: bool = True
@@ -1375,8 +1379,8 @@ def _check_differential_pairs(doc: PcbDocument) -> list[PreflightFinding]:
                         },
                     )
                 )
-        except Exception:
-            pass
+        except (ValueError, TypeError, ZeroDivisionError, RuntimeError, GEOSException) as exc:
+            logging.getLogger(__name__).warning("Differential-pair preflight audit failed on %s/%s: %s", pos_net, neg_net, exc)
 
     return findings
 
@@ -1828,8 +1832,13 @@ def _build_pruned_ir_drop_doc_view(doc: PcbDocument, pad_to_comp: dict[str, str]
     view.pads = kept_pads
     view.vias = kept_vias
     return view
-def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
-    """Execute full deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit."""
+def run_preflight_audit(
+    doc: PcbDocument,
+    *,
+    team_rules: Any | None = None,
+    team_rules_path: str | Any | None = None,
+) -> PreflightReport:
+    """Execute full deterministic Pre-Flight Board Bring-Up, Semantic, Thermal/MCAD & Team Rules Audit."""
     pad_to_comp = _match_pad_to_comp(doc)
     has_sym_pins = any(
         bool(info.get("name"))
@@ -2011,6 +2020,16 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
     sch_semantic_findings = _convert_issues(raw_sch_sem)
     thermal_mcad_findings = _convert_issues(raw_thm)
 
+    from .team_rules import audit_team_rules_for_preflight, resolve_team_rules_for_doc
+
+    active_team_rules = resolve_team_rules_for_doc(doc, team_rules=team_rules, team_rules_path=team_rules_path)
+    raw_team = (
+        audit_team_rules_for_preflight(doc, active_team_rules, base_thermal_findings=thermal_mcad_findings)
+        if active_team_rules is not None
+        else []
+    )
+    team_rule_findings = _convert_issues(raw_team)
+
     all_findings = (
         conn_findings
         + pwr_findings
@@ -2023,6 +2042,7 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         + pmic_power_findings
         + sch_semantic_findings
         + thermal_mcad_findings
+        + team_rule_findings
     )
     confirmed_crit = sum(1 for f in all_findings if f.severity == "CRITICAL" and f.confidence == "CONFIRMED")
     manual_cnt = sum(1 for f in all_findings if f.confidence == "NEEDS_MANUAL_CHECK")
@@ -2045,6 +2065,12 @@ def run_preflight_audit(doc: PcbDocument) -> PreflightReport:
         pmic_power_issue_count=len(pmic_power_findings),
         sch_semantic_issue_count=len(sch_semantic_findings),
         thermal_mcad_issue_count=len(thermal_mcad_findings),
+        team_rule_issue_count=len(team_rule_findings),
+        team_rules_applied=(
+            active_team_rules.source_path or active_team_rules.team_name or "inline_team_rules"
+            if active_team_rules is not None
+            else None
+        ),
         confirmed_critical_count=confirmed_crit,
         needs_manual_check_count=manual_cnt,
         bringup_ready=(confirmed_crit == 0),

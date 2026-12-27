@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import subprocess
 import re
 import shutil
 import tempfile
@@ -713,8 +715,8 @@ def _convert_archive_via_headless_lceda(archive_path: Path, target_dir: Path) ->
             finally:
                 try:
                     cli.close_session(sid, destroy=True)
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as exc:  # cleanup: best-effort session teardown
+                    logging.getLogger(__name__).debug("close_session(%s) cleanup warning: %s", sid, exc)
     finally:
         httpd.shutdown()
 
@@ -1028,8 +1030,8 @@ def prepare_wild_board_archive(
                 meta = json.loads(eprj3_cands[0].read_text(encoding="utf-8", errors="replace"))
                 if isinstance(meta, dict) and meta.get("name"):
                     project_name = str(meta["name"])
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                logging.getLogger(__name__).warning("Failed reading project metadata from %s: %s", eprj3_cands[0], exc)
 
     # Case B: ZIP-based EasyEDA Pro archives (`.epro2`, `.epro`, backup `.zip`)
     elif src.is_file() and (src.suffix.lower() in (".epro2", ".epro", ".zip") or zipfile.is_zipfile(src)):
@@ -1047,8 +1049,8 @@ def prepare_wild_board_archive(
                     if isinstance(m_obj, dict) and m_obj.get("title"):
                         project_name = str(m_obj["title"]).strip()
                         break
-                except Exception:
-                    pass
+                except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                    logging.getLogger(__name__).warning("Failed reading archive title metadata from %s: %s", meta_hit, exc)
 
         eprj3_in_zip = sorted(raw_extract.rglob("*.eprj3"))
         epcb2_in_zip = sorted(raw_extract.rglob("*.epcb2"))

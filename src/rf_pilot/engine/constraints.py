@@ -28,6 +28,7 @@ from ..eprj3.parser import PcbDocument
 from .fixer import _board_bounds_polygon
 from .pi_emc import _is_power_net, ipc2152_min_trace_width_mil, ipc_via_current_amp
 from .preflight import discover_differential_pairs
+from .team_rules import TeamRulesConfig, resolve_team_rules_for_doc
 
 
 _SINGLE_ENDED_HS_RE = re.compile(
@@ -82,6 +83,16 @@ class BoardConstraintSet:
     silkscreen_nogo_pads_by_side: dict[int, Any] = field(default_factory=dict)
     silkscreen_nogo_vias: Any = None
     source_peak_current_ma: float = 500.0
+    # Optional team charter constraints injected from `rfpilot.rules.yaml`
+    team_rules_path: str | None = None
+    forbidden_packages: tuple[str, ...] = ()
+    preferred_parts_whitelist: tuple[str, ...] = ()
+    forbidden_parts_blacklist: tuple[str, ...] = ()
+    min_trace_width_mil: float = 5.0
+    min_via_drill_mil: float = 11.8
+    min_silkscreen_height_mil: float = 25.0
+    max_tj_warn_c: float = 100.0
+    max_tj_critical_c: float = 125.0
 
     def diff_net_names_upper(self) -> set[str]:
         out: set[str] = set()
@@ -109,6 +120,13 @@ class BoardConstraintSet:
             "antenna_keepout_count": len(self.antenna_keepout_polys),
             "max_decoupling_dist_mil": self.max_decoupling_dist_mil,
             "min_clearance_mil": self.min_clearance_mil,
+            "team_rules_path": self.team_rules_path,
+            "forbidden_packages": list(self.forbidden_packages),
+            "min_trace_width_mil": self.min_trace_width_mil,
+            "min_via_drill_mil": self.min_via_drill_mil,
+            "min_silkscreen_height_mil": self.min_silkscreen_height_mil,
+            "max_tj_warn_c": self.max_tj_warn_c,
+            "max_tj_critical_c": self.max_tj_critical_c,
         }
 
 
@@ -121,9 +139,28 @@ def extract_board_constraints(
     min_clearance_mil: float = 6.0,
     copper_thk_mil: float = 1.378,
     via_hole_mil: float = 12.0,
+    team_rules: TeamRulesConfig | dict[str, Any] | None = None,
+    team_rules_path: str | None = None,
 ) -> BoardConstraintSet:
-    """Extract a unified `BoardConstraintSet` directly from `doc` using referee discovery & physics solvers."""
+    """Extract a unified `BoardConstraintSet` directly from `doc` using referee discovery, physics solvers & `rfpilot.rules.yaml`."""
     from .layout_router import solve_coupled_diff_pair_width
+
+    active_rules = resolve_team_rules_for_doc(doc, team_rules=team_rules, team_rules_path=team_rules_path)
+    # Team rules strictly TIGHTEN floors; they never relax baseline physical minimums
+    eff_clearance = max(
+        float(min_clearance_mil),
+        float(active_rules.fab_process_limits.min_space_mil) if active_rules is not None else 0.0,
+    )
+    eff_via_hole = max(
+        float(via_hole_mil),
+        float(active_rules.fab_process_limits.min_via_drill_mil) if active_rules is not None else 0.0,
+    )
+    eff_min_trace = max(
+        5.0,
+        float(active_rules.fab_process_limits.min_trace_mil) if active_rules is not None else 0.0,
+    )
+    min_clearance_mil = eff_clearance
+    via_hole_mil = eff_via_hole
 
     # 1. Auto-discover ALL differential pairs (from pads + routed traces) and solve exact coupled (W, S, Zdiff)
     raw_pairs = discover_differential_pairs(doc, include_unrouted_pads=True)
@@ -215,7 +252,7 @@ def extract_board_constraints(
 
         w_ipc = ipc2152_min_trace_width_mil(design_amp, copper_thk_mil=copper_thk_mil, is_internal=False, delta_t_c=10.0)
         # Round up cleanly to whole mil, honoring BOTH IPC-2152 and pi_emc referee floor (+2 mil routing safety headroom)
-        req_w = float(math.ceil(max(w_ipc, referee_floor + 1.5)))
+        req_w = float(math.ceil(max(w_ipc, referee_floor + 1.5, eff_min_trace)))
         req_w = min(req_w, 32.0)  # cap to practical SMD fanout width unless board specifically widens trunks
         power_widths[disp] = req_w
         power_amps[disp] = design_amp
@@ -261,4 +298,22 @@ def extract_board_constraints(
         },
         silkscreen_nogo_vias=unary_union(via_geoms) if via_geoms else Polygon(),
         source_peak_current_ma=peak_ma,
+        team_rules_path=(active_rules.source_path if active_rules is not None else None),
+        forbidden_packages=(active_rules.forbidden_packages if active_rules is not None else ()),
+        preferred_parts_whitelist=(active_rules.preferred_parts_whitelist if active_rules is not None else ()),
+        forbidden_parts_blacklist=(active_rules.forbidden_parts_blacklist if active_rules is not None else ()),
+        min_trace_width_mil=eff_min_trace,
+        min_via_drill_mil=eff_via_hole,
+        min_silkscreen_height_mil=max(
+            25.0,
+            float(active_rules.silkscreen.min_font_size_mil) if active_rules is not None else 0.0,
+        ),
+        max_tj_warn_c=min(
+            100.0,
+            float(active_rules.thermal.max_tj_warn_c) if active_rules is not None else 100.0,
+        ),
+        max_tj_critical_c=min(
+            125.0,
+            float(active_rules.thermal.max_tj_critical_c) if active_rules is not None else 125.0,
+        ),
     )

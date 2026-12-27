@@ -27,6 +27,9 @@ Provides a production-grade pre-fabrication safety gate and manufacturing bundle
 
 from __future__ import annotations
 
+import logging
+import subprocess
+
 import base64
 import csv
 import gzip
@@ -1063,8 +1066,8 @@ def _export_live_lceda_artifacts(
     finally:
         try:
             cli.close_session(sid, destroy=True)
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as exc:  # cleanup: best-effort session teardown
+            logging.getLogger(__name__).debug("close_session(%s) cleanup warning: %s", sid, exc)
 
     return result
 

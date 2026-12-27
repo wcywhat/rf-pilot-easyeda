@@ -17,6 +17,8 @@ Handles:
 
 from __future__ import annotations
 
+import logging
+import subprocess
 import math
 import re
 from typing import Any
@@ -94,8 +96,8 @@ def _find_catalog_part(
                 session_id=live_session_id,
             )
             cands.extend(res.get("candidates") or [])
-        except Exception:
-            pass
+        except (FileNotFoundError, OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            logging.getLogger(__name__).debug("Live LCSC capacitor lookup unavailable (%s); using offline catalog.", exc)
 
     for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG:
         if package and package.upper() != str(item.get("package", "")).upper():

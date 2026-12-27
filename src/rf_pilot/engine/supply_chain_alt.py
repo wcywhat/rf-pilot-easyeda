@@ -392,25 +392,28 @@ def _infer_ldo_fixed_vout(comp: ComponentPrimitive, dev_name: str) -> float | No
     return 5.0 if re.search(r"(?:7805|78M05|78L05|1117.*50|7350|6211C50)", u) else None
 
 
+_DC_BIAS_SAFE_MLCC_POOL: tuple[tuple[str, str, str, str, float, float, str], ...] = (
+    ("C28323", "CL21B105KBFNNNE", "Samsung Electro-Mechanics", "0805", 1.0, 50.0, "X7R"),
+    ("C1779", "CL21A475KAQNNNE", "Samsung Electro-Mechanics", "0805", 4.7, 25.0, "X5R"),
+    ("C15850", "CL21A106KAYNNNE", "Samsung Electro-Mechanics", "0805", 10.0, 25.0, "X5R"),
+    ("C440198", "GRM21BR61H106KE43L", "Murata Electronics", "0805", 10.0, 50.0, "X5R"),
+    ("C45783", "CL21A226MAQNNNE", "Samsung Electro-Mechanics", "0805", 22.0, 25.0, "X5R"),
+    ("C12891", "CL31A226KAHNNNE", "Samsung Electro-Mechanics", "1206", 22.0, 25.0, "X5R"),
+)
+
+
 def _recommend_dc_bias_safe_mlccs(c_nom_f: float, abs_v_rail: float, min_eff_target_uf: float = 0.0) -> list[dict[str, Any]]:
     c_uf = c_nom_f * 1e6
     min_safe_vr = max(16.0, round(abs_v_rail * 1.5, 1))
     target_uf = max(c_uf, min_eff_target_uf)
-    pool = (
-        ("C28323", "CL21B105KBFNNNE", "0805", 1.0, 50.0, "X7R"),
-        ("C1779", "CL21A475KAQNNNE", "0805", 4.7, 25.0, "X5R"),
-        ("C15850", "CL21A106KAYNNNE", "0805", 10.0, 25.0, "X5R"),
-        ("C440198", "GRM21BR61H106KE43L", "0805", 10.0, 50.0, "X5R"),
-        ("C45783", "CL21A226MAQNNNE", "0805", 22.0, 25.0, "X5R"),
-        ("C12891", "CL31A226KAHNNNE", "1206", 22.0, 25.0, "X5R"),
-    )
     recs: list[dict[str, Any]] = []
-    for lcsc, mpn, pkg, nom_uf, vr, diel in pool:
+    for lcsc, mpn, mfr, pkg, nom_uf, vr, diel in _DC_BIAS_SAFE_MLCC_POOL:
         if vr + 1e-6 < min_safe_vr or (nom_uf + 1e-6 < min(c_uf, 22.0) and nom_uf < target_uf):
             continue
         est = estimate_mlcc_dc_bias_retention(nom_uf * 1e-6, abs_v_rail, pkg, dielectric=diel, v_rated=vr)
         recs.append({
-            "lcsc_id": lcsc, "mpn": mpn, "package": pkg, "nominal_uf": nom_uf, "voltage_rating": f"{vr:g}V",
+            "lcsc_id": lcsc, "mpn": mpn, "manufacturer": mfr, "package": pkg,
+            "value": f"{nom_uf:g}uF", "nominal_uf": nom_uf, "voltage_rating": f"{vr:g}V",
             "dielectric": diel, "part_class": "Basic Part", "c_eff_at_rail_uf": round(est["c_eff_f"] * 1e6, 2),
             "retention_pct": round(est["retention_ratio"] * 100.0, 1),
         })
@@ -753,7 +756,7 @@ _VERIFIED_XREF_DB: tuple[CrossRefPartSpec, ...] = (
     CrossRefPartSpec("UMW AMS1117-3.3", "C347222", "UMW (友台半导体)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-223", 310000, 0.22, 4.5, 15.0, 1.0, 3.3, None, None, True, None, 65.0, False, 0, _P_SOT223_1117, ("AMS1117-3.3-UMW",), "国产友台 100% Pin-to-Pin 嘉立创基础库直替"),
     CrossRefPartSpec("ME6211C33M5G-N", "C82942", "MICRONE (南京微盟)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 620000, 0.24, 3.6, 6.0, 0.5, 3.3, None, None, True, None, 200.0, False, 0, _P_SOT23_5_LDO, ("ME6211C33M5G", "ME6211C33"), "国产低功耗 CMOS LDO (Iq=40uA)，1uF MLCC 即可稳定"),
     CrossRefPartSpec("RT9013-33GB", "C47773", "Richtek (立锜)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 190000, 0.42, 3.6, 5.5, 0.5, 3.3, None, None, True, None, 210.0, False, 0, _P_SOT23_5_LDO, ("RT9013-33",), "低噪高 PSRR CMOS LDO (Iq=25uA)，与 ME6211/AP2112 原位兼容"),
-    CrossRefPartSpec("AP2112K-3.3TRG1", "C51118", "Diodes Inc", False, "Basic Part", "LDO_3V3", "ldo", "SOT-23-5", 145000, 0.36, 3.6, 6.0, 0.6, 3.3, None, None, True, None, 190.0, False, 0, _P_SOT23_5_LDO, ("AP2112K-3.3",), "600mA SOT-23-5 CMOS LDO"),
+    CrossRefPartSpec("AP2112K-3.3TRG1", "C51118", "Diodes Inc", False, "Extended Part", "LDO_3V3", "ldo", "SOT-23-5", 145000, 0.36, 3.6, 6.0, 0.6, 3.3, None, None, True, None, 190.0, False, 0, _P_SOT23_5_LDO, ("AP2112K-3.3",), "600mA SOT-23-5 CMOS LDO (扩展库)"),
     CrossRefPartSpec("TLV75533PDBVR", "C134077", "Texas Instruments", False, "Extended Part", "LDO_3V3", "ldo", "SOT-23-5", 28000, 1.15, 3.6, 5.5, 0.5, 3.3, None, None, True, None, 200.0, False, 0, _P_SOT23_5_LDO, ("TLV75533P",), "TI 500mA SOT-23-5 LDO (扩展库，可由国产 ME6211 基础库直替)"),
     CrossRefPartSpec("XC6206P332MR", "C5446", "Torex", False, "Basic Part", "LDO_3V3", "ldo", "SOT-23-3", 540000, 0.18, 3.6, 6.0, 0.2, 3.3, None, None, True, None, 250.0, False, 0, _P_SOT23_3_LDO, ("XC6206P332",), "1uA 超低静态电流 200mA SOT-23-3 LDO"),
     CrossRefPartSpec("CJ6206P332MR", "C9900", "CJ (江苏长晶)", True, "Basic Part", "LDO_3V3", "ldo", "SOT-23-3", 410000, 0.11, 3.6, 6.0, 0.25, 3.3, None, None, True, None, 250.0, False, 0, _P_SOT23_3_LDO, ("ME6206A33M3G",), "国产长晶 100% Pin-to-Pin 替代 XC6206P332MR (SMT基础库)"),
@@ -763,7 +766,7 @@ _VERIFIED_XREF_DB: tuple[CrossRefPartSpec, ...] = (
     CrossRefPartSpec("UMW TPS5430DDAR", "", "UMW (友台半导体)", True, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 46000, 1.65, 5.5, 36.0, 3.0, None, 1.221, 500.0, False, 110.0, 42.0, False, 0, _P_SOIC8_5430, ("HGSEMI TPS5430DDAR",), "国产 100% Pin-to-Pin 同 Vref(1.221V) 原位直替 TPS5430DDAR（请以立创实时库核对料号）"),
     CrossRefPartSpec("SCT2432STER", "", "SCT (芯洲科技)", True, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 35000, 1.75, 4.5, 40.0, 3.5, None, 0.800, 570.0, True, 90.0, 42.0, False, 0, _P_SOIC8_SCT2432, ("SCT2432",), "国产 40V 3.5A 同步降压 SOIC-8-EP（Pin2=VIN/Pin7=GND，与 TPS5430DDAR 非 P2P，需改线并重算 Vref=0.80V 分压）"),
     CrossRefPartSpec("TPS54331DR", "C9865", "Texas Instruments", False, "Basic Part", "BUCK_DCDC", "buck", "SOIC-8", 68000, 2.35, 3.5, 28.0, 3.0, None, 0.800, 570.0, False, 80.0, 75.0, False, 0, _P_SOIC8_54331, ("TPS54331",), "嘉立创 SMT 基础库 28V 3A Buck (Vref=0.80V, 非P2P需改线+重算分压)"),
-    CrossRefPartSpec("MP1584EN", "", "MPS", False, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 94000, 1.95, 4.5, 28.0, 3.0, None, 0.800, 900.0, False, 120.0, 50.0, False, 0, _P_SOIC8_1584, ("MP1584EN-LF-Z",), "MPS 28V 3A 900kHz Buck (Vref=0.80V, 非P2P；请以立创实时库核对料号)"),
+    CrossRefPartSpec("MP1584EN", "C14259", "MPS", False, "Extended Part", "BUCK_DCDC", "buck", "SOIC-8-EP", 94000, 1.95, 4.5, 28.0, 3.0, None, 0.800, 1000.0, False, 120.0, 50.0, False, 0, _P_SOIC8_1584, ("MP1584EN-LF-Z",), "MPS 28V 3A 1MHz Buck (SOIC-8-EP, Vref=0.80V, 非P2P)"),
     CrossRefPartSpec("SY8113BADC", "", "Silergy (矽力杰)", True, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-6", 95000, 0.58, 4.5, 18.0, 3.0, None, 0.600, 500.0, True, 80.0, 120.0, False, 0, _P_SOT23_6_2492, ("SY8113B",), "国产矽力杰 18V 3A 同步降压 SOT-23-6 (与 MT2492 100% P2P, Vref=0.60V)"),
     CrossRefPartSpec("MT2492", "C89358", "Aerosemi (西安航天民芯)", True, "Basic Part", "BUCK_DCDC", "buck", "SOT-23-6", 320000, 0.48, 4.5, 16.0, 2.0, None, 0.600, 600.0, True, 95.0, 130.0, False, 0, _P_SOT23_6_2492, ("MT2492-SOT23",), "国产 SMT 基础库 16V 2A 同步降压 SOT-23-6 (与 SY8113BADC P2P, Vref=0.60V)"),
     CrossRefPartSpec("TPS54302DDCR", "C8598", "Texas Instruments", False, "Extended Part", "BUCK_DCDC", "buck", "SOT-23-6", 18000, 2.95, 4.5, 28.0, 3.0, None, 0.596, 400.0, True, 85.0, 115.0, False, 0, _P_SOT23_6_54302, ("TPS54302DDC", "TPS54302"), "TI 28V 3A 同步降压 SOT-23-6 (Vref=0.596V)"),

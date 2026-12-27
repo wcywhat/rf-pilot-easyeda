@@ -108,10 +108,20 @@ def _build_fictional_aether_rv32_datasheet_pdf(tmp_path: Path) -> Path:
 
 
 def test_anti_cheat_zero_chip_hardcoding_in_contract_and_upgrade_engine() -> None:
-    """Audit `mcu_contract.py` and `cross_pkg_upgrade.py` source text for zero chip-model hardcoding."""
-    contract_src = (REPO_ROOT / "src" / "rf_pilot" / "engine" / "mcu_contract.py").read_text(encoding="utf-8")
-    upgrade_src = (REPO_ROOT / "src" / "rf_pilot" / "engine" / "cross_pkg_upgrade.py").read_text(encoding="utf-8")
-    ingest_src = (REPO_ROOT / "src" / "rf_pilot" / "engine" / "datasheet_ingest.py").read_text(encoding="utf-8")
+    """Audit `mcu_contract.py`, `cross_pkg_upgrade.py`, and all 4 `upgrade_*.py` submodules for zero chip-model hardcoding."""
+    eng_dir = REPO_ROOT / "src" / "rf_pilot" / "engine"
+    contract_src = (eng_dir / "mcu_contract.py").read_text(encoding="utf-8")
+    upgrade_src = "\n".join(
+        (eng_dir / fname).read_text(encoding="utf-8")
+        for fname in (
+            "cross_pkg_upgrade.py",
+            "upgrade_sch_builder.py",
+            "upgrade_pcb_helpers.py",
+            "upgrade_pcb_layout.py",
+            "upgrade_orchestrator.py",
+        )
+    )
+    ingest_src = (eng_dir / "datasheet_ingest.py").read_text(encoding="utf-8")
 
     # Invented blind-test tokens must NEVER appear anywhere in production `src/`
     for forbidden_blind in ("AETHER_RV32_X77", "AetherSilicon", "PLL_RREF"):

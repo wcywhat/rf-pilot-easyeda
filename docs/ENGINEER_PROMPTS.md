@@ -5,9 +5,9 @@
 
 ---
 
-## 一、核心工作流：98 项前置体检 → 分级重塑方案 → 勾选改参 → 确认执行
+## 一、核心工作流：103 项前置体检 → 分级重塑方案 → 勾选改参 → 确认执行
 
-系统内置 **98 条确定性前置排雷规则（外加 2 条频域 PDN 与 4 条固件引脚/DMA 协同审计规则，共 104 条）**（覆盖连通性与多单元芯片漏接电源/地 `IC_MISSING_POWER_OR_GROUND_RAIL`、上电与电源耐压、MLCC 直流偏压降容 `MLCC_DC_BIAS_DERATING_CRITICAL`、稳态热阻结温与 3D 机械锚点/限高/外设悬挑碰撞、跨多页原理图四大电路语义审计（跨电压域倒灌/I2C 地址碰撞/PMIC 时序/模拟与 ADC 前端）、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC，以及 **6~8+ 层高速总线皮秒级时序/双参考面跨分割/Via Stub 谐振与多路 PMIC/BGA 电源审计**）、**38 个标准 MCP 工具**（含 Wave-2 供应链替代与 MLCC 偏压审计 `find_alternative_part`、热阻结温与 3D MCAD 审计 `audit_thermal_and_mcad`、双向硬件↔固件引脚与 DMA 同步补丁 `sync_firmware_pinmux`、10 kHz–500 MHz 频域 PDN 阻抗与反谐振分析 `analyze_pdn_impedance`、多模态“人眼看图审板” `visual_board_review`、V1/V2 工程改版对比器 `diff_project_versions`、嘉立创工作区项目拉取 `pull_workspace_project`、8 层总线与 PMIC 审计 `audit_highspeed_bus_and_pmic`、核心锁区皮秒级蛇形等长 `tune_bus_group_delay`、双向单片电源拓扑替换 `plan/execute_power_topology_swap`、接口扩展与内联 ESD `plan/execute_interface_expansion`、2L→4L 升层 `plan/execute_2layer_to_4layer_upgrade`、立创在线 PDF 数据手册解析 `ingest_mcu_datasheet`、自研 45° 多层 A\* 与耦合差分蛇形等长 `relocate_and_route_pcb` 与零硬编码五域主控契约跨封装重构 `upgrade_mcu_cross_package`）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，支持在线查嘉立创系统库补充）**。
+系统内置 **103 条确定性前置排雷规则（含 5 条 `rfpilot.rules.yaml` 团队规则；外加 2 条频域 PDN 与 4 条固件引脚/DMA 协同审计规则，共 109 条）**（覆盖连通性与多单元芯片漏接电源/地 `IC_MISSING_POWER_OR_GROUND_RAIL`、上电与电源耐压、MLCC 直流偏压降容 `MLCC_DC_BIAS_DERATING_CRITICAL`、稳态热阻结温与 3D 机械锚点/限高/外设悬挑碰撞、跨多页原理图四大电路语义审计（跨电压域倒灌/I2C 地址碰撞/PMIC 时序/模拟与 ADC 前端）、LDO/DC-DC 参数、STM32 全系列 SWD/BOOT0/JTAG/PC13~15 及 ESP32 主控引脚冲突、射频/自动差分对、丝印/铺铜版面质检、多域接地、SI/PI/EMC，以及 **6~8+ 层高速总线皮秒级时序/双参考面跨分割/Via Stub 谐振与多路 PMIC/BGA 电源审计**）、**38 个标准 MCP / Agent / CLI 100% 对称工具**（单一数据源 `tool_registry.py` 统一生成）以及 **71 颗离线已验证立创商城器件目录（含 68 颗嘉立创 SMT 基础库 Basic Part，7 大嵌入式器件表联合零漂移核验，支持在线查嘉立创系统库补充）**。
 
 调用 `plan_board_reshape`（或 `rf-pilot reshape-plan`）后，所有问题与改版建议会按风险与边界分成四级：
 
@@ -398,9 +398,9 @@
 
 ```text
 请对 `<工程路径>` 运行 Wave-2 深度工程体检与协同分析（全部只读，不修改原工程文件）：
-1) 调用 `analyze_pdn_impedance(project_path=..., output_dir="output/wave2_pdn", render_png=true)` 检查各电源轨 10 kHz–500 MHz 目标阻抗与并联反谐振尖峰，输出 `pdn_impedance_curve.png` 和嘉立创基础库退耦优化方案；
-2) 调用 `audit_thermal_and_mcad(project_path=..., enclosure_max_z_mm=12.0, output_dir="output/wave2_thermal", render_png=true)` 核算稳态结温 T_J、识别机械锚点（USB/SMA/安装孔）并检查外壳限高及 OLED/子板 3D 悬挑碰撞，输出 `thermal_mcad_overview.png`；
-3) 对需要替料或 MLCC 降容严重的器件调用 `find_alternative_part(target_part="AMS1117-3.3", project_path=...)`，按引脚精确匹配度（PIN_TO_PIN_DROP_IN / PIN_COMPATIBLE_PASSIVE_RETUNE / NON_PIN_TO_PIN_REDESIGN）推荐立创基础库或同脚位平替；
+1) 调用 `analyze_pdn_impedance(project_path=..., output_dir="output/wave2_pdn")` 检查各电源轨 10 kHz–500 MHz 目标阻抗与并联反谐振尖峰，自动输出 `pdn_impedance_curve.png`、`model_transparency`（实测几何 vs 假设参数）与嘉立创基础库退耦优化方案；
+2) 调用 `audit_thermal_and_mcad(project_path=..., max_top_z_mm=12.0, output_dir="output/wave2_thermal")` 核算稳态结温 T_J、识别机械锚点（USB/SMA/安装孔）并检查外壳限高及 OLED/子板 3D 悬挑碰撞，自动输出 `thermal_mcad_overview.png`；
+3) 对需要替料或 MLCC 降容严重的器件调用 `find_alternative_part(part_or_lcsc="AMS1117-3.3", project_path=...)`，按引脚精确匹配度（PIN_TO_PIN_DROP_IN / PIN_COMPATIBLE_PASSIVE_RETUNE / NON_PIN_TO_PIN_REDESIGN）推荐立创基础库或同脚位平替；
 4) 若项目配套了固件引脚文件（如 STM32CubeMX `.ioc`、Linux/Zephyr `.dts` 或 ESP-IDF `pins.h`），调用 `sync_firmware_pinmux(firmware_path=..., pin_migrations=[...], output_dir="output/wave2_fw")` 校核 AF 复用与 DMA 通道冲突，输出 `board_pins.h` 与可直接 `git apply` 的标准补丁 `pinmux_diff.patch`。
 ```
 
@@ -409,14 +409,18 @@
 # 1. MLCC 直流偏压降容与供应链平替检索（支持按型号或叠加整板上下文）
 .venv\Scripts\python.exe -m rf_pilot.cli find-alt AMS1117-3.3 --project cases/full_board_reshape_4layer
 
-# 2. 10 kHz–500 MHz 频域 PDN 目标阻抗与反谐振求解（导出 SVG HTML + PNG 图表）
-.venv\Scripts\python.exe -m rf_pilot.cli pdn-analyze cases/full_board_reshape_4layer --out output/wave2_pdn --png
+# 2. 10 kHz–500 MHz 频域 PDN 目标阻抗与反谐振求解（传 --out 自动导出 SVG HTML + PNG 图表）
+.venv\Scripts\python.exe -m rf_pilot.cli pdn-analyze cases/full_board_reshape_4layer --out output/wave2_pdn
 
-# 3. 稳态热阻结温 T_J、机械锚点锁死与 3D 限高/悬挑碰撞审计（导出 SVG HTML + PNG 图表）
-.venv\Scripts\python.exe -m rf_pilot.cli thermal-mcad cases/full_board_reshape_4layer --max-z-mm 12.0 --out output/wave2_thermal --png
+# 3. 稳态热阻结温 T_J、机械锚点锁死与 3D 限高/悬挑碰撞审计（传 --out 自动导出 SVG HTML + PNG 图表）
+.venv\Scripts\python.exe -m rf_pilot.cli thermal-mcad cases/full_board_reshape_4layer --max-top-z 12.0 --out output/wave2_thermal
 
 # 4. 硬件↔固件引脚与 DMA 双向同步（支持 .ioc / .dts / pins.h，输出 board_pins.h 与可 git apply 的 pinmux_diff.patch）
 .venv\Scripts\python.exe -m rf_pilot.cli sync-fw path/to/project.ioc --migrations-json migrations.json --out output/wave2_fw
+
+# 5. 团队规范本 rfpilot.rules.yaml 与一键离线交互式聚合展示页
+Copy-Item rfpilot.rules.example.yaml <工程目录>\rfpilot.rules.yaml   # 按团队工艺/禁封/黑名单定制后自动生效
+.venv\Scripts\python.exe -m rf_pilot.cli showcase --cases-dir cases --out output/showcase
 ```
 
 ---

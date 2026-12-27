@@ -10,6 +10,8 @@ preserving SI value, voltage derating, and footprint, while strictly respecting:
 
 from __future__ import annotations
 
+import logging
+import subprocess
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -180,8 +182,13 @@ def _query_basic_parts(
             for c in res.get("candidates") or []:
                 if c.get("is_basic_part") and (not package or package.upper() in str(c.get("package", "")).upper()):
                     candidates.append(dict(c))
-        except Exception:
-            pass
+        except (FileNotFoundError, OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            logging.getLogger(__name__).debug(
+                "Live LCSC basic-part lookup unavailable for %s %s (%s); using offline catalog.",
+                value_str,
+                package,
+                exc,
+            )
 
     norm_target = _norm_part_value_token(value_str)
     for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG:
@@ -272,6 +279,28 @@ def analyze_cost_down_basic_bom(
     prot_volt = {k.strip().upper(): float(v) for k, v in (protected_min_voltage_by_des or {}).items()}
     prot_des = {d.strip().upper() for d in (protected_designators or set())}
 
+    from .team_rules import (
+        _package_matches_forbidden,
+        is_part_forbidden,
+        is_part_preferred,
+        resolve_team_rules_for_doc,
+    )
+
+    active_team_rules = resolve_team_rules_for_doc(doc)
+
+    def _filter_and_rank_cands(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if active_team_rules is None:
+            return cands
+        allowed = [
+            c for c in cands
+            if not is_part_forbidden(str(c.get("lcsc_id") or ""), str(c.get("mpn") or ""), active_team_rules, str(c.get("value") or ""))
+            and not any(_package_matches_forbidden(str(c.get("package") or ""), fp) for fp in active_team_rules.forbidden_packages)
+        ]
+        allowed.sort(
+            key=lambda c: 0 if is_part_preferred(str(c.get("lcsc_id") or ""), str(c.get("mpn") or ""), active_team_rules) else 1
+        )
+        return allowed
+
     entries: list[CostDownCandidate] = []
     total_populated = 0
     dnp_skipped = 0
@@ -347,8 +376,8 @@ def analyze_cost_down_basic_bom(
             if val_si is not None:
                 val_fmt = format_inductance(val_si)
 
-        # Already a Basic Part
-        if part_class == "Basic Part":
+        # Already a Basic Part (unless blacklisted by team rules, in which case allow replacement search)
+        if part_class == "Basic Part" and not is_part_forbidden(lcsc_id, mpn, active_team_rules, val_fmt):
             entries.append(
                 CostDownCandidate(
                     designator=des,
@@ -411,14 +440,16 @@ def analyze_cost_down_basic_bom(
         if role == "inductor" and ((val_si is not None and val_si < 1e-6) or "NH" in val_fmt.upper()):
             exempt_reasons.append(f"nH 级高频电感 ({val_fmt})，Q 值与自谐振频率 (SRF) 敏感，不可静默换型")
 
-        same_pkg_cands = _query_basic_parts(
-            role=role,
-            value_str=val_fmt,
-            value_si=val_si,
-            package=pkg,
-            min_voltage_v=req_min_v,
-            allow_live_lookup=allow_live_lookup,
-            live_session_id=live_session_id,
+        same_pkg_cands = _filter_and_rank_cands(
+            _query_basic_parts(
+                role=role,
+                value_str=val_fmt,
+                value_si=val_si,
+                package=pkg,
+                min_voltage_v=req_min_v,
+                allow_live_lookup=allow_live_lookup,
+                live_session_id=live_session_id,
+            )
         )
 
         # If exempt, NEVER silently auto-swap; emit MANUAL_REVIEW if a candidate exists
@@ -487,14 +518,16 @@ def analyze_cost_down_basic_bom(
         if pkg in _PACKAGE_ORDER:
             idx_pkg = _PACKAGE_ORDER.index(pkg)
             for alt_pkg in _PACKAGE_ORDER[idx_pkg + 1 :]:
-                alt_cands = _query_basic_parts(
-                    role=role,
-                    value_str=val_fmt,
-                    value_si=val_si,
-                    package=alt_pkg,
-                    min_voltage_v=req_min_v,
-                    allow_live_lookup=allow_live_lookup,
-                    live_session_id=live_session_id,
+                alt_cands = _filter_and_rank_cands(
+                    _query_basic_parts(
+                        role=role,
+                        value_str=val_fmt,
+                        value_si=val_si,
+                        package=alt_pkg,
+                        min_voltage_v=req_min_v,
+                        allow_live_lookup=allow_live_lookup,
+                        live_session_id=live_session_id,
+                    )
                 )
                 if alt_cands:
                     larger_cand = alt_cands[0]

@@ -1,0 +1,215 @@
+"""Native EasyEDA Pro headless repour, PCB DRC & Schematic ERC runner mixin.
+
+Split out of `eda/lceda_cli.py`.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from .lceda_bridge import (
+    NativeDrcResult,
+    NativeErcResult,
+    _flatten_drc_categories,
+    _summarize_erc_detail,
+)
+
+
+class _LcedaDrcMixin:
+    """Mixin providing native EasyEDA Pro PCB DRC and Schematic ERC checks."""
+
+    def run_native_drc(
+        self,
+        eprj3_file: str | Path,
+        rf_net: str = "RF_ANT",
+        headless: bool = True,
+        rebuild_copper: bool = True,
+        save_after_rebuild: bool = True,
+        load_retries: int = 10,
+        sync_from_sch: bool = False,
+    ) -> NativeDrcResult:
+        """Open .eprj3 in EasyEDA Pro, optionally sync from linked SCH, rebuild copper pours, save, and run native DRC."""
+        import time
+
+        sid = self.open_project(eprj3_file, headless=headless)
+        try:
+            pcbs: list[dict[str, Any]] = []
+            for _ in range(load_retries):
+                probe = self.invoke(
+                    sid,
+                    "const pcbs = await eda.dmt_Pcb.getAllPcbsInfo(); return { pcbs: pcbs || [] };",
+                    timeout=30,
+                )
+                pcbs = (probe.get("value") or {}).get("pcbs") or []
+                if pcbs:
+                    break
+                time.sleep(1.2)
+            if not pcbs:
+                return NativeDrcResult(
+                    ran=False,
+                    passed=False,
+                    summary="Project loaded without any PCB document",
+                    raw=probe,
+                )
+
+            pcb_uuid = pcbs[0]["uuid"]
+            sync_js = (
+                f"""
+            const pcbUuid = {json.dumps(pcb_uuid)};
+            const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo) ? ((await eda.dmt_Board.getAllBoardsInfo()) || []) : [];
+            const linkedBoard = boards.find(b => b && b.pcb && b.pcb.uuid === pcbUuid && b.schematic && b.schematic.uuid) || boards.find(b => b && b.schematic && b.schematic.uuid && b.pcb && b.pcb.uuid);
+            compCountBefore = ((await eda.pcb_PrimitiveComponent.getAll()) || []).length;
+            if (linkedBoard) {{
+              try {{ importedFromSch = Boolean(await eda.pcb_Document.importChanges(linkedBoard.schematic.uuid, true)); }} catch (e) {{ importedFromSch = Boolean(await eda.pcb_Document.importChanges(linkedBoard.schematic.uuid)); }}
+              await new Promise(r => setTimeout(r, 400));
+            }}
+            compCountAfter = ((await eda.pcb_PrimitiveComponent.getAll()) || []).length;
+            """
+                if sync_from_sch
+                else ""
+            )
+            repour_js = (
+                "const repourOk = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();"
+                "await new Promise(r => setTimeout(r, 800));"
+                if rebuild_copper
+                else "const repourOk = null;"
+            )
+            save_js = (
+                "const savedOk = await eda.pcb_Document.save();"
+                if (rebuild_copper and save_after_rebuild)
+                else "const savedOk = null;"
+            )
+            js = f"""
+            const tabId = await eda.dmt_EditorControl.openDocument({json.dumps(pcb_uuid)});
+            await new Promise(r => setTimeout(r, 1200));
+            let importedFromSch = false;
+            let compCountBefore = null;
+            let compCountAfter = null;
+            {sync_js}
+            {repour_js}
+            {save_js}
+            const rfLines = await eda.pcb_PrimitiveLine.getAll({json.dumps(rf_net)});
+            const gndVias = await eda.pcb_PrimitiveVia.getAll('GND');
+            const drcOk = await eda.pcb_Drc.check(true, false, false);
+            const drcDetail = await eda.pcb_Drc.check(true, false, true);
+            return {{
+              tabId,
+              importedFromSch,
+              compCountBefore,
+              compCountAfter,
+              repourOk,
+              savedOk,
+              rfLineCount: Array.isArray(rfLines) ? rfLines.length : 0,
+              rfWidthsMil: Array.isArray(rfLines) ? rfLines.map(l => l.getState_LineWidth()) : [],
+              gndViaCount: Array.isArray(gndVias) ? gndVias.length : 0,
+              drcOk: Boolean(drcOk),
+              drcDetail: drcDetail
+            }};
+            """
+            res = self.invoke(sid, js, timeout=60)
+            val = res.get("value") or {}
+            ok_exec = bool(res.get("ok"))
+            drc_ok = bool(val.get("drcOk"))
+            passed = ok_exec and drc_ok
+            comp_before = val.get("compCountBefore")
+            comp_after = val.get("compCountAfter")
+            sync_note = ""
+            if sync_from_sch:
+                sync_note = (
+                    f", importedFromSch={val.get('importedFromSch')}, "
+                    f"compCountBefore={comp_before}, compCountAfter={comp_after}"
+                )
+                if comp_before is not None and comp_after is not None and comp_after != comp_before:
+                    passed = False
+                    sync_note += (
+                        f" [SYNC MISMATCH: importChanges altered PCB component count "
+                        f"from {comp_before} to {comp_after}; offline PCB patch missed component sync]"
+                    )
+            by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
+            clearance_errs = by_cat.get("Clearance Error", 0)
+            return NativeDrcResult(
+                ran=ok_exec,
+                passed=passed,
+                summary=("" if ok_exec else f"invoke failed: {res.get('error')}; ")
+                + (
+                    f"repour={val.get('repourOk')}, saved={val.get('savedOk')}, "
+                    f"rfLines={val.get('rfLineCount', 0)}, gndVias={val.get('gndViaCount', 0)}, "
+                    f"clearanceErrors={clearance_errs}, byCategory={by_cat}{sync_note}"
+                ),
+                clearance_error_count=clearance_errs,
+                total_leaf_errors=total_leaf,
+                by_category=by_cat,
+                raw=val,
+            )
+        finally:
+            self.close_session(sid, destroy=True)
+
+    def run_native_erc(
+        self,
+        eprj3_file: str | Path,
+        headless: bool = True,
+        load_retries: int = 8,
+    ) -> NativeErcResult:
+        """Open project (.eprj3 / .epru / .epro2) in EasyEDA Pro and run official native Schematic ERC (`eda.sch_Drc.check`)."""
+        import time
+
+        sid = self.open_project(eprj3_file, headless=headless)
+        try:
+            pages: list[dict[str, Any]] = []
+            probe: dict[str, Any] = {}
+            for _ in range(load_retries):
+                probe = self.invoke(
+                    sid,
+                    """
+                    const pages = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
+                      ? (await eda.dmt_Schematic.getAllSchematicPagesInfo())
+                      : [];
+                    return { pages: pages || [] };
+                    """,
+                    timeout=30,
+                )
+                pages = (probe.get("value") or {}).get("pages") or []
+                if pages:
+                    break
+                time.sleep(0.8)
+
+            if not pages:
+                return NativeErcResult(
+                    ran=False,
+                    passed=True,
+                    sheet_count=0,
+                    strict_zero_warnings=True,
+                    summary="No schematic pages present in project (PCB-only project)",
+                )
+
+            first_uuid = str(pages[0]["uuid"])
+            js = f"""
+            const tabId = await eda.dmt_EditorControl.openDocument({json.dumps(first_uuid)});
+            await new Promise(r => setTimeout(r, 600));
+            const strictOk = Boolean(await eda.sch_Drc.check(true, false, false));
+            const detail = await eda.sch_Drc.check(true, false, true);
+            return {{ tabId, strictOk, detail }};
+            """
+            res = self.invoke(sid, js, timeout=45)
+            val = res.get("value") or {}
+            ok_exec = bool(res.get("ok"))
+            strict_ok = bool(val.get("strictOk"))
+            err_cnt, warn_cnt, by_rule, violations = _summarize_erc_detail(val.get("detail"))
+            return NativeErcResult(
+                ran=ok_exec,
+                passed=ok_exec and (err_cnt == 0),
+                sheet_count=len(pages),
+                error_count=err_cnt,
+                warning_count=warn_cnt,
+                strict_zero_warnings=ok_exec and strict_ok and err_cnt == 0 and warn_cnt == 0,
+                by_rule=by_rule,
+                violations=violations,
+                summary=(
+                    f"sheets={len(pages)}, errors={err_cnt}, warnings={warn_cnt}, "
+                    f"strictClean={strict_ok}, byRule={by_rule}"
+                ),
+            )
+        finally:
+            self.close_session(sid, destroy=True)

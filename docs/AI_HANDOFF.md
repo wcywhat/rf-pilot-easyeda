@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（334 项测试；38 个 MCP/Agent 工具；98 条前置体检 + 6 条 PDN/固件协同规则）
+## 二、当前已完成的核心架构与功能（351 项测试；38 个 MCP/Agent/CLI 100% 对称工具；103 条前置体检 + 6 条 PDN/固件协同规则 = 109 条）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -61,8 +61,11 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 334 项自动化与实机测试（无 lceda-pro 时实机项自动 skip）
+# 1. 跑全套 351 项自动化与实机测试（无 lceda-pro 时实机项自动 skip；离线 324 passed, 27 skipped, 0 failed）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
+
+# 1b. 一键生成零构建离线交互式 HTML5+SVG+JS 评委展示页（不改动 cases/）
+$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli showcase --out output/showcase
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\verify_live_reshape.py --out output/live_reshape_verification
@@ -155,3 +158,28 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   - **跨页语义审计**：修复 Rule 4b 负压/运放越轨死代码（`LM358 +IN=-5V` 现必报 `CRITICAL`）；修复 Rule 3 经电源轨误桥接产生的 `PG→EN` 假死锁；Rule 1/4 改为按规范引脚名查数据手册解决 LQFP-48/64 错位；过滤 `3V3_I2C_SCL`/`VDD3V3_EN` 等带电压前缀信号网名；调整 `_EXTRA_DCDC_RE`/`_EXTRA_LDO_RE` 优先级并排除比较器 `TLV70x`；修复防反接 P-MOSFET（`G=GND`）误判、Rule 1 钳位二极管须带 `≥1kΩ` 串阻、Rule 2 `FAN53555`/`TCS4525` 地址分离与 `AT24C16C` 8 地址块碰撞、Rule 3b 低压 EN 过压、以及 Rule 4a ADC 正则边界与 E24 分压下调 `R_bot`。
   - **固件同步与重映射联动**：修复 STM32F4 二分图 DMA 增广路径未回写被顶替请求导致 `post_validation` 失败；隔离 LQFP-48 内置引脚表避免误拒 LQFP-64/100 引脚；按官方手册重校 STM32F1/F405/F411/G4/H7 AF 表；修复 `.ioc` 文件尾无换行拼接损坏、混合 LF/CRLF 与 UTF-8 BOM 补丁；修复 C 宏括号/强转、DTS 连字符属性、Rockchip `RK_FUNC_GPIO`、ESP32 GDMA TX/RX 隔离与 STM32H7 D3 `BDMA` 隔离；加固 `gpio_remap.py`（字典键归一化、斜杠多令牌 `MTDO/IO40`、Section 1 自动迁移锁死与 `esp32_s3` 映射）及 `island_pinmux.py`（DMA 惩罚 `420→150` 防硬件 SPI 降级软模拟、Phase 1b 继承锁定总线外设实例）。
   - **MCP / CLI / 自救提示**：补齐 `OSError`/`BadZipFile` 捕获、`cli.py sync-fw --migrations-json` 容错、清空剩余静默 `except Exception: pass` 并补齐 Wave-2 `recovery_hints.py` 恢复指引。
+
+---
+
+## 九、Wave-3 离线架构瘦身、工程闭环补齐与双线独立红军 `P0=0 / P1=0` 终审签收记录（`wip/wave3-done`）
+
+- **交付状态**：基于 `checkpoint/wave2-done` (`6f25336`) 在 `wip/wave3-done` 分支纯 Python 离线完成全部 Wave-3 架构重构、高 ROI 工程闭环补齐与双线独立红军多轮对抗复审（两线均签发 **`APPROVED: P0=0, P1=0`**）；全仓 **351 项测试**在离线无 `lceda-pro` 环境实测 **`324 passed, 27 skipped, 0 failed`**（`cases/`、`benchmarks/LEADERBOARD.md`、`pyproject.toml` 零改动；全仓修改/新增模块 `pyflakes = 0`、`0` 业务静默 `except: pass`、`0` `SyntaxWarning`）。
+- **核心落地清单**：
+  1. **4 个超胖老文件拆瘦为薄门面（100% 向后兼容与 monkeypatch 路径保留）**：
+     - `src/rf_pilot/eda/lceda_cli.py`：`4,104 → 78` 行（拆出 `lceda_bridge` / `lceda_drc` / `lceda_lcsc` / `lceda_live_canvas` / `lceda_live_sch` / `lceda_live_sch_js`）
+     - `src/rf_pilot/engine/layout_router.py`：`4,195 → 92` 行（拆出 `router_astar` / `router_diff_tune` / `router_silkscreen` / `router_orchestrator`）
+     - `src/rf_pilot/eprj3/parser.py`：`3,221 → 72` 行（拆出 `pcb_reader` / `pcb_patcher` / `pcb_patcher_footprints`）
+     - `src/rf_pilot/engine/cross_pkg_upgrade.py`：`3,168 → 64` 行（拆出 `upgrade_sch_builder` / `upgrade_pcb_helpers` / `upgrade_pcb_layout` / `upgrade_orchestrator`，消除 ~240 行重复自愈代码并统一委托 `self_heal.verify_and_self_heal_pcb`）
+  2. **静默吞错清零与静态 AST 守护**：清剿 `src/rf_pilot/` 全部 `38` 处宽泛静默 `except: pass|continue`（`38 → 0`），新增 `tests/test_code_health_guards.py` 永久守护零静默吞错（含 `ast.Tuple`）、文件行数红线、零 `SyntaxWarning`、4 门面向后兼容、38/38 工具注册零漂移与 7 大器件表零冲突。
+  3. **单一工具真值注册中心 & 38/38 CLI 对称**：新增 `src/rf_pilot/tool_registry.py`（704 行）统一生成 `mcp_server.py`（`2,242 → 1,445` 行）与 `agent/orchestrator.py`（`1,122 → 272` 行）全部 38 工具 Schema 与动态分发；补齐 5 个缺失 CLI 命令（`inspect` / `list-stackups` / `calc-impedance` / `diagnose-diff` / `validate-lceda`）与 `rf-pilot showcase`。
+  4. **精简低 Token `SKILL.md` + `references/` + 团队规则本 `rfpilot.rules.yaml`**：根目录 `SKILL.md` 瘦身至 77 行（意图路由 + 核心流 + 铁律 + 按需索引 `references/tools_catalog.md` / `rules_and_physics.md` / `workflows.md`）；新增零依赖确定性 YAML 解析器与团队规则本 `src/rf_pilot/engine/team_rules.py` + `rfpilot.rules.example.yaml`（5 项团队规则注入 `preflight.py`、`BoardConstraintSet` 严格单向收紧及 `cost_down.py` 白/黑名单联动）。
+  5. **高 ROI 闭环补齐（Phase 2）**：
+     - 7 大嵌入式器件真值表联合核验 `src/rf_pilot/data/verified_parts.py`（根治 `C23182` `47Ω` vs `C23196` `51kΩ`、`C51118` `Extended Part`、`C14259` `MP1584EN` `1000kHz` + `SOIC-8-EP` 9 脚 `EP_GND` 跨表漂移）；
+     - Wave-2 → `reshape_planner` 提案桥 `src/rf_pilot/engine/wave2_reshape_bridge.py`（MLCC 偏压/ADC E24 分压三端同步/热失控/PDN 退耦接入 HITL 提案与无料号改值安全门）；
+     - 物理透明度分层 `model_transparency`（`pdn_impedance.py`、`thermal_mcad.py`、`ir_drop.py` 严格区分 `measured_geometry` 与 `assumed_parameters` + `override_hints`）；
+     - 零构建离线交互式展示页 `src/rf_pilot/report/showcase_report.py`（`rf-pilot showcase`）及 `docs/assets/*.png` 视觉导览升级。
+- **主力机接回后的实机收尾清单**：
+  1. 从 `wip/wave3-done`（或 `wave2-3-done.bundle`）恢复分支并跑全仓实机 `pytest -q`（激活全部 27 项 `lceda-pro` 测试）；
+  2. 跑 15 块野生开源真板回归与 `scripts/verify_live_reshape.py` 实机闭环；
+  3. 同步本机全局技能目录 `C:\Users\Lenovo\...` 的精简 `SKILL.md` + `references/`；
+  4. 实机刷新 `benchmarks/LEADERBOARD.md` 后再合并 `wip/wave3-done` 至 `main`。

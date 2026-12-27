@@ -8,6 +8,8 @@ stream parser + optional pypdf, Markdown tables, or JSON specs) with zero cloud 
 from __future__ import annotations
 
 import json
+import logging
+import subprocess
 import re
 import zlib
 from dataclasses import asdict, dataclass, field
@@ -195,8 +197,8 @@ def extract_pdf_pages_text(pdf_path: str | Path) -> list[tuple[int, str]]:
             pages_out.append((idx, page.extract_text() or ""))
         if any(txt.strip() for _, txt in pages_out):
             return pages_out
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("pypdf extraction failed for %s (%s); trying raw PDF stream fallback.", path, exc)
 
     raw = path.read_bytes()
     # Map PDF object number -> raw body bytes
@@ -1597,13 +1599,13 @@ def ingest_mcu_datasheet(
                 if temp_cli is not None and temp_sid is not None:
                     try:
                         temp_cli.close_session(temp_sid, destroy=True)
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as exc:  # cleanup: best-effort session teardown
+                        logging.getLogger(__name__).debug("temp_cli.close_session(%s) cleanup warning: %s", temp_sid, exc)
                 if temp_host_dir is not None:
                     try:
                         temp_host_dir.cleanup()
-                    except Exception:
-                        pass
+                    except OSError as exc:  # cleanup: best-effort temp dir removal
+                        logging.getLogger(__name__).debug("temp_host_dir.cleanup() warning: %s", exc)
         except Exception as exc:
             live_err = str(exc)
 

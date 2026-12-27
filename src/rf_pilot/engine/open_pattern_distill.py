@@ -9,6 +9,7 @@ and provides an objective `0..100` engineering aesthetic evaluator (`compute_boa
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import statistics
@@ -1278,7 +1279,8 @@ def distill_open_source_board_priors(
                 continue
             try:
                 sdoc = parse_esch2(sf)
-            except Exception:
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                logging.getLogger(__name__).warning("Skipping unreadable schematic %s during distillation: %s", sf, exc)
                 continue
             sm = _extract_schematic_metrics(sdoc)
             if sm["real_component_count"] < 2 and sm["wire_count"] < 2:

@@ -23,6 +23,7 @@ import csv
 import hashlib
 import html
 import json
+import logging
 import math
 import re
 import shutil
@@ -1330,8 +1331,10 @@ def execute_interface_expansion(
                                         _, tip = sch_patcher.doc.get_component_pin_info(sch_comp.id, cand.pin_number)
                                         if tip is not None:
                                             sch_patcher.add_wire([tip, (round(tip[0] + 20.0, 4), tip[1])], net_name=req_net, page_uuid=sch_comp.page_uuid)
-                                except Exception:
-                                    pass
+                                except (AttributeError, KeyError, ValueError, TypeError, RuntimeError) as exc:
+                                    msg_w = f"Schematic wire attach skipped on {mcu_des} pin {cand.pin_number} ({req_net}): {type(exc).__name__}: {exc}"
+                                    logging.getLogger(__name__).warning("%s", msg_w)
+                                    action_logs.append({"type": "sch_wire_warning", "ok": True, "warning": msg_w})
                             if cand.pcb_pad_xy:
                                 anchor_pts.append(cand.pcb_pad_xy)
                             local_allocs.append({"logical_net": req_net, "actual_net": req_net, "mcu": mcu_des, "pin": cand.pin_number, "pin_name": cand.pin_name, "gpio_number": cand.gpio_number, "mode": "idle_pin"})
@@ -1457,8 +1460,8 @@ def execute_interface_expansion(
             if sch_patcher is not None and hasattr(sch_patcher, "add_module_frame"):
                 try:
                     sch_patcher.add_module_frame(410.0, sch_cursor_y - 55.0, max(180.0, sch_x - 380.0), 110.0, sub_name)
-                except Exception:
-                    pass
+                except (AttributeError, ValueError, TypeError, RuntimeError) as exc:
+                    logging.getLogger(__name__).warning("Schematic module frame skipped for %s: %s", sub_name, exc)
             sch_cursor_y += 140.0
             for pn_po in sorted(grp_pushed_nets_off):
                 if pn_po not in new_signal_nets:
@@ -1751,8 +1754,10 @@ def execute_interface_expansion(
                 try:
                     sch_patcher.remap_pin_net(comp.designator or des_t, pin_a, net_a, net_b)
                     sch_patcher.remap_pin_net(comp.designator or des_t, pin_b, net_b, net_a)
-                except Exception:
-                    pass
+                except (AttributeError, KeyError, ValueError, TypeError, RuntimeError) as exc:
+                    msg_w = f"Schematic pin-net swap skipped on {comp.designator or des_t} ({pin_a}/{pin_b}): {type(exc).__name__}: {exc}"
+                    logging.getLogger(__name__).warning("%s", msg_w)
+                    action_logs.append({"type": "sch_remap_warning", "ok": True, "warning": msg_w})
             router = PhysicsAwareAStarRouter(doc, grid_mil=10.0, routing_layers=(1, 2), ref_gnd_layer=inner_gnd, min_clearance_mil=7.5)
             ra = router.route_net_steiner(net_a, patcher, trace_width_mil=8.0, high_speed=True)
             rb = router.route_net_steiner(net_b, patcher, trace_width_mil=8.0, high_speed=True)
@@ -1782,8 +1787,10 @@ def execute_interface_expansion(
             if sch_patcher is not None:
                 try:
                     sch_patcher.update_component_attrs(comp.designator or des_fb, updates)
-                except Exception:
-                    pass
+                except (AttributeError, KeyError, ValueError, TypeError, RuntimeError) as exc:
+                    msg_w = f"Schematic attr update skipped on {comp.designator or des_fb}: {type(exc).__name__}: {exc}"
+                    logging.getLogger(__name__).warning("%s", msg_w)
+                    action_logs.append({"type": "sch_attr_warning", "ok": True, "warning": msg_w})
             added_bom.append({"designator": comp.designator or des_fb, "value": "0R", "package": pkg_code, "lcsc_id": z_lcsc, "part_class": "Basic Part", "mpn": z_mpn})
             action_logs.append({"type": atype, "ok": True, "designator": comp.designator or des_fb, "new_lcsc": z_lcsc, "new_value": "0R", "package": pkg_code})
         else:

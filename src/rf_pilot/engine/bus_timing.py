@@ -29,6 +29,9 @@ and layer-dependent propagation velocity (microstrip vs. stripline) rather than 
 
 from __future__ import annotations
 
+import logging
+from shapely.errors import GEOSException
+
 import math
 import re
 from collections import defaultdict
@@ -1076,8 +1079,8 @@ def _parse_pour_complex_fast(complex_path: list[Any]) -> BaseGeometry | None:
         fast_poly = Polygon(outer.exterior.coords, hole_rings)
         if fast_poly.is_valid and not fast_poly.is_empty:
             return fast_poly
-    except Exception:
-        pass
+    except (GEOSException, ValueError, TypeError) as exc:
+        logging.getLogger(__name__).debug("Fast pour hole polygon assembly fell back to complex parser: %s", exc)
     return parse_complex_polygon(complex_path)
 
 

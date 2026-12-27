@@ -1,6 +1,6 @@
 """Standard MCP Server for RF-Pilot for EasyEDA (stdio / SSE / streamable-http).
 
-Plug directly into Google Antigravity, Claude Code, Cursor, Trae, or JLCEDA's official Agent.
+Plug directly into Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent.
 All heavy electromagnetic math and Shapely collision geometry live in deterministic Python tools
 so even lightweight models across 10+ vendors can orchestrate reliably with zero hallucination.
 """
@@ -323,7 +323,10 @@ def validate_with_lceda_json(
     rebuild_copper: bool = True,
     include_erc: bool = False,
 ) -> dict[str, Any]:
-    """Run official lceda-pro format validate + headless copper repour + native DRC (+ optional Schematic ERC)."""
+    """Run strictly read-only official lceda-pro format validate + temp-copy copper repour + native DRC (+ optional ERC)."""
+    import shutil
+    import tempfile
+
     from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable
 
     if detect_lceda_executable() is None:
@@ -347,16 +350,26 @@ def validate_with_lceda_json(
     native_drc = None
     native_erc = None
     if eprj3_files:
-        if include_erc:
-            erc = cli.run_native_erc(eprj3_files[0], headless=True)
-            native_erc = erc.to_dict()
-        drc = cli.run_native_drc(
-            eprj3_files[0],
-            rf_net=net_name,
-            headless=True,
-            rebuild_copper=rebuild_copper,
-            save_after_rebuild=True,
-        )
+        # Always stage an isolated temporary copy so read-only validation NEVER mutates source project files
+        with tempfile.TemporaryDirectory(prefix="rf_pilot_validate_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            if proj_dir.is_dir():
+                staged_proj = tmp_root / proj_dir.name
+                shutil.copytree(proj_dir, staged_proj)
+                staged_entry = staged_proj / eprj3_files[0].name
+            else:
+                staged_entry = tmp_root / eprj3_files[0].name
+                shutil.copy2(eprj3_files[0], staged_entry)
+            if include_erc:
+                erc = cli.run_native_erc(staged_entry, headless=True)
+                native_erc = erc.to_dict()
+            drc = cli.run_native_drc(
+                staged_entry,
+                rf_net=net_name,
+                headless=True,
+                rebuild_copper=rebuild_copper,
+                save_after_rebuild=False,
+            )
         native_drc = {
             "ran": drc.ran,
             "passed": drc.passed,
@@ -380,95 +393,6 @@ def validate_with_lceda_json(
 
 
 # Register MCP tools cleanly
-@mcp.tool(name="inspect_project")
-def mcp_inspect_project(project_path: str) -> str:
-    """Inspect nets, components, copper layers, and stackup status of an EasyEDA .eprj3/.epcb2 project."""
-    return _mcp_json_with_trace("inspect_project", {"project_path": project_path}, lambda: inspect_project_overview(project_path))
-
-
-@mcp.tool(name="list_stackups")
-def mcp_list_stackups() -> str:
-    """List verified JLCPCB and Rogers stackups and dielectric material constants."""
-    return _mcp_json_with_trace("list_stackups", {}, list_stackups_and_materials)
-
-
-@mcp.tool(name="calculate_impedance")
-def mcp_calculate_impedance(
-    mode: str = "cpwg",
-    target_z0_ohm: float = 50.0,
-    stackup_name: str = "JLC04161H-7628",
-    freq_ghz: float = 2.45,
-    coplanar_gap_mil: float | None = 8.0,
-    width_mil: float | None = None,
-    spacing_mil: float = 6.0,
-) -> str:
-    """Calculate PCB transmission-line width/impedance/loss for microstrip, cpwg, cpw, stripline, coupled_microstrip, or coupled_stripline."""
-    kw = dict(
-        mode=mode,
-        target_z0_ohm=target_z0_ohm,
-        stackup_name=stackup_name,
-        freq_ghz=freq_ghz,
-        coplanar_gap_mil=coplanar_gap_mil,
-        width_mil=width_mil,
-        spacing_mil=spacing_mil,
-    )
-    return _mcp_json_with_trace("calculate_impedance", kw, lambda: calculate_transmission_line(**kw))
-
-
-@mcp.tool(name="diagnose_rf_pcb")
-def mcp_diagnose_rf_pcb(
-    project_path: str,
-    net_name: str = "RF_ANT",
-    freq_ghz: float = 2.45,
-    target_z0_ohm: float = 50.0,
-    stackup_name: str | None = None,
-    z0_tolerance_pct: float = 5.0,
-) -> str:
-    """Run all 10 deterministic RF electromagnetic & geometric PCB health checks."""
-    kw = dict(
-        project_path=project_path,
-        net_name=net_name,
-        freq_ghz=freq_ghz,
-        target_z0_ohm=target_z0_ohm,
-        stackup_name=stackup_name,
-        z0_tolerance_pct=z0_tolerance_pct,
-    )
-    return _mcp_json_with_trace("diagnose_rf_pcb", kw, lambda: diagnose_rf_pcb_json(**kw))
-
-
-@mcp.tool(name="apply_rf_fix")
-def mcp_apply_rf_fix(
-    project_path: str,
-    output_dir: str,
-    net_name: str = "RF_ANT",
-    freq_ghz: float = 2.45,
-    target_z0_ohm: float = 50.0,
-    stackup_name: str | None = None,
-    min_clearance_mil: float = 6.0,
-) -> str:
-    """Apply collision-safe RF width tuning, 45° chamfering, SUTURE stitching/return vias, keepout REGION, and HTML report."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        net_name=net_name,
-        freq_ghz=freq_ghz,
-        target_z0_ohm=target_z0_ohm,
-        stackup_name=stackup_name,
-        min_clearance_mil=min_clearance_mil,
-    )
-    return _mcp_json_with_trace("apply_rf_fix", kw, lambda: apply_rf_fix_json(**kw))
-
-
-@mcp.tool(name="validate_with_lceda")
-def mcp_validate_with_lceda(
-    project_path: str,
-    net_name: str = "RF_ANT",
-    rebuild_copper: bool = True,
-    include_erc: bool = False,
-) -> str:
-    """Run official EasyEDA Pro (lceda-pro) format validate, headless copper repour, native PCB DRC, and optional native Schematic ERC check."""
-    kw = dict(project_path=project_path, net_name=net_name, rebuild_copper=rebuild_copper, include_erc=include_erc)
-    return _mcp_json_with_trace("validate_with_lceda", kw, lambda: validate_with_lceda_json(**kw))
 
 
 def diagnose_diff_pair_json(
@@ -544,50 +468,6 @@ def apply_diff_pair_fix_json(
     }
 
 
-@mcp.tool(name="diagnose_diff_pair")
-def mcp_diagnose_diff_pair(
-    project_path: str,
-    pos_net: str = "USB_DP",
-    neg_net: str = "USB_DM",
-    freq_ghz: float = 0.48,
-    target_zdiff_ohm: float = 90.0,
-    stackup_name: str | None = None,
-) -> str:
-    """Diagnose high-speed differential pair (USB 90Ω / HDMI 100Ω) impedance, length skew, splits, and return vias."""
-    kw = dict(
-        project_path=project_path,
-        pos_net=pos_net,
-        neg_net=neg_net,
-        freq_ghz=freq_ghz,
-        target_zdiff_ohm=target_zdiff_ohm,
-        stackup_name=stackup_name,
-    )
-    return _mcp_json_with_trace("diagnose_diff_pair", kw, lambda: diagnose_diff_pair_json(**kw))
-
-
-@mcp.tool(name="apply_diff_pair_fix")
-def mcp_apply_diff_pair_fix(
-    project_path: str,
-    output_dir: str,
-    pos_net: str = "USB_DP",
-    neg_net: str = "USB_DM",
-    freq_ghz: float = 0.48,
-    target_zdiff_ohm: float = 90.0,
-    stackup_name: str | None = None,
-) -> str:
-    """Tune differential pair trace widths to target Zdiff and auto-place missing GND return-path vias."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        pos_net=pos_net,
-        neg_net=neg_net,
-        freq_ghz=freq_ghz,
-        target_zdiff_ohm=target_zdiff_ohm,
-        stackup_name=stackup_name,
-    )
-    return _mcp_json_with_trace("apply_diff_pair_fix", kw, lambda: apply_diff_pair_fix_json(**kw))
-
-
 def trace_rf_chain_json(project_path: str, max_hops: int = 6) -> dict[str, Any]:
     """Automatically discover RF signal chains (including anonymous nets like $23N14149) from connectors/ICs."""
     files = find_epcb2_files(project_path)
@@ -595,24 +475,11 @@ def trace_rf_chain_json(project_path: str, max_hops: int = 6) -> dict[str, Any]:
     return discover_rf_chains(doc, max_hops=max_hops)
 
 
-@mcp.tool(name="trace_rf_chain")
-def mcp_trace_rf_chain(project_path: str, max_hops: int = 6) -> str:
-    """Auto-discover RF signal chains (connectors -> matching passives -> RF IC), even when RF nets have anonymous names like $23N14149."""
-    kw = {"project_path": project_path, "max_hops": max_hops}
-    return _mcp_json_with_trace("trace_rf_chain", kw, lambda: trace_rf_chain_json(**kw))
-
-
 def extract_circuit_digest_json(project_path: str) -> dict[str, Any]:
     """Extract compact whole-board circuit netlist, power tree, IC pin wiring, RF ABCD matching, and R/L/C BOM values."""
     files = find_epcb2_files(project_path)
     doc = parse_epcb2(files[0])
     return extract_circuit_digest(doc)
-
-
-@mcp.tool(name="extract_circuit_digest")
-def mcp_extract_circuit_digest(project_path: str) -> str:
-    """Extract a compact, zero-coordinate-noise whole-board circuit topology & R/L/C value digest (power tree, IC pin wiring, RF ABCD matching, interfaces) for AI Agent schematic-level reasoning."""
-    return _mcp_json_with_trace("extract_circuit_digest", {"project_path": project_path}, lambda: extract_circuit_digest_json(project_path))
 
 
 def preflight_check_json(project_path: str, output_dir: str | None = None) -> dict[str, Any]:
@@ -627,13 +494,6 @@ def preflight_check_json(project_path: str, output_dir: str | None = None) -> di
         report_path = generate_preflight_html_report(doc, rep, html_target)
         data["report_html"] = str(report_path)
     return data
-
-
-@mcp.tool(name="preflight_check")
-def mcp_preflight_check(project_path: str, output_dir: str | None = None) -> str:
-    """Run Pre-Flight Board Bring-Up Audit (unrouted nets, decoupling cap distance, crystal layout, boot/USB/UART pins, module PCB antenna keepout) and optionally generate SVG report.html."""
-    kw = {"project_path": project_path, "output_dir": output_dir}
-    return _mcp_json_with_trace("preflight_check", kw, lambda: preflight_check_json(**kw))
 
 
 def _discover_differential_pairs(doc: Any) -> list[tuple[str, str]]:
@@ -766,17 +626,6 @@ def inspect_active_easyeda_json(
     return payload
 
 
-@mcp.tool(name="inspect_active_easyeda")
-def mcp_inspect_active_easyeda(
-    output_dir: str = "output/active_easyeda",
-    session_id: str | None = None,
-    freq_ghz: float = 2.45,
-) -> str:
-    """Directly capture the active PCB (read-only) from the currently open EasyEDA client window and run preflight, RF chain discovery, RF/differential diagnosis, and live native DRC."""
-    kw = {"output_dir": output_dir, "session_id": session_id, "freq_ghz": freq_ghz}
-    return _mcp_json_with_trace("inspect_active_easyeda", kw, lambda: inspect_active_easyeda_json(**kw))
-
-
 def highlight_in_easyeda_json(
     designators: list[str] | str | None = None,
     nets: list[str] | str | None = None,
@@ -822,31 +671,6 @@ def highlight_in_easyeda_json(
         return {"ok": False, "error": str(exc)}
 
 
-@mcp.tool(name="highlight_in_easyeda")
-def mcp_highlight_in_easyeda(
-    designators: list[str] | None = None,
-    nets: list[str] | None = None,
-    primitive_ids: list[str] | None = None,
-    location_mil: list[float] | None = None,
-    radius_mil: float = 90.0,
-    message: str = "",
-    clear_only: bool = False,
-    session_id: str | None = None,
-) -> str:
-    """Fly the camera of the currently open EasyEDA PCB window directly to target component designators (e.g. ['U3','C4']), nets (e.g. ['VCC+3.3V']), primitive IDs, or (x, y) mil coordinates, highlight/select them, draw a non-destructive radar target marker, and display an in-app toast alert."""
-    kw = dict(
-        designators=designators,
-        nets=nets,
-        primitive_ids=primitive_ids,
-        location_mil=location_mil,
-        radius_mil=radius_mil,
-        message=message,
-        clear_only=clear_only,
-        session_id=session_id,
-    )
-    return _mcp_json_with_trace("highlight_in_easyeda", kw, lambda: highlight_in_easyeda_json(**kw))
-
-
 def search_lcsc_part_json(
     keyword: str = "",
     value: str = "",
@@ -868,29 +692,6 @@ def search_lcsc_part_json(
         limit=limit,
         session_id=session_id,
     )
-
-
-@mcp.tool(name="search_lcsc_part")
-def mcp_search_lcsc_part(
-    keyword: str = "",
-    value: str = "",
-    package: str = "",
-    min_voltage_v: float | None = None,
-    prefer_basic: bool = True,
-    limit: int = 8,
-    session_id: str | None = None,
-) -> str:
-    """Search real LCSC Mall components (`Cxxxxxx`) in EasyEDA's System Library by value, SMD package (0402/0603/0805), minimum voltage rating, and keyword, prioritizing JLCPCB SMT Basic Parts."""
-    kw = dict(
-        keyword=keyword,
-        value=value,
-        package=package,
-        min_voltage_v=min_voltage_v,
-        prefer_basic=prefer_basic,
-        limit=limit,
-        session_id=session_id,
-    )
-    return _mcp_json_with_trace("search_lcsc_part", kw, lambda: search_lcsc_part_json(**kw))
 
 
 def apply_board_fix_json(
@@ -925,35 +726,6 @@ def apply_board_fix_json(
     return res.to_dict()
 
 
-@mcp.tool(name="apply_board_fix")
-def mcp_apply_board_fix(
-    project_path: str,
-    output_dir: str,
-    fix_module_antennas: bool = True,
-    fix_power_trunks: bool = True,
-    fix_hs_return_vias: bool = True,
-    write_stackup_name: str | None = None,
-    target_power_width_mil: float = 20.0,
-    min_clearance_mil: float = 6.5,
-    apply_to_live_easyeda: bool = False,
-    live_session_id: str | None = None,
-) -> str:
-    """Execute board-level collision-safe repairs (all-layer PROHIBIT cutout for onboard PCB antennas like ESP32, power trunk widening, high-speed clock return vias, LAYER_PHYS stackup write-back), generate `ECO.md` (with LCSC Mall C-numbers) & `board_pins.h`, and optionally apply directly to the open EasyEDA window."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        fix_module_antennas=fix_module_antennas,
-        fix_power_trunks=fix_power_trunks,
-        fix_hs_return_vias=fix_hs_return_vias,
-        write_stackup_name=write_stackup_name,
-        target_power_width_mil=target_power_width_mil,
-        min_clearance_mil=min_clearance_mil,
-        apply_to_live_easyeda=apply_to_live_easyeda,
-        live_session_id=live_session_id,
-    )
-    return _mcp_json_with_trace("apply_board_fix", kw, lambda: apply_board_fix_json(**kw))
-
-
 def sync_bom_and_run_erc_json(
     project_path: str,
     output_dir: str,
@@ -975,29 +747,6 @@ def sync_bom_and_run_erc_json(
         apply_to_live_easyeda=apply_to_live_easyeda,
         live_session_id=live_session_id,
     )
-
-
-@mcp.tool(name="sync_bom_and_run_erc")
-def mcp_sync_bom_and_run_erc(
-    project_path: str,
-    output_dir: str,
-    replacements: list[dict[str, Any]] | None = None,
-    auto_from_findings: bool = True,
-    validate_erc_drc: bool = False,
-    apply_to_live_easyeda: bool = False,
-    live_session_id: str | None = None,
-) -> str:
-    """Synchronize LCSC Mall component replacements (`Cxxxxxx`, Value, Voltage Rating, MPN, Manufacturer) across 3 endpoints — Schematic (`.esch2`/`SCH_PAGE`), PCB (`.epcb2`), and JLCPCB SMT production BOM (`bom_jlcpcb_smt.csv`) + `ECO.md` — and optionally run official EasyEDA native Schematic ERC (`eda.sch_Drc.check`) + PCB DRC (`eda.pcb_Drc.check`) dual sign-off."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        replacements=replacements,
-        auto_from_findings=auto_from_findings,
-        validate_erc_drc=validate_erc_drc,
-        apply_to_live_easyeda=apply_to_live_easyeda,
-        live_session_id=live_session_id,
-    )
-    return _mcp_json_with_trace("sync_bom_and_run_erc", kw, lambda: sync_bom_and_run_erc_json(**kw))
 
 
 def plan_board_reshape_json(
@@ -1052,45 +801,6 @@ def plan_board_reshape_json(
         return {"error": str(exc)}
 
 
-@mcp.tool(name="plan_board_reshape")
-def mcp_plan_board_reshape(
-    project_path: str | None = None,
-    output_dir: str | None = None,
-    goals: list[str] | None = None,
-    include_cost_down: bool = True,
-    include_power_upgrade: bool = True,
-    include_gpio_remap: bool = True,
-    live_session_id: str | None = None,
-    remap_requests: list[dict[str, Any]] | None = None,
-    new_signal_nets: list[str] | None = None,
-    upgrade_requests: list[dict[str, Any]] | None = None,
-    allow_uart0_pins: bool = False,
-    allow_live_lcsc_lookup: bool = False,
-    target_mcu_datasheet: str | None = None,
-    current_mcu_datasheet: str | None = None,
-    mcu_designator: str = "",
-) -> str:
-    """Strictly read-only whole-board audit + tiered Human-in-the-Loop (HITL) reshape proposal across 86-rule preflight checks, JLCPCB Basic Library cost-down, power supply upgrade, safe GPIO auto-remapping, and optional datasheet-driven MCU swap evaluation. Writes `reshape_plan.json`, `reshape_plan.md`, and interactive `report_reshape_plan.html` without mutating any design files."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        goals=goals,
-        include_cost_down=include_cost_down,
-        include_power_upgrade=include_power_upgrade,
-        include_gpio_remap=include_gpio_remap,
-        live_session_id=live_session_id,
-        remap_requests=remap_requests,
-        new_signal_nets=new_signal_nets,
-        upgrade_requests=upgrade_requests,
-        allow_uart0_pins=allow_uart0_pins,
-        allow_live_lcsc_lookup=allow_live_lcsc_lookup,
-        target_mcu_datasheet=target_mcu_datasheet,
-        current_mcu_datasheet=current_mcu_datasheet,
-        mcu_designator=mcu_designator,
-    )
-    return _mcp_json_with_trace("plan_board_reshape", kw, lambda: plan_board_reshape_json(**kw))
-
-
 def execute_board_reshape_json(
     project_path: str,
     output_dir: str,
@@ -1126,41 +836,6 @@ def execute_board_reshape_json(
     )
 
 
-@mcp.tool(name="execute_board_reshape")
-def mcp_execute_board_reshape(
-    project_path: str,
-    output_dir: str,
-    plan_path: str | None = None,
-    plan_dict: dict[str, Any] | None = None,
-    confirmed: bool = False,
-    approved_item_ids: list[str] | None = None,
-    rejected_item_ids: list[str] | None = None,
-    item_overrides: dict[str, dict[str, Any]] | None = None,
-    expected_plan_hash: str | None = None,
-    allow_session_mismatch: bool = False,
-    validate_erc_drc: bool = False,
-    apply_to_live_easyeda: bool = False,
-    live_session_id: str | None = None,
-) -> str:
-    """Execute engineer-confirmed whole-board reshape items (SCH primitives, PCB geometry/pours, GPIO remap, 3-way BOM sync, ECO.md, board_pins.h, optional ERC/DRC & live EasyEDA sync). Strictly refuses mutation (`CONFIRMATION_REQUIRED`) unless `confirmed=True` is explicitly provided."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        plan_path=plan_path,
-        plan_dict=plan_dict,
-        confirmed=confirmed,
-        approved_item_ids=approved_item_ids,
-        rejected_item_ids=rejected_item_ids,
-        item_overrides=item_overrides,
-        expected_plan_hash=expected_plan_hash,
-        allow_session_mismatch=allow_session_mismatch,
-        validate_erc_drc=validate_erc_drc,
-        apply_to_live_easyeda=apply_to_live_easyeda,
-        live_session_id=live_session_id,
-    )
-    return _mcp_json_with_trace("execute_board_reshape", kw, lambda: execute_board_reshape_json(**kw))
-
-
 def ingest_mcu_datasheet_json(
     source_or_part: str,
     allow_live_lcsc: bool = True,
@@ -1185,25 +860,6 @@ def ingest_mcu_datasheet_json(
             "error": str(exc),
             "available_builtin_profiles": list_builtin_mcu_profiles(),
         }
-
-
-@mcp.tool(name="ingest_mcu_datasheet")
-def mcp_ingest_mcu_datasheet(
-    source_or_part: str,
-    allow_live_lcsc: bool = True,
-    prefer_live_lcsc: bool = False,
-    download_pdf: bool = True,
-    session_id: str | None = None,
-) -> str:
-    """Ingest a chip datasheet from: (1) local .pdf/.md/.txt/.json file, (2) built-in verified catalog, or (3) LIVE EasyEDA System Library + official LCSC PDF auto-download by ANY part number or LCSC C-number (e.g. 'STM32F407VET6', 'C28730', 'ESP32-C3', 'C5137636')! Returns complete pinout, VDD, VCAP, 5V FT flags, high-speed SI specs, datasheet_url, cached PDF path, and page citations."""
-    kw = dict(
-        source_or_part=source_or_part,
-        allow_live_lcsc=allow_live_lcsc,
-        prefer_live_lcsc=prefer_live_lcsc,
-        download_pdf=download_pdf,
-        session_id=session_id,
-    )
-    return _mcp_json_with_trace("ingest_mcu_datasheet", kw, lambda: ingest_mcu_datasheet_json(**kw))
 
 
 def evaluate_mcu_swap_json(
@@ -1235,7 +891,7 @@ def evaluate_mcu_swap_json(
             sch_files = find_esch2_files(project_path)
             if sch_files:
                 sch_doc = parse_esch2(sch_files[0])
-        except (FileNotFoundError, Exception):
+        except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
             sch_doc = None
         return engine_evaluate_mcu_swap(
             doc,
@@ -1253,27 +909,6 @@ def evaluate_mcu_swap_json(
         }
     except ValueError as exc:
         return {"error": str(exc)}
-
-
-@mcp.tool(name="evaluate_mcu_swap")
-def mcp_evaluate_mcu_swap(
-    project_path: str,
-    target_datasheet: str,
-    current_datasheet: str | None = None,
-    mcu_designator: str = "",
-    stackup_name: str | None = None,
-    min_clearance_mil: float = 6.5,
-) -> str:
-    """Evaluate an MCU swap against the board's existing PCB/schematic: computes L_crit shift, high-frequency dB insertion loss, timing skew, 5V non-FT burn hazards, VCAP requirements, and same-package vs cross-package reshape items + board_pins_draft.h."""
-    kw = dict(
-        project_path=project_path,
-        target_datasheet=target_datasheet,
-        current_datasheet=current_datasheet,
-        mcu_designator=mcu_designator,
-        stackup_name=stackup_name,
-        min_clearance_mil=min_clearance_mil,
-    )
-    return _mcp_json_with_trace("evaluate_mcu_swap", kw, lambda: evaluate_mcu_swap_json(**kw))
 
 
 def relocate_and_route_pcb_json(
@@ -1331,55 +966,6 @@ def relocate_and_route_pcb_json(
         return {"ok": False, "error": str(exc)}
 
 
-@mcp.tool(name="relocate_and_route_pcb")
-def mcp_relocate_and_route_pcb(
-    project_path: str,
-    component_moves: list[dict[str, Any]] | None = None,
-    reroute_nets: list[str] | None = None,
-    net_rules: dict[str, dict[str, Any]] | None = None,
-    locked_designators: list[str] | None = None,
-    grid_mil: float | None = None,
-    routing_layers: list[int] | str | None = None,
-    ref_gnd_layer: int | None = None,
-    min_clearance_mil: float = 7.0,
-    roi_bbox: list[float] | None = None,
-    auto_lock_core_zones: bool = False,
-    enable_ripup_and_reroute: bool = True,
-    enable_congestion_push: bool = True,
-    add_hs_return_gnd_vias: bool = True,
-    output_dir: str | None = None,
-    confirmed: bool = False,
-    validate_erc_drc: bool = False,
-    apply_to_live_easyeda: bool = False,
-    live_session_id: str | None = None,
-    save_live_after: bool = False,
-) -> str:
-    """Constraint-aware PCB component relocation + custom physics-aware 45° multi-layer A* Steiner router (GND split avoidance, 3W crosstalk repulsion, automatic L1<->L2 crossing vias + HS return GND vias, Rip-up & Reroute, neighbor congestion push, orphan GND reconnection, ROI windowing & core-zone hard locking). Runs read-only in-memory preview (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
-    kw = dict(
-        project_path=project_path,
-        component_moves=component_moves,
-        reroute_nets=reroute_nets,
-        net_rules=net_rules,
-        locked_designators=locked_designators,
-        grid_mil=grid_mil,
-        routing_layers=routing_layers,
-        ref_gnd_layer=ref_gnd_layer,
-        min_clearance_mil=min_clearance_mil,
-        roi_bbox=roi_bbox,
-        auto_lock_core_zones=auto_lock_core_zones,
-        enable_ripup_and_reroute=enable_ripup_and_reroute,
-        enable_congestion_push=enable_congestion_push,
-        add_hs_return_gnd_vias=add_hs_return_gnd_vias,
-        output_dir=output_dir,
-        confirmed=confirmed,
-        validate_erc_drc=validate_erc_drc,
-        apply_to_live_easyeda=apply_to_live_easyeda,
-        live_session_id=live_session_id,
-        save_live_after=save_live_after,
-    )
-    return _mcp_json_with_trace("relocate_and_route_pcb", kw, lambda: relocate_and_route_pcb_json(**kw))
-
-
 def upgrade_mcu_cross_package_json(
     project_path: str,
     target_mcu: str,
@@ -1410,35 +996,6 @@ def upgrade_mcu_cross_package_json(
         return {"ok": False, "error": str(exc)}
 
 
-@mcp.tool(name="upgrade_mcu_cross_package")
-def mcp_upgrade_mcu_cross_package(
-    project_path: str,
-    target_mcu: str,
-    output_dir: str = "output/mcu_cross_upgrade",
-    mcu_designator: str = "",
-    allow_board_expand: bool = True,
-    stackup_name: str = "JLC04161H-3313",
-    preserve_peripheral_islands: str = "auto",
-    engineer_requirements: dict[str, Any] | None = None,
-    confirmed: bool = False,
-    validate_erc_drc: bool = True,
-) -> str:
-    """Reusable cross-package / cross-architecture MCU upgrade engine: automatically preserves custom source peripheral islands (`preserve_peripheral_islands="auto"` / `"true"`, freezing business peripherals & internal copper traces while executing hardware-capability pinmux + incremental surgery + optional `engineer_requirements` like `upgrade_to_4layer` / `power_swap` / `add_subcircuits`), or builds framed directly-wired hierarchical schematics + tight macro-cell River-Routed & Glossed 4-layer PCBs on dev boards, verified via native EasyEDA ERC/DRC + 87-rule preflight. Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
-    kw = dict(
-        project_path=project_path,
-        target_mcu=target_mcu,
-        output_dir=output_dir,
-        mcu_designator=mcu_designator,
-        allow_board_expand=allow_board_expand,
-        stackup_name=stackup_name,
-        preserve_peripheral_islands=preserve_peripheral_islands,
-        engineer_requirements=engineer_requirements,
-        confirmed=confirmed,
-        validate_erc_drc=validate_erc_drc,
-    )
-    return _mcp_json_with_trace("upgrade_mcu_cross_package", kw, lambda: upgrade_mcu_cross_package_json(**kw))
-
-
 def plan_power_topology_swap_json(
     project_path: str,
     regulator_designator: str = "",
@@ -1465,33 +1022,6 @@ def plan_power_topology_swap_json(
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
-
-
-@mcp.tool(name="plan_power_topology_swap")
-def mcp_plan_power_topology_swap(
-    project_path: str,
-    regulator_designator: str = "",
-    target_regulator: str = "",
-    vin_v: float | None = None,
-    vout_v: float | None = None,
-    load_current_ma: float | None = None,
-    low_noise_analog: bool = False,
-    vref_override: float | None = None,
-    allow_live_lcsc: bool = False,
-) -> str:
-    """Strictly read-only bidirectional power topology advisor (`LDO -> Buck/Boost DCDC` or `DCDC -> low-noise LDO`): detects regulator IC & Vin/Vout rails, computes thermal loss & junction temperature rise, ranks verified LCSC Basic/Extended candidates, solves exact E24 feedback divider & shielded power inductor, and enforces Vref/PMIC safety guards without modifying disk."""
-    kw = dict(
-        project_path=project_path,
-        regulator_designator=regulator_designator,
-        target_regulator=target_regulator,
-        vin_v=vin_v,
-        vout_v=vout_v,
-        load_current_ma=load_current_ma,
-        low_noise_analog=low_noise_analog,
-        vref_override=vref_override,
-        allow_live_lcsc=allow_live_lcsc,
-    )
-    return _mcp_json_with_trace("plan_power_topology_swap", kw, lambda: plan_power_topology_swap_json(**kw))
 
 
 def execute_power_topology_swap_json(
@@ -1528,39 +1058,6 @@ def execute_power_topology_swap_json(
         return {"ok": False, "error": str(exc)}
 
 
-@mcp.tool(name="execute_power_topology_swap")
-def mcp_execute_power_topology_swap(
-    project_path: str,
-    output_dir: str = "output/power_topology_swap",
-    regulator_designator: str = "",
-    target_regulator: str = "",
-    vin_v: float | None = None,
-    vout_v: float | None = None,
-    load_current_ma: float | None = None,
-    low_noise_analog: bool = False,
-    vref_override: float | None = None,
-    allow_live_lcsc: bool = False,
-    confirmed: bool = False,
-    validate_erc_drc: bool = True,
-) -> str:
-    """Execute bidirectional `LDO <-> Buck/Boost DCDC` sub-circuit replacement (schematic + low-hot-loop PCB island + single-layer SW copper + E24 FB divider + shielded inductor + Schottky diode for async DCDC + JLCPCB BOM/ECO/HTML + official `lceda-pro` format validate & native DRC). Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        regulator_designator=regulator_designator,
-        target_regulator=target_regulator,
-        vin_v=vin_v,
-        vout_v=vout_v,
-        load_current_ma=load_current_ma,
-        low_noise_analog=low_noise_analog,
-        vref_override=vref_override,
-        allow_live_lcsc=allow_live_lcsc,
-        confirmed=confirmed,
-        validate_erc_drc=validate_erc_drc,
-    )
-    return _mcp_json_with_trace("execute_power_topology_swap", kw, lambda: execute_power_topology_swap_json(**kw))
-
-
 def plan_interface_expansion_json(
     project_path: str,
     actions: list[dict[str, Any]] | None = None,
@@ -1570,16 +1067,6 @@ def plan_interface_expansion_json(
         return engine_plan_interface_expansion(project_path=project_path, actions=actions)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
-
-
-@mcp.tool(name="plan_interface_expansion")
-def mcp_plan_interface_expansion(
-    project_path: str,
-    actions: list[dict[str, Any]] | None = None,
-) -> str:
-    """Strictly read-only planner for UNIVERSAL declarative sub-circuit expansion (`add_subcircuit` for ANY peripheral: I2C OLED, LED + current-limiting resistor, tactile button, buzzer driver, sensor, SD card, CAN, RS485, etc.), inline ESD/TVS (`USBLC6-2SC6`, `SRV05-4`, `SM712`), `swap_net_pair`, and `ferrite_bead_to_0ohm`. Reports detected power rails, primary MCU, safe idle & breakout-tap GPIO counts without modifying disk."""
-    kw = dict(project_path=project_path, actions=actions)
-    return _mcp_json_with_trace("plan_interface_expansion", kw, lambda: plan_interface_expansion_json(**kw))
 
 
 def execute_interface_expansion_json(
@@ -1602,25 +1089,6 @@ def execute_interface_expansion_json(
         return {"ok": False, "error": str(exc)}
 
 
-@mcp.tool(name="execute_interface_expansion")
-def mcp_execute_interface_expansion(
-    project_path: str,
-    actions: list[dict[str, Any]],
-    output_dir: str = "output/interface_expansion",
-    confirmed: bool = False,
-    validate_erc_drc: bool = True,
-) -> str:
-    """HITL-gated UNIVERSAL declarative sub-circuit synthesizer (`{"type":"add_subcircuit","name":...,"placement_hint":"board_edge|near_mcu|auto","mcu_pin_requests":[{"net":...}],"components":[{"role":...,"prefix":...,"value":...,"package":...,"lcsc_id":...,"pins":{...}}]}` — supports ANY peripheral: OLED, LED, button, sensor, buzzer, SD card, CAN, RS485...), plus inline ESD/TVS, `swap_net_pair`, and `ferrite_bead_to_0ohm`. Automatically allocates safe MCU GPIOs (never stealing Flash/PSRAM/Strapping/SWD/USB), updates SCH + PCB + BOM + `board_pins.h`, routes via shared `BoardConstraintSet` + 45° A*, and runs the global unified 86-rule + native DRC self-healing delivery gate (`self_heal_rounds`). Strictly read-only unless `confirmed=True`."""
-    kw = dict(
-        project_path=project_path,
-        actions=actions,
-        output_dir=output_dir,
-        confirmed=confirmed,
-        validate_erc_drc=validate_erc_drc,
-    )
-    return _mcp_json_with_trace("execute_interface_expansion", kw, lambda: execute_interface_expansion_json(**kw))
-
-
 def plan_2layer_to_4layer_upgrade_json(
     project_path: str,
     stackup_name: str = "JLC04161H-3313",
@@ -1635,17 +1103,6 @@ def plan_2layer_to_4layer_upgrade_json(
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
-
-
-@mcp.tool(name="plan_2layer_to_4layer_upgrade")
-def mcp_plan_2layer_to_4layer_upgrade(
-    project_path: str,
-    stackup_name: str = "JLC04161H-3313",
-    inner_pwr_net: str = "",
-) -> str:
-    """Strictly read-only evaluator comparing current 2-layer board against 4-layer stackup (`JLC04161H-3313` / `7628`): reports 50Ω RF width slimming, HS reference-GND coverage gain, SMD GND pads to via-attach, and primary power net for `L17`."""
-    kw = dict(project_path=project_path, stackup_name=stackup_name, inner_pwr_net=inner_pwr_net)
-    return _mcp_json_with_trace("plan_2layer_to_4layer_upgrade", kw, lambda: plan_2layer_to_4layer_upgrade_json(**kw))
 
 
 def execute_2layer_to_4layer_upgrade_json(
@@ -1676,35 +1133,6 @@ def execute_2layer_to_4layer_upgrade_json(
         return {"ok": False, "error": str(exc)}
 
 
-@mcp.tool(name="execute_2layer_to_4layer_upgrade")
-def mcp_execute_2layer_to_4layer_upgrade(
-    project_path: str,
-    output_dir: str = "output/upgrade_2l_to_4l",
-    stackup_name: str = "JLC04161H-3313",
-    inner_pwr_net: str = "",
-    strip_redundant_outer_gnd_traces: bool = True,
-    retune_rf_and_diff_widths: bool = True,
-    add_edge_shield_vias: bool = True,
-    confirmed: bool = False,
-    validate_erc_drc: bool = True,
-) -> str:
-    """Upgrade a 2-layer EasyEDA Pro PCB to a 4-layer stackup (`L1 / L15 GND / L17 PWR / L2`, `JLC04161H-3313` `LAYER_PHYS`, full inner pours honoring `PROHIBIT` keepouts, collision-free SMD GND vias, safe outer GND trace stripping with 0 orphans, 50Ω/90Ω width slimming, perimeter `SUTURE` fence, and official `lceda-pro` format validate + repour + native DRC). Strictly read-only unless `confirmed=True`."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        stackup_name=stackup_name,
-        inner_pwr_net=inner_pwr_net,
-        strip_redundant_outer_gnd_traces=strip_redundant_outer_gnd_traces,
-        retune_rf_and_diff_widths=retune_rf_and_diff_widths,
-        add_edge_shield_vias=add_edge_shield_vias,
-        confirmed=confirmed,
-        validate_erc_drc=validate_erc_drc,
-    )
-    return _mcp_json_with_trace(
-        "execute_2layer_to_4layer_upgrade", kw, lambda: execute_2layer_to_4layer_upgrade_json(**kw)
-    )
-
-
 def export_manufacturing_pack_json(
     project_path: str,
     output_dir: str = "output/manufacturing_pack",
@@ -1723,25 +1151,6 @@ def export_manufacturing_pack_json(
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
-
-
-@mcp.tool(name="export_manufacturing_pack")
-def mcp_export_manufacturing_pack(
-    project_path: str,
-    output_dir: str = "output/manufacturing_pack",
-    force: bool = False,
-    run_lceda_export: bool = True,
-    include_3d_step: bool = False,
-) -> str:
-    """Export a JLCPCB manufacturing pack (official Gerber ZIP + drill, SMT BOM, CPL, `fab_notes.md`, optional 3D STEP) from an `.eprj3` project without modifying it. Safety gate: returns `BLOCKED_BY_DRC` and writes nothing when format validation fails, clearance errors exist, or the native DRC could not run. Set `force=True` ONLY after the engineer explicitly accepts the reported blocking reasons."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        force=force,
-        run_lceda_export=run_lceda_export,
-        include_3d_step=include_3d_step,
-    )
-    return _mcp_json_with_trace("export_manufacturing_pack", kw, lambda: export_manufacturing_pack_json(**kw))
 
 
 def audit_highspeed_bus_and_pmic_json(
@@ -1781,21 +1190,6 @@ def audit_highspeed_bus_and_pmic_json(
         return {"ok": False, "error": str(exc)}
 
 
-@mcp.tool(name="audit_highspeed_bus_and_pmic")
-def mcp_audit_highspeed_bus_and_pmic(
-    project_path: str,
-    max_skew_overrides: dict[str, float] | None = None,
-    rail_currents_a: dict[str, float] | None = None,
-) -> str:
-    """Strictly read-only 6–8+ layer High-Speed Bus Timing & PMIC/BGA Power Auditor: computes exact stackup layer propagation delay (ps/mil), catches cross-layer velocity traps, inner stripline dual-reference-plane splits, GHz via-stub quarter-wave resonances, multi-rail PMIC/DC-DC power trees, core power via-array ampacity, BGA backside HF decoupling coverage, and hard-locked BGA/DDR/PMIC core zones."""
-    kw = dict(
-        project_path=project_path,
-        max_skew_overrides=max_skew_overrides,
-        rail_currents_a=rail_currents_a,
-    )
-    return _mcp_json_with_trace("audit_highspeed_bus_and_pmic", kw, lambda: audit_highspeed_bus_and_pmic_json(**kw))
-
-
 def tune_bus_group_delay_json(
     project_path: str,
     group_name: str = "",
@@ -1832,35 +1226,6 @@ def tune_bus_group_delay_json(
         return {"ok": False, "error": str(exc)}
 
 
-@mcp.tool(name="tune_bus_group_delay")
-def mcp_tune_bus_group_delay(
-    project_path: str,
-    group_name: str = "",
-    target_nets: list[str] | None = None,
-    target_max_skew_ps: float | None = None,
-    min_clearance_mil: float = 5.0,
-    lock_core_zones: bool = True,
-    roi_bbox: list[float] | None = None,
-    output_dir: str = "",
-    confirmed: bool = False,
-    validate_erc_drc: bool = False,
-) -> str:
-    """HITL-gated picosecond-domain (ps) 45° serpentine bus delay tuner: compensates true layer-dependent Time-of-Flight skew across outer microstrip and inner stripline layers using STRtree collision avoidance, automatically hard-locks BGA/DDR/PMIC core zones (`lock_core_zones=True`), and emits `report_bus_tune.html` + `ECO.md`. Strictly read-only (`CONFIRMATION_REQUIRED`) unless `confirmed=True`."""
-    kw = dict(
-        project_path=project_path,
-        group_name=group_name,
-        target_nets=target_nets,
-        target_max_skew_ps=target_max_skew_ps,
-        min_clearance_mil=min_clearance_mil,
-        lock_core_zones=lock_core_zones,
-        roi_bbox=roi_bbox,
-        output_dir=output_dir,
-        confirmed=confirmed,
-        validate_erc_drc=validate_erc_drc,
-    )
-    return _mcp_json_with_trace("tune_bus_group_delay", kw, lambda: tune_bus_group_delay_json(**kw))
-
-
 def visual_board_review_json(
     project_path: str,
     output_dir: str = "output/visual_review",
@@ -1886,27 +1251,6 @@ def visual_board_review_json(
         return enrich_tool_response_with_recovery("visual_board_review", {"ok": False, "error": str(exc)})
 
 
-@mcp.tool(name="visual_board_review")
-def mcp_visual_board_review(
-    project_path: str,
-    output_dir: str = "output/visual_review",
-    auto_refine: bool = True,
-    confirmed: bool = False,
-    vision_provider: str = "auto",
-    max_silk_drift_mil: float = 115.0,
-) -> str:
-    """Multimodal 'Human-Eye' Visual Board Review & 1-Pass Aesthetic Auto-Refiner: exports real high-res Schematic & rendered PCB PNGs via `lceda-pro`, combines multimodal vision + deterministic geometric aesthetic inspection to catch schematic text-on-wire overlaps, drifted/ambiguous PCB silkscreen designators, and chaotic silkscreen orientation missed by electrical DRC. Runs read-only (`CONFIRMATION_REQUIRED` / `AUDIT_ONLY`) unless `confirmed=True`, and emits `before_vs_after_closeup.png` + `report_visual_review.html`."""
-    kw = dict(
-        project_path=project_path,
-        output_dir=output_dir,
-        auto_refine=auto_refine,
-        confirmed=confirmed,
-        vision_provider=vision_provider,
-        max_silk_drift_mil=max_silk_drift_mil,
-    )
-    return _mcp_json_with_trace("visual_board_review", kw, lambda: visual_board_review_json(**kw))
-
-
 def diff_project_versions_json(
     old_project_path: str,
     new_project_path: str,
@@ -1929,25 +1273,6 @@ def diff_project_versions_json(
         return enrich_tool_response_with_recovery("diff_project_versions", {"ok": False, "error": str(exc)})
 
 
-@mcp.tool(name="diff_project_versions")
-def mcp_diff_project_versions(
-    old_project_path: str,
-    new_project_path: str,
-    output_dir: str = "output/project_diff",
-    run_preflight_diff: bool = True,
-    run_bus_timing_diff: bool = True,
-) -> str:
-    """Strictly read-only V1 vs V2 Engineering Revision Diff: compares any two EasyEDA revisions (AI-reshaped or human-edited) across BOM add/remove/modify + JLCPCB Extended Feeder fee delta, netlist & MCU pin migration table, per-net trace width/length/layer/via/impedance & picosecond ToF/Skew delta, and 86-rule preflight risk convergence, emitting JSON, Markdown, dual-pane `report_project_diff.html`, and `project_diff_visual.png`."""
-    kw = dict(
-        old_project_path=old_project_path,
-        new_project_path=new_project_path,
-        output_dir=output_dir,
-        run_preflight_diff=run_preflight_diff,
-        run_bus_timing_diff=run_bus_timing_diff,
-    )
-    return _mcp_json_with_trace("diff_project_versions", kw, lambda: diff_project_versions_json(**kw))
-
-
 def pull_workspace_project_json(
     project_name_or_uuid: str = "",
     output_dir: str = "output/pulled_workspace_project",
@@ -1965,23 +1290,6 @@ def pull_workspace_project_json(
         return enrich_tool_response_with_recovery("pull_workspace_project", res)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return enrich_tool_response_with_recovery("pull_workspace_project", {"ok": False, "error": str(exc)})
-
-
-@mcp.tool(name="pull_workspace_project")
-def mcp_pull_workspace_project(
-    project_name_or_uuid: str = "",
-    output_dir: str = "output/pulled_workspace_project",
-    list_only: bool = False,
-    session_id: str | None = None,
-) -> str:
-    """List (`list_only=True`) or pull a project by name/UUID from the currently open EasyEDA desktop workspace (`dmt_Team` / `dmt_Project` / `getProjectFileByProjectUuid`) into an isolated local `.eprj3` folder without calling `openProject()` over unsaved user tabs."""
-    kw = dict(
-        project_name_or_uuid=project_name_or_uuid,
-        output_dir=output_dir,
-        list_only=list_only,
-        session_id=session_id,
-    )
-    return _mcp_json_with_trace("pull_workspace_project", kw, lambda: pull_workspace_project_json(**kw))
 
 
 def find_alternative_part_json(
@@ -2009,31 +1317,6 @@ def find_alternative_part_json(
         return enrich_tool_response_with_recovery("find_alternative_part", res)
     except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
         return enrich_tool_response_with_recovery("find_alternative_part", {"ok": False, "error": str(exc)})
-
-
-@mcp.tool(name="find_alternative_part")
-def mcp_find_alternative_part(
-    part_or_lcsc: str = "",
-    project_path: str = "",
-    designator: str = "",
-    prefer_domestic: bool = True,
-    prefer_basic_library: bool = True,
-    allow_non_pin_to_pin: bool = True,
-    board_qty: int = 5,
-    allow_live_lcsc: bool = False,
-) -> str:
-    """Strictly read-only Supply-Chain Alternative Part & MLCC DC-Bias Auditor (#35): ranks verified domestic/JLCPCB Basic drop-in and cross-topology substitutes (pinout diff, board Vin/Vout gating, Vref/fsw E24 feedback & inductor retuning, batch BOM + feeder fee delta CNY), and when `project_path` is provided also audits whole-board BOM supply-chain concentration and Class-II MLCC DC-bias derating (`MLCC_DC_BIAS_DERATING_CRITICAL`)."""
-    kw = dict(
-        part_or_lcsc=part_or_lcsc,
-        project_path=project_path,
-        designator=designator,
-        prefer_domestic=prefer_domestic,
-        prefer_basic_library=prefer_basic_library,
-        allow_non_pin_to_pin=allow_non_pin_to_pin,
-        board_qty=board_qty,
-        allow_live_lcsc=allow_live_lcsc,
-    )
-    return _mcp_json_with_trace("find_alternative_part", kw, lambda: find_alternative_part_json(**kw))
 
 
 def audit_thermal_and_mcad_json(
@@ -2091,41 +1374,6 @@ def audit_thermal_and_mcad_json(
         return enrich_tool_response_with_recovery("audit_thermal_and_mcad", {"ok": False, "error": str(exc)})
 
 
-@mcp.tool(name="audit_thermal_and_mcad")
-def mcp_audit_thermal_and_mcad(
-    project_path: str,
-    ambient_temp_c: float = 25.0,
-    tj_max_c: float = 125.0,
-    tj_warn_c: float = 100.0,
-    rail_load_overrides_ma: dict[str, float] | None = None,
-    explicit_anchors: list[str] | None = None,
-    include_ui_controls: bool = True,
-    max_top_z_mm: float | None = None,
-    max_bottom_z_mm: float | None = None,
-    height_zones: list[dict[str, Any]] | None = None,
-    explicit_mating_envelopes: list[dict[str, Any]] | None = None,
-    forbid_board_overhang: bool = False,
-    output_dir: str = "",
-) -> str:
-    """Strictly read-only Steady-State Thermal Physics & 3D MCAD / Daughterboard Overhang Auditor (#36): computes power IC copper heatsink area, thermal via counts, effective Theta_JA and steady-state junction temperature T_J (`THERMAL_RUNAWAY_RISK`), detects locked mechanical anchors (mounting holes, edge USB/SMA/DC jacks, buttons), audits 3D Z-height envelopes (`MCAD_Z_HEIGHT_EXCEEDED`), and checks 3D plug-in OLED/daughterboard overhang & UI actuation collisions (`MCAD_MATING_OVERHANG_COLLISION`, `UI_ACTUATION_BLOCKED_BY_OVERHANG`, `MCAD_CONNECTOR_MATING_BLOCKED`), optionally rendering dual-pane SVG HTML + Pillow PNG maps."""
-    kw = dict(
-        project_path=project_path,
-        ambient_temp_c=ambient_temp_c,
-        tj_max_c=tj_max_c,
-        tj_warn_c=tj_warn_c,
-        rail_load_overrides_ma=rail_load_overrides_ma,
-        explicit_anchors=explicit_anchors,
-        include_ui_controls=include_ui_controls,
-        max_top_z_mm=max_top_z_mm,
-        max_bottom_z_mm=max_bottom_z_mm,
-        height_zones=height_zones,
-        explicit_mating_envelopes=explicit_mating_envelopes,
-        forbid_board_overhang=forbid_board_overhang,
-        output_dir=output_dir,
-    )
-    return _mcp_json_with_trace("audit_thermal_and_mcad", kw, lambda: audit_thermal_and_mcad_json(**kw))
-
-
 def sync_firmware_pinmux_json(
     firmware_path: str,
     project_path: str = "",
@@ -2149,29 +1397,6 @@ def sync_firmware_pinmux_json(
         return enrich_tool_response_with_recovery("sync_firmware_pinmux", {"ok": True, **res})
     except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
         return enrich_tool_response_with_recovery("sync_firmware_pinmux", {"ok": False, "error": str(exc)})
-
-
-@mcp.tool(name="sync_firmware_pinmux")
-def mcp_sync_firmware_pinmux(
-    firmware_path: str,
-    project_path: str = "",
-    before_project_path: str = "",
-    pin_migrations: list[dict[str, str]] | None = None,
-    target_mcu: str = "",
-    output_dir: str = "",
-    apply_in_place: bool = False,
-) -> str:
-    """Hardware-Firmware Bidirectional Pinmux, AF/DMA Conflict Validator & `git apply` Patch Engine (#37): parses STM32CubeMX `.ioc`, Linux/Zephyr DeviceTree `.dts`/`.dtsi`, and ESP-IDF/C `pins.h`, validates datasheet AF multiplexing (`FW_PIN_AF_INCOMPATIBLE`), double-assigned pins (`FW_PIN_DOUBLE_ASSIGNED`), bus instance splits (`FW_PERIPHERAL_INSTANCE_SPLIT`), and DMA stream/channel collisions (`FW_DMA_CHANNEL_CONFLICT`) with automatic collision-free stream reallocation, and emits `board_pins.h` + standard `git apply`-compatible `pinmux_diff.patch` (never mutates original firmware file unless `apply_in_place=True`)."""
-    kw = dict(
-        firmware_path=firmware_path,
-        project_path=project_path,
-        before_project_path=before_project_path,
-        pin_migrations=pin_migrations,
-        target_mcu=target_mcu,
-        output_dir=output_dir,
-        apply_in_place=apply_in_place,
-    )
-    return _mcp_json_with_trace("sync_firmware_pinmux", kw, lambda: sync_firmware_pinmux_json(**kw))
 
 
 def analyze_pdn_impedance_json(
@@ -2205,33 +1430,11 @@ def analyze_pdn_impedance_json(
         return enrich_tool_response_with_recovery("analyze_pdn_impedance", {"ok": False, "error": str(exc)})
 
 
-@mcp.tool(name="analyze_pdn_impedance")
-def mcp_analyze_pdn_impedance(
-    project_path: str,
-    power_net: str = "",
-    vdd_override_v: float | None = None,
-    transient_current_a: float | None = None,
-    ripple_tolerance_pct: float = 5.0,
-    f_min_hz: float = 10000.0,
-    f_max_hz: float = 500000000.0,
-    num_points: int = 400,
-    apply_dc_bias_derating: bool = True,
-    output_dir: str = "",
-) -> str:
-    """Strictly read-only 10 kHz – 500 MHz Frequency-Domain PDN Target Impedance & Anti-Resonance Solver (#38): extracts shunt decoupling capacitors with MLCC DC-bias derating C_eff(Vdd), ESR(f), mounting/via/spreading loop inductance L_loop, VRM RL branch, and inter-plane capacitance C_plane, locates parallel anti-resonance spikes (`PDN_ANTI_RESONANCE_SPIKE`, `PDN_TARGET_IMPEDANCE_EXCEEDED`), synthesizes LCSC Basic Part bridging decoupling plans, and optionally exports dark-mode SVG HTML + 1600x960 Pillow PNG impedance profiles. Note: `transient_current_a` is the dynamic step current `Delta_I_step` (A) used directly in `Z_target = Vdd * ripple_tolerance_pct% / Delta_I_step`."""
-    kw = dict(
-        project_path=project_path,
-        power_net=power_net,
-        vdd_override_v=vdd_override_v,
-        transient_current_a=transient_current_a,
-        ripple_tolerance_pct=ripple_tolerance_pct,
-        f_min_hz=f_min_hz,
-        f_max_hz=f_max_hz,
-        num_points=num_points,
-        apply_dc_bias_derating=apply_dc_bias_derating,
-        output_dir=output_dir,
-    )
-    return _mcp_json_with_trace("analyze_pdn_impedance", kw, lambda: analyze_pdn_impedance_json(**kw))
+# Register all 38 MCP tools from the Single Source of Truth (`rf_pilot.tool_registry`)
+# and bind backward-compatible module-level `mcp_<tool_name>` callables.
+from rf_pilot.tool_registry import register_mcp_tools as _register_mcp_tools
+
+_REGISTERED_MCP_TOOLS = _register_mcp_tools(mcp, globals(), _mcp_json_with_trace)
 
 
 def run_mcp_server(transport: str = "stdio") -> None:

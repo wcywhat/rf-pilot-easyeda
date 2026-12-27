@@ -10,14 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import tempfile
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, box
 
 from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable, search_lcsc_components
@@ -26,7 +27,7 @@ from rf_pilot.eprj3.sch_parser import SafeEschPatcher, SchematicDocument, find_e
 from rf_pilot.physics.impedance import max_stitching_via_pitch_mil, solve_width_for_impedance_mil
 from rf_pilot.physics.stackups import JLCPCB_STACKUPS, resolve_stackup
 from rf_pilot.report.html_report import generate_preflight_html_report
-from .analyzer import analyze_rf_pcb, detect_antenna_zone, detect_sharp_corners
+from .analyzer import analyze_rf_pcb, detect_antenna_zone
 from .board_surgery import (
     _compute_module_antenna_keepout_targets,
     _render_eco_markdown,
@@ -40,14 +41,12 @@ from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .gpio_remap import apply_gpio_remap_item, build_gpio_remap_reshape_items
 from .grounding_si import audit_high_speed_return_paths
 from .mcu_swap import evaluate_mcu_swap
-from .pi_emc import check_power_trunk_capacity
 from .power_upgrade import (
-    _find_catalog_part,
     _pick_free_sch_spot,
     build_power_upgrade_reshape_items,
     plan_added_passive_auto_connections,
 )
-from .preflight import PreflightFinding, PreflightReport, _match_pad_to_comp, run_preflight_audit
+from .preflight import PreflightReport, run_preflight_audit
 from .rf_chain import _build_comp_net_maps, discover_rf_chains
 from .rlc_audit import classify_component_role, parse_capacitance_farad
 
@@ -472,8 +471,8 @@ def _build_preflight_and_rf_items(
                                     "adjustable_fields": ["target_z0_ohm", "freq_ghz", "min_clearance_mil"],
                                 }
                             )
-                    except Exception:
-                        pass
+                    except (ValueError, TypeError, ZeroDivisionError, RuntimeError, GEOSException) as exc:
+                        logging.getLogger(__name__).warning("RF chain analysis skipped during reshape plan: %s", exc)
 
         for p_net, n_net in _detect_diff_pairs(doc):
             try:
@@ -504,8 +503,8 @@ def _build_preflight_and_rf_items(
                             "adjustable_fields": ["target_zdiff_ohm", "min_clearance_mil"],
                         }
                     )
-            except Exception:
-                pass
+            except (ValueError, TypeError, ZeroDivisionError, RuntimeError, GEOSException) as exc:
+                logging.getLogger(__name__).warning("Diff-pair analysis skipped for %s/%s during reshape plan: %s", p_net, n_net, exc)
 
     # Remaining non-automatable Preflight findings -> MANUAL_REVIEW
     if include_preflight:
@@ -640,6 +639,23 @@ def plan_board_reshape(
         )
         covered_keys |= gpio_covered
         raw_items.extend(gpio_items)
+
+    if want_preflight or want_rf or want_power or want_cost:
+        from .wave2_reshape_bridge import build_wave2_reshape_items
+
+        w2_items, w2_prot = build_wave2_reshape_items(
+            doc,
+            preflight_report,
+            covered_keys,
+            protected_designators=prot_des,
+            include_pdn_bridge=want_power,
+        )
+        # Always propagate MLCC / ADC divider protections BEFORE cost_down runs
+        prot_des |= w2_prot
+        if want_preflight or want_rf:
+            raw_items.extend(w2_items)
+        elif want_power:
+            raw_items.extend(it for it in w2_items if it.get("domain") == "power_upgrade")
 
     if want_preflight or want_rf:
         pf_rf_items, extra_prot = _build_preflight_and_rf_items(
@@ -848,8 +864,9 @@ def plan_board_reshape(
 
             html_path = generate_reshape_plan_html_report(plan_dict, out_root / "report_reshape_plan.html")
             plan_dict["plan_html_path"] = str(html_path)
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning("Failed generating reshape plan HTML report: %s", exc)
+            plan_dict.setdefault("warnings", []).append(f"plan_html_report_failed: {type(exc).__name__}: {exc}")
 
     return plan_dict
 
@@ -1277,13 +1294,28 @@ def execute_board_reshape(
             if not des:
                 skipped_items.append({"item_id": iid, "reason": "missing_designator"})
                 continue
+            comp = des_to_comp.get(des.upper())
+            new_val = str(params.get("value") or "").strip()
+            new_lcsc = str(params.get("lcsc_id") or "").strip()
+            cur_val = str((comp.attrs.get("Value") if comp is not None else "") or "").strip()
+            cur_lcsc = str(
+                (comp.attrs.get("Supplier Part") or comp.attrs.get("LCSC Part") or comp.attrs.get("LCSC") or "")
+                if comp is not None
+                else ""
+            ).strip()
+            if new_val and cur_val and new_val.upper() != cur_val.upper() and not new_lcsc and cur_lcsc:
+                skipped_items.append({"item_id": iid, "reason": "value_change_requires_matching_lcsc_id"})
+                eco_warnings.append(
+                    f"[{iid}] 拒绝无匹配 LCSC 料号直接改写 {des} Value ({cur_val} → {new_val})，防止保留旧料号 {cur_lcsc} 导致 SMT 错贴。"
+                )
+                continue
             attr_updates: dict[str, str] = {}
-            if params.get("value"):
-                attr_updates["Value"] = str(params["value"])
+            if new_val:
+                attr_updates["Value"] = new_val
             if params.get("voltage_rating"):
                 attr_updates["Voltage Rating"] = str(params["voltage_rating"])
-            if params.get("lcsc_id"):
-                attr_updates["Supplier Part"] = str(params["lcsc_id"])
+            if new_lcsc:
+                attr_updates["Supplier Part"] = new_lcsc
                 attr_updates["Supplier"] = "LCSC"
             if params.get("mpn"):
                 attr_updates["Manufacturer Part"] = str(params["mpn"])
@@ -1292,7 +1324,6 @@ def execute_board_reshape(
             if params.get("jlcpcb_part_class"):
                 attr_updates["JLCPCB Part Class"] = str(params["jlcpcb_part_class"])
 
-            comp = des_to_comp.get(des.upper())
             if comp is not None and attr_updates:
                 pcb_patcher.update_component_attrs(comp, attr_updates)
                 for ak, av in attr_updates.items():
@@ -2362,7 +2393,8 @@ def execute_board_reshape(
 
         rhtml = generate_reshape_result_html_report(result, out_root / "report_reshape_result.html")
         result["result_html_path"] = str(rhtml)
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("Failed generating reshape result HTML report: %s", exc)
+        result.setdefault("warnings", []).append(f"result_html_report_failed: {type(exc).__name__}: {exc}")
 
     return result

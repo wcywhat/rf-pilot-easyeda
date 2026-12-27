@@ -254,11 +254,42 @@ class IrDropReport:
     warning_count: int
     passed: bool
     model_boundary: str = IR_DROP_MODEL_BOUNDARY
+    board_thickness_measured: bool = True
     rails: list[IrDropRailResult] = field(default_factory=list)
     findings: list[IrDropFinding] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        all_paths = [p for r in self.rails for p in r.paths]
+        measured_geo: dict[str, Any] = {
+            "rails_analyzed": self.rails_analyzed,
+            "pour_assisted_rails": [r.net_name for r in self.rails if r.has_pour_plane],
+            "total_paths_solved": len(all_paths),
+        }
+        assumed_params: dict[str, Any] = {
+            "ambient_temp_c": self.ambient_temp_c,
+            "copper_resistivity_ohm_m": self.copper_resistivity_ohm_m,
+            "default_outer_copper_um": DEFAULT_OUTER_COPPER_UM,
+            "default_inner_copper_um": DEFAULT_INNER_COPPER_UM,
+            "via_plating_thickness_um": VIA_PLATING_THICKNESS_UM,
+            "pour_sheet_bypass_ohm": POUR_SHEET_BYPASS_OHM,
+            "heuristic_current_paths_count": sum(1 for p in all_paths if p.current_source != "user_override"),
+            "user_override_current_paths_count": sum(1 for p in all_paths if p.current_source == "user_override"),
+            "model_boundary": self.model_boundary,
+        }
+        if self.board_thickness_measured:
+            measured_geo["board_thickness_mm"] = self.board_thickness_mm
+        else:
+            assumed_params["fallback_board_thickness_mm"] = self.board_thickness_mm
+        d["model_transparency"] = {
+            "measured_geometry": measured_geo,
+            "assumed_parameters": assumed_params,
+            "override_hints": [
+                "Pass `load_current_overrides_a={'U1': 0.45}` to replace component-type estimated load currents.",
+                "Pass `ambient_temp_c` to evaluate copper resistance at elevated board temperature.",
+            ],
+        }
+        return d
 
 
 # ---------------------------------------------------------------------------
@@ -1554,6 +1585,7 @@ def analyze_board_ir_drop(
             critical_count=0,
             warning_count=0,
             passed=True,
+            board_thickness_measured=bool(doc.layer_phys),
         )
 
     p2c = pad_to_comp if pad_to_comp is not None else _match_pad_to_comp(doc)
@@ -1789,6 +1821,7 @@ def analyze_board_ir_drop(
         warning_count=warn_cnt,
         passed=(crit_cnt == 0 and warn_cnt == 0),
         model_boundary=IR_DROP_MODEL_BOUNDARY,
+        board_thickness_measured=bool(doc.layer_phys),
         rails=rail_results,
         findings=findings,
     )

@@ -22,6 +22,7 @@ and `cross_pkg_upgrade`):
 from __future__ import annotations
 
 import json
+import logging
 import math
 import shutil
 from pathlib import Path
@@ -213,7 +214,8 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
             h_s, r_s = raw.split("||", 1)
             try:
                 hd_b = json.loads(h_s)
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                logging.getLogger(__name__).debug("Skipping malformed SCH record header during sanitize: %s", exc)
                 continue
             tp_b = hd_b.get("type")
             if tp_b == "DOCHEAD":
@@ -246,8 +248,8 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
                 try:
                     if json.loads(raw.split("||", 1)[0]).get("type") == "DOCHEAD":
                         cur_doc_idx += 1
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
+                    logging.getLogger(__name__).debug("Malformed SCH DOCHEAD header skipped: %s", exc)
             if "||" in raw and not raw.split("||", 1)[1].strip() in ("", "|"):
                 h, rest = raw.split("||", 1)
                 tail = "|" if rest.endswith("|") else ""
@@ -310,8 +312,8 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
                                 out_sch.append(f"{h}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}{tail}")
                                 changed = True
                                 continue
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    logging.getLogger(__name__).debug("Skipping non-JSON SCH body during sanitize: %s", exc)
             out_sch.append(raw)
         if changed:
             sch_file.write_bytes(_join_v3_records_clean(out_sch))
@@ -329,7 +331,8 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
             h_p, r_p = raw.split("||", 1)
             try:
                 hd_p = json.loads(h_p)
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                logging.getLogger(__name__).debug("Skipping malformed PCB record header during sanitize: %s", exc)
                 continue
             tp_p = hd_p.get("type")
             if tp_p == "DOCHEAD":
@@ -385,8 +388,8 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
                         arr_p = json.loads(pid_raw)
                         if isinstance(arr_p, list) and len(arr_p) >= 2:
                             parent_id = str(arr_p[1])
-                    except Exception:
-                        pass
+                    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                        logging.getLogger(__name__).debug("Non-JSON poured parentId skipped: %s", exc)
                 if parent_id and parent_id not in active_pours:
                     changed = True
                     continue
@@ -397,8 +400,8 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
                     if isinstance(refs, list) and any(str(rf) not in active_pcb_ids for rf in refs if rf):
                         changed = True
                         continue
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
+                    logging.getLogger(__name__).debug("Skipping non-JSON TEARDROP body during sanitize: %s", exc)
             elif t == "OBJ":
                 try:
                     obj_body = json.loads(rest.removesuffix("|"))
@@ -406,8 +409,8 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
                     if cont_p.startswith("blob:") and cont_p[5:] not in pcb_blob_ids:
                         changed = True
                         continue
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
+                    logging.getLogger(__name__).debug("Skipping non-JSON OBJ body during sanitize: %s", exc)
             elif t in ("PRIMITIVE", "CANVAS", "PREFERENCE", "COMPONENT", "ATTR"):
                 try:
                     body = json.loads(rest.removesuffix("|"))
@@ -440,8 +443,8 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
                             out_pcb.append(f"{h}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}{tail}")
                             changed = True
                             continue
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    logging.getLogger(__name__).debug("Skipping non-JSON PCB primitive body during sanitize: %s", exc)
             out_pcb.append(raw)
         if changed:
             pcb_file.write_bytes(_join_v3_records_clean(out_pcb))
@@ -566,6 +569,7 @@ def verify_and_self_heal_pcb(
         "drc_passed": False,
         "drc_clearance": 0,
         "drc_total": 0,
+        "drc_by_category": {},
         "offline_clearance_count": 0,
     }
     pf_findings: list[dict[str, Any]] = []
@@ -663,8 +667,8 @@ def verify_and_self_heal_pcb(
             fixable_codes or missing_ret_pairs or skew_pairs or (auto_heal_drc_clearance and len(offline_clr_hits) > 0)
         )
 
-        # Invoke official lceda-pro when offline checks are already clean, or on the final round (at most 2 native passes)
-        run_native_now = (cli is not None) and (not offline_needs_heal or r_idx >= int(max_rounds)) and native_drc_runs < 2
+        # Invoke official lceda-pro when offline checks are already clean, or on the final round (always allow final verification)
+        run_native_now = (cli is not None) and (not offline_needs_heal or r_idx >= int(max_rounds)) and native_drc_runs < total_round_cap
         if run_native_now:
             native_drc_runs += 1
             fv_pcb = cli.format_validate(pcb_file)
@@ -699,6 +703,7 @@ def verify_and_self_heal_pcb(
                         "drc_clearance": drc.clearance_error_count,
                         "drc_non_clearance": max(0, int(drc.total_leaf_errors) - int(drc.clearance_error_count)),
                         "drc_total": drc.total_leaf_errors,
+                        "drc_by_category": dict(getattr(drc, "by_category", None) or {}),
                     }
                 )
                 # Refresh post-repour preflight metrics
@@ -1015,6 +1020,9 @@ def verify_and_self_heal_pcb(
         if not repairs:
             if cli is not None and native_drc_runs == 0:
                 continue
+            break
+        # Never mutate disk on the terminal round where no subsequent repour/DRC pass can re-validate
+        if r_idx >= total_round_cap:
             break
 
         # Atomically write repaired project & re-enter next verification round

@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-import base64, html, io, json, math, os, re, shutil, tempfile, time, urllib.request, zipfile
+import base64, html, io, json, logging, math, os, re, shutil, subprocess, tempfile, time, urllib.request, zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -618,8 +618,8 @@ def export_project_visual_pngs(
                     if sid is not None:
                         try:
                             cli.close_session(sid, destroy=True)
-                        except Exception:
-                            pass
+                        except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as exc:  # cleanup: best-effort session teardown
+                            logging.getLogger(__name__).debug("close_session(%s) cleanup warning: %s", sid, exc)
 
         if expected_sch_slots:
             sdoc_cache: dict[Path, tuple[SchematicDocument, dict[str, tuple[float, float, float, float]]]] = {}
@@ -1495,8 +1495,8 @@ def visual_board_review(
         _, src_schs = _find_project_pcb_and_sch(src_path)
         src_sch_doc = parse_esch2(src_schs[0]) if src_schs else None
         before_aesthetic_score = compute_board_aesthetic_score(pcb_doc=before_pcb_doc, sch_doc=src_sch_doc)
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("Before-review pixel/aesthetic scoring failed: %s", exc)
 
     merged_findings = list(geom_findings)
     vision_cfg = _resolve_vision_config(vision_provider)
@@ -1567,8 +1567,8 @@ def visual_board_review(
         after_pcb_doc = parse_epcb2(refined_pcb) if refined_pcb is not None else None
         after_sch_doc = parse_esch2(refined_schs[0]) if refined_schs else None
         after_aesthetic_score = compute_board_aesthetic_score(pcb_doc=after_pcb_doc, sch_doc=after_sch_doc)
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("After-review pixel/aesthetic scoring failed: %s", exc)
     r_html = _write_visual_review_html(out_dir / "report_visual_review.html", project_name=proj_name, status="REFINED", vision_mode=vision_mode, vision_note=vision_note, before_findings=before_dicts, after_findings=after_dicts, repairs=all_repairs, preflight_summary=preflight_summary, image_paths={"before_vs_after_closeup": stitched_closeup, "before_pcb_full": before_export.get("pcb_full_png"), "after_pcb_full": after_export.get("pcb_full_png"), "before_sch": before_export.get("sch_pngs"), "after_sch": after_export.get("sch_pngs")})
 
     return {

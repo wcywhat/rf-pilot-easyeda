@@ -192,6 +192,9 @@ class ThermalMcadReport:
     passed: bool = True
 
     def to_dict(self) -> dict[str, Any]:
+        heuristic_loads = sum(1 for p in self.thermal.profiles if p.load_source != "user_override")
+        override_loads = sum(1 for p in self.thermal.profiles if p.load_source == "user_override")
+        inferred_z = sum(1 for z in self.z_height_profiles if str(z.height_source) != "explicit_attr")
         return {
             "project_name": self.project_name, "thermal": self.thermal.to_dict(),
             "mechanical_anchors": [a.to_dict() for a in self.mechanical_anchors],
@@ -200,6 +203,32 @@ class ThermalMcadReport:
             "mating_envelopes": [m.to_dict() for m in self.mating_envelopes],
             "issues": [i.to_dict() for i in self.issues],
             "critical_count": self.critical_count, "warning_count": self.warning_count, "passed": self.passed,
+            "model_transparency": {
+                "measured_geometry": {
+                    "power_ics_evaluated": self.thermal.power_components_evaluated,
+                    "outer_cu_areas_mm2": {p.designator: round(p.outer_cu_area_mm2, 1) for p in self.thermal.profiles},
+                    "inner_cu_areas_mm2": {p.designator: round(p.inner_cu_area_mm2, 1) for p in self.thermal.profiles},
+                    "thermal_via_counts": {p.designator: p.thermal_via_count for p in self.thermal.profiles},
+                    "mechanical_anchors_detected": len(self.mechanical_anchors),
+                    "mating_overhangs_evaluated": len(self.mating_envelopes),
+                },
+                "assumed_parameters": {
+                    "ambient_temp_c": self.thermal.ambient_temp_c,
+                    "tj_warn_c": self.thermal.tj_warn_c,
+                    "tj_max_c": self.thermal.tj_max_c,
+                    "convection_model": "natural_convection_still_air_analytical",
+                    "package_theta_ja_model": "Empirical JEDEC-style package R_theta_JA(A_cu, N_via) with copper spreading & thermal via parallel reduction",
+                    "heuristic_load_ic_count": heuristic_loads,
+                    "user_override_load_ic_count": override_loads,
+                    "inferred_z_height_parts_count": inferred_z,
+                    "model_boundary": "Steady-state single-board copper+via thermal resistance estimate; does not model forced airflow or 3D heatsink CFD.",
+                },
+                "override_hints": [
+                    "Pass `rail_load_overrides_ma={'3V3': 350}` to replace heuristic IC load currents.",
+                    "Pass `ambient_temp_c` for elevated enclosure ambient temperatures.",
+                    "Pass `max_top_z_mm` / `max_bottom_z_mm` and `explicit_mating_envelopes` for exact enclosure CAD.",
+                ],
+            },
         }
 
 

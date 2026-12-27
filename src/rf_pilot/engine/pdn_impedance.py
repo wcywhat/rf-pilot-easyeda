@@ -1385,6 +1385,9 @@ def analyze_pdn_impedance(
         max_z_band, max_z_f_mhz = float(z_mag[worst_idx]), float(freqs[worst_idx]) * 1e-6
         meets_target = bool(max_z_band <= z_tgt)
 
+        nom_uf = sum(c.c_nom_f for c in caps) * 1e6
+        eff_uf = sum(c.c_eff_f for c in caps) * 1e6
+        dc_loss_pct = round(max(0.0, (1.0 - eff_uf / nom_uf) * 100.0), 1) if nom_uf > 1e-9 else 0.0
         rail_dicts.append({
             "power_net": r_net, "vdd_v": rmodel["vdd_v"], "vdd_source": rmodel["vdd_source"],
             "estimated_peak_current_a": rmodel["estimated_peak_current_a"], "transient_current_a": rmodel["transient_current_a"],
@@ -1392,8 +1395,9 @@ def analyze_pdn_impedance(
             "f_pdn_max_hz": round(f_pdn_max, 1), "f_pdn_max_mhz": round(f_pdn_max * 1e-6, 2),
             "load_designators": rmodel["load_designators"], "source_designators": rmodel["source_designators"],
             "capacitor_count": len(caps), "plane_capacitance_pf": round(rmodel["c_plane_f"] * 1e12, 2),
-            "total_nominal_capacitance_uf": round(sum(c.c_nom_f for c in caps) * 1e6, 4),
-            "total_effective_capacitance_uf": round(sum(c.c_eff_f for c in caps) * 1e6, 4),
+            "total_nominal_capacitance_uf": round(nom_uf, 4),
+            "total_effective_capacitance_uf": round(eff_uf, 4),
+            "dc_bias_loss_pct": dc_loss_pct,
             "ic_package_die_capacitance_pf": round(rmodel["c_die_f"] * 1e12, 1), "vrm_model": rmodel["vrm_model"],
             "max_z_in_band_ohm": round(max_z_band, 4), "max_z_freq_mhz": round(max_z_f_mhz, 3),
             "exceedance_ratio": round(max_z_band / max(z_tgt, 1e-6), 3), "meets_target": meets_target,
@@ -1418,6 +1422,46 @@ def analyze_pdn_impedance(
     empty_vdd = float(vdd_override_v if vdd_override_v is not None else 3.3)
     empty_di = max(float(transient_current_a if transient_current_a is not None else 0.5), 1e-6)
     empty_zt = round(empty_vdd * (float(ripple_tolerance_pct) / 100.0) / empty_di, 5)
+    stackup_is_measured = str(ctx.stackup_res.source or "") == "epcb2_layer_phys"
+    gnd_plane_is_measured = bool(ctx.gnd_outline_by_layer)
+    inferred_cap_cnt = sum(
+        1 for r in rail_dicts for c in (r.get("capacitors") or []) if bool(c.get("value_inferred"))
+    )
+    measured_geo: dict[str, Any] = {
+        "copper_layer_count": len(ctx.copper_layers),
+        "stackup_source": ctx.stackup_res.source,
+        "has_adjacent_gnd_plane_measured": gnd_plane_is_measured,
+        "rails_analyzed": len(rail_dicts),
+        "primary_capacitor_count": pr["capacitor_count"] if pr else 0,
+    }
+    assumed_params: dict[str, Any] = {
+        "vdd_source": pr["vdd_source"] if pr else ("override" if vdd_override_v is not None else "default_fallback"),
+        "transient_source": pr["transient_source"] if pr else ("override" if transient_current_a is not None else "default_fallback"),
+        "per_rail_vdd_sources": {r["power_net"]: r["vdd_source"] for r in rail_dicts},
+        "per_rail_transient_sources": {r["power_net"]: r["transient_source"] for r in rail_dicts},
+        "inferred_capacitor_values_count": inferred_cap_cnt,
+        "ripple_tolerance_pct": float(ripple_tolerance_pct),
+        "vrm_model": pr["vrm_model"] if pr else {},
+        "ic_die_parasitic_model": {
+            "primary_c_die_pf": pr["ic_package_die_capacitance_pf"] if pr else 0.0,
+            "note": "Analytical package+die capacitance/ESR/ESL branch coupled to PDN",
+        },
+        "esl_esr_model": "Package-size ESL + via/spreading loop inductance + frequency-dependent MLCC ESR(f)",
+        "plane_perforation_fill_factor": 0.92,
+        "dc_bias_derating_enabled": bool(apply_dc_bias_derating),
+        "model_boundary": "Lumped RLC + parallel-plane cavity analytical model (10 kHz - 500 MHz); not a 3D full-wave SIwave FEM.",
+    }
+    if stackup_is_measured:
+        measured_geo["stackup_name"] = ctx.stackup_res.stackup.name
+        measured_geo["h_plane_mm"] = round(ctx.h_plane_mm, 4)
+        assumed_params["estimated_plane_capacitance_pf"] = pr["plane_capacitance_pf"] if pr else 0.0
+    else:
+        assumed_params["fallback_stackup_name"] = ctx.stackup_res.stackup.name
+        assumed_params["fallback_h_plane_mm"] = round(ctx.h_plane_mm, 4)
+        assumed_params["estimated_plane_capacitance_pf"] = pr["plane_capacitance_pf"] if pr else 0.0
+    if ctx.has_adjacent_gnd_plane and not gnd_plane_is_measured:
+        assumed_params["bare_4l_assumed_gnd_plane"] = True
+
     result: dict[str, Any] = {
         "project_path": str(doc.source_path), "stackup_name": ctx.stackup_res.stackup.name,
         "stackup_source": ctx.stackup_res.source, "stackup_warning": ctx.stackup_res.warning,
@@ -1432,6 +1476,7 @@ def analyze_pdn_impedance(
         "capacitor_count": pr["capacitor_count"] if pr else 0, "plane_capacitance_pf": pr["plane_capacitance_pf"] if pr else 0.0,
         "total_nominal_capacitance_uf": pr["total_nominal_capacitance_uf"] if pr else 0.0,
         "total_effective_capacitance_uf": pr["total_effective_capacitance_uf"] if pr else 0.0,
+        "dc_bias_loss_pct": pr["dc_bias_loss_pct"] if pr else 0.0,
         "max_z_in_band_ohm": pr["max_z_in_band_ohm"] if pr else 0.0, "max_z_freq_mhz": pr["max_z_freq_mhz"] if pr else 0.0,
         "meets_target": pr["meets_target"] if pr else True, "anti_resonance_peaks": pr["anti_resonance_peaks"] if pr else [],
         "capacitors": pr["capacitors"] if pr else [], "vrm_model": pr["vrm_model"] if pr else {},
@@ -1439,6 +1484,15 @@ def analyze_pdn_impedance(
         "rails_analyzed": len(rail_dicts), "passed": all(r["meets_target"] for r in rail_dicts) if rail_dicts else True,
         "critical_count": crit_cnt, "warning_count": warn_cnt, "rails": {r["power_net"]: r for r in rail_dicts},
         "rail_list": rail_dicts, "findings": [f.to_dict() for f in findings], "runtime_ms": round(elapsed_ms, 2),
+        "model_transparency": {
+            "measured_geometry": measured_geo,
+            "assumed_parameters": assumed_params,
+            "override_hints": [
+                "Pass `vdd_override_v` to override inferred rail voltage.",
+                "Pass `transient_current_a` (Delta_I_step in A) to replace heuristic IC load-step current.",
+                "Pass `ripple_tolerance_pct` (default 5.0%) to tighten target impedance Z_target.",
+            ],
+        },
         "html_report_path": None, "png_chart_path": None,
     }
 

@@ -14,12 +14,14 @@ from __future__ import annotations
 from collections import defaultdict
 import html
 import json
+import logging
 import math
 from pathlib import Path
 import re
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Polygon
 
 from rf_pilot.eprj3.geometry import _sample_arc, parse_complex_polygon
@@ -548,13 +550,13 @@ def _compute_routing_and_timing_diff(doc_old: PcbDocument, doc_new: PcbDocument,
         if (p_net, n_net) in pairs_old:
             try:
                 d_old = analyze_diff_pair(doc_old, p_net, n_net, target_zdiff_ohm=tz)
-            except Exception:
-                pass
+            except (ValueError, TypeError, ZeroDivisionError, RuntimeError, GEOSException) as exc:
+                logging.getLogger(__name__).warning("Old-revision diff-pair analysis failed on %s/%s: %s", p_net, n_net, exc)
         if (p_net, n_net) in pairs_new:
             try:
                 d_new = analyze_diff_pair(doc_new, p_net, n_net, target_zdiff_ohm=tz)
-            except Exception:
-                pass
+            except (ValueError, TypeError, ZeroDivisionError, RuntimeError, GEOSException) as exc:
+                logging.getLogger(__name__).warning("New-revision diff-pair analysis failed on %s/%s: %s", p_net, n_net, exc)
         if d_old is None and d_new is None:
             continue
         oz, nz = (d_old.z_diff_ohm if d_old else None), (d_new.z_diff_ohm if d_new else None)
@@ -628,7 +630,7 @@ def render_project_diff_markdown(diff: dict[str, Any]) -> str:
         f"- **JLCPCB SMT Extended Feeders**: `{bom['extended_unique_before']} -> {bom['extended_unique_after']}` (`{bom['estimated_feeder_fee_delta_cny']:+.2f} CNY` ref delta)",
     ]
     if rk.get("enabled"):
-        lines.append(f"- **86-Rule Preflight Convergence**: Total `{rk['total_before']} -> {rk['total_after']}` (Critical `{rk['critical_before']} -> {rk['critical_after']}`, Eliminated `{len(rk['eliminated_findings'])}`, Regressions `{len(rk['newly_introduced_findings'])}`, Bring-up Ready `{rk['bringup_ready_before']} -> {rk['bringup_ready_after']}`)")
+        lines.append(f"- **103-Rule Preflight Convergence**: Total `{rk['total_before']} -> {rk['total_after']}` (Critical `{rk['critical_before']} -> {rk['critical_after']}`, Eliminated `{len(rk['eliminated_findings'])}`, Regressions `{len(rk['newly_introduced_findings'])}`, Bring-up Ready `{rk['bringup_ready_before']} -> {rk['bringup_ready_after']}`)")
     lines.extend(["", "## 1. BOM & JLCPCB SMT Cost Diff", ""])
     if bom["added_components"] or bom["removed_components"] or bom["modified_components"]:
         lines.extend(["| Status | Designator | Value | Voltage | Package | MPN | LCSC | JLCPCB Class |", "|---|---|---|---|---|---|---|---|"])
