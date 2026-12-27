@@ -21,10 +21,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import unary_union
+from shapely.geometry import LineString, Point
 
-from ..eda.lceda_cli import LcedaCli, detect_lceda_executable
 from ..eprj3.geometry import build_layer_any_ground_geometry, is_ground_net_name, pad_to_geometry, parse_complex_polygon
 from ..eprj3.parser import PcbDocument, SafeEpcb2Patcher, parse_epcb2
 from ..physics.impedance import solve_width_for_impedance_mil
@@ -37,7 +35,6 @@ from .layout_router import (
     solve_coupled_diff_pair_width,
 )
 from .pi_emc import _is_power_net
-from .preflight import run_preflight_audit
 
 
 def _resolve_input_epcb2(project_path: str | Path) -> Path:

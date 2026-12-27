@@ -7,7 +7,6 @@ from pathlib import Path
 
 from rf_pilot.eprj3.parser import parse_epcb2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
-from rf_pilot.engine.circuit_digest import extract_circuit_digest
 from rf_pilot.engine.fixer import apply_rf_optimization
 from rf_pilot.engine.preflight import run_preflight_audit
 from rf_pilot.engine.rlc_audit import (

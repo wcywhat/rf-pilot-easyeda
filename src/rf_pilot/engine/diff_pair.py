@@ -22,7 +22,6 @@ from shapely.ops import unary_union
 from rf_pilot.eprj3.geometry import (
     arc_to_linestring,
     build_layer_any_ground_geometry,
-    build_layer_copper_geometry,
     is_ground_net_name,
     line_to_geometry,
     via_to_geometry,
@@ -34,7 +33,7 @@ from rf_pilot.physics.stackups import (
     resolve_adjacent_reference_and_local_stackup,
     resolve_stackup_with_source,
 )
-from .analyzer import DefectItem, _reference_layer_for, detect_sharp_corners
+from .analyzer import DefectItem, detect_sharp_corners
 from .fixer import FixActionLog, OfflineDrcResult, _board_bounds_polygon, _build_foreign_obstacles
 
 

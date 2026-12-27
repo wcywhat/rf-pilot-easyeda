@@ -48,6 +48,8 @@ _REFACTORED_SUBMODULES = (
     "engine/upgrade_pcb_helpers.py",
     "engine/upgrade_pcb_layout.py",
     "engine/upgrade_orchestrator.py",
+    "engine/reshape_planner.py",
+    "engine/reshape_executor.py",
 )
 
 
@@ -225,6 +227,23 @@ def test_split_facades_preserve_backward_compat_and_monkeypatch_contracts(
     ):
         assert hasattr(cross_pkg, attr), f"Missing cross_pkg_upgrade re-export: {attr}"
 
+    # 5. reshape_planner <-> reshape_executor split preserves re-exports & monkeypatch hooks
+    import rf_pilot.engine.reshape_planner as rp_mod
+    import rf_pilot.engine.reshape_executor as re_mod
+
+    for attr in (
+        "plan_board_reshape",
+        "execute_board_reshape",
+        "_apply_rf_or_diff_to_patcher",
+        "compute_source_fingerprint",
+        "plan_added_passive_auto_connections",
+        "detect_lceda_executable",
+        "LcedaCli",
+        "search_lcsc_components",
+    ):
+        assert hasattr(rp_mod, attr), f"Missing reshape_planner export: {attr}"
+    assert rp_mod.execute_board_reshape is re_mod.execute_board_reshape
+
 
 def test_single_source_of_truth_tool_registry_zero_drift(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -290,3 +309,21 @@ def test_verified_parts_catalog_integrity_zero_drift() -> None:
     assert lookup_verified_part("C6186") is not None
 
 
+def test_zero_pyflakes_warnings_repo_wide() -> None:
+    """Enforce zero pyflakes warnings (undefined names, unused imports/vars) across src/ and tests/."""
+    import io
+
+    pyflakes_api = pytest.importorskip("pyflakes.api")
+    pyflakes_reporter = pytest.importorskip("pyflakes.reporter")
+
+    repo_root = SRC_ROOT.parents[1]
+    out = io.StringIO()
+    err = io.StringIO()
+    reporter = pyflakes_reporter.Reporter(out, err)
+    total = 0
+    for root in (SRC_ROOT, repo_root / "tests"):
+        for py_file in sorted(root.rglob("*.py")):
+            total += pyflakes_api.checkPath(str(py_file), reporter)
+
+    combined = (out.getvalue() + err.getvalue()).strip()
+    assert total == 0 and combined == "", f"Repo-wide pyflakes issues detected ({total}):\n{combined}"

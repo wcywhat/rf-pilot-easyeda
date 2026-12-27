@@ -391,7 +391,7 @@ def _detect_format(text: str, source_path: str, format_hint: str) -> str:
     h, suf = format_hint.strip().lower(), (Path(source_path).suffix.lower() if source_path else "")
     if h in ("stm32_ioc", "ioc") or suf == ".ioc":
         return "stm32_ioc"
-    if h in ("devicetree_dts", "dts", "dtsi", "devicetree") or suf in (".dts", ".dtsi", ".overlay"):
+    if h in ("devicetree_dts", "dts", "dtsi", "overlay", "devicetree") or suf in (".dts", ".dtsi", ".overlay"):
         return "devicetree_dts"
     if h in ("c_header", "h", "hpp", "header") or suf in (".h", ".hpp", ".hh", ".c", ".cpp"):
         return "c_header"
@@ -407,15 +407,15 @@ def _load_source_text(source: str | Path) -> tuple[str, str]:
     if isinstance(source, Path):
         if not source.is_file():
             raise FileNotFoundError(f"Firmware pinmux file not found: {source}")
-        return source.read_bytes().decode("utf-8", errors="replace"), str(source)
+        return source.read_bytes().decode("utf-8", errors="replace").lstrip("\ufeff"), str(source)
     s = str(source)
     if "\n" not in s and "\r" not in s and len(s) <= 512:
         p = Path(s)
         if p.is_file():
-            return p.read_bytes().decode("utf-8", errors="replace"), str(p)
+            return p.read_bytes().decode("utf-8", errors="replace").lstrip("\ufeff"), str(p)
         if p.suffix.lower() in (".ioc", ".dts", ".dtsi", ".overlay", ".h", ".hpp") and not any(ch in s for ch in ("=", "{", ";", "#")):
             raise FileNotFoundError(f"Firmware pinmux file not found: {s}")
-    return s, ""
+    return s.lstrip("\ufeff"), ""
 
 
 # --- 4. Multi-Format Parsers (`.ioc`, `.dts`/`.dtsi`, `pins.h`) ---

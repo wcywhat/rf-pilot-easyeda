@@ -15,7 +15,7 @@ from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from shapely.geometry import LineString, Point, Polygon, box as shapely_box
+from shapely.geometry import LineString, Point, box as shapely_box
 from shapely.ops import unary_union
 
 from ..eprj3.geometry import (
@@ -519,7 +519,6 @@ def _prune_copper_graph_for_surgery(
                 if not in_pour:
                     continue
                 # Check if this via is a surgery-only fanout/EPAD via (inside old MCU body or touching surgery pad/stub only)
-                near_spad = any(spg.distance(vpt) <= 45.0 for _, spg in spad_geoms)
                 near_fpad = any(fpg.distance(vpt) <= 85.0 for _, fpg in fpad_geoms)
                 inside_old_mcu = old_mcu_poly.contains(vpt) and (not near_fpad)
                 direct_surgery_only = (nv in touches_surgery) and (not near_fpad)

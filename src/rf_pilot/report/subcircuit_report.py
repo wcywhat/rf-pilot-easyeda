@@ -9,7 +9,6 @@ dark-slate engineering theme (`#020617` / `#0f172a`), and zero raw JSON `<pre>` 
 from __future__ import annotations
 
 import html
-import math
 import re
 from typing import Any
 
@@ -648,7 +647,7 @@ def _format_gate_kpi(validation: dict[str, Any]) -> tuple[str, str, str]:
 
     fmt_s = "FMT PASS" if fmt_ok else f"FMT ERR({int(validation.get('pcb_format_errors') or 0) + int(validation.get('sch_format_errors') or 0)})"
     if drc_ran:
-        drc_s = f"DRC 0 clr" if drc_clr == 0 else f"DRC {drc_clr} clr / {drc_tot} tot"
+        drc_s = "DRC 0 clr" if drc_clr == 0 else f"DRC {drc_clr} clr / {drc_tot} tot"
     else:
         drc_s = f"Offline {off_clr} clr"
     erc_s = (f"ERC {'PASS' if erc_ok else f'ERR({erc_err})'}" if erc_ran else "ERC N/A")

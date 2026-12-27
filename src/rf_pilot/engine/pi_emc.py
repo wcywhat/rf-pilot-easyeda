@@ -27,7 +27,7 @@ from rf_pilot.eprj3.geometry import (
     pad_to_geometry,
     via_to_geometry,
 )
-from rf_pilot.eprj3.parser import MIL_TO_MM, ArcPrimitive, LinePrimitive, PadPrimitive, PcbDocument
+from rf_pilot.eprj3.parser import MIL_TO_MM, PadPrimitive, PcbDocument
 from .rf_chain import GROUND_NET_EXACT, POWER_PREFIXES, _build_comp_net_maps, _extract_device_name, discover_rf_chains
 
 

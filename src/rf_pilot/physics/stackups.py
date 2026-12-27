@@ -10,6 +10,7 @@ Transparency rule:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from rf_pilot.eprj3.parser import MIL_TO_MM, MM_TO_MIL, PcbDocument
 

@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 from rf_pilot.eprj3.parser import parse_epcb2
-from rf_pilot.engine.analyzer import audit_module_antenna_keepouts
 from rf_pilot.engine.diff_pair import analyze_diff_pair
 from rf_pilot.engine.preflight import run_preflight_audit
 from rf_pilot.engine.rf_chain import discover_rf_chains

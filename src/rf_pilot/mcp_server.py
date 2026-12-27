@@ -815,8 +815,9 @@ def execute_board_reshape_json(
     validate_erc_drc: bool = False,
     apply_to_live_easyeda: bool = False,
     live_session_id: str | None = None,
+    firmware_path: str | None = None,
 ) -> dict[str, Any]:
-    """Confirmation-gated whole-board reshape executor across Schematic, PCB, copper pours, and JLCPCB SMT BOM."""
+    """Confirmation-gated whole-board reshape executor across Schematic, PCB, copper pours, JLCPCB SMT BOM, and optional firmware pinmux diff."""
     from rf_pilot.engine.reshape_planner import execute_board_reshape
 
     return execute_board_reshape(
@@ -833,6 +834,7 @@ def execute_board_reshape_json(
         validate_erc_drc=validate_erc_drc,
         apply_to_live_easyeda=apply_to_live_easyeda,
         live_session_id=live_session_id,
+        firmware_path=firmware_path,
     )
 
 

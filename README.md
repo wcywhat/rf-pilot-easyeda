@@ -12,13 +12,14 @@
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 
-# 2. 一键生成离线交互式 HTML5 + SVG + JS 聚合展示页（自动运行 Cases 1/2/3/5，不修改 cases/）
+# 2. 一键生成离线 7 标签页交互式 HTML5 + SVG + JS 聚合展示页（自动运行 Cases 1/2/3/5 + 跨页语义 + 固件补丁，不修改 cases/）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli showcase --out output/showcase
-# 用浏览器打开 output/showcase/showcase_index.html 即可交互浏览：
-#   Tab 1 全案 KPI 总览 | Tab 2 RF & 差分前后对比 | Tab 3 可悬停 log-log PDN 曲线与物理透明度 |
-#   Tab 4 热力图与 3D 机械锚点 | Tab 5 HITL 四级重塑提案筛选 + V1/V2 工程 Diff
+# 用浏览器打开 output/showcase/showcase_index.html 即可交互浏览 7 大面板：
+#   Tab 1 全案 KPI 与架构 | Tab 2 RF & 差分板级铜皮 Before↔After SVG 对比器 | Tab 3 悬停 log-log PDN 曲线与透明度 |
+#   Tab 4 热力图与 3D 机械锚点 | Tab 5 HITL 四级重塑提案 + V1/V2 Diff |
+#   Tab 6 跨多页原理图 4 大语义规则 & rfpilot.rules.yaml 团队宪章 | Tab 7 STM32 固件 Pinmux/DMA 重排 & git apply 彩色 Diff
 
-# 3. 运行全仓离线自动化测试与 AST 代码健康度守护（无 lceda-pro 时实机测试自动 skip，离线测试 0 失败）
+# 3. 运行全仓离线自动化测试、AST 代码健康度守护与全仓 pyflakes=0 校验（无 lceda-pro 时实机测试自动 skip，离线测试 0 失败）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 ```
 
@@ -40,7 +41,7 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 ```mermaid
 flowchart LR
   subgraph L1["1. 解析与安全补丁层 (eprj3/)"]
-    P1["parser.py 薄门面 (70L)"] --> P2["pcb_reader.py / pcb_patcher.py / footprints"]
+    P1["parser.py 薄门面 (72L)"] --> P2["pcb_reader.py / pcb_patcher.py / footprints"]
     P1 --> P3["sch_parser.py / sch_semantic_graph.py"]
   end
   subgraph L2["2. 物理引擎与 109 项规则层 (physics/ + engine/)"]
@@ -49,13 +50,13 @@ flowchart LR
     E3["rfpilot.rules.yaml 团队规则本 + verified_parts 真值表"]
   end
   subgraph L3["3. HITL 协同重塑与布线自愈层"]
-    R1["reshape_planner + wave2_reshape_bridge"]
+    R1["reshape_planner (879L) + reshape_executor (1682L) + wave2_bridge"]
     R2["layout_router 薄门面 (92L) → A* / 差分蛇形 / 丝印"]
     R3["cross_pkg_upgrade 薄门面 (64L) + self_heal 全局自愈门"]
   end
-  subgraph L4["4. 统一对外接口层 (38/38 零漂移)"]
+  subgraph L4["4. 统一对外接口层 (38/38 零漂移 · 全仓 pyflakes=0)"]
     I1["tool_registry.py 单一数据源"] --> I2["MCP Server (38) / ReAct Orchestrator (38)"]
-    I1 --> I3["CLI (38/38 对称 + showcase) / 精简 SKILL.md"]
+    I1 --> I3["CLI (38/38 对称 + 7-Tab showcase) / 精简 SKILL.md"]
     I4["lceda_cli 薄门面 (78L) → 实机桥接/ERC/DRC"]
   end
   L1 --> L2 --> L3 --> L4
@@ -76,7 +77,19 @@ flowchart LR
 
 ---
 
-## 二、核心能力一览
+## 二、核心能力一览（2 分钟速览矩阵）
+
+| 能力域 | 核心模块与代表工具 | 解决的关键工程痛点 | 关键量化指标 / 安全底线 |
+| :--- | :--- | :--- | :--- |
+| **1. V3 底层解析与无损补丁** | `parser.py` (72L 门面) + `pcb_reader` / `pcb_patcher` / `sch_parser` | 吃透 `.eprj3`/`.epcb2`/`.esch2`/`.elib2` 追加日志、世界坐标焊盘、`FILL` 铜皮与 `LAYER_PHYS` | `format validate` 0 新增错；14 块野生板（含 1,060 器件 H610）零崩溃解析 |
+| **2. 电磁物理与 109 项排雷** | `physics/` + `preflight.py` + `rlc_audit` / `pi_emc` / `bus_timing` / `pmic_audit` / `team_rules` | TXLINE 6 拓扑阻抗、103 项前置排雷（含 `rfpilot.rules.yaml` 团队红线）+ 6 项 PDN/固件规则 | 缺 `LAYER_PHYS` 显式告警；`model_transparency` 严格分离实测几何与估算假设 |
+| **3. Wave-2 五大工程防线** | `supply_chain_alt` / `pdn_impedance` / `thermal_mcad` / `sch_semantic_*` / `fw_pinmux_sync` | MLCC 直流偏压与精准脚位替料、10kHz–500MHz PDN、稳态 `T_J` 与 3D 悬挑、跨页 4 语义规则、`.ioc`/`.dts`/`pins.h` `git apply` | 全部接入 `reshape_planner` HITL 提案与 `reshape-apply --firmware` 自动补丁闭环 |
+| **4. HITL 协同重塑与自研布线** | `reshape_planner` (879L) + `reshape_executor` (1682L) + `layout_router` (92L 门面) + `self_heal` | 确认门禁下联动改 SCH+PCB+BOM+`board_pins.h`+`pinmux_diff.patch`；自研 45° 多层 A\*、差分蛇形、LDO↔Buck、2L→4L、保孤岛跨封装换芯 | 未传 `confirmed=True` 一律 `CONFIRMATION_REQUIRED`；所有改板过统一 `self_heal` 自愈门 |
+| **5. 实机闭环、看图审板与对比** | `lceda_cli` (78L 门面) + `visual_review` + `project_diff` + `manufacturing` | 直连 `lceda-pro` 在线巡检/飞镜头高亮/立创商城搜料/拉取工作区、高清 PNG 视觉审板、V1↔V2 Diff、DRC 门禁生产包 | 改前自动备份 `.epru`；原生 `ERC=0` + 重铺铜 `DRC=0` 未跑通自动拦截 `BLOCKED_BY_DRC` |
+| **6. 零漂移 38 工具与低 Token Skill** | `tool_registry.py` + `mcp_server.py` + `orchestrator.py` (272L) + `SKILL.md` (77L) + `showcase` | 单一真值注册中心驱动 MCP / ReAct Agent / 38/38 CLI 与 7-Tab 离线交互演示页 | 全仓 `pyflakes = 0`、业务静默 `except: pass = 0`、7 大器件真值表零漂移 |
+
+<details>
+<summary><strong>📖 展开查看完整底层技术细节（V3 解析 · TXLINE 6 拓扑 · 109 项规则 · Wave-1/2/3 全场景 A~O 说明）</strong></summary>
 
 ### 1. 底层 `.eprj3` 全工程联动解析与安全补丁引擎（`src/rf_pilot/eprj3/`）
 - 完整支持嘉立创EDA V3 追加日志压缩回放（`(type, id, max ticket)`、`|||` 删除回放、LF 换行符与文件尾保护），自动联动加载 `.eprj3` / `.epru` / `.epro2` 工程下的外部封装库（`*.elib2`/`.efoo2`/`.edev2`/`.esym2`）与原理图页（`*.esch2`），消灭单读 `.epcb2` 时 `pads=0` 与缺省阻容值的盲区；
@@ -145,6 +158,8 @@ flowchart LR
 - **暴露 38 个标准 MCP 工具（100% 与 Agent Orchestrator Schema 对齐）**：`plan_board_reshape`、`execute_board_reshape`、`ingest_mcu_datasheet`（#19）、`evaluate_mcu_swap`（#20）、`relocate_and_route_pcb`（#21）、`upgrade_mcu_cross_package`（#22）、`plan_power_topology_swap`（#23）、`execute_power_topology_swap`（#24）、`plan_interface_expansion`（#25）、`execute_interface_expansion`（#26）、`plan_2layer_to_4layer_upgrade`（#27）、`execute_2layer_to_4layer_upgrade`（#28）、`export_manufacturing_pack`（#29）、`audit_highspeed_bus_and_pmic`（#30）、`tune_bus_group_delay`（#31）、`visual_board_review`（#32）、`diff_project_versions`（#33）、`pull_workspace_project`（#34）、**`find_alternative_part`（#35）、`audit_thermal_and_mcad`（#36）、`sync_firmware_pinmux`（#37）、`analyze_pdn_impedance`（#38）**、`inspect_active_easyeda`、`highlight_in_easyeda`、`search_lcsc_part`、`apply_board_fix`、`sync_bom_and_run_erc`、`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`、`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`、`validate_with_lceda`；
 - 全面支持官方规则三大模型接入通道：**① 云端 API（12 家主流厂商适配）**、**② Agent 宿主 MCP 自动留痕（Google Antigravity / Trae / Claude Code / 嘉立创专用 Agent）**、**③ 本地模型（Ollama）**，自动归档同一版本下的 `trace.jsonl` / `run_record.json` 并生成 [benchmarks/LEADERBOARD.md](benchmarks/LEADERBOARD.md)。
 
+</details>
+
 ---
 
 ## 三、目标验收表（量化验收指标）
@@ -163,8 +178,8 @@ flowchart LR
 | **14 块野生开源真板批量压测 + 多模态视觉审板 + V1/V2 工程 Diff** | 6 块本机真实工程 + 8 块 GitHub 开源真板（2~6 层、0~1,066 器件，含 1,060 器件 6 层 `H610` 主板与 6 层 `ESP32-S31`） | 14/14 零崩溃解析；`H610` 千器件板体检 `< 20s`；消灭 `PAD_NET` 反接/`POURED` 10× 小铜岛丢弃/LDO 与分压采样误报；6L/8L 原生 WebGL 高清出图与 1 轮零压孔精修 | **14/14 真板 100% 解析与体检通过**，`H610`（1,060 器件 / 3.24 万线段）体检由 `60~100s` 降至 **`13.86s`（提速 4.3×~7.2×）**；`ESP32-S31` 21 条假断路与 `RA6E2` 15 个缩尺铜岛全部清零；`AD9833` 视觉精修 56 处丝印零压孔退化；6 层 `ESP32-S31` 与 8 层 `RK3566` 均实现 `lceda-pro` 原生 WebGL 高清渲染 | ✅ PASS |
 | **Wave-1 保孤岛增量换芯 + 开源美学蒸馏实机终审（`Gemini Neon (XHigh)` 3 轮红军 `VERDICT: APPROVED`）** | `WIFI3` (`ESP32-S3 -> STM32F405RGT6 C15742`)、`AD9833` (DDS + 7 阶 Chebyshev + 4×SMA -> `STM32F405RGT6 C15742` + 2L->4L)、开发板美观度升级 (`STM32 -> STM32F405RGT6` & `STM32 -> ESP32-C3-WROOM-02D-N4`) | `100%` 锁定原板外设岛与内部铜线（`max Δxy=0.0 mil`）；`100%` 布通、0 飞线、`format=0`、原生 `ERC=0`、手术区/全板 `DRC=0`、87 项体检 `0 CRITICAL`、`pixel_findings=0`、美学评分提升 | **`WIFI3`**：27→37 器件，**25/25 (100%)** 外设与 **152/152 (100%)** 内部铜线锁定（`max Δxy=0.0 mil`），**38/38 (100%)** 布通，0 飞线，`format=0`、`ERC=0`、`DRC=0`、87 项 `0 CRITICAL`，美学评分 **`75.5 → 88.7`**；**`AD9833`**：**77/77 (100%)** 外设与 **336/336 (100%)** 内部铜线锁定（`max Δxy=0.0 mil`），**33/33 (100%)** 布通，0 飞线，`format=0`、`ERC=0`、`drc_non_clearance=0`、`new_surgery_drc_clearance=0`、87 项 `0 CRITICAL`，美学评分 **`83.5`**；**开发板美学升级**：`STM32 → STM32F405RGT6`（`format=0, ERC=0, DRC=0, 0 CRITICAL / 0 WARNING, pixel_findings=0`，美学 **`92.7`**）与 `STM32 → ESP32-C3-WROOM-02D-N4`（`format=0, ERC=0, DRC=0, 0 CRITICAL / 0 WARNING, pixel_findings=0`，美学 **`88.7`**） | ✅ PASS |
 | **Wave-2 五大深度工程防线 + 双独立红军对抗验签** | `tests/test_wave2_engineering_defenses.py`（13 组综合与红军回归） | MLCC 直流偏压与精准脚位替料、10kHz–500MHz PDN 反谐振与基础库优化、稳态 `T_J` 与 3D 机械锚点/OLED 悬挑避让、跨页原理图 4 语义规则、`.ioc`/`.dts`/`pins.h` 真实 `git apply` 补丁与固件约束联动、38 工具 Schema 100% 对齐 | Wave-2 阶段达成离线 **`307 passed, 27 skipped, 0 failed`**；双独立红军审计揪出的 18 项 P0 + 22 项 P1 物理/料号/语义/补丁缺陷全部就地根治并新增 3 组高对抗回归测试 | ✅ PASS |
-| **Wave-3 离线架构瘦身、工程闭环补齐与双线红军终审（`P0=0, P1=0`）** | 全仓 **351 项测试** + `tests/test_code_health_guards.py` AST 守护 + `rf-pilot showcase` + `rfpilot.rules.yaml` | 4 大老文件拆瘦至薄门面（≤ 92 行）且 100% 向后兼容、业务静默吞错 `38→0`、`tool_registry.py` 单一数据源 38/38 MCP/Agent/CLI 零漂移、7 大器件真值表零冲突、Wave-2→`reshape_planner` 提案闭环、`model_transparency` 实测/假设分离、精简 `SKILL.md` (77L) + `references/`、双线独立红军 `P0=0, P1=0` | 全仓 **351 项测试在离线环境实测 `324 passed, 27 skipped (需 lceda-pro), 0 failed`**；`lceda_cli.py` `4104→78L`、`layout_router.py` `4195→92L`、`parser.py` `3221→72L`、`cross_pkg_upgrade.py` `3168→64L`；业务静默 `except: pass` `38→0`；双线独立红军多轮对抗复审均签发 **`APPROVED (P0=0, P1=0)`** | ✅ PASS |
-| **官方客户端实机闭环（351 项全仓测试）** | 全部 5 个基准工程 + Wave-3 架构与闭环测试 + Wave-2 深度工程防线 + Wave-1 保孤岛换芯/开源美学蒸馏 + 三厂商通用换芯 + 14 块野生真板硬化 + 多模态看图审板 + V1/V2 Diff + 工作区拉取/自救提示 + 8 层总线时序/PMIC 审计与 `tune_bus_group_delay` + `lceda-pro v4.1.128+` | `.esch2`+`.epcb2` `format validate` 0 错、无头重铺铜保存成功、真机原生 `ERC + DRC` 验签通过、全仓 `pytest` 0 失败 | 离线无客户端环境 **`324 passed, 27 skipped, 0 failed`**（全仓 351 项；含 Stage-2/Wave-1 `Gemini Neon (XHigh)` 终审及 Wave-2/Wave-3 双线独立红军对抗验签） | ✅ PASS |
+| **Wave-3 / 3.5 离线架构瘦身、工程闭环补齐与双线红军终审（`P0=0, P1=0`）** | 全仓 **355 项测试** + `tests/test_code_health_guards.py` AST/pyflakes 守护 + 7 标签页 `rf-pilot showcase` + `rfpilot.rules.yaml` | 4 大老文件拆瘦至薄门面（≤ 92 行）+ `reshape_planner` 拆分（`2400→879L` + `reshape_executor 1682L`）且 100% 向后兼容、业务静默吞错 `38→0`、全仓 `pyflakes=0`、`tool_registry.py` 单一数据源 38/38 MCP/Agent/CLI 零漂移、7 大器件真值表零冲突、Wave-2→`reshape_planner` + `reshape-apply --firmware` 闭环、`model_transparency` 实测/假设分离、精简 `SKILL.md` (77L) + `references/`、双线独立红军 `P0=0, P1=0` | 全仓 **355 项测试在离线环境实测 `328 passed, 27 skipped (需 lceda-pro), 0 failed`**；`lceda_cli.py` `4104→78L`、`layout_router.py` `4195→92L`、`parser.py` `3221→72L`、`cross_pkg_upgrade.py` `3168→64L`、`reshape_planner.py` `2400→879L`；业务静默 `except: pass` `38→0`；全仓 `pyflakes src tests = 0`；7 标签页零构建交互展示页（含板级铜皮 Before↔After SVG、跨页语义与团队宪章、STM32 固件 Pinmux/DMA `git apply` 彩色 Diff） | ✅ PASS |
+| **官方客户端实机闭环（355 项全仓测试）** | 全部 5 个基准工程 + Wave-3/3.5 架构与闭环测试 + Wave-2 深度工程防线 + Wave-1 保孤岛换芯/开源美学蒸馏 + 三厂商通用换芯 + 14 块野生真板硬化 + 多模态看图审板 + V1/V2 Diff + 工作区拉取/自救提示 + 8 层总线时序/PMIC 审计与 `tune_bus_group_delay` + `lceda-pro v4.1.128+` | `.esch2`+`.epcb2` `format validate` 0 错、无头重铺铜保存成功、真机原生 `ERC + DRC` 验签通过、全仓 `pytest` 0 失败 | 离线无客户端环境 **`328 passed, 27 skipped, 0 failed`**（全仓 355 项；含 Stage-2/Wave-1 `Gemini Neon (XHigh)` 终审及 Wave-2/Wave-3/Wave-3.5 双线独立红军对抗验签） | ✅ PASS |
 | **人机协同整板重塑与换芯实机脚本** | `scripts/verify_live_reshape.py`（`Lab1` 只读巡检 + `full_board_reshape_4layer` 隔离闭环 + 同封装 STM32 换芯 Case A/B） | `Lab1` 100% 只读零破坏；隔离闭环 `format validate`=0、原生 `ERC=0`、原生 `DRC clearance=0` & `Connection Error=0`；同封装换芯 `post_swap_verification.converged=True` | `Lab1` 只读零破坏巡检通过；`cases/full_board_reshape_4layer` 离线+实机验证 `format validate=0`、`ERC=0`、`DRC clearance=0`、`Connection Error=0`；同封装 `STM32F103->G431` 与 `UFQFPN-48->F411 VCAP` 均达成 `post_swap_verification.converged=True` | ✅ PASS |
 | **8 层真实商业大板审计与核心锁区外科手术闭环** | 立创·泰山派 RK3566（6.7MB, 8层 `1.59mm`, 497器件, 16,761图元，**仅操作隔离副本 `output/rk3566_surgical_demo/`，原文件 SHA-256 零修改**） | 1 秒内完成 8 层总线皮秒审计 + 多路 PMIC 电源树/BGA 退耦审计；硬锁 5 大核心区（0 改动）完成耐压修复 + 异网换层缝合电容 + `ps` 蛇形调优；官方 `format validate` 0 新增报错且 8 层 Shapely 0 碰撞 | 总线审计耗时 **`0.57s`**，自动聚类 **16 组高速总线**（4×LPDDR4 Byte Lane/MIPI/HDMI/USB3 PASS；揪出 `LPDDR4_CA` / `RGMII_PHY_RX` 跨层速度陷阱、31 处双参考面跨分割、4 处 USB3 Via Stub 谐振 `27.9 GHz`）、抽出 **23 条 RK809-5/TCS4525 多级电源树**、29 路过孔阵列与 U20/U22 背面高频退耦（0 误报）；硬锁 5 大核心区（4,771 根线 / 721 颗孔 100% 哈希零改动）完成 `C258` 10V→25V 修复（`1→0`）、补放 2 颗 0402 100nF 异网换层缝合电容与 6/10mil 过孔（`4→2`）、`RGMII_PHY_RX` 皮秒调优 **`35.32→24.52 ps (PASS, -30.6%, min_clr=5.90 mil)`** 与 `EMMC_BUS` `135.01→121.84 ps (min_clr=6.89 mil)`，86 项预检 `53→49`，官方 `format validate` **新增 0 错（`8→8`）**、8 层 0 碰撞。**边界**：严禁重画 BGA/LPDDR4 核心扇出区 | ✅ PASS |
 | **多厂商模型兼容性评测** | 同一代码版本 + Cases 1–3 | 接入并实测通过多家全球主流模型厂商，附完整可复现日志 | Google Antigravity 宿主实测通过；多厂商批量评测持续推进中 | 🚧 进行中 |
@@ -184,7 +199,7 @@ python -m venv .venv
 ### 2. 运行全部自动化测试与一键全案总验收
 
 ```powershell
-# 运行全部 351 项测试（含 Wave-3 AST 守护/团队规则本/离线交互展示页/闭环测试、Wave-2 五大深度工程防线、Wave-1 保孤岛增量换芯与开源美学蒸馏、三厂商通用换芯、14 块野生真板硬化、多模态视觉审板、V1/V2 工程 Diff、8 层总线/PMIC 审计与 lceda-pro 实机闭环）
+# 运行全部 356 项测试（含 Wave-3/3.5 AST+pyflakes 守护/团队规则本/7-Tab 离线交互展示页/固件补丁闭环、Wave-2 五大深度工程防线、Wave-1 保孤岛增量换芯与开源美学蒸馏、三厂商通用换芯、14 块野生真板硬化、多模态视觉审板、V1/V2 工程 Diff、8 层总线/PMIC 审计与 lceda-pro 实机闭环）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 运行离线快速测试（无需启动桌面客户端）
@@ -318,8 +333,8 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\verify_live_reshape.py
 # 2 层板一键升 4 层板（L15 GND + L17 PWR + JLC04161H-3313 叠层 + 50Ω 瘦身 + 板边地孔；不加 --confirm 仅只读预演）
 .venv\Scripts\python.exe -m rf_pilot.cli upgrade-4layer <2层板工程路径> --stackup JLC04161H-3313 --confirm --out output/upgrade_4l_demo
 
-# 人机协同整板重塑：第2步带 --confirm 确认执行（支持 --approve / --reject / --set / --erc-drc / --live）
-.venv\Scripts\python.exe -m rf_pilot.cli reshape-apply cases/esp32_2g4_4layer --plan output/reshape_demo/reshape_plan.json --confirm --erc-drc --out output/reshape_applied
+# 人机协同整板重塑：第2步带 --confirm 确认执行（支持 --approve / --reject / --set / --firmware 生成 git-apply 固件补丁 / --erc-drc / --live）
+.venv\Scripts\python.exe -m rf_pilot.cli reshape-apply cases/esp32_2g4_4layer --plan output/reshape_demo/reshape_plan.json --confirm --firmware path/to/pins.h --erc-drc --out output/reshape_applied
 
 # 直接对当前打开的嘉立创EDA客户端窗口执行只读抓取、上电+阻容耐压防呆体检、射频/差分诊断与实时 DRC
 .venv\Scripts\python.exe -m rf_pilot.cli inspect-live --out output/active_easyeda
@@ -340,8 +355,8 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe scripts\verify_live_reshape.py
 .venv\Scripts\python.exe -m rf_pilot.cli bench --status
 .venv\Scripts\python.exe -m rf_pilot.cli bench --vendors configured --out benchmarks
 
-# 多模态“人眼看图审板”与 1 轮版面自动精修（导出原生高清原理图/PCB PNG + before_vs_after_closeup.png + report_visual_review.html）
-.venv\Scripts\python.exe -m rf_pilot.cli visual-review cases/full_board_reshape_4layer --auto-refine --confirm --out output/visual_review_demo
+# 多模态“人眼看图审板”与 1 轮版面自动精修（默认开启精修，加 --audit-only 为纯只读；导出原生高清原理图/PCB PNG + before_vs_after_closeup.png + report_visual_review.html）
+.venv\Scripts\python.exe -m rf_pilot.cli visual-review cases/full_board_reshape_4layer --confirm --out output/visual_review_demo
 
 # V1 vs V2 两版工程改版对比器（输出 BOM/换料费、引脚迁移、走线/皮秒时序、禁布区与 103 项风险消长双栏 HTML + 高清 PNG）
 .venv\Scripts\python.exe -m rf_pilot.cli diff cases/full_board_reshape_4layer output/case5_applied/patched_project --out output/case5_diff
@@ -416,14 +431,14 @@ rf-pilot-easyeda/
 │   ├── data/                    # verified_parts.py（7 大嵌入式器件表单一真值核验）+ distilled_open_priors.json
 │   ├── eprj3/                   # parser.py 薄门面 (72L) → pcb_reader.py / pcb_patcher.py / pcb_patcher_footprints.py + sch_parser.py
 │   ├── physics/                 # 6 拓扑传输线阻抗/损耗引擎 + 嘉立创/Rogers 叠层材料库
-│   ├── engine/                  # 103 项前置体检 + 6 项 PDN/固件规则（共 109 项）：含 team_rules.py (rfpilot.rules.yaml)、wave2_reshape_bridge.py、Wave-2 五大模块、layout_router.py 薄门面 (92L) → 4 子模块、cross_pkg_upgrade.py 薄门面 (64L) → 4 子模块、self_heal.py 全局自愈门、mcu_contract.py 与 8 层总线/PMIC 审计
+│   ├── engine/                  # 103 项前置体检 + 6 项 PDN/固件规则（共 109 项）：含 team_rules.py (rfpilot.rules.yaml)、wave2_reshape_bridge.py、reshape_planner.py (879L) + reshape_executor.py (1682L)、Wave-2 五大模块、layout_router.py 薄门面 (92L) → 4 子模块、cross_pkg_upgrade.py 薄门面 (64L) → 4 子模块、self_heal.py 全局自愈门、mcu_contract.py 与 8 层总线/PMIC 审计
 │   ├── eda/                     # lceda_cli.py 薄门面 (78L) → lceda_bridge / lceda_drc / lceda_lcsc / lceda_live_canvas / lceda_live_sch / lceda_live_sch_js + workspace_pull.py
-│   ├── report/                  # 射频/差分/防呆 SVG 报告、report_reshape_plan.html 与零构建交互式 showcase_report.py
+│   ├── report/                  # 射频/差分/防呆 SVG 报告、report_reshape_plan.html 与 7 标签页零构建交互展示页 (showcase_report.py + showcase_demos.py)
 │   ├── agent/                   # 12 厂商 OpenAI 兼容适配层、由 tool_registry.py 自动驱动的 ReAct Orchestrator (272L) 与 recovery_hints.py
 │   ├── tool_registry.py         # 38 个工具单一真值注册中心（MCP / Orchestrator / 38/38 CLI 零漂移）
 │   ├── mcp_server.py            # 标准 MCP Server（38 个确定性工具 + 结构化 recovery_hint + 宿主调用自动留痕）
 │   └── cli.py                   # rf-pilot 命令行入口（38/38 全对称子命令 + showcase / init / verify-all / bench）
-├── tests/                       # 351 项测试（离线 324 passed, 27 skipped, 0 failed）：含 AST 代码健康守护 (test_code_health_guards.py)、团队规则本与精简 Skill、Wave-2/3 闭环与红军回归、Wave-1 保孤岛与开源美学蒸馏、三厂商通用换芯、14 块野生真板硬化、多模态视觉审板、V1/V2 Diff 与 lceda-pro 实机测试
+├── tests/                       # 356 项测试（离线 329 passed, 27 skipped, 0 failed）：含全仓 pyflakes=0 & AST 代码健康守护 (test_code_health_guards.py)、团队规则本与精简 Skill、Wave-2/3/3.5 闭环与红军回归、Wave-1 保孤岛与开源美学蒸馏、三厂商通用换芯、14 块野生真板硬化、多模态视觉审板、V1/V2 Diff 与 lceda-pro 实机测试
 ├── rfpilot.rules.example.yaml   # 项目/团队级硬件规范记忆模板（禁封/板厂红线/白黑名单/丝印/热上限）
 ├── SKILL.md                     # 精简低 Token Agent Skill 操作手册（77 行 + 意图路由表 + references/ 索引）
 └── vendors.example.yaml         # 多厂商模型配置模板（不含密钥）

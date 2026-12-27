@@ -41,7 +41,6 @@ from .constraints import extract_board_constraints
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .gpio_remap import (
     _classify_pin_safety,
-    _comp_full_upper,
     _detect_mcu_family,
     _is_stm32f1_osc_pd01_device,
     _is_usb_used_on_board,

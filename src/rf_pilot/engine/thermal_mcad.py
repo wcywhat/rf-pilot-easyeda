@@ -1488,11 +1488,19 @@ def evaluate_candidate_mating_placement(
 # 5. Unified Orchestrator & Visual Thermal + 3D MCAD Reports (SVG HTML & PNG)
 # ---------------------------------------------------------------------------
 
+def check_thermal_mcad_for_preflight_with_report(
+    doc: PcbDocument,
+) -> tuple[list[ThermalMcadIssue], ThermalAuditReport]:
+    """Run steady-state thermal + 3D overhang audit once, returning both issues and `ThermalAuditReport` for reuse."""
+    thermal_rep = audit_board_thermals(doc)
+    ov_issues = check_mating_overhang_collisions(doc)
+    return list(thermal_rep.issues) + ov_issues, thermal_rep
+
+
 def check_thermal_mcad_for_preflight(doc: PcbDocument) -> list[ThermalMcadIssue]:
     """Fast preflight hook running steady-state IC thermal audit + 3D daughterboard overhang & plug corridor checks."""
-    th_issues = list(audit_board_thermals(doc).issues)
-    ov_issues = check_mating_overhang_collisions(doc)
-    return th_issues + ov_issues
+    issues, _ = check_thermal_mcad_for_preflight_with_report(doc)
+    return issues
 
 
 def run_thermal_mcad_audit(

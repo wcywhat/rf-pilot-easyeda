@@ -8,14 +8,12 @@ from rf_pilot.physics.impedance import (
     coupled_microstrip_impedance_mil,
     coupled_stripline_impedance_mil,
     cpw_ungrounded_impedance,
-    differential_microstrip_impedance_mil,
     electrical_length_deg,
     evaluate_impedance_mil,
     max_stitching_via_pitch_mil,
     microstrip_impedance,
     physical_length_mm_for_deg,
     solve_width_for_impedance_mil,
-    stripline_impedance,
 )
 from rf_pilot.physics.stackups import (
     DIELECTRIC_MATERIALS,

@@ -26,10 +26,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString
 
 from rf_pilot.eprj3.geometry import arc_to_linestring, build_layer_copper_geometry, is_ground_net_name
-from rf_pilot.eprj3.parser import MIL_TO_MM, MM_TO_MIL, PcbDocument
+from rf_pilot.eprj3.parser import MIL_TO_MM, PcbDocument, pad_belongs_to_comp_id
 from rf_pilot.eprj3.sch_parser import SchematicDocument
 from rf_pilot.physics.impedance import (
     C0_MM_PER_NS,
@@ -45,14 +45,13 @@ from .datasheet_ingest import (
     ingest_mcu_datasheet,
     normalize_mcu_package,
 )
-from .fixer import _board_bounds_polygon, _build_foreign_obstacles
+from .fixer import _build_foreign_obstacles
 from .pi_emc import _is_gnd_net, _is_power_net
 from .rf_chain import _build_comp_net_maps, _extract_device_name
 from .rlc_audit import (
     _infer_nominal_rail_voltage,
     classify_component_role,
     parse_capacitance_farad,
-    parse_resistance_ohm,
 )
 
 
@@ -273,7 +272,7 @@ def _render_board_pins_draft_h(
 ) -> str:
     lines = [
         "/**",
-        f" * @file board_pins_draft.h",
+        " * @file board_pins_draft.h",
         f" * @brief Datasheet-verified MCU migration header for {mcu_des} -> {target_profile.part_number} ({target_profile.package})",
         " */",
         "#pragma once",
@@ -1052,4 +1051,190 @@ def evaluate_mcu_swap(
         "reshape_items": reshape_items,
         "pin_migration_table": pin_migration_table,
         "board_pins_draft_h": board_pins_draft_h,
+    }
+
+
+def verify_post_mcu_swap_convergence(
+    after_doc: PcbDocument,
+    after_sch_doc: SchematicDocument | None,
+    plan: dict[str, Any],
+    items_list: list[dict[str, Any]],
+    *,
+    stackup_written: str | None,
+    before_preflight_critical_count: int,
+    after_preflight_critical_count: int,
+    evaluate_fn: Any | None = None,
+) -> dict[str, Any] | None:
+    """Second-pass MCU swap verification after `execute_board_reshape` patches SCH/PCB/BOM."""
+    is_mcu_swap_run = (plan.get("mcu_swap_summary") is not None) or any(
+        str(it.get("domain") or "") == "mcu_swap" for it in items_list
+    )
+    if not is_mcu_swap_run:
+        return None
+
+    ms_summary = dict(plan.get("mcu_swap_summary") or {})
+    mcu_des_sw = str(ms_summary.get("mcu_designator") or "")
+    if not mcu_des_sw:
+        ms_it0 = next((it for it in items_list if str(it.get("domain") or "") == "mcu_swap" and it.get("designators")), None)
+        if ms_it0:
+            mcu_des_sw = str((ms_it0.get("designators") or [""])[0])
+    target_ds = ms_summary.get("target_mcu_datasheet") or ms_summary.get("target_mcu") or ""
+    if not target_ds:
+        ms_bom = next(
+            (
+                it
+                for it in items_list
+                if str(it.get("domain") or "") == "mcu_swap" and str(it.get("execution_mode") or "") == "bom_3way_sync"
+            ),
+            None,
+        )
+        if ms_bom:
+            target_ds = (ms_bom.get("params") or {}).get("mpn") or (ms_bom.get("params") or {}).get("value") or ""
+
+    if not target_ds:
+        return None
+
+    after_stackup = resolve_stackup(after_doc, None).name
+    eval_callable = evaluate_fn or evaluate_mcu_swap
+    after_swap = eval_callable(
+        after_doc,
+        after_sch_doc,
+        target_datasheet=target_ds,
+        current_datasheet=target_ds,
+        mcu_designator=mcu_des_sw,
+        stackup_name=after_stackup if after_stackup in JLCPCB_STACKUPS else None,
+        min_clearance_mil=6.5,
+    )
+    after_eff_des = str(after_swap.get("mcu_designator") or mcu_des_sw)
+    raw_after_findings = list(after_swap.get("findings") or [])
+    after_swap_items = list(after_swap.get("reshape_items") or [])
+
+    after_comp_pins, _ = _build_comp_net_maps(after_doc)
+    after_roles = {cid: classify_component_role(after_doc, cid, after_comp_pins) for cid in after_doc.components}
+    vcap_req_pins = {
+        str(f.get("pin_number") or "").strip()
+        for f in raw_after_findings
+        if str(f.get("code") or "") == "MCU_SWAP_VCAP_REQUIRED"
+    }
+
+    def _is_vcap_collision_exempt(finding: dict[str, Any]) -> bool:
+        if str(finding.get("code") or "") != "MCU_SWAP_VCAP_PIN_COLLISION":
+            return False
+        pnum = str(finding.get("pin_number") or "").strip()
+        if not pnum or pnum in vcap_req_pins:
+            return False
+        f_net = str(finding.get("net_name") or "").strip()
+        if not f_net:
+            return False
+        f_net_u = f_net.upper()
+        norm_f = re.sub(r"[^A-Z0-9]+", "_", f_net_u).strip("_")
+        norm_exp = re.sub(r"[^A-Z0-9]+", "_", f"{after_eff_des.upper()}_VCAP_{pnum}").strip("_")
+        if norm_f != norm_exp:
+            return False
+        mcu_cid = next(
+            (
+                cid
+                for cid, c in after_doc.components.items()
+                if (c.designator or "").strip().upper() == after_eff_des.strip().upper()
+            ),
+            None,
+        )
+        if mcu_cid is None:
+            return False
+        saw_mcu_pin = False
+        valid_cap_cnt = 0
+        for cid, pmap in after_comp_pins.items():
+            for p_k, n_val in pmap.items():
+                if str(n_val or "").strip().upper() != f_net_u:
+                    continue
+                if cid == mcu_cid:
+                    if str(p_k).strip() != pnum:
+                        return False
+                    saw_mcu_pin = True
+                else:
+                    if after_roles.get(cid) != "capacitor":
+                        return False
+                    cap_f = parse_capacitance_farad(after_doc.components[cid])
+                    if cap_f is None or cap_f < 1.0e-6:
+                        return False
+                    valid_cap_cnt += 1
+        for pad in after_doc.pads.values():
+            if (pad.net_name or "").strip().upper() == f_net_u and pad_belongs_to_comp_id(pad.id, mcu_cid):
+                if str(pad.num).strip() != pnum:
+                    return False
+                saw_mcu_pin = True
+        return saw_mcu_pin and valid_cap_cnt >= 1
+
+    remaining_findings = [f for f in raw_after_findings if not _is_vcap_collision_exempt(f)]
+
+    def _is_swap_finding_automatable(f: dict[str, Any]) -> bool:
+        code = str(f.get("code") or "")
+        net_u = str(f.get("net_name") or "").strip().upper()
+        for s_it in after_swap_items:
+            if bool(s_it.get("automatable")) and code in (s_it.get("finding_codes") or []):
+                s_nets = {str(n).strip().upper() for n in (s_it.get("nets") or [])}
+                if not net_u or not s_nets or net_u in s_nets:
+                    return True
+        if code in {
+            "MCU_SWAP_VDD_OVERSTRESS",
+            "MCU_SWAP_CROSS_PACKAGE_MANUAL_LAYOUT",
+            "MCU_SWAP_SKEW_EXCEEDED",
+            "MCU_SWAP_5V_NON_FT_HAZARD",
+        }:
+            return False
+        return code in {
+            "MCU_SWAP_VCAP_REQUIRED",
+            "MCU_SWAP_VCAP_PIN_COLLISION",
+            "MCU_SWAP_RESERVED_PIN_CONFLICT",
+            "MCU_SWAP_NEWLY_SENSITIVE_HS_LINE",
+            "MCU_SWAP_INSERTION_LOSS_EXCEEDED",
+            "MCU_SWAP_POWER_CURRENT_UPGRADE",
+            "MCU_SWAP_CRYSTAL_CL_MISMATCH",
+        }
+
+    vcap_resolved = not any(
+        str(f.get("code") or "") in ("MCU_SWAP_VCAP_REQUIRED", "MCU_SWAP_VCAP_PIN_COLLISION")
+        for f in remaining_findings
+    )
+    non_ft_5v_resolved = not any(
+        str(f.get("code") or "") == "MCU_SWAP_5V_NON_FT_HAZARD" for f in remaining_findings
+    )
+    remaining_critical_codes = sorted(
+        {str(f.get("code") or "") for f in remaining_findings if str(f.get("severity") or "") == "CRITICAL"}
+    )
+    remaining_auto_critical = [
+        f
+        for f in remaining_findings
+        if str(f.get("severity") or "") == "CRITICAL" and _is_swap_finding_automatable(f)
+    ]
+    converged = bool(vcap_resolved and non_ft_5v_resolved and len(remaining_auto_critical) == 0)
+
+    after_phys = dict(after_swap.get("physics_summary") or {})
+    before_phys = dict(ms_summary.get("physics_summary") or {})
+    l_crit_old = (
+        before_phys.get("l_crit_old_mm")
+        if before_phys.get("l_crit_old_mm") is not None
+        else after_phys.get("l_crit_old_mm", 0.0)
+    )
+    return {
+        "ran": True,
+        "mcu_designator": after_eff_des,
+        "target_mcu": str(after_swap.get("target_mcu") or ms_summary.get("target_mcu") or ""),
+        "stackup_written": stackup_written,
+        "after_stackup": after_stackup,
+        "l_crit_old_mm": float(l_crit_old or 0.0),
+        "l_crit_new_mm": float(after_phys.get("l_crit_new_mm") or 0.0),
+        "before_findings_count": int(
+            ms_summary.get("findings_count")
+            if ms_summary.get("findings_count") is not None
+            else len(ms_summary.get("findings") or [])
+        ),
+        "after_findings_count": len(remaining_findings),
+        "before_preflight_critical_count": int(before_preflight_critical_count),
+        "after_preflight_critical_count": int(after_preflight_critical_count),
+        "vcap_resolved": vcap_resolved,
+        "non_ft_5v_resolved": non_ft_5v_resolved,
+        "remaining_critical_codes": remaining_critical_codes,
+        "remaining_findings": remaining_findings,
+        "converged": converged,
     }

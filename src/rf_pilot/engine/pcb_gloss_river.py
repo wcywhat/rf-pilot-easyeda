@@ -30,10 +30,8 @@ from shapely.strtree import STRtree
 
 from ..eprj3.geometry import (
     arc_to_geometry,
-    arc_to_linestring,
     build_layer_copper_geometry,
     component_body_box,
-    fill_to_geometry,
     is_ground_net_name,
     line_to_geometry,
     pad_to_geometry,
@@ -656,7 +654,6 @@ def place_aligned_fanout_vias(
     bpoly = _board_bounds_polygon(doc)
     safe_board = bpoly.buffer(-20.0) if (bpoly is not None and not bpoly.is_empty) else None
     copper_layers = sorted(set(doc.copper_layer_ids()) | {1, 2})
-    net_u = (net_name or "").strip().upper()
 
     foreign_clr_center = max(17.0, dia_mil / 2.0 + 6.0)
     pad_clr_center = max(20.0, dia_mil / 2.0 + 9.0)
@@ -1665,7 +1662,6 @@ def gloss_pcb_routes(
                     lids_c = [ln0.id]
                     visited_lids.add(ln0.id)
                     cur_v = nxt_v
-                    prev_v = start_v
                     w_c = ln0.width
                     while cur_v not in pinned:
                         nbrs = [it for it in adj.get(cur_v, []) if it[1].id not in visited_lids]
@@ -1675,7 +1671,7 @@ def gloss_pcb_routes(
                         visited_lids.add(nn_ln.id)
                         pts_c.append(nn_v)
                         lids_c.append(nn_ln.id)
-                        prev_v, cur_v = cur_v, nn_v
+                        cur_v = nn_v
                     if len(lids_c) >= 2:
                         chains.append((pts_c, lids_c, w_c))
 

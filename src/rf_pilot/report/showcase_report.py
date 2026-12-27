@@ -1,12 +1,14 @@
-"""Zero-build offline interactive HTML5 + SVG + CSS + vanilla JS judge showcase generator.
+"""Zero-build offline interactive HTML5 + SVG + CSS + vanilla JS judge showcase generator (Showcase 2.0).
 
 Runs real deterministic RF-Pilot offline engines on the bundled benchmark cases (strictly
-never modifying `cases/`) and renders a modern dark-mode multi-tab dashboard:
-  1. Overview & Architecture KPIs (live-computed Case 1/2/3/5 results)
-  2. RF & High-Speed Diff Before/After (with direct links to per-case SVG reports)
+never modifying `cases/`) and renders a modern dark-mode 7-tab dashboard:
+  1. Overview & Architecture KPIs (live-computed Case 1/2/3/5 + Wave-2 + Pinmux results)
+  2. Interactive RF & High-Speed Diff Before ↔ After PCB Copper SVG Comparator
   3. Interactive Frequency-Domain PDN Explorer (rail switcher, toggles, hover crosshair SVG + model transparency)
   4. Steady-State Thermal & 3D MCAD Audit (high-res PNG + IC Tj cards + model transparency)
   5. HITL Whole-Board Reshape Proposals + V1/V2 Diff (tier filter pills, search, checkbox gate preview)
+  6. Cross-Page Schematic Semantics (all 4 Wave-2 rules) & `rfpilot.rules.yaml` Team Charter
+  7. Hardware ↔ Firmware Bidirectional Pinmux & `git apply` Unified Diff Viewer
 """
 
 from __future__ import annotations
@@ -24,6 +26,11 @@ from rf_pilot.engine.reshape_planner import execute_board_reshape, plan_board_re
 from rf_pilot.engine.thermal_mcad import render_thermal_mcad_png, run_thermal_mcad_audit
 from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
 from rf_pilot.mcp_server import apply_diff_pair_fix_json, apply_rf_fix_json
+from rf_pilot.report.showcase_demos import (
+    extract_pcb_copper_svg_data,
+    run_cross_page_and_team_rules_demo,
+    run_firmware_pinmux_demo,
+)
 from rf_pilot.tool_registry import TOOL_REGISTRY
 
 
@@ -39,10 +46,10 @@ def _sanitize_json_values(obj: Any) -> Any:
 
 
 def _safe_json_for_script(obj: Any) -> str:
-    """Serialize strict finite JSON safely for inline `<script>` embedding (prevent `</script>` breakouts)."""
+    """Serialize strict finite JSON safely for inline `<script>` embedding (prevent `</script>` & `<!--` breakouts)."""
     return (
         json.dumps(_sanitize_json_values(obj), ensure_ascii=False, allow_nan=False)
-        .replace("</", "<\\/")
+        .replace("<", "\\u003c")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
@@ -260,6 +267,22 @@ def _render_showcase_html(manifest: dict[str, Any], payload: dict[str, Any]) -> 
     font-size: 12.5px; font-weight: 600;
   }}
   a.btn-link:hover {{ background: rgba(56,189,248,.25); }}
+  .code-block {{
+    background: #050a14; border: 1px solid var(--border-hi); border-radius: 10px;
+    padding: 12px 14px; font-family: var(--mono); font-size: 12.2px; line-height: 1.55;
+    overflow-x: auto; margin: 0; white-space: pre; color: #cbd5e1;
+  }}
+  .diff-box {{
+    background: #050a14; border: 1px solid var(--border-hi); border-radius: 10px;
+    font-family: var(--mono); font-size: 12.2px; overflow-x: auto;
+  }}
+  .diff-line {{ padding: 2px 12px; white-space: pre; border-left: 3px solid transparent; }}
+  .diff-line.add {{ background: rgba(16,185,129,.14); color: #6ee7b7; border-left-color: #10b981; }}
+  .diff-line.del {{ background: rgba(244,63,94,.14); color: #fda4af; border-left-color: #f43f5e; }}
+  .diff-line.hunk {{ background: rgba(56,189,248,.12); color: #7dd3fc; border-left-color: #38bdf8; font-weight: 600; }}
+  .diff-line.hdr {{ color: #94a3b8; font-weight: 600; background: rgba(30,41,59,.45); }}
+  .pcb-pane {{ background: #070d1a; border: 1px solid var(--border-hi); border-radius: 12px; padding: 10px; }}
+  .pcb-pane-hdr {{ display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; color: #cbd5e1; margin-bottom: 8px; font-weight: 600; }}
   .footer {{ margin-top: 28px; text-align: center; color: var(--muted); font-size: 12px; }}
 </style>
 </head>
@@ -281,8 +304,8 @@ def _render_showcase_html(manifest: dict[str, Any], payload: dict[str, Any]) -> 
     <div class="kpi-grid">
       <div class="kpi">
         <div class="k-lbl">RF &amp; Diff Acceptance</div>
-        <div class="k-val" style="color:var(--ok)">{cases_ok} / {cases_total} PASS</div>
-        <div class="k-sub">Cases 1–3 Offline DRC &amp; Z0/Zdiff</div>
+        <div class="k-val" style="color:{'var(--ok)' if (cases_total > 0 and cases_ok == cases_total) else ('var(--muted)' if cases_total == 0 else 'var(--warn)')}">{f'{cases_ok} / {cases_total} PASS' if cases_total > 0 else '0 Cases'}</div>
+        <div class="k-sub">{'Cases 1–3 Offline DRC &amp; Z0/Zdiff' if cases_total > 0 else 'No benchmark cases in cases_dir'}</div>
       </div>
       <div class="kpi">
         <div class="k-lbl">Single Tool Truth</div>
@@ -304,10 +327,12 @@ def _render_showcase_html(manifest: dict[str, Any], payload: dict[str, Any]) -> 
 
   <nav class="tabs" role="tablist">
     <button class="tab-btn active" data-tab="overview">1. Overview &amp; Architecture</button>
-    <button class="tab-btn" data-tab="rfdiff">2. RF &amp; Diff Before/After</button>
+    <button class="tab-btn" data-tab="rfdiff">2. RF &amp; Diff SVG Comparator</button>
     <button class="tab-btn" data-tab="pdn">3. Interactive PDN Explorer</button>
     <button class="tab-btn" data-tab="thermal">4. Thermal &amp; 3D MCAD</button>
     <button class="tab-btn" data-tab="hitl">5. HITL Reshape &amp; V1/V2 Diff</button>
+    <button class="tab-btn" data-tab="semantics">6. Cross-Page Semantics &amp; Team Rules</button>
+    <button class="tab-btn" data-tab="pinmux">7. Firmware Pinmux &amp; git-apply Diff</button>
   </nav>
 
   <!-- TAB 1: OVERVIEW -->
@@ -346,7 +371,24 @@ def _render_showcase_html(manifest: dict[str, Any], payload: dict[str, Any]) -> 
   <!-- TAB 2: RF & DIFF -->
   <section id="tab-rfdiff" class="tab-panel">
     <div class="card">
-      <h2>RF &amp; High-Speed Differential Pair Before → After</h2>
+      <h2>In-Page Interactive PCB Copper Before ↔ After SVG Comparator</h2>
+      <div class="pill-bar">
+        <span style="font-size:12.5px;color:var(--muted);font-weight:600;">Case:</span>
+        <div id="rfdiff-case-pills" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
+        <span style="font-size:12.5px;color:var(--muted);font-weight:600;margin-left:8px;">View:</span>
+        <div id="rfdiff-mode-pills" style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="pill active" data-mode="split">Side-by-Side</button>
+          <button class="pill" data-mode="before">Before Only</button>
+          <button class="pill" data-mode="after">After Only</button>
+        </div>
+        <label class="toggle-lbl"><input type="checkbox" id="chk-pcb-gnd" checked /> L2 GND Plane</label>
+        <label class="toggle-lbl"><input type="checkbox" id="chk-pcb-vias" checked /> GND Vias</label>
+        <label class="toggle-lbl"><input type="checkbox" id="chk-pcb-ko" checked /> Keepouts</label>
+      </div>
+      <div id="rfdiff-svg-stage"></div>
+    </div>
+    <div class="card">
+      <h2>RF &amp; High-Speed Differential Pair Summary Cards</h2>
       <div id="rfdiff-cards" class="grid-3"></div>
     </div>
   </section>
@@ -411,6 +453,51 @@ def _render_showcase_html(manifest: dict[str, Any], payload: dict[str, Any]) -> 
     </div>
   </section>
 
+  <!-- TAB 6: CROSS-PAGE SCHEMATIC SEMANTICS & TEAM RULES -->
+  <section id="tab-semantics" class="tab-panel">
+    <div class="card">
+      <h2>Cross-Page Schematic Semantics (All 4 Wave-2 Rules) &amp; Team Charter (<code>rfpilot.rules.yaml</code>)</h2>
+      <p class="subtitle" style="margin-bottom:12px;">Live deterministic engine run on a self-contained 2-page EasyEDA V3 demo fixture (<code>audit_schematic_semantics</code> + <code>audit_team_rules_for_preflight</code>; never modifies <code>cases/</code>).</p>
+      <div class="pill-bar">
+        <div id="sem-filter-pills" style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="pill active" data-sem="ALL">All Live Findings</button>
+          <button class="pill" data-sem="SEMANTIC">Cross-Page Semantics (4 Rules)</button>
+          <button class="pill" data-sem="TEAM">Team Charter Rules</button>
+        </div>
+        <span id="sem-summary-badge" class="badge ok" style="margin-left:auto;"></span>
+      </div>
+      <div id="sem-bridged-nets" class="badge-row"></div>
+      <div class="grid-2">
+        <div>
+          <h3>Live Deterministic Findings</h3>
+          <div id="sem-findings-host"></div>
+        </div>
+        <div>
+          <h3>Active Team Charter (<code>rfpilot.rules.yaml</code>)</h3>
+          <pre id="team-yaml-host" class="code-block"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 7: HARDWARE <-> FIRMWARE PINMUX & GIT APPLY DIFF -->
+  <section id="tab-pinmux" class="tab-panel">
+    <div class="card">
+      <h2>Hardware ↔ Firmware Bidirectional Pinmux Sync &amp; <code>git apply</code> Patch Viewer</h2>
+      <p class="subtitle" style="margin-bottom:12px;">Live deterministic engine run on a self-contained STM32F405RGTx CubeMX <code>board.ioc</code> fixture with real AF incompatibility + <code>DMA2_Stream0</code> collision (<code>sync_firmware_pinmux</code>).</p>
+      <div id="pinmux-banner" class="badge-row"></div>
+      <div class="pill-bar">
+        <div id="pinmux-view-pills" style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="pill active" data-pview="diff">Unified Diff (pinmux_diff.patch)</button>
+          <button class="pill" data-pview="header">Generated board_pins.h</button>
+          <button class="pill" data-pview="dma">DMA Reallocation &amp; Pre-Sync Audit</button>
+        </div>
+        <button id="btn-copy-patch" class="pill" style="margin-left:auto;">Copy Diff Patch</button>
+      </div>
+      <div id="pinmux-stage"></div>
+    </div>
+  </section>
+
   <footer class="footer">
     RF-Pilot for EasyEDA · Pure-Python Deterministic Engine · Zero-Build Offline Interactive Showcase
   </footer>
@@ -428,17 +515,23 @@ function fmtNum(v, d) {{
   return Number.isFinite(n) ? n.toFixed(d) : "N/A";
 }}
 function fmtFreq(f) {{
-  if (f >= 1e9) return (f/1e9).toFixed(2) + " GHz";
-  if (f >= 1e6) return (f/1e6 >= 10 ? (f/1e6).toFixed(1) : (f/1e6).toFixed(2)) + " MHz";
-  if (f >= 1e3) return (f/1e3).toFixed(0) + " kHz";
-  return f.toFixed(0) + " Hz";
+  if (f === null || f === undefined || f === "") return "N/A";
+  const n = Number(f);
+  if (!Number.isFinite(n) || n < 0) return "N/A";
+  if (n >= 1e9) return (n/1e9).toFixed(2) + " GHz";
+  if (n >= 1e6) return (n/1e6 >= 10 ? (n/1e6).toFixed(1) : (n/1e6).toFixed(2)) + " MHz";
+  if (n >= 1e3) return (n/1e3).toFixed(0) + " kHz";
+  return n.toFixed(0) + " Hz";
 }}
 function fmtZ(z) {{
-  if (z < 1) {{
-    const m = z * 1000;
+  if (z === null || z === undefined || z === "") return "N/A";
+  const n = Number(z);
+  if (!Number.isFinite(n) || n < 0) return "N/A";
+  if (n < 1) {{
+    const m = n * 1000;
     return (m >= 10 ? m.toFixed(0) : m.toFixed(1)) + " mΩ";
   }}
-  return (z < 10 ? z.toFixed(2) : z.toFixed(1)) + " Ω";
+  return (n < 10 ? n.toFixed(2) : n.toFixed(1)) + " Ω";
 }}
 function renderTransparency(hostId, mt) {{
   const host = document.getElementById(hostId);
@@ -488,11 +581,12 @@ document.querySelectorAll(".tab-btn").forEach(btn => {{
       <td><span class="badge ${{c.acceptance_passed ? 'ok' : 'crit'}}">${{c.acceptance_passed ? 'PASS' : 'FAIL'}}</span></td>
       <td><a class="btn-link" href="${{esc(c.report_rel_path)}}" target="_blank">Open SVG Report</a></td>
     </tr>`).join("");
-  document.getElementById("overview-table-host").innerHTML = `
-    <table>
-      <thead><tr><th>Benchmark Case</th><th>Impedance</th><th>Geometry / Vias</th><th>Health Score</th><th>Gate</th><th>Standalone Report</th></tr></thead>
-      <tbody>${{rows}}</tbody>
-    </table>`;
+  document.getElementById("overview-table-host").innerHTML = rows
+    ? `<table>
+        <thead><tr><th>Benchmark Case</th><th>Impedance</th><th>Geometry / Vias</th><th>Health Score</th><th>Gate</th><th>Standalone Report</th></tr></thead>
+        <tbody>${{rows}}</tbody>
+      </table>`
+    : `<div class="trans-box"><p class="subtitle">No RF/Diff benchmark cases found in this cases directory. Tabs 6 &amp; 7 below remain live on self-contained demo fixtures.</p></div>`;
 
   document.getElementById("rfdiff-cards").innerHTML = (DATA.rf_diff_cases || []).map(c => `
     <div class="kpi" style="padding:16px;">
@@ -507,7 +601,125 @@ document.querySelectorAll(".tab-btn").forEach(btn => {{
         <li><span class="kv-k">Health Score</span><span class="kv-v">${{esc(c.score_delta)}}</span></li>
       </ul>
       <div style="margin-top:12px;"><a class="btn-link" href="${{esc(c.report_rel_path)}}" target="_blank">Inspect Full Before/After SVG →</a></div>
-    </div>`).join("");
+    </div>`).join("") || `<div class="trans-box"><p class="subtitle">No RF/Diff benchmark cases available in this cases directory.</p></div>`;
+
+  // Interactive In-Page Before/After PCB Copper SVG Comparator (Tab 2)
+  const cases = DATA.rf_diff_cases || [];
+  let activeCaseIdx = 0;
+  let viewMode = "split";
+  const casePillHost = document.getElementById("rfdiff-case-pills");
+  const svgStage = document.getElementById("rfdiff-svg-stage");
+
+  function buildPcbSvgHtml(snap, bbox, label, isAfter) {{
+    if (!snap) return `<div class="pcb-pane"><p class="subtitle">No PCB geometry available.</p></div>`;
+    const showGnd = document.getElementById("chk-pcb-gnd").checked;
+    const showVias = document.getElementById("chk-pcb-vias").checked;
+    const showKo = document.getElementById("chk-pcb-ko").checked;
+    const W = 540, H = 340, pad = 20;
+    const minX = bbox[0], minY = bbox[1], maxX = bbox[2], maxY = bbox[3];
+    const spanX = Math.max(maxX - minX, 50), spanY = Math.max(maxY - minY, 50);
+    const sc = Math.min((W - 2 * pad) / spanX, (H - 2 * pad) / spanY);
+    const ox = (W - spanX * sc) * 0.5, oy = (H - spanY * sc) * 0.5;
+    const tx = x => ox + (x - minX) * sc;
+    const ty = y => H - (oy + (y - minY) * sc);
+    const els = [];
+    function shapeToPathD(shape) {{
+      const ringD = ring => (!ring || ring.length < 3) ? "" : ("M " + ring.map(p => `${{tx(p[0]).toFixed(1)}},${{ty(p[1]).toFixed(1)}}`).join(" L ") + " Z");
+      if (Array.isArray(shape)) return ringD(shape);
+      const parts = [ringD(shape.ext)];
+      (shape.holes || []).forEach(h => {{ const hd = ringD(h); if (hd) parts.push(hd); }});
+      return parts.filter(Boolean).join(" ");
+    }}
+    if (showGnd) {{
+      (snap.gnd_rings || []).forEach(shape => {{
+        const d = shapeToPathD(shape);
+        if (d) els.push(`<path d="${{d}}" fill="#065f46" fill-opacity="0.34" fill-rule="evenodd" stroke="#10b981" stroke-opacity="0.48" stroke-width="0.9"/>`);
+      }});
+    }}
+    if (showKo) {{
+      (snap.keepouts || []).forEach(shape => {{
+        const d = shapeToPathD(shape);
+        if (d) els.push(`<path d="${{d}}" fill="#f59e0b" fill-opacity="0.18" fill-rule="evenodd" stroke="#fbbf24" stroke-width="1.6" stroke-dasharray="5 3"/>`);
+      }});
+    }}
+    (snap.bg_lines || []).forEach(l => {{
+      els.push(`<line x1="${{tx(l[0]).toFixed(1)}}" y1="${{ty(l[1]).toFixed(1)}}" x2="${{tx(l[2]).toFixed(1)}}" y2="${{ty(l[3]).toFixed(1)}}" stroke="#334155" stroke-width="${{Math.max(0.8, l[4]*sc).toFixed(1)}}" stroke-linecap="round"/>`);
+    }});
+    (snap.pads || []).forEach(p => {{
+      const pw = Math.max(2.5, p[2] * sc), ph = Math.max(2.5, p[3] * sc);
+      els.push(`<rect x="${{(tx(p[0]) - pw*0.5).toFixed(1)}}" y="${{(ty(p[1]) - ph*0.5).toFixed(1)}}" width="${{pw.toFixed(1)}}" height="${{ph.toFixed(1)}}" rx="1" fill="${{p[4] ? '#fbbf24' : '#475569'}}" fill-opacity="${{p[4] ? '0.9' : '0.65'}}"/>`);
+    }});
+    (snap.hi_lines || []).forEach(l => {{
+      const col = isAfter ? (l.l === 1 ? "#38bdf8" : "#818cf8") : (l.l === 1 ? "#fb7185" : "#f59e0b");
+      els.push(`<line x1="${{tx(l.x1).toFixed(1)}}" y1="${{ty(l.y1).toFixed(1)}}" x2="${{tx(l.x2).toFixed(1)}}" y2="${{ty(l.y2).toFixed(1)}}" stroke="${{col}}" stroke-width="${{Math.max(2.0, l.w*sc).toFixed(1)}}" stroke-linecap="round"><title>${{esc(l.n)}} · W=${{fmtNum(l.w,1)}} mil (L${{l.l}})</title></line>`);
+    }});
+    if (showVias) {{
+      (snap.gnd_vias || []).forEach(v => {{
+        const r = Math.max(2.2, v[2] * sc);
+        els.push(`<circle cx="${{tx(v[0]).toFixed(1)}}" cy="${{ty(v[1]).toFixed(1)}}" r="${{r.toFixed(1)}}" fill="#020617" stroke="#38bdf8" stroke-width="1.4"/>`);
+      }});
+    }}
+    (snap.sig_vias || []).forEach(v => {{
+      const r = Math.max(2.0, v[2] * sc);
+      els.push(`<circle cx="${{tx(v[0]).toFixed(1)}}" cy="${{ty(v[1]).toFixed(1)}}" r="${{r.toFixed(1)}}" fill="#f59e0b" stroke="#fff" stroke-width="0.9"/>`);
+    }});
+    (snap.outline || []).forEach(o => {{
+      els.push(`<line x1="${{tx(o[0]).toFixed(1)}}" y1="${{ty(o[1]).toFixed(1)}}" x2="${{tx(o[2]).toFixed(1)}}" y2="${{ty(o[3]).toFixed(1)}}" stroke="#eab308" stroke-width="1.6"/>`);
+    }});
+    const st = snap.stats || {{}};
+    return `
+      <div class="pcb-pane">
+        <div class="pcb-pane-hdr">
+          <span>${{esc(label)}}</span>
+          <span class="mono" style="font-size:11.5px;color:#94a3b8;">Avg W=${{fmtNum(st.avg_hi_width_mil,1)}}mil · GND Vias=${{st.gnd_vias ?? 0}} · Keepouts=${{st.keepouts ?? 0}}</span>
+        </div>
+        <svg viewBox="0 0 ${{W}} ${{H}}" style="width:100%;height:auto;display:block;background:#040812;border-radius:8px;">${{els.join("")}}</svg>
+      </div>`;
+  }}
+
+  function renderPcbComparator() {{
+    if (!svgStage) return;
+    const c = cases[activeCaseIdx];
+    if (!c || !c.pcb_svg) {{
+      svgStage.innerHTML = `<div class="trans-box"><p class="subtitle">No RF/Diff benchmark cases available in this cases directory.</p></div>`;
+      return;
+    }}
+    const geo = c.pcb_svg;
+    const bbox = geo.shared_bbox || [0, 0, 1200, 800];
+    if (viewMode === "before") {{
+      svgStage.innerHTML = buildPcbSvgHtml(geo.before, bbox, `${{c.label}} — BEFORE (Original Defects)`, false);
+    }} else if (viewMode === "after") {{
+      svgStage.innerHTML = buildPcbSvgHtml(geo.after, bbox, `${{c.label}} — AFTER (RF-Pilot Optimized)`, true);
+    }} else {{
+      svgStage.innerHTML = `<div class="grid-2">${{buildPcbSvgHtml(geo.before, bbox, "BEFORE (Original PCB Copper)", false)}}${{buildPcbSvgHtml(geo.after, bbox, "AFTER (Optimized Width + Stitching Vias + Keepout)", true)}}</div>`;
+    }}
+  }}
+
+  if (casePillHost) {{
+    cases.forEach((c, idx) => {{
+      const b = document.createElement("button");
+      b.className = "pill" + (idx === 0 ? " active" : "");
+      b.textContent = c.label;
+      b.addEventListener("click", () => {{
+        activeCaseIdx = idx;
+        casePillHost.querySelectorAll(".pill").forEach((el, i) => el.classList.toggle("active", i === idx));
+        renderPcbComparator();
+      }});
+      casePillHost.appendChild(b);
+    }});
+  }}
+  document.querySelectorAll("#rfdiff-mode-pills .pill").forEach(b => {{
+    b.addEventListener("click", () => {{
+      viewMode = b.dataset.mode;
+      document.querySelectorAll("#rfdiff-mode-pills .pill").forEach(el => el.classList.toggle("active", el === b));
+      renderPcbComparator();
+    }});
+  }});
+  ["chk-pcb-gnd", "chk-pcb-vias", "chk-pcb-ko"].forEach(id => {{
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", renderPcbComparator);
+  }});
+  renderPcbComparator();
 }})();
 
 // Interactive PDN SVG Explorer
@@ -689,9 +901,9 @@ function renderPdnChart() {{
     <tr>
       <td class="mono"><strong>${{esc(p.designator)}}</strong></td>
       <td>${{esc(p.part_name || p.regulator_kind)}}</td>
-      <td class="mono">${{Number(p.p_diss_w || 0).toFixed(2)}} W</td>
-      <td class="mono">${{Number(p.outer_cu_area_mm2 || 0).toFixed(1)}} mm² / ${{p.thermal_via_count || 0}} vias</td>
-      <td class="mono" style="color:${{p.tj_c >= tjMax ? '#fda4af' : (p.tj_c >= tjWarn ? '#fcd34d' : '#6ee7b7')}}"><strong>${{Number(p.tj_c || 0).toFixed(1)}} °C</strong></td>
+      <td class="mono">${{esc(fmtNum(p.p_diss_w, 2))}} W</td>
+      <td class="mono">${{esc(fmtNum(p.outer_cu_area_mm2, 1))}} mm² / ${{esc(p.thermal_via_count ?? 0)}} vias</td>
+      <td class="mono" style="color:${{Number(p.tj_c) >= tjMax ? '#fda4af' : (Number(p.tj_c) >= tjWarn ? '#fcd34d' : '#6ee7b7')}}"><strong>${{esc(fmtNum(p.tj_c, 1))}} °C</strong></td>
     </tr>`).join("") || `<tr><td colspan="5">No high-power ICs found.</td></tr>`;
   document.getElementById("thermal-table-host").innerHTML = `
     <table>
@@ -782,8 +994,155 @@ function renderPdnChart() {{
       <span class="badge">BOM Modified: ${{df.modified_components_count ?? 0}}</span>
       <span class="badge ok">Preflight Resolved: ${{df.eliminated_findings_count ?? 0}}</span>
       <span class="badge warn">Preflight Remaining: ${{df.after_findings_count ?? 0}}</span>
-      <span class="badge">Feeder Fee Delta: ${{df.feeder_fee_delta_cny ?? 0}} CNY</span>
+      <span class="badge">Feeder Fee Delta: ${{esc(fmtNum(df.feeder_fee_delta_cny ?? 0, 0))}} CNY</span>
     </div>`;
+}})();
+
+// Tab 6: Cross-Page Schematic Semantics & Team Rules
+(function initSemanticsAndTeamRules() {{
+  const pack = DATA.semantics_and_team_rules || {{}};
+  const sem = pack.schematic_semantics || {{}};
+  const tr = pack.team_rules || {{}};
+  const semItems = (sem.issues || []).map(x => ({{ ...x, _kind: "SEMANTIC" }}));
+  const trItems = (tr.issues || []).map(x => ({{ ...x, _kind: "TEAM" }}));
+  const allItems = [...semItems, ...trItems];
+  let activeFilter = "ALL";
+
+  const sumEl = document.getElementById("sem-summary-badge");
+  if (sumEl) sumEl.textContent = `${{sem.page_count ?? 0}} Schematic Pages · ${{semItems.length}} Semantic Findings · ${{trItems.length}} Team Charter Violations`;
+  const brEl = document.getElementById("sem-bridged-nets");
+  if (brEl) {{
+    brEl.innerHTML = `<span class="badge">Cross-Page Bridged Nets:</span>` +
+      ((sem.cross_page_nets_bridged || []).map(n => `<span class="badge mono">${{esc(n)}}</span>`).join("") || `<span class="subtitle">None</span>`);
+  }}
+  const yamlEl = document.getElementById("team-yaml-host");
+  if (yamlEl) yamlEl.textContent = tr.rules_yaml || "# No rfpilot.rules.yaml loaded";
+
+  function renderFindings() {{
+    const host = document.getElementById("sem-findings-host");
+    if (!host) return;
+    const list = allItems.filter(it => activeFilter === "ALL" || it._kind === activeFilter);
+    host.innerHTML = list.map(it => {{
+      const sevCls = it.severity === "CRITICAL" ? "crit" : "warn";
+      const kindLbl = it._kind === "SEMANTIC" ? "Wave-2 Semantic" : "Team Rules YAML";
+      return `
+        <div class="proposal-card" style="flex-direction:column;gap:6px;">
+          <div class="badge-row" style="margin-bottom:0">
+            <span class="badge ${{sevCls}}">${{esc(it.severity)}}</span>
+            <span class="badge mono">${{esc(it.code)}}</span>
+            <span class="badge">${{esc(kindLbl)}}</span>
+            ${{(it.designators || []).map(d => `<span class="badge mono">${{esc(d)}}</span>`).join("")}}
+          </div>
+          <div style="font-size:13px;color:#e2e8f0;">${{esc(it.message)}}</div>
+        </div>`;
+    }}).join("") || `<p class="subtitle">No findings in this filter.</p>`;
+  }}
+  document.querySelectorAll("#sem-filter-pills .pill").forEach(p => {{
+    p.addEventListener("click", () => {{
+      activeFilter = p.dataset.sem;
+      document.querySelectorAll("#sem-filter-pills .pill").forEach(b => b.classList.toggle("active", b === p));
+      renderFindings();
+    }});
+  }});
+  renderFindings();
+}})();
+
+// Tab 7: Hardware <-> Firmware Pinmux & git apply Unified Diff
+(function initPinmux() {{
+  const fw = DATA.firmware_pinmux || {{}};
+  let activeView = "diff";
+  const banner = document.getElementById("pinmux-banner");
+  if (banner) {{
+    banner.innerHTML = `
+      <span class="badge">Target: ${{esc(fw.mcu_name || 'STM32F4')}} (${{esc(fw.firmware_file || 'board.ioc')}})</span>
+      <span class="badge ${{fw.pre_valid ? 'ok' : 'crit'}}">Pre-Sync: ${{fw.pre_valid ? 'PASS' : 'FAIL (' + (fw.pre_findings || []).length + ' findings)'}}</span>
+      <span class="badge ${{fw.post_valid ? 'ok' : 'crit'}}">Post-Sync: ${{fw.post_valid ? 'PASS (0 Critical)' : 'FAIL'}}</span>
+      <span class="badge ok">Migrations: ${{(fw.applied_migrations || []).length}} · DMA Fixed: ${{(fw.dma_resolutions || []).length}}</span>`;
+  }}
+
+  function renderPatchDiff(patchText) {{
+    const lines = String(patchText || "").split(/\\r?\\n/);
+    return `<div class="diff-box">` + lines.map(ln => {{
+      let cls = "";
+      if (ln.startsWith("diff --git") || ln.startsWith("---") || ln.startsWith("+++")) cls = "hdr";
+      else if (ln.startsWith("@@")) cls = "hunk";
+      else if (ln.startsWith("+")) cls = "add";
+      else if (ln.startsWith("-")) cls = "del";
+      return `<div class="diff-line ${{cls}}">${{esc(ln || " ")}}</div>`;
+    }}).join("") + `</div>`;
+  }}
+
+  function renderView() {{
+    const stage = document.getElementById("pinmux-stage");
+    if (!stage) return;
+    if (activeView === "diff") {{
+      stage.innerHTML = renderPatchDiff(fw.patch_text || "# No diff generated");
+    }} else if (activeView === "header") {{
+      stage.innerHTML = `<pre class="code-block">${{esc(fw.board_pins_h || "// Empty")}}</pre>`;
+    }} else {{
+      const dmaRows = (fw.dma_resolutions || []).map(r => `
+        <tr>
+          <td class="mono"><strong>${{esc(r.request)}}</strong></td>
+          <td class="mono" style="color:#fda4af">${{esc(r.old_stream)}}</td>
+          <td class="mono" style="color:#6ee7b7"><strong>${{esc(r.new_stream)}}</strong></td>
+          <td class="mono">${{esc(r.new_channel || '')}}</td>
+        </tr>`).join("") || `<tr><td colspan="4">No DMA conflicts.</td></tr>`;
+      const preRows = (fw.pre_findings || []).map(f => `
+        <tr>
+          <td><span class="badge ${{f.severity === 'CRITICAL' ? 'crit' : 'warn'}}">${{esc(f.severity)}}</span></td>
+          <td class="mono">${{esc(f.code)}}</td>
+          <td class="mono">${{esc(f.signal)}} @ ${{esc(f.pin || '-')}}</td>
+          <td>${{esc(f.message)}}</td>
+        </tr>`).join("") || `<tr><td colspan="4">No pre-sync findings.</td></tr>`;
+      stage.innerHTML = `
+        <h3 style="margin-top:4px;">Automatic Collision-Free DMA Stream Reallocation</h3>
+        <table><thead><tr><th>DMA Request</th><th>Colliding Stream</th><th>Reallocated Stream</th><th>Channel</th></tr></thead><tbody>${{dmaRows}}</tbody></table>
+        <h3 style="margin-top:16px;">Pre-Sync Validation Findings Caught</h3>
+        <table><thead><tr><th>Severity</th><th>Rule Code</th><th>Signal / Pin</th><th>Diagnosis</th></tr></thead><tbody>${{preRows}}</tbody></table>`;
+    }}
+  }}
+
+  document.querySelectorAll("#pinmux-view-pills .pill").forEach(p => {{
+    p.addEventListener("click", () => {{
+      activeView = p.dataset.pview;
+      document.querySelectorAll("#pinmux-view-pills .pill").forEach(b => b.classList.toggle("active", b === p));
+      renderView();
+    }});
+  }});
+  const copyBtn = document.getElementById("btn-copy-patch");
+  function fallbackCopyText(txt) {{
+    try {{
+      const ta = document.createElement("textarea");
+      ta.value = txt;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand && document.execCommand("copy");
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    }} catch (_e) {{
+      return false;
+    }}
+  }}
+  function flashCopyStatus(ok) {{
+    if (!copyBtn) return;
+    copyBtn.textContent = ok ? "Copied!" : "Copy Failed";
+    setTimeout(() => {{ copyBtn.textContent = "Copy Diff Patch"; }}, 1400);
+  }}
+  if (copyBtn) {{
+    copyBtn.addEventListener("click", () => {{
+      const txt = String(fw.patch_text || "");
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        navigator.clipboard.writeText(txt).then(() => flashCopyStatus(true)).catch(() => flashCopyStatus(fallbackCopyText(txt)));
+      }} else {{
+        flashCopyStatus(fallbackCopyText(txt));
+      }}
+    }});
+  }}
+  renderView();
 }})();
 </script>
 </body>
@@ -813,14 +1172,17 @@ def generate_offline_showcase(
 
     c1_dir = cases_root / "esp32_2g4_4layer"
     if c1_dir.is_dir():
+        c1_out = cases_out / "case1_esp32"
         c1 = apply_rf_fix_json(
             str(c1_dir),
-            str(cases_out / "case1_esp32"),
+            str(c1_out),
             net_name="RF_ANT",
             freq_ghz=2.45,
             target_z0_ohm=50.0,
             stackup_name="JLC04161H-7628",
         )
+        c1_after_epcb = find_epcb2_files(c1_out)[0]
+        c1_svg = extract_pcb_copper_svg_data(parse_epcb2(find_epcb2_files(c1_dir)[0]), parse_epcb2(c1_after_epcb), ["RF_ANT"])
         rf_diff_cases.append(
             {
                 "id": "case1_esp32",
@@ -831,19 +1193,23 @@ def generate_offline_showcase(
                 "score_delta": f"{c1['before_score']} → {c1['after_score']}",
                 "offline_drc": "Offline DRC PASS" if (c1.get("offline_drc") or {}).get("passed") else "Offline DRC FAIL",
                 "report_rel_path": "cases/case1_esp32/report.html",
+                "pcb_svg": c1_svg,
             }
         )
 
     c2_dir = cases_root / "lora_subg_split_gnd"
     if c2_dir.is_dir():
+        c2_out = cases_out / "case2_lora"
         c2 = apply_rf_fix_json(
             str(c2_dir),
-            str(cases_out / "case2_lora"),
+            str(c2_out),
             net_name="LORA_RF",
             freq_ghz=0.868,
             target_z0_ohm=50.0,
             stackup_name="JLC04161H-7628",
         )
+        c2_after_epcb = find_epcb2_files(c2_out)[0]
+        c2_svg = extract_pcb_copper_svg_data(parse_epcb2(find_epcb2_files(c2_dir)[0]), parse_epcb2(c2_after_epcb), ["LORA_RF"])
         rf_diff_cases.append(
             {
                 "id": "case2_lora",
@@ -854,19 +1220,25 @@ def generate_offline_showcase(
                 "score_delta": f"{c2['before_score']} → {c2['after_score']}",
                 "offline_drc": "Offline DRC PASS" if (c2.get("offline_drc") or {}).get("passed") else "Offline DRC FAIL",
                 "report_rel_path": "cases/case2_lora/report.html",
+                "pcb_svg": c2_svg,
             }
         )
 
     c3_dir = cases_root / "usb_hs_diff_4layer"
     if c3_dir.is_dir():
+        c3_out = cases_out / "case3_usb_diff"
         c3 = apply_diff_pair_fix_json(
             str(c3_dir),
-            str(cases_out / "case3_usb_diff"),
+            str(c3_out),
             pos_net="USB_DP",
             neg_net="USB_DM",
             freq_ghz=0.48,
             target_zdiff_ohm=90.0,
             stackup_name="JLC04161H-7628",
+        )
+        c3_after_epcb = find_epcb2_files(c3_out)[0]
+        c3_svg = extract_pcb_copper_svg_data(
+            parse_epcb2(find_epcb2_files(c3_dir)[0]), parse_epcb2(c3_after_epcb), ["USB_DP", "USB_DM"]
         )
         rf_diff_cases.append(
             {
@@ -878,6 +1250,7 @@ def generate_offline_showcase(
                 "score_delta": f"{c3['before_score']} → {c3['after_score']}",
                 "offline_drc": "Offline DRC PASS" if (c3.get("offline_drc") or {}).get("passed") else "Offline DRC FAIL",
                 "report_rel_path": "cases/case3_usb_diff/report.html",
+                "pcb_svg": c3_svg,
             }
         )
 
@@ -949,12 +1322,19 @@ def generate_offline_showcase(
                 "feeder_fee_delta_cny": s_diff.get("estimated_feeder_fee_delta_cny", b_diff.get("estimated_feeder_fee_delta_cny", 0)),
             }
 
+    semantics_and_team_demo = run_cross_page_and_team_rules_demo(out_root)
+    firmware_pinmux_demo = run_firmware_pinmux_demo(out_root)
+
     manifest = {
         "ok": True,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tool_count": len(TOOL_REGISTRY),
+        "tabs_count": 7,
         "cases_evaluated": len(rf_diff_cases) + (1 if c5_dir.is_dir() else 0),
         "rf_diff_all_passed": all(c.get("acceptance_passed") for c in rf_diff_cases) if rf_diff_cases else False,
+        "semantic_rules_triggered": len((semantics_and_team_demo.get("schematic_semantics") or {}).get("issues") or []),
+        "team_rules_triggered": len((semantics_and_team_demo.get("team_rules") or {}).get("issues") or []),
+        "pinmux_post_sync_valid": bool(firmware_pinmux_demo.get("post_valid")),
         "showcase_html": str(out_root / "showcase_index.html"),
         "manifest_json": str(out_root / "showcase_manifest.json"),
         "generated_pngs": generated_pngs,
@@ -985,6 +1365,8 @@ def generate_offline_showcase(
             ],
         },
         "project_diff": diff_summary,
+        "semantics_and_team_rules": semantics_and_team_demo,
+        "firmware_pinmux": firmware_pinmux_demo,
     }
     html_text = _render_showcase_html(manifest, payload)
     (out_root / "showcase_index.html").write_text(html_text, encoding="utf-8", newline="\n")

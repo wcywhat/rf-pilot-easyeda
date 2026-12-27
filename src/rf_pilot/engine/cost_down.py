@@ -22,7 +22,7 @@ from rf_pilot.eda.lceda_cli import (
     search_lcsc_components,
 )
 from rf_pilot.eprj3.parser import ComponentPrimitive, PcbDocument
-from .rf_chain import RF_NET_KEYWORDS, _build_comp_net_maps, _extract_device_name, discover_rf_chains
+from .rf_chain import RF_NET_KEYWORDS, _build_comp_net_maps, discover_rf_chains
 from .rlc_audit import (
     _infer_nominal_rail_voltage,
     classify_component_role,

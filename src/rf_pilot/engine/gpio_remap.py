@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString
 from shapely.ops import unary_union
 
 from rf_pilot.eprj3.geometry import line_to_geometry, pad_to_geometry, parse_complex_polygon
@@ -29,7 +29,7 @@ from rf_pilot.eprj3.sch_parser import SafeEschPatcher, SchematicDocument, _point
 from .board_surgery import extract_stm32_port_pin, infer_stm32_48pin_table
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .pi_emc import _is_gnd_net, _is_power_net
-from .preflight import PreflightReport, _match_pad_to_comp
+from .preflight import PreflightReport
 from .rf_chain import _build_comp_net_maps, _extract_device_name
 from .rlc_audit import classify_component_role
 
@@ -929,7 +929,6 @@ def _disconnect_old_pad_traces(
     for ln in list(doc.lines.values()):
         if ln.net_name.strip().upper() != unet or ln.layer_id not in pad_layers:
             continue
-        seg_ls = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
         d_start = math.hypot(ln.start_x - old_pad.center_x, ln.start_y - old_pad.center_y)
         d_end = math.hypot(ln.end_x - old_pad.center_x, ln.end_y - old_pad.center_y)
         touches_endpoint = min(d_start, d_end) <= 10.0

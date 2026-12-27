@@ -24,17 +24,15 @@ Implements advanced SI/EMC grounding & return-current physics:
 from __future__ import annotations
 
 import math
-import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
 from rf_pilot.eprj3.geometry import (
     arc_to_linestring,
-    build_layer_any_ground_geometry,
     build_layer_copper_geometry,
     build_layer_ground_domains,
     is_ground_net_name,

@@ -90,21 +90,39 @@ def test_offline_interactive_showcase_cli_end_to_end(tmp_path: Path, capsys) -> 
     html_path = out_dir / "showcase_index.html"
     assert html_path.is_file()
     html_text = html_path.read_text(encoding="utf-8")
-    # Verify all 5 interactive tabs, inline SVG PDN stage, hover tooltip, HITL filter pills & transparency
+    assert manifest["tabs_count"] == 7
+    assert manifest["semantic_rules_triggered"] >= 4
+    assert manifest["team_rules_triggered"] >= 4
+    assert manifest["pinmux_post_sync_valid"] is True
+
+    # Verify all 7 interactive tabs, inline SVG copper comparator, PDN stage, HITL filter pills, Semantics & Pinmux
     for token in (
         'id="tab-overview"',
         'id="tab-rfdiff"',
         'id="tab-pdn"',
         'id="tab-thermal"',
         'id="tab-hitl"',
+        'id="tab-semantics"',
+        'id="tab-pinmux"',
+        'id="rfdiff-svg-stage"',
         'id="pdn-svg"',
         'id="pdn-tooltip"',
         'id="tier-pills"',
+        'id="sem-findings-host"',
+        'id="pinmux-stage"',
         "model_transparency",
         "Measured Geometry",
         "Assumed / Analytical Parameters",
         "MLCC_DC_BIAS_DERATING_CRITICAL",
         "THERMAL_RUNAWAY_RISK",
+        "CROSS_DOMAIN_LEVEL_OR_BACKPOWER_CONFLICT",
+        "I2C_SLAVE_ADDRESS_COLLISION",
+        "PMIC_POWER_SEQUENCING_VIOLATION",
+        "ANALOG_ADC_FRONTEND_LOGIC_ERROR",
+        "TEAM_RULE_FORBIDDEN_PACKAGE",
+        "TEAM_RULE_FORBIDDEN_PART",
+        "DMA2_Stream2",
+        "diff --git a/board.ioc b/board.ioc",
     ):
         assert token in html_text, f"Missing showcase UI element/data: {token}"
 
@@ -123,11 +141,47 @@ def test_offline_interactive_showcase_cli_end_to_end(tmp_path: Path, capsys) -> 
     ):
         assert (out_dir / rel).is_file()
 
-    # Red-Team P1-8, P1-9 & B-P1-1 regressions: real non-zero diff counts (incl. persisting findings), cases/ immutability & empty-state safety
+    # Verify inline JS parses cleanly (no syntax errors) and embedded DATA JSON is strict finite JSON
     import pytest
     from rf_pilot.report.showcase_report import generate_offline_showcase
 
     data_blob = json.loads(html_text.split("const DATA = ", 1)[1].split(";\n", 1)[0])
+    # Tab 2: All 3 RF/Diff cases include real synchronized Before/After PCB copper SVG geometry (preserving Case 2 GND cutout hole!)
+    assert len(data_blob["rf_diff_cases"]) == 3
+    for rc_case in data_blob["rf_diff_cases"]:
+        svg_geo = rc_case["pcb_svg"]
+        assert len(svg_geo["before"]["hi_lines"]) >= 1
+        assert len(svg_geo["after"]["hi_lines"]) >= 1
+        assert svg_geo["after"]["stats"]["gnd_vias"] >= svg_geo["before"]["stats"]["gnd_vias"]
+    case2_geo = next(c["pcb_svg"] for c in data_blob["rf_diff_cases"] if c["id"] == "case2_lora")
+    assert any(len(s.get("holes") or []) >= 1 for s in case2_geo["before"]["gnd_rings"]), "Case 2 Split-GND hole must be preserved"
+
+    # Tab 6: All 4 Wave-2 cross-page schematic semantic rules + Team Rules charter live-computed, with ZERO leaked OS temp paths!
+    assert "rf_pilot_sem_demo_" not in html_text, "Ephemeral host temp path leaked into showcase_index.html"
+    assert "fallbackCopyText(" in html_text, "Offline file:// clipboard fallback missing in Tab 7"
+    assert 'fill-rule="evenodd"' in html_text, "SVG even-odd hole rendering missing in Tab 2"
+    sem_codes = {it["code"] for it in data_blob["semantics_and_team_rules"]["schematic_semantics"]["issues"]}
+    assert {
+        "CROSS_DOMAIN_LEVEL_OR_BACKPOWER_CONFLICT",
+        "I2C_SLAVE_ADDRESS_COLLISION",
+        "PMIC_POWER_SEQUENCING_VIOLATION",
+        "ANALOG_ADC_FRONTEND_LOGIC_ERROR",
+    }.issubset(sem_codes)
+    tr_codes = {it["code"] for it in data_blob["semantics_and_team_rules"]["team_rules"]["issues"]}
+    assert {
+        "TEAM_RULE_FORBIDDEN_PACKAGE",
+        "TEAM_RULE_FORBIDDEN_PART",
+        "TEAM_RULE_FAB_PROCESS_VIOLATION",
+        "TEAM_RULE_SILKSCREEN_TOO_SMALL",
+    }.issubset(tr_codes)
+
+    # Tab 7: STM32F4 DMA Stream reallocation + unified diff + board_pins.h live-computed
+    fw_demo = data_blob["firmware_pinmux"]
+    assert fw_demo["pre_valid"] is False and fw_demo["post_valid"] is True
+    assert any(r["new_stream"] == "DMA2_Stream2" for r in fw_demo["dma_resolutions"])
+    assert "PB10.Signal=I2C2_SCL" in fw_demo["patch_text"]
+    assert "#pragma once" in fw_demo["board_pins_h"]
+
     pdiff = data_blob["project_diff"]
     assert pdiff["added_components_count"] >= 2
     assert pdiff["eliminated_findings_count"] >= 1

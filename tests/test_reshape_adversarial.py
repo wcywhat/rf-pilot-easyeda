@@ -250,7 +250,7 @@ def test_sch_remap_netflags_and_rotated_mirrored_symbols(tmp_path: Path) -> None
 def test_pcb_reshape_pour_no_double_expand_and_deletes_stale_poured(tmp_path: Path) -> None:
     """Regression: `reshape_pour` deletes stale POURED records, clips to outline/keepouts, and `execute_board_reshape` must NOT double-apply `expand_mil`."""
     proj = tmp_path / "pour_proj"
-    pcb_path = _write_synthetic_pcb(
+    _write_synthetic_pcb(
         proj / "pcb" / "PCB1.epcb2",
         [
             _rec("REGION", "ko1", 9, {"layerId": 2, "regionType": "PROHIBIT", "prohibitType": ["PLANE", "COPPER"], "path": [[400, 400, "L", 600, 400, 600, 600, 400, 600, 400, 400]], "name": "KO"}),

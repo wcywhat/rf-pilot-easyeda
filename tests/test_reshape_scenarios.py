@@ -9,13 +9,13 @@ from pathlib import Path
 import pytest
 
 from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable
-from rf_pilot.eprj3.geometry import build_layer_copper_geometry, parse_complex_polygon
+from rf_pilot.eprj3.geometry import parse_complex_polygon
 from rf_pilot.eprj3.parser import parse_epcb2
 from rf_pilot.eprj3.sch_parser import parse_esch2
 from rf_pilot.engine.cost_down import analyze_cost_down_basic_bom
 from rf_pilot.engine.gpio_remap import find_safe_idle_gpios
 from rf_pilot.engine.power_upgrade import build_power_upgrade_reshape_items
-from rf_pilot.engine.preflight import PreflightFinding, PreflightReport, run_preflight_audit
+from rf_pilot.engine.preflight import PreflightFinding, PreflightReport
 from rf_pilot.engine.reshape_planner import compute_source_fingerprint, execute_board_reshape, plan_board_reshape
 
 
@@ -867,7 +867,7 @@ def test_end_to_end_3way_sync_sch_pcb_bom_pour_and_gpio_remap(tmp_path: Path) ->
 
 def test_scenario_c_classic_esp32_generic_mcu_and_blocked_ratline_warning(tmp_path: Path) -> None:
     """Verify Classic ESP32 input-only/Flash rules, Generic MCU reserved pin block, and dense-routing ratline ECO warning."""
-    from rf_pilot.eprj3.parser import ComponentPrimitive, LinePrimitive, PadPrimitive, PcbDocument
+    from rf_pilot.eprj3.parser import ComponentPrimitive, PcbDocument
 
     doc = PcbDocument(
         source_path=tmp_path / "dummy.epcb2",

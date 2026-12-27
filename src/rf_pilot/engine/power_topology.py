@@ -21,14 +21,13 @@ import subprocess
 import math
 import re
 import shutil
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
-from ..eda.lceda_cli import LcedaCli, detect_lceda_executable
 from ..eprj3.geometry import component_body_box, is_ground_net_name, line_to_geometry, pad_to_geometry
 from ..eprj3.parser import (
     ComponentPrimitive,
@@ -46,7 +45,7 @@ from .layout_router import (
     commit_route_to_doc_and_patcher,
 )
 from .pi_emc import DCDC_IC_KEYWORDS, LDO_OR_PMIC_KEYWORDS, _is_power_net, check_dcdc_sw_and_hot_loop
-from .preflight import _match_pad_to_comp, run_preflight_audit
+from .preflight import _match_pad_to_comp
 from .rlc_audit import run_rlc_parameter_audit
 
 
@@ -1081,7 +1080,6 @@ def execute_power_topology_swap(
     reg_pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, reg_pcb["component_id"])]
     sw_ic_pad = next((p for p in reg_pads if p.net_name == sw_net), None)
     vin_ic_pad = next((p for p in reg_pads if p.net_name == vin_net), None)
-    bst_ic_pad = next((p for p in reg_pads if p.net_name == bst_net), None)
 
     cin_spec = next(p for p in sp["added_components"] if p["role"] == "cin")
     cout_spec = next(p for p in sp["added_components"] if p["role"] == "cout")

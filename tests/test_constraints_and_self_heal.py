@@ -11,9 +11,8 @@ from rf_pilot.engine.diff_pair import analyze_diff_pair
 from rf_pilot.engine.layout_router import (
     PhysicsAwareAStarRouter,
     auto_place_clean_silkscreen,
-    commit_route_to_doc_and_patcher,
 )
-from rf_pilot.engine.preflight import _check_silkscreen_and_pour_layout, run_preflight_audit
+from rf_pilot.engine.preflight import _check_silkscreen_and_pour_layout
 from rf_pilot.eprj3.parser import SafeEpcb2Patcher, parse_epcb2
 
 

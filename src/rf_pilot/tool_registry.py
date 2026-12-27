@@ -247,9 +247,13 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = (
         category='reshape_hitl',
         read_only=False,
         requires_confirmation=True,
-        description='Execute engineer-confirmed whole-board reshape items (SCH primitives, PCB geometry/pours, GPIO remap, 3-way BOM sync, ECO.md, board_pins.h, optional ERC/DRC & live EasyEDA sync). Strictly refuses mutation (`CONFIRMATION_REQUIRED`) unless `confirmed=True` is explicitly provided.',
-        agent_description='受人机确认门禁保护的整板协同重塑执行器：联动执行原理图图元修补、PCB 几何/铺铜重塑、GPIO 跨端重映射、SCH+PCB+BOM 三端同步与可选原生 ERC/DRC 验签。仅当工程师明确确认并传入 confirmed=true 时才允许执行修改，否则返回 CONFIRMATION_REQUIRED。',
-        param_hints={'approved_item_ids': {'items': {'type': 'string'}}, 'rejected_item_ids': {'items': {'type': 'string'}}},
+        description='Execute engineer-confirmed whole-board reshape items (SCH primitives, PCB geometry/pours, GPIO remap, 3-way BOM sync, ECO.md, board_pins.h, optional ERC/DRC, live EasyEDA sync, and optional `firmware_path` git-apply `pinmux_diff.patch` generation). Strictly refuses mutation (`CONFIRMATION_REQUIRED`) unless `confirmed=True` is explicitly provided.',
+        agent_description='受人机确认门禁保护的整板协同重塑执行器：联动执行原理图图元修补、PCB 几何/铺铜重塑、GPIO 跨端重映射、SCH+PCB+BOM 三端同步、可选固件引脚补丁同步（`firmware_path` 生成 `git apply` 兼容 `pinmux_diff.patch`）与可选原生 ERC/DRC 验签。仅当工程师明确确认并传入 confirmed=true 时才允许执行修改，否则返回 CONFIRMATION_REQUIRED。',
+        param_hints={
+            'approved_item_ids': {'items': {'type': 'string'}},
+            'rejected_item_ids': {'items': {'type': 'string'}},
+            'firmware_path': {'description': '可选：固件引脚定义文件（.ioc / .dts / .dtsi / pins.h），在执行 GPIO 重映射后自动生成 git-apply 兼容的 pinmux_diff.patch 与更新版 board_pins.h（不改动原固件文件）'},
+        },
     ),
     ToolSpec(
         name='ingest_mcu_datasheet',

@@ -41,17 +41,15 @@ from rf_pilot.eprj3.parser import ComponentPrimitive, PadPrimitive, PcbDocument,
 from rf_pilot.eprj3.sch_parser import SchematicDocument
 from .cost_down import _extract_smd_package, _parse_catalog_si
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
-from .pi_emc import _is_gnd_net, _is_power_net
-from .preflight import PreflightFinding, PreflightReport, _match_pad_to_comp
-from .rf_chain import _build_comp_net_maps, _extract_device_name
+from .pi_emc import _is_power_net
+from .preflight import PreflightReport, _match_pad_to_comp
+from .rf_chain import _extract_device_name
 from .rlc_audit import (
     _infer_nominal_rail_voltage,
-    classify_component_role,
     format_capacitance,
     format_inductance,
     format_resistance,
     parse_capacitance_farad,
-    parse_inductance_henry,
 )
 
 # Verified datasheet reference voltages (V) for explicit FB divider calculations only
@@ -1319,10 +1317,7 @@ def build_power_upgrade_reshape_items(
     protected_designators: set[str] = set()
     covered_finding_keys: set[tuple[str, str, str]] = set()
 
-    comp_pins, _ = _build_comp_net_maps(doc)
-    roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
     des_to_comp = {(c.designator or cid).strip().upper(): c for cid, c in doc.components.items()}
-    pad_to_comp = _match_pad_to_comp(doc)
     board_poly = _board_bounds_polygon(doc)
 
     # Track scheduled additions so duplicate MISSING_DECOUPLING_CAP on the same rail isn't added twice

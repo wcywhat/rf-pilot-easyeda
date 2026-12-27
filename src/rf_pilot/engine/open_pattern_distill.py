@@ -31,12 +31,10 @@ from ..eprj3.parser import (
     parse_epcb2,
 )
 from ..eprj3.sch_parser import (
-    SchComponent,
     SchematicDocument,
     SchWireGroup,
     SchWireSegment,
     _point_on_segment,
-    find_esch2_files,
     parse_esch2,
     transform_symbol_pin,
 )

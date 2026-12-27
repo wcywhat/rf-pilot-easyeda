@@ -492,7 +492,7 @@ def run_multi_vendor_benchmark(
             log_dir = bench_root / "runs" / vid / case.case_id
             t0 = time.perf_counter()
             try:
-                res = run_rf_agent(
+                run_rf_agent(
                     provider=provider,
                     user_prompt=prompt,
                     output_dir=case_work_dir,

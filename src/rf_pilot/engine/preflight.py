@@ -34,19 +34,14 @@ from shapely.prepared import prep
 from shapely.strtree import STRtree
 
 from rf_pilot.eprj3.geometry import (
-    arc_to_geometry,
     arc_to_linestring,
     build_layer_any_ground_geometry,
     build_layer_copper_geometry,
-    build_layer_ground_domains,
     fill_to_geometry,
     is_ground_net_name,
-    line_to_geometry,
-    pad_to_geometry,
     poly_stroke_to_geometry,
-    via_to_geometry,
 )
-from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
+from rf_pilot.eprj3.parser import MIL_TO_MM, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
 from .analyzer import audit_module_antenna_keepouts
 from .grounding_si import (
     audit_high_speed_return_paths,
@@ -65,7 +60,7 @@ from .pi_emc import (
 from .pmic_audit import check_pmic_and_bga_power
 from .sch_semantic_audit import check_schematic_semantics_for_preflight
 from .supply_chain_alt import check_mlcc_dc_bias_for_preflight
-from .thermal_mcad import check_thermal_mcad_for_preflight
+from .thermal_mcad import check_thermal_mcad_for_preflight_with_report
 from .rlc_audit import (
     classify_component_role,
     is_component_dnp,
@@ -1872,6 +1867,8 @@ def run_preflight_audit(
     # and overlap _check_copper_connectivity + IR-drop + grounding/SI + bus timing across GEOS C++ worker threads.
     if len(doc.components) >= 200:
         cu_lids = doc.copper_layer_ids() or [1, 2]
+        if not hasattr(doc, "_layer_copper_geom_cache"):
+            setattr(doc, "_layer_copper_geom_cache", {})
         pour_pairs = sorted({(pr.layer_id, pr.net_name) for pr in doc.pours.values() if pr.net_name})
         with ThreadPoolExecutor(max_workers=6) as warm_pool:
             list(warm_pool.map(lambda pair: build_layer_copper_geometry(doc, pair[0], pair[1]), pour_pairs))
@@ -1887,7 +1884,7 @@ def run_preflight_audit(
             fut_bus = pool.submit(check_highspeed_bus_timing, doc)
             fut_pmic = pool.submit(check_pmic_and_bga_power, doc, pad_to_comp)
             fut_sch = pool.submit(check_schematic_semantics_for_preflight, doc)
-            fut_thm = pool.submit(check_thermal_mcad_for_preflight, doc)
+            fut_thm = pool.submit(check_thermal_mcad_for_preflight_with_report, doc)
 
             pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
             xtal_findings = _check_crystal_layout(doc)
@@ -1909,7 +1906,7 @@ def run_preflight_audit(
             raw_bus = fut_bus.result()
             raw_pmic = fut_pmic.result()
             raw_sch_sem = fut_sch.result()
-            raw_thm = fut_thm.result()
+            raw_thm, base_thermal_rep = fut_thm.result()
 
         conn_findings = outline_findings + inner_conn_findings
         mod_findings = [
@@ -1963,7 +1960,7 @@ def run_preflight_audit(
         raw_bus = check_highspeed_bus_timing(doc)
         raw_pmic = check_pmic_and_bga_power(doc, pad_to_comp)
         raw_sch_sem = check_schematic_semantics_for_preflight(doc)
-        raw_thm = check_thermal_mcad_for_preflight(doc)
+        raw_thm, base_thermal_rep = check_thermal_mcad_for_preflight_with_report(doc)
 
     pi_emc_findings = [
         PreflightFinding(
@@ -2024,7 +2021,12 @@ def run_preflight_audit(
 
     active_team_rules = resolve_team_rules_for_doc(doc, team_rules=team_rules, team_rules_path=team_rules_path)
     raw_team = (
-        audit_team_rules_for_preflight(doc, active_team_rules, base_thermal_findings=thermal_mcad_findings)
+        audit_team_rules_for_preflight(
+            doc,
+            active_team_rules,
+            thermal_report=base_thermal_rep,
+            base_thermal_findings=thermal_mcad_findings,
+        )
         if active_team_rules is not None
         else []
     )

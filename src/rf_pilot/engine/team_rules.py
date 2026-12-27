@@ -24,13 +24,14 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from shapely.errors import GEOSException
 from shapely.strtree import STRtree
 
 from ..eprj3.geometry import (
     arc_to_geometry,
+    fill_to_geometry,
     line_to_geometry,
     pad_to_geometry,
-    parse_complex_polygon,
     via_to_geometry,
 )
 from ..eprj3.parser import PcbDocument
@@ -745,63 +746,109 @@ def is_part_forbidden(lcsc_id: str, mpn: str, rules: TeamRulesConfig | None, val
     return any(_part_matches_pattern(lcsc_id, mpn, value, p) for p in rules.forbidden_parts_blacklist)
 
 
+_MAX_OFFLINE_SPACING_PRIMS = 4000
+_MAX_SPACING_VIOLATIONS_PER_LAYER = 200
+
+
+def _safe_fill_geometry(fill: Any) -> Any | None:
+    """Safely convert a solid/hatched copper FILL primitive (`fill_style in (0, 1, 2)`) with finite bounds."""
+    if getattr(fill, "fill_style", 0) not in (0, 1, 2):
+        return None
+    try:
+        fg = fill_to_geometry(fill)
+    except (GEOSException, ValueError, TypeError) as exc:
+        logger.warning("Skipping malformed FILL geometry '%s' in team_rules audit: %s", getattr(fill, "id", "?"), exc)
+        return None
+    if fg is None or fg.is_empty:
+        return None
+    if not all(math.isfinite(b) for b in fg.bounds):
+        return None
+    return fg
+
+
 def _audit_inter_net_spacing(
     doc: PcbDocument,
     cu_layers: set[int],
     min_space_mil: float,
     default_fab: str,
 ) -> TeamRuleIssue | None:
-    """Fast STRtree inter-net copper spacing check against `fab.min_space_mil` (skips same-net & empty-net)."""
+    """Fast STRtree inter-net copper spacing check against `fab.min_space_mil` (lines, arcs, pads, vias, fills)."""
     if min_space_mil <= 0.0:
         return None
     layer_items: dict[int, list[tuple[Any, str, tuple[float, float]]]] = {lid: [] for lid in cu_layers}
     for ln in doc.lines.values():
-        if ln.layer_id in layer_items and ln.net_name:
+        nu = (ln.net_name or "").strip().upper()
+        if ln.layer_id in layer_items and nu:
             lg = line_to_geometry(ln)
-            if not lg.is_empty:
+            if not lg.is_empty and all(math.isfinite(b) for b in lg.bounds):
                 layer_items[ln.layer_id].append(
-                    (lg, ln.net_name.strip().upper(), (0.5 * (ln.start_x + ln.end_x), 0.5 * (ln.start_y + ln.end_y)))
+                    (lg, nu, (0.5 * (ln.start_x + ln.end_x), 0.5 * (ln.start_y + ln.end_y)))
                 )
     for arc in doc.arcs.values():
-        if arc.layer_id in layer_items and arc.net_name:
+        nu = (arc.net_name or "").strip().upper()
+        if arc.layer_id in layer_items and nu:
             ag = arc_to_geometry(arc)
-            if not ag.is_empty:
+            if not ag.is_empty and all(math.isfinite(b) for b in ag.bounds):
                 layer_items[arc.layer_id].append(
-                    (ag, arc.net_name.strip().upper(), (0.5 * (arc.start_x + arc.end_x), 0.5 * (arc.start_y + arc.end_y)))
+                    (ag, nu, (0.5 * (arc.start_x + arc.end_x), 0.5 * (arc.start_y + arc.end_y)))
                 )
     for pad in doc.pads.values():
-        if not pad.net_name:
+        nu = (pad.net_name or "").strip().upper()
+        if not nu:
             continue
         target_lids = cu_layers if pad.layer_id == 12 else ({pad.layer_id} & cu_layers)
         if not target_lids:
             continue
         pg = pad_to_geometry(pad)
-        if pg.is_empty:
+        if pg.is_empty or not all(math.isfinite(b) for b in pg.bounds):
             continue
-        nu = pad.net_name.strip().upper()
         for lid in target_lids:
             layer_items[lid].append((pg, nu, (pad.center_x, pad.center_y)))
     for via in doc.vias.values():
-        if not via.net_name:
+        nu = (via.net_name or "").strip().upper()
+        if not nu:
             continue
         vg = via_to_geometry(via)
-        if vg.is_empty:
+        if vg.is_empty or not all(math.isfinite(b) for b in vg.bounds):
             continue
-        nu = via.net_name.strip().upper()
         for lid in cu_layers:
             layer_items[lid].append((vg, nu, (via.center_x, via.center_y)))
+    for fill in getattr(doc, "fills", {}).values():
+        nu = (fill.net_name or "").strip().upper()
+        if fill.layer_id in layer_items and nu:
+            fg = _safe_fill_geometry(fill)
+            if fg is not None:
+                rp = fg.representative_point()
+                layer_items[fill.layer_id].append((fg, nu, (float(rp.x), float(rp.y))))
 
     violations: list[tuple[float, str, tuple[float, float]]] = []
-    for lid, items in layer_items.items():
-        if len(items) < 2 or len(items) > 4000:
-            # Skip ultra-dense 4000+ primitive single-layer boards in fast offline check (use native DRC)
+    skipped_dense_layers: list[dict[str, int]] = []
+    truncated = False
+    for lid, items in sorted(layer_items.items()):
+        if len(items) < 2:
+            continue
+        if len(items) > _MAX_OFFLINE_SPACING_PRIMS:
+            skipped_dense_layers.append({"layer_id": int(lid), "primitive_count": len(items)})
+            logger.warning(
+                "Offline team_rules inter-net spacing skipped dense layer L%d (%d primitives > %d limit); "
+                "run native EasyEDA DRC for full clearance sign-off.",
+                lid,
+                len(items),
+                _MAX_OFFLINE_SPACING_PRIMS,
+            )
             continue
         geoms = [it[0] for it in items]
         tree = STRtree(geoms)
+        layer_viol_count = 0
         for i, (g_i, net_i, xy_i) in enumerate(items):
-            if len(violations) >= 200:
+            if layer_viol_count >= _MAX_SPACING_VIOLATIONS_PER_LAYER:
+                truncated = True
                 break
-            q_box = g_i.buffer(min_space_mil)
+            try:
+                q_box = g_i.buffer(min_space_mil)
+            except GEOSException as exc:
+                logger.warning("Skipping geometry buffer error on L%d (%s): %s", lid, net_i, exc)
+                continue
             for j in tree.query(q_box):
                 j_idx = int(j)
                 if j_idx <= i:
@@ -809,13 +856,51 @@ def _audit_inter_net_spacing(
                 g_j, net_j, _ = items[j_idx]
                 if net_i == net_j:
                     continue
-                dist = float(g_i.distance(g_j))
-                if dist + 1e-6 < min_space_mil:
+                try:
+                    dist = float(g_i.distance(g_j))
+                except GEOSException as exc:
+                    logger.warning("Skipping geometry distance error on L%d (%s/%s): %s", lid, net_i, net_j, exc)
+                    continue
+                if math.isfinite(dist) and dist + 1e-6 < min_space_mil:
                     violations.append((dist, f"{net_i}/{net_j}", xy_i))
+                    layer_viol_count += 1
+                    if layer_viol_count >= _MAX_SPACING_VIOLATIONS_PER_LAYER:
+                        truncated = True
+                        break
     if not violations:
+        if skipped_dense_layers:
+            layer_desc = ", ".join(f"L{d['layer_id']}({d['primitive_count']}图元)" for d in skipped_dense_layers)
+            return TeamRuleIssue(
+                code=RULE_FAB_PROCESS,
+                severity="INFO",
+                confidence="NEEDS_MANUAL_CHECK",
+                category="team_rules",
+                message=(
+                    f"板厂工艺线距离线快检跳过超高密铜层（{layer_desc} > {_MAX_OFFLINE_SPACING_PRIMS} 图元上限），"
+                    f"请运行嘉立创EDA原生 DRC 完成全层 {min_space_mil:.2f} mil 线距签核。"
+                ),
+                metrics={
+                    "violation": "min_space_mil_skipped_dense",
+                    "skipped_dense_layers": skipped_dense_layers,
+                    "limit_prims": _MAX_OFFLINE_SPACING_PRIMS,
+                    "limit_mil": min_space_mil,
+                    "fab": default_fab,
+                },
+            )
         return None
     violations.sort(key=lambda t: t[0])
     w_dist, w_net, w_xy = violations[0]
+    metrics_d: dict[str, Any] = {
+        "violation": "min_space_mil",
+        "count": len(violations),
+        "min_found_mil": round(w_dist, 3),
+        "limit_mil": min_space_mil,
+        "fab": default_fab,
+    }
+    if truncated:
+        metrics_d["truncated"] = True
+    if skipped_dense_layers:
+        metrics_d["skipped_dense_layers"] = skipped_dense_layers
     return TeamRuleIssue(
         code=RULE_FAB_PROCESS,
         severity="CRITICAL" if w_dist < 0.75 * min_space_mil else "WARNING",
@@ -827,13 +912,7 @@ def _audit_inter_net_spacing(
         ),
         net_name=w_net,
         location_mil=(round(w_xy[0], 2), round(w_xy[1], 2)),
-        metrics={
-            "violation": "min_space_mil",
-            "count": len(violations),
-            "min_found_mil": round(w_dist, 3),
-            "limit_mil": min_space_mil,
-            "fab": default_fab,
-        },
+        metrics=metrics_d,
     )
 
 
@@ -1044,12 +1123,16 @@ def audit_team_rules_for_preflight(
             for fill in getattr(doc, "fills", {}).values():
                 if fill.layer_id not in cu_layers:
                     continue
-                fg = parse_complex_polygon(fill.path)
-                if fg is not None and not fg.is_empty and not safe_inner.contains(fg) and bpoly.intersects(fg):
-                    dist = float(fg.distance(boundary))
-                    if dist + 1e-6 < fab.min_edge_clearance_mil:
+                fg = _safe_fill_geometry(fill)
+                if fg is not None and not safe_inner.contains(fg) and bpoly.intersects(fg):
+                    try:
+                        dist = float(fg.distance(boundary))
+                    except GEOSException as exc:
+                        logger.warning("Skipping FILL edge distance error '%s': %s", getattr(fill, "id", "?"), exc)
+                        continue
+                    if math.isfinite(dist) and dist + 1e-6 < fab.min_edge_clearance_mil:
                         rp = fg.representative_point()
-                        edge_hits.append((dist, fill.net_name or "", (float(rp.x), float(rp.y))))
+                        edge_hits.append((dist, (fill.net_name or "").strip(), (float(rp.x), float(rp.y))))
             if edge_hits:
                 edge_hits.sort(key=lambda t: t[0])
                 w_dist, w_net, w_xy = edge_hits[0]

@@ -684,7 +684,7 @@ def apply_rf_optimization(
         actions.append(
             FixActionLog(
                 action="ADD_ANT_KEEPOUT",
-                detail=f"在天线辐射区添加原生禁铺铜/禁内电层 REGION (prohibitType=[5,7,8])",
+                detail="在天线辐射区添加原生禁铺铜/禁内电层 REGION (prohibitType=[5,7,8])",
                 metrics={"rect_mil": list(ant_rect)},
             )
         )

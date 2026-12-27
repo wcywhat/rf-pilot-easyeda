@@ -12,7 +12,6 @@ from shapely.geometry import Polygon
 from rf_pilot.eprj3.geometry import (
     arc_to_linestring,
     build_layer_any_ground_geometry,
-    build_layer_copper_geometry,
     parse_complex_polygon,
 )
 from rf_pilot.eprj3.parser import PcbDocument

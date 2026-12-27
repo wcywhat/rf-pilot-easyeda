@@ -11,10 +11,7 @@ import pytest
 from rf_pilot.agent.orchestrator import TOOL_SCHEMAS, _default_tool_dispatch
 from rf_pilot.cli import main as cli_main
 from rf_pilot.eda.lceda_cli import detect_lceda_executable
-from rf_pilot.engine.layout_router import (
-    PhysicsAwareAStarRouter,
-    relocate_and_route_pcb,
-)
+from rf_pilot.engine.layout_router import relocate_and_route_pcb
 from rf_pilot.eprj3.parser import SafeEpcb2Patcher, parse_epcb2
 from rf_pilot.mcp_server import mcp, relocate_and_route_pcb_json
 

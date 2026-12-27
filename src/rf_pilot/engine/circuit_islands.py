@@ -3,7 +3,7 @@ Slimmed orchestrator (<= 1,500 lines) layered over `island_partition.py` & `isla
 """
 from __future__ import annotations
 
-import csv, hashlib, json, math, re, shutil, time
+import csv, hashlib, json, math, shutil, time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -16,23 +16,22 @@ from ..eprj3.parser import ComponentPrimitive, LinePrimitive, PcbDocument, SafeE
 from ..eprj3.sch_parser import SafeEschPatcher, SchematicDocument, _point_on_segment, find_esch2_files, parse_esch2
 from ..physics.stackups import JLCPCB_STACKUPS
 from .constraints import BoardConstraintSet, extract_board_constraints
-from .datasheet_ingest import McuDatasheetProfile, ingest_mcu_datasheet
+from .datasheet_ingest import ingest_mcu_datasheet
 from .fixer import _board_bounds_polygon
 from .island_partition import (
-    BoardIslandPartition, BoundaryPort, CircuitIsland, _classify_island_category, _clean_attr_str, _comp_blob_upper,
-    _comp_display_name, _comp_package_name, _comp_pads_map, _compute_drc_clearance_attribution, _infer_port_capability_and_group,
-    _is_crystal_component, _is_passive_designator, _is_power_rail_net, _is_rail_net, _is_regulator_component,
-    _prune_copper_graph_for_surgery, _reheal_excised_cavity_nets, _ripup_reroute_failed_nets, _safe_comp_bbox,
+    BoardIslandPartition, BoundaryPort, CircuitIsland, _compute_drc_clearance_attribution,
+    _is_power_rail_net, _is_rail_net,
+    _reheal_excised_cavity_nets, _ripup_reroute_failed_nets, _safe_comp_bbox,
     detect_primary_mcu_or_carrier, partition_board_islands,
 )
 from .island_pinmux import (
-    PinAssignment, PinmuxSolveResult, _angle_diff_deg, _apply_schematic_net_aliases, _enrich_pin_capabilities,
+    PinAssignment, PinmuxSolveResult, _apply_schematic_net_aliases,
     _estimate_package_size_mil, _extract_poly_stroke_geoms, _generate_island_board_pins_h, _needs_digital_ldo_synthesis,
-    _pad_has_explicit_copper_tie, _solve_min_cost_bipartite, _synthesize_incremental_min_system_specs,
-    _tie_deferred_fine_pitch_vdd_pads, _transformed_pin_angle_and_side, match_island_ports_to_mcu_contract,
+    _pad_has_explicit_copper_tie, _synthesize_incremental_min_system_specs,
+    _tie_deferred_fine_pitch_vdd_pads, match_island_ports_to_mcu_contract,
 )
 from .layout_router import PhysicsAwareAStarRouter, _find_orphaned_gnd_pads, _rip_up_committed_net, auto_place_clean_silkscreen, commit_route_to_doc_and_patcher, discover_signal_routing_layers
-from .mcu_contract import McuHardwareContract, extract_mcu_hardware_contract
+from .mcu_contract import extract_mcu_hardware_contract
 from .self_heal import _offline_clearance_violation_points, sanitize_v3_schema_files, verify_and_self_heal_pcb
 
 __all__ = ["CircuitIsland", "BoundaryPort", "BoardIslandPartition", "PinAssignment", "PinmuxSolveResult", "detect_primary_mcu_or_carrier", "partition_board_islands", "match_island_ports_to_mcu_contract", "plan_island_preserving_mcu_upgrade", "execute_island_preserving_mcu_upgrade"]

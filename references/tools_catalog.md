@@ -39,7 +39,7 @@ All 38 MCP tools are defined from a single source of truth in `src/rf_pilot/tool
 | # | MCP Tool | CLI Command | Mode | Purpose |
 | :---: | :--- | :--- | :---: | :--- |
 | 18 | `plan_board_reshape` | `rf-pilot reshape-plan` | Read-only | Audit all 103 preflight rules + Basic-Part cost-down + power upgrade + safe GPIO remap + Wave-2 actionable proposals + optional MCU swap into tiered `P0/P1/P2/MANUAL_REVIEW` HTML/JSON/MD plan with `plan_hash`. |
-| 19 | `execute_board_reshape` | `rf-pilot reshape-apply` | HITL (`confirmed=True`) | Confirmation-gated SCH+PCB+BOM+`board_pins.h`+`ECO.md` execution with `plan_hash`, `source_fingerprint`, `live_session_id` guards, auto-connected added decoupling caps (`Connection Error=0`), and `post_swap_verification`. |
+| 19 | `execute_board_reshape` | `rf-pilot reshape-apply` | HITL (`confirmed=True`) | Confirmation-gated SCH+PCB+BOM+`board_pins.h`+`ECO.md` execution with `plan_hash`, `source_fingerprint`, `live_session_id` guards, auto-connected added decoupling caps (`Connection Error=0`), optional `firmware_path` (`--firmware`) non-destructive `git apply` `pinmux_diff.patch` sync, and `post_swap_verification`. |
 | 20 | `ingest_mcu_datasheet` (#19) | `rf-pilot ingest-datasheet` | Read-only | Parse local PDF/MD/JSON datasheet, built-in verified MCU catalog, OR live EasyEDA System Library symbol pinout + downloaded official LCSC PDF with page citations. |
 | 21 | `evaluate_mcu_swap` (#20) | `rf-pilot mcu-swap` | Read-only | Quantify critical length `L_crit` drop, dB loss, timing skew, 5V non-FT hazards, `VCAP` pin collisions, crystal `C_L` mismatch, and same-pkg vs cross-pkg boundaries. |
 | 22 | `relocate_and_route_pcb` (#21) | `rf-pilot layout-route` | HITL (`confirmed=True`) | Move/pull components (honoring outline, keepouts, mechanical anchors & BGA/DDR core locks) + custom `STRtree`-accelerated 45° multi-layer A* Steiner & coupled diff-pair serpentine router. |
@@ -80,5 +80,5 @@ All 38 MCP tools are defined from a single source of truth in `src/rf_pilot/tool
 - `rf-pilot init`: Environment doctor & MCP host config generator (`antigravity` / `claude` / `cursor` / `trae`).
 - `rf-pilot verify-all`: Batch verification across built-in reference cases.
 - `rf-pilot bench`: Multi-vendor LLM compatibility benchmark runner & status check.
-- `rf-pilot showcase`: Single-command offline HTML5 + SVG + JS interactive demo showcase across reference cases.
+- `rf-pilot showcase`: Single-command offline 7-tab HTML5 + SVG + JS interactive judge showcase (PCB copper Before/After SVG comparator, hoverable PDN explorer, Thermal/3D MCAD, HITL proposals & V1/V2 diff, Cross-Page Semantics & Team Rules YAML, and STM32 Pinmux/DMA `git apply` diff viewer).
 - `rf-pilot mcp`: Start stdio MCP server.

@@ -234,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rapply.add_argument("--live", action="store_true", help="Also synchronize changes into the matching live EasyEDA Pro session")
     p_rapply.add_argument("--session-id", default=None, help="Explicit EasyEDA live session ID")
     p_rapply.add_argument("--allow-session-mismatch", action="store_true", help="Allow applying even if live session differs from plan")
+    p_rapply.add_argument("--firmware", default=None, help="Optional firmware file (.ioc / .dts / .dtsi / pins.h) to auto-generate git-apply pinmux_diff.patch after GPIO remaps (never mutates original)")
     p_rapply.add_argument("--out", default="output/reshape_applied", help="Output directory for patched_project, ECO.md, bom_jlcpcb_smt.csv & report")
 
     p_lroute = sub.add_parser(
@@ -484,7 +485,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_show = sub.add_parser(
         "showcase",
-        help="Generate an offline zero-build interactive HTML5+SVG+CSS+JS judge showcase across bundled benchmark cases",
+        help="Generate an offline zero-build 7-tab interactive HTML5+SVG+CSS+JS judge showcase across bundled benchmark cases",
     )
     p_show.add_argument("--cases-dir", default="cases", help="Path to benchmark cases directory (default: cases)")
     p_show.add_argument("--out", default="output/showcase", help="Output directory for showcase_index.html and visual assets")
@@ -1088,6 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
                 validate_erc_drc=args.erc_drc,
                 apply_to_live_easyeda=args.live,
                 live_session_id=args.session_id,
+                firmware_path=args.firmware,
             )
             pending = preview.get("pending_items") or []
             print(f"待确认重塑方案: {preview.get('plan_id')} (plan_hash={preview.get('plan_hash')})")
@@ -1124,6 +1126,7 @@ def main(argv: list[str] | None = None) -> int:
             validate_erc_drc=args.erc_drc,
             apply_to_live_easyeda=args.live,
             live_session_id=args.session_id,
+            firmware_path=args.firmware,
         )
         print(json.dumps(res_exec, indent=2, ensure_ascii=False))
         return 0 if res_exec.get("executed") is True else 1

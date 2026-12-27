@@ -291,3 +291,77 @@ def test_red_team_wave3_team_rules_yaml_matching_constraints_and_cost_down_regre
     for e in cd_rep.entries:
         if e.recommended_candidate:
             assert str(e.recommended_candidate.get("lcsc_id", "")).upper() != "C14663"
+
+
+def test_team_rules_fill_spacing_dense_layer_warning_and_single_thermal_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify FILL polygon spacing audit, structured dense-layer skip warning, and single-pass thermal reuse."""
+    import logging
+    import rf_pilot.engine.team_rules as tr_mod
+    import rf_pilot.engine.thermal_mcad as tm_mod
+
+    # 1. Inter-net FILL polygons spaced only 2.0 mil apart must trigger TEAM_FAB_PROCESS_VIOLATION (min_space_mil)
+    extra_fills = [
+        '{"type":"FILL","id":"fl_1","ticket":20}||{"netName":"3V3","layerId":1,"path":[[200,200,"L",260,200,260,260,200,260,200,200]]}|',
+        '{"type":"FILL","id":"fl_2","ticket":21}||{"netName":"GND","layerId":1,"path":[[262,200,"L",320,200,320,260,262,260,262,200]]}|',
+    ]
+    fill_pcb = _make_min_pcb(tmp_path / "fill_space_board", extra_fills)
+    fill_doc = parse_epcb2(fill_pcb)
+    pf_fill = run_preflight_audit(fill_doc, team_rules={"schema_version": 1, "fab_process_limits": {"min_space_mil": 5.0}})
+    sp_hits = [f for f in pf_fill.findings if f.code == RULE_FAB_PROCESS and f.metrics.get("violation") == "min_space_mil"]
+    assert len(sp_hits) == 1 and sp_hits[0].metrics["min_found_mil"] <= 2.1
+
+    # 2. Track B P1-1 regressions: fill.width > 0 copper expansion, whitespace-only net ignored, malformed FILL never crashes
+    extra_fill_edge = [
+        '{"type":"FILL","id":"fl_w","ticket":22}||{"netName":"GND","layerId":1,"width":10.0,"fillStyle":0,"path":[[200,200,"L",250,200,250,250,200,250,200,200]]}|',
+        '{"type":"LINE","id":"ln_w","ticket":23}||{"netName":"3V3","layerId":1,"startX":261,"startY":200,"endX":261,"endY":250,"width":6.0}|',
+        '{"type":"LINE","id":"ln_ws","ticket":24}||{"netName":"   ","layerId":1,"startX":261,"startY":200,"endX":261,"endY":250,"width":6.0}|',
+        '{"type":"FILL","id":"fl_bad","ticket":25}||{"netName":"5V","layerId":1,"fillStyle":0,"path":["R","bad",0,10,10]}|',
+    ]
+    edge_doc = parse_epcb2(_make_min_pcb(tmp_path / "fill_edge_board", extra_fill_edge))
+    pf_edge = run_preflight_audit(edge_doc, team_rules={"schema_version": 1, "fab_process_limits": {"min_space_mil": 5.0}})
+    sp_edge = [f for f in pf_edge.findings if f.code == RULE_FAB_PROCESS and f.metrics.get("violation") == "min_space_mil"]
+    assert (
+        len(sp_edge) == 1
+        and sp_edge[0].metrics["count"] == 1
+        and 2.9 <= sp_edge[0].metrics["min_found_mil"] <= 3.1
+        and sp_edge[0].net_name == "3V3/GND"
+    )
+
+    # 3. Dense layer exceeding `_MAX_OFFLINE_SPACING_PRIMS` emits BOTH warning log AND structured INFO finding (never silent)
+    monkeypatch.setattr(tr_mod, "_MAX_OFFLINE_SPACING_PRIMS", 1)
+    with caplog.at_level(logging.WARNING, logger="rf_pilot.engine.team_rules"):
+        pf_dense = run_preflight_audit(fill_doc, team_rules={"schema_version": 1, "fab_process_limits": {"min_space_mil": 5.0}})
+    assert any("skipped dense layer L1" in rec.message for rec in caplog.records)
+    assert not any(f.code == RULE_FAB_PROCESS and f.metrics.get("violation") == "min_space_mil" for f in pf_dense.findings)
+    skip_hits = [
+        f for f in pf_dense.findings
+        if f.code == RULE_FAB_PROCESS and f.metrics.get("violation") == "min_space_mil_skipped_dense"
+    ]
+    assert len(skip_hits) == 1 and skip_hits[0].severity == "INFO" and pf_dense.bringup_ready is True
+
+    # 4. Single-pass ThermalAuditReport reuse on BOTH serial (<200 comps) and parallel (>=200 comps) branches
+    monkeypatch.undo()
+    call_count = 0
+    orig_audit = tm_mod.audit_board_thermals
+
+    def _counting_audit(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_audit(*args, **kwargs)
+
+    monkeypatch.setattr(tm_mod, "audit_board_thermals", _counting_audit)
+    case5_doc = parse_epcb2(find_epcb2_files(CASE5_DIR)[0])
+    run_preflight_audit(case5_doc, team_rules={"schema_version": 1, "thermal": {"ambient_c": 25.0, "max_tj_warn_c": 85.0}})
+    assert call_count == 1, f"Expected single-pass audit_board_thermals reuse (serial), got {call_count} calls"
+
+    # Parallel branch (>= 200 components)
+    call_count = 0
+    many_comps = [
+        f'{{"type":"COMPONENT","id":"c_p{i}","ticket":{30 + i}}}||{{"layerId":1,"x":{50 + (i % 20) * 40},"y":{50 + (i // 20) * 40},"rotation":0,"attrs":{{"Designator":"R{i}","Value":"10k","Footprint":"0603"}}}}|'
+        for i in range(205)
+    ]
+    big_doc = parse_epcb2(_make_min_pcb(tmp_path / "parallel_200_board", many_comps))
+    run_preflight_audit(big_doc, team_rules={"schema_version": 1, "thermal": {"ambient_c": 25.0, "max_tj_warn_c": 85.0}})
+    assert call_count == 1, f"Expected single-pass audit_board_thermals reuse (parallel >=200), got {call_count} calls"

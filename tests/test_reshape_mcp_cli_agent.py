@@ -24,7 +24,6 @@ from rf_pilot.mcp_server import (
     mcp_plan_board_reshape,
 )
 from rf_pilot.report.reshape_report import (
-    generate_reshape_plan_html_report,
     generate_reshape_result_html_report,
     render_reshape_plan_markdown,
 )

@@ -27,7 +27,7 @@ from rf_pilot.physics.impedance import (
     microstrip_impedance,
 )
 from rf_pilot.physics.stackups import resolve_stackup_with_source
-from .pi_emc import DCDC_IC_KEYWORDS, LDO_OR_PMIC_KEYWORDS, TVS_KEYWORDS, _is_gnd_net, _is_power_net
+from .pi_emc import DCDC_IC_KEYWORDS, TVS_KEYWORDS, _is_gnd_net, _is_power_net
 from .rf_chain import _build_comp_net_maps, _extract_device_name, _is_rf_connector, discover_rf_chains
 
 

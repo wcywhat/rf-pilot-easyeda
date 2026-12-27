@@ -49,11 +49,12 @@
 # 1. 生成交互式 HTML 确认单 (report_reshape_plan.html) 与 JSON/MD 清单
 .venv\Scripts\python.exe -m rf_pilot.cli reshape-plan cases/esp32_2g4_4layer --out output/reshape_demo
 
-# 2. 工程师打开 output/reshape_demo/report_reshape_plan.html 勾选/改参后，复制或手写命令确认执行
+# 2. 工程师打开 output/reshape_demo/report_reshape_plan.html 勾选/改参后，复制或手写命令确认执行（可选传 --firmware 自动生成 git-apply 固件补丁）
 .venv\Scripts\python.exe -m rf_pilot.cli reshape-apply cases/esp32_2g4_4layer `
   --plan output/reshape_demo/reshape_plan.json `
   --approve RSH-001,RSH-002,RSH-005 `
   --set RSH-005.lcsc_id=C96446 `
+  --firmware path/to/pins.h `
   --confirm --erc-drc --out output/reshape_applied
 ```
 
@@ -271,7 +272,7 @@
 
 **第 2 轮（确认后执行全自动原理图重绘 + 4 层板布线 + 官方 ERC/DRC 终审）：**
 ```text
-方案确认无误，请携带 `confirmed=true` 执行 `upgrade_mcu_cross_package`，自动重绘可编辑原理图、导入 4 层板并加四层天线净空区与 L15 地 / L17 电源内层、用自研 45° 多层 A* 引擎全板布通，跑完嘉立创官方 `format validate` + 重铺铜原生 `ERC / DRC` + 73 项体检复审，把新版可编辑 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 和 `report_upgrade.html` 路径与实测指标发给我。
+方案确认无误，请携带 `confirmed=true` 执行 `upgrade_mcu_cross_package`，自动重绘可编辑原理图、导入 4 层板并加四层天线净空区与 L15 地 / L17 电源内层、用自研 45° 多层 A* 引擎全板布通，跑完嘉立创官方 `format validate` + 重铺铜原生 `ERC / DRC` + 103 项体检复审，把新版可编辑 `.eprj3` 工程、`bom_jlcpcb_smt.csv`、`board_pins.h`、`ECO.md` 和 `report_upgrade.html` 路径与实测指标发给我。
 ```
 
 **对应 CLI 命令：**
@@ -319,9 +320,9 @@
 
 ---
 
-### 📋 提示词模板 9：通用声明式任意外设扩展（以给 ESP32-S3 板加 0.96 寸 I2C OLED 屏 + 状态 LED 为例，全局 81 项体检自动自愈）
+### 📋 提示词模板 9：通用声明式任意外设扩展（以给 ESP32-S3 板加 0.96 寸 I2C OLED 屏 + 状态 LED 为例，全局 103 项体检自动自愈）
 
-> 原理：**零外设硬编码**！无论是 OLED 屏、LED 指示灯、独立按键、蜂鸣器三极管驱动、温湿度/IMU 传感器、SD 卡槽还是 CAN/RS485，都走同一套通用声明式 `add_subcircuit` 引擎，并且改完自动过全局 81 项体检 + 嘉立创原生 DRC 自愈交卷门（`self_heal.py`）。
+> 原理：**零外设硬编码**！无论是 OLED 屏、LED 指示灯、独立按键、蜂鸣器三极管驱动、温湿度/IMU 传感器、SD 卡槽还是 CAN/RS485，都走同一套通用声明式 `add_subcircuit` 引擎，并且改完自动过全局 103 项体检 + 嘉立创原生 DRC 自愈交卷门（`self_heal.py`）。
 
 **第 1 轮（AI 自主查立创基础库料号 + 组合声明式网表做只读预演，零文件修改）：**
 ```text
@@ -331,9 +332,9 @@
 第一步请先调用 `search_lcsc_part` 核对真实立创基础库 `Cxxxxxx` 料号，再用 `plan_interface_expansion`（动作类型 `add_subcircuit`）做只读预演，把分配的安全 GPIO 引脚（避开 Flash/PSRAM/Strapping/USB）、器件 BOM 清单和 `plan_hash` 用大白话汇报给我，先不要改文件。
 ```
 
-**第 2 轮（确认后执行三端合成 + 自动布线 + 全局 81 项体检与原生 DRC 自愈）：**
+**第 2 轮（确认后执行三端合成 + 自动布线 + 全局 103 项体检与原生 DRC 自愈）：**
 ```text
-方案确认无误，请调用 `execute_interface_expansion(..., confirmed=true, validate_erc_drc=true)` 执行原理图+PCB+BOM+`board_pins.h` 三端合成、无碰撞布局与 45° 多层 A* 自动布线，跑完全局 81 项体检与嘉立创原生 DRC 自愈闭环后，把最终分配的 `board_pins.h` 宏定义、每轮自愈日志 `self_heal_rounds`、原生 DRC 结果和改版工程路径发给我。
+方案确认无误，请调用 `execute_interface_expansion(..., confirmed=true, validate_erc_drc=true)` 执行原理图+PCB+BOM+`board_pins.h` 三端合成、无碰撞布局与 45° 多层 A* 自动布线，跑完全局 103 项体检与嘉立创原生 DRC 自愈闭环后，把最终分配的 `board_pins.h` 宏定义、每轮自愈日志 `self_heal_rounds`、原生 DRC 结果和改版工程路径发给我。
 ```
 
 ### 📋 提示词模板 10：一键导出嘉立创生产包
@@ -378,20 +379,20 @@
 ```text
 我刚改完一版板子（旧版路径 `<V1路径>`，新版路径 `<V2路径>`）：
 1) 请先对新版调用 `visual_board_review(project_path=..., auto_refine=true, confirmed=false)` 导出真实原理图和顶层 WebGL PCB 高清 PNG，检查有没有原理图标签压线叠字、PCB 丝印压过孔、丝印压在邻居器件上归属不清或倒置的问题，先发给我确认，我同意后再传 `confirmed=true` 自动精修并生成 `before_vs_after_closeup.png`；
-2) 同时调用 `diff_project_versions(old_project_path=..., new_project_path=...)` 生成 V1 vs V2 工程改版对比报告（含 BOM 增删改与立创扩展库换料费变化、引脚迁移表、每条网线宽/长度/皮秒偏斜变化、禁布区变化及 87 项风险消长清单）。
+2) 同时调用 `diff_project_versions(old_project_path=..., new_project_path=...)` 生成 V1 vs V2 工程改版对比报告（含 BOM 增删改与立创扩展库换料费变化、引脚迁移表、每条网线宽/长度/皮秒偏斜变化、禁布区变化及 103 项风险消长清单）。
 ```
 
 **对应 CLI 命令：**
 ```powershell
-# 1. 多模态视觉与版面美学审板 + 1 轮自动精修（导出原生高清 PNG 与局部前后对比图）
-.venv\Scripts\python.exe -m rf_pilot.cli visual-review <工程路径> --auto-refine --confirm --out output/visual_review
+# 1. 多模态视觉与版面美学审板 + 1 轮自动精修（默认开启精修，加 --audit-only 为纯只读；导出原生高清 PNG 与局部前后对比图）
+.venv\Scripts\python.exe -m rf_pilot.cli visual-review <工程路径> --confirm --out output/visual_review
 
 # 2. V1 vs V2 两版工程改版对比（输出 JSON + Markdown + report_project_diff.html + project_diff_visual.png）
 .venv\Scripts\python.exe -m rf_pilot.cli diff <V1旧版工程路径> <V2新版工程路径> --out output/v1_v2_diff
 
 # 3. 从已登录的嘉立创EDA 客户端工作区列出或只读拉取云端工程至本地隔离目录
 .venv\Scripts\python.exe -m rf_pilot.cli pull-project --list
-.venv\Scripts\python.exe -m rf_pilot.cli pull-project --name "WIFI3" --out output/pulled_wifi3
+.venv\Scripts\python.exe -m rf_pilot.cli pull-project "WIFI3" --out output/pulled_wifi3
 ```
 
 ### 📋 提示词模板 13：Wave-2 五大工程深度防线（MLCC 直流偏压换料 / 10kHz–500MHz PDN 反谐振 / 稳态热阻与 3D 悬挑碰撞 / 固件 `.ioc`/`.dts`/`pins.h` 双向补丁）
@@ -418,7 +419,7 @@
 # 4. 硬件↔固件引脚与 DMA 双向同步（支持 .ioc / .dts / pins.h，输出 board_pins.h 与可 git apply 的 pinmux_diff.patch）
 .venv\Scripts\python.exe -m rf_pilot.cli sync-fw path/to/project.ioc --migrations-json migrations.json --out output/wave2_fw
 
-# 5. 团队规范本 rfpilot.rules.yaml 与一键离线交互式聚合展示页
+# 5. 团队规范本 rfpilot.rules.yaml 与一键 7 标签页离线交互式聚合展示页（含板级铜皮 SVG、跨页语义、固件 Diff）
 Copy-Item rfpilot.rules.example.yaml <工程目录>\rfpilot.rules.yaml   # 按团队工艺/禁封/黑名单定制后自动生效
 .venv\Scripts\python.exe -m rf_pilot.cli showcase --cases-dir cases --out output/showcase
 ```
@@ -434,7 +435,7 @@ Copy-Item rfpilot.rules.example.yaml <工程目录>\rfpilot.rules.yaml   # 按�
 | **人机协同门禁** | 只读出四级方案、`plan_hash`、工程指纹校验；交互式 HTML 勾选与参数微调 | 未传 `confirmed=True` 绝不生成改版工程或动客户端；源文件变更或窗口页签不匹配时直接拒执行 |
 | **基础库降本 (场景 A)** | 自动跳过 DNP；保留供电升规电容耐压要求；同封装扩展库阻容三端换为 Basic Part | 射频链路器件、`C0G/NP0`、`<100pF`、`≤1%` 精密电阻、`nH` 电感、以及需变更封装尺寸（如 0402→0603）的器件只进 `MANUAL_REVIEW` |
 | **供电升规与双向电源拓扑替换 (`plan/execute_power_topology_swap`)** | 电容耐压升级、补增退耦/储能电容自动短铜线+`NORMAL`地孔直连（0飞线）、电源干路加粗与铺铜重塑；**通用双向单片 `LDO ↔ Buck/Boost DCDC` 选型、E24 分压/电感/肖特基二极管合成、低热回路单层 SW 电源岛与反向拆 DCDC 换低噪 LDO（SCH+PCB+BOM 三端同步 + `DRC clearance=0`）** | 未知基准电压 `Vref` 的可调芯片强制返回 `NEEDS_VREF_CONFIRMATION` 绝不瞎猜；多相外置 MOS 控制器 / 多路 PMIC（如 RK809）/ 强电隔离 AC-DC 诚实转 `MANUAL_REVIEW_REQUIRED` |
-| **通用声明式任意外设扩展 (`add_subcircuit`)、内联 ESD 与 2L→4L 升层** | **零外设硬编码**：AI 组合任意网表（OLED/LED/按键/蜂鸣器/传感器/SD/CAN/RS485 等）→ 自动两级安全 GPIO 分配（空闲脚→开发板排针安全分接）+ Phase A/B 防撞摆件 + 三端合成 + `board_pins.h` + 45° 多层 A\* 与自动发现耦合差分对布线；内联插装 `USBLC6-2SC6`/`SRV05-4`/`SM712`（零 T-Stub，`esd_order=0`）；授权 `swap_net_pair` 与 `ferrite_bead_to_0ohm`；**2 层板一键升 4 层板（`L15 GND + L17 PWR + JLC04161H-3313` + SMD GND 过孔 + 50Ω 瘦身 + 板边地孔）**；全部强制过全局 81 项 + 原生 DRC 自愈门（`self_heal.py`） | 有任何一项放不下就整体返回 `NOT_APPLIED`，不输出半成品工程；板面无足够净空时说明 `SPACE_EXHAUSTED`、主控无安全可用 GPIO 时返回 `NO_SAFE_IDLE_GPIO`（绝不硬塞撞焊盘或盗用 PSRAM/Flash/Strapping 脚）；4 层及以上板自动触发 `ALREADY_MULTILAYER` 保护；未经 `confirmed=True` 零文件写入 |
+| **通用声明式任意外设扩展 (`add_subcircuit`)、内联 ESD 与 2L→4L 升层** | **零外设硬编码**：AI 组合任意网表（OLED/LED/按键/蜂鸣器/传感器/SD/CAN/RS485 等）→ 自动两级安全 GPIO 分配（空闲脚→开发板排针安全分接）+ Phase A/B 防撞摆件 + 三端合成 + `board_pins.h` + 45° 多层 A\* 与自动发现耦合差分对布线；内联插装 `USBLC6-2SC6`/`SRV05-4`/`SM712`（零 T-Stub，`esd_order=0`）；授权 `swap_net_pair` 与 `ferrite_bead_to_0ohm`；**2 层板一键升 4 层板（`L15 GND + L17 PWR + JLC04161H-3313` + SMD GND 过孔 + 50Ω 瘦身 + 板边地孔）**；全部强制过全局 103 项 + 原生 DRC 自愈门（`self_heal.py`） | 有任何一项放不下就整体返回 `NOT_APPLIED`，不输出半成品工程；板面无足够净空时说明 `SPACE_EXHAUSTED`、主控无安全可用 GPIO 时返回 `NO_SAFE_IDLE_GPIO`（绝不硬塞撞焊盘或盗用 PSRAM/Flash/Strapping 脚）；4 层及以上板自动触发 `ALREADY_MULTILAYER` 保护；未经 `confirmed=True` 零文件写入 |
 | **一键生产包 (`export_manufacturing_pack`)** | 官方 Gerber ZIP（含钻孔）、官方与自产 BOM/坐标、`fab_notes.md`、可选 3D STEP；在临时副本里重新铺铜后导出，不修改源工程 | 格式错误、间距错误、未连通、器件本体重叠或原生 DRC 没跑成时拒绝导出（`BLOCKED_BY_DRC`）；其余 DRC 类别只在 `drc_total` 中报告；不代替下单 |
 | **安全 GPIO 重映射 (场景 C)** | ESP32-S3/ESP32/STM32 全系列/RP2040 安全空闲脚识别（含 STM32 SWD/BOOT0/JTAG/PC13~15 防呆）；原理图剥离与重连；先清 PCB 旧焊盘走线再改 `PAD_NET`；尝试防撞折线拉线；生成 `board_pins.h` 与 `ECO.md` | 剩余 0 个安全空闲 GPIO 时绝不强占 Flash/PSRAM/Strapping/SWD/BOOT0/已占用脚；局部走线过密受阻时保留干净 `PAD_NET` 飞线并在 `ECO.md` 提醒人工拉线，不推挤全板其它信号总线 |
 | **主控换芯：同封装 (`package_compatible=True`)** | 解析本地 `.pdf`/`.md`/`.json` 手册、内置库或立创系统库在线抓取原厂 PDF；量化 `L_crit` 缩短、dB 插损、时序偏斜、`5V` 非 FT 与 `VCAP` 风险；自动三端换芯 + 晶振 `C_L` 调整 + 写回 `LAYER_PHYS`（如 `JLC04161H-3313`）+ 高速走线调宽补缝合孔 + `5V` 非 FT / `VCAP` 冲突引脚安全重映射 + `VCAP` 电容自动连线打孔 + 执行后自动触发 **`post_swap_verification` 二次迭代收敛复验** | 非自动类电气极限风险（如 `MCU_SWAP_VDD_OVERSTRESS` 供电超压、超长高速线在薄介质下仍超出 dB/偏斜预算）如实留在 `remaining_findings` 并置 `converged=False` 提醒人工改拓扑或缩短布局距离 |
