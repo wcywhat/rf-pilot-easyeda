@@ -1,0 +1,326 @@
+schema_version: 1
+pitfalls:
+  - id: ch340_v3_pin_miswiring
+    title: "CH340 V3 Pin 3.3V vs 5V Supply Miswiring (CH340 V3引脚供电接错)"
+    severity: CRITICAL
+    category: boot_interface
+    tags: [usb, uart, ch340, power, bringup, pinout]
+    enabled: true
+    match_criteria:
+      part_regex: "(?i)\\bCH340[A-Z0-9]*\\b"
+      package_regex: ""
+      net_regex: ""
+      pin_condition: ch340_v3_wiring
+    symptom_keywords:
+      - "CH340 USB not recognized"
+      - "CH340 V3 pin 5V short"
+      - "CH340 overheating"
+      - "CH340 无法识别 串口掉线"
+      - "V3引脚接5V 烧芯片 发烫"
+      - "CH340 3.3V供电 V3悬空"
+    root_cause: "CH340 internal 3.3V LDO outputs on V3 when VCC is 5V and requires a 100nF decoupling capacitor to GND (tying V3 to 5V destroys or overheats the USB transceiver). When VCC is 3.3V, V3 must tie directly to 3.3V to bypass the internal regulator."
+    recommendation: "For VCC=5V, connect V3 solely to GND via a 100nF ceramic capacitor (never tie V3 to 5V). For VCC=3.3V, tie V3 directly to the 3.3V supply rail."
+    source: builtin
+
+  - id: lm317_package_pinout_swap
+    title: "LM317 TO-252 (DPAK) / TO-220 / SOT-223 Pinout Swap (LM317 封装引脚错位)"
+    severity: CRITICAL
+    category: package_pinout
+    tags: [power, ldo, lm317, pinout, package, to-252, to-220]
+    enabled: true
+    match_criteria:
+      part_regex: "(?i)\\bLM317[A-Z0-9-]*\\b"
+      package_regex: "(?i)(?:TO-?220|TO-?252|DPAK|SOT-?223|TO-?92|SOIC-?8|SOP-?8)"
+      net_regex: ""
+      pin_condition: pinout_truth_table
+    symptom_keywords:
+      - "LM317 wrong output voltage"
+      - "LM317 TO-252 DPAK pinout"
+      - "LM317 TO-220 tab VOUT"
+      - "LM317 发烫 无输出 引脚顺序错"
+      - "LM317 当成7805画封装"
+    root_cause: "LM317 in TO-220, TO-252 (DPAK), and SOT-223 uses 1=ADJ, 2/TAB=VOUT, 3=VIN, which differs from 7805 (1=VIN, 2=GND, 3=VOUT) and from LM317L SOIC-8 (1=VOUT, 4=ADJ, 2/3/6/7=VIN). Confusing pin numbering or tab assignment shorts or back-biases the regulator."
+    recommendation: "Verify schematic symbol pin numbers against the exact physical footprint datasheet for LM317 (TO-220/TO-252/SOT-223: 1=ADJ, 2/TAB=VOUT, 3=VIN) before PCB layout."
+    source: builtin
+
+  - id: opamp_class_b_vref_crossover_deadband
+    title: "Single-Supply Class-B Op-Amp Virtual-GND Crossover Deadband (单电源乙类运放虚地交越死区台阶)"
+    severity: WARNING
+    category: low_freq_analog
+    tags: [analog, opamp, vref, virtual_gnd, lm321, lm358, lm324, bringup]
+    enabled: true
+    match_criteria:
+      part_regex: "(?i)\\bLM(?:321|358|324)[A-Z0-9-]*\\b"
+      package_regex: ""
+      net_regex: ""
+      pin_condition: opamp_class_b_vref_buffer
+    symptom_keywords:
+      - "LM321 LM358 LM324 crossover distortion"
+      - "single supply virtual ground step glitch"
+      - "positive half cycle step distortion"
+      - "单电源运放 正半周台阶 交越失真 交越死区"
+      - "虚地缓冲 假负载 下拉电阻"
+    root_cause: "Low-power Class-B output stages in LM321/LM358/LM324 have near-zero quiescent bias; when downstream feedback current reverses direction across a virtual-ground rail, upper-to-lower output transistor handoff creates a 2-3 mV step that subsequent gain stages amplify into a visible 50-100 mV waveform step."
+    recommendation: "Place a 1k-2.2k Ohm dummy pull-down resistor from the virtual-ground buffer output to GND (never on the downstream op-amp inverting input) so the output stage stays biased in continuous single-ended sourcing."
+    source: builtin
+
+  - id: through_hole_straight_sma_rf_discontinuity
+    title: "Through-Hole Straight SMA RF Impedance Discontinuity (直插立式SMA射频阻抗突变与反射)"
+    severity: WARNING
+    category: rf_high_freq
+    tags: [rf, sma, connector, impedance, highspeed, matching, 2.4ghz]
+    enabled: true
+    match_criteria:
+      part_regex: "(?i)\\bSMA\\b"
+      package_regex: ""
+      net_regex: ""
+      pin_condition: through_hole_sma_rf
+    symptom_keywords:
+      - "SMA through hole poor S11 return loss"
+      - "straight SMA stub reflection"
+      - "oversized RF pad capacitance"
+      - "直插SMA 反射大 回波损耗差 S11不达标"
+      - "射频焊盘阻抗不连续 反焊盘 antipad"
+    root_cause: "Through-hole straight SMA connectors and oversized RF launch pads introduce large plated barrel stubs and excess shunt capacitance to inner ground planes, causing severe 50-ohm impedance dips and RF reflections above 1 GHz."
+    recommendation: "Replace straight through-hole SMA connectors with edge-launch SMD SMA connectors sized to the PCB thickness, match pad width to the 50-ohm microstrip/CPWG, and cut an L2 reference-plane antipad under oversized launch pads."
+    source: builtin
+
+  - id: usb_typec_cc_shared_or_missing_5k1
+    title: "USB Type-C CC1/CC2 Shared or Missing Independent 5.1k Pull-Downs (Type-C CC引脚共用电阻或缺失5.1k下拉)"
+    severity: CRITICAL
+    category: boot_interface
+    tags: [usb, typec, cc1, cc2, power, interface, bringup]
+    enabled: true
+    match_criteria:
+      part_regex: "(?i)(?:TYPE[-_ ]?C|USB[-_ ]?C|USBC)"
+      package_regex: ""
+      net_regex: ""
+      pin_condition: usb_typec_cc_pulldown
+    symptom_keywords:
+      - "USB Type-C C-to-C cable no 5V power"
+      - "CC1 CC2 tied together single 5.1k resistor"
+      - "Type-C 插双头C线没电 供电不出5V"
+      - "CC1 CC2 不能短接 独立5.1k下拉"
+    root_cause: "USB-C E-Marked C-to-C cables apply Ra (~1k) on the unused CC line for VCONN; tying CC1 and CC2 together to a single 5.1k resistor parallels Rd with Ra, confusing the source into thinking an audio accessory is attached and disabling VBUS."
+    recommendation: "Wire CC1 and CC2 on separate nets and connect each pin independently to GND through its own dedicated 5.1k Ohm (+/-1%) resistor."
+    source: builtin
+
+  - id: smd_0402_resistor_power_derating
+    title: "0402 SMD Resistor Power Overstress / 50% Derating Violation (0402电阻过载发热与50%降额红线)"
+    severity: WARNING
+    category: thermal_mcad
+    tags: [power, thermal, resistor, "0402", dfm, reliability]
+    enabled: true
+    match_criteria:
+      part_regex: ""
+      package_regex: "(?i)(?<![0-9])0402(?![0-9])"
+      net_regex: ""
+      pin_condition: resistor_0402_power_derating
+    symptom_keywords:
+      - "0402 resistor overheating burning"
+      - "resistor 50% power derating"
+      - "0402电阻发烫烧毁 功率降额 1/16W"
+      - "限流电阻 偏置电阻 封装偏小"
+    root_cause: "Standard 0402 thick-film resistors are rated at only 62.5 mW (1/16 W) at 70 C; operating near full rating causes severe PCB hotspot temperatures, resistance drift, and solder joint fatigue."
+    recommendation: "Apply a 50% power derating ceiling (<= 31 mW for 0402). Upgrade bias, shunt, divider, or LED current-limiting resistors dissipating above 30 mW to 0603 (100 mW) or 0805 (125 mW)."
+    source: builtin
+
+  - id: ac_coupling_missing_dc_rebias
+    title: "AC Coupling Capacitor Missing DC Re-Bias Resistor at High-Z Input (隔直电容后高阻输入缺失直流重偏置)"
+    severity: WARNING
+    category: low_freq_analog
+    tags: [analog, adc, opamp, ac_coupling, bias, bringup]
+    enabled: true
+    match_criteria:
+      part_regex: ""
+      package_regex: ""
+      net_regex: ""
+      pin_condition: ac_coupling_missing_bias
+    symptom_keywords:
+      - "AC coupling capacitor floating input"
+      - "op-amp saturates to rail after coupling cap"
+      - "ADC half wave clipping missing DC bias"
+      - "隔直电容 运放输入悬空 撞轨 直流重偏置"
+      - "负半周削波 缺少偏置电阻"
+    root_cause: "A series AC-coupling capacitor blocks DC return paths; without a shunt bias resistor on the high-impedance op-amp or ADC side, input bias currents charge the node until the amplifier clips at a supply rail or single-supply ADC inputs clip negative half-cycles."
+    recommendation: "Add a DC re-bias resistor (or resistor divider to VREF/2 for single-supply stages) on the downstream side of every AC-coupling capacitor, sized >= 5-10x the source impedance to avoid attenuation."
+    source: builtin
+
+  - id: unused_opamp_channel_floating
+    title: "Unused Op-Amp Channel Left Floating Causing Rail Oscillation (闲置运放通道悬空引发自激与串扰)"
+    severity: WARNING
+    category: low_freq_analog
+    tags: [analog, opamp, emi, stability, power]
+    enabled: true
+    match_criteria:
+      part_regex: "(?i)\\b(?:LM358|LM324|TL072|TL074|TL082|TL084|TL972|NE5532|OPA2\\d{3}|OPA4\\d{3}|MCP60[24]|AD86\\d{2})[A-Z0-9-]*\\b"
+      package_regex: ""
+      net_regex: ""
+      pin_condition: unused_opamp_floating
+    symptom_keywords:
+      - "unused op-amp floating oscillation"
+      - "dual quad op-amp idle channel termination"
+      - "多余运放通道悬空 自激振荡 功耗飙升 串扰"
+    root_cause: "Floating inputs on unused channels of a multi-channel op-amp allow the high-gain stage to oscillate rail-to-rail, injecting switching noise into the shared die supply and increasing quiescent current."
+    recommendation: "Terminate every unused op-amp channel as a unity-gain buffer (tie OUT to IN-) and connect IN+ to a valid mid-rail DC reference within its common-mode input range."
+    source: builtin
+
+  - id: linear_reg_package_pinout_mismatch
+    title: "Linear Regulator Package Pinout Mismatch (AMS1117 / 7805 / 78L05 / HT7333 封装引脚错序)"
+    severity: CRITICAL
+    category: package_pinout
+    tags: [power, ldo, pinout, ams1117, "7805", 78l05, ht7333, xc6206, package]
+    enabled: true
+    match_criteria:
+      part_regex: "(?i)\\b(?:AMS1117|LM1117|TLV1117|L?78L?\\d{2}|L?79\\d{2}|HT73\\d{2}|XC6206|ME6206|ME6211|AP2112|RT9013|LP2985)\\b"
+      package_regex: ""
+      net_regex: ""
+      pin_condition: pinout_truth_table
+    symptom_keywords:
+      - "78L05 TO-92 reversed pinout vs 7805 TO-220"
+      - "HT7333 SOT-89 vs SOT-23 pin 2 3 swap"
+      - "AMS1117 SOT-223 pinout mismatch"
+      - "稳压芯片引脚反了 78L05 1脚3脚反接 HT7333封装错"
+    root_cause: "Three-terminal regulators do not share a universal pin order: 7805 TO-220 is 1=IN/2=GND/3=OUT, 78L05 TO-92 is reversed 1=OUT/2=GND/3=IN, AMS1117 SOT-223 is 1=GND/2=OUT/3=IN, and HT7333/XC6206 swaps pins 2 and 3 between SOT-23 and SOT-89."
+    recommendation: "Always verify symbol pin numbers against the exact package drawing in the manufacturer datasheet and run automated package pinout checks before ordering PCBs."
+    source: builtin
+
+  - id: floating_en_boot_reset_pin
+    title: "High-Z EN / BOOT0 / RESET Pin Left Floating (高阻使能/启动/复位引脚悬空导致随机重启)"
+    severity: CRITICAL
+    category: boot_interface
+    tags: [mcu, power, ldo, boot, reset, enable, bringup]
+    enabled: true
+    match_criteria:
+      part_regex: ""
+      package_regex: ""
+      net_regex: ""
+      pin_condition: floating_control_pin
+    symptom_keywords:
+      - "LDO EN pin floating intermittent power"
+      - "MCU BOOT0 floating boot failure"
+      - "NRST RESET pin floating brownout"
+      - "使能脚EN悬空 芯片时好时坏 不开机"
+      - "BOOT0悬空 无法启动 复位脚悬空"
+    root_cause: "CMOS control inputs (EN, CE, SHDN, BOOT0, NRST) without confirmed internal pull resistors float at high impedance and couple ambient ESD/EMI, causing erratic brownouts, failed boots, or unintended bootloader entry."
+    recommendation: "Verify Pin Functions and Typical Application Circuit in the datasheet: tie active-high EN to VIN (or via pull-up), strap BOOT0 through a 10k pull-down, and add a proper RC pull-up network on NRST."
+    source: builtin
+
+  - id: split_agnd_dgnd_ferrite_trap
+    title: "Split AGND/DGND Connected via Ferrite Bead EMI & Ground-Bounce Trap (分割地磁珠桥接引发EMI与地弹)"
+    severity: WARNING
+    category: emc_grounding
+    tags: [emc, grounding, agnd, dgnd, ferrite, highspeed, rf]
+    enabled: true
+    match_criteria:
+      part_regex: ""
+      package_regex: ""
+      net_regex: "(?i)(?:AGND|DGND)"
+      pin_condition: split_gnd_ferrite_bridge
+    symptom_keywords:
+      - "AGND DGND ferrite bead EMI radiation"
+      - "split ground plane return path ground bounce"
+      - "模拟地数字地 磁珠连接 地弹 辐射超标"
+      - "分割地 跨分割回流"
+    root_cause: "A ferrite bead between split AGND and DGND planes adds tens to hundreds of ohms of impedance at high frequencies, forcing return currents around a large loop, causing ground bounce and turning crossing traces into radiating dipole antennas."
+    recommendation: "Prefer a single unified solid GND plane with strict physical partitioning of analog and digital sections; if a star tie is mandated by an ADC/codec datasheet, bridge AGND/DGND with a low-inductance 0-ohm resistor or copper net-tie directly beneath the IC with zero traces crossing the moat."
+    source: builtin
+
+  - id: decap_solid_pour_tombstoning
+    title: "Decoupling Cap Asymmetric Solid Flood / Missing Thermal Relief Tombstoning (退耦电容全连接大铜皮立碑风险)"
+    severity: WARNING
+    category: layout_assembly
+    tags: [dfm, assembly, smt, tombstoning, thermal_relief, decoupling, "0402", "0603"]
+    enabled: true
+    match_criteria:
+      part_regex: ""
+      package_regex: "(?i)(?<![0-9])(?:0402|0603)(?![0-9])"
+      net_regex: ""
+      pin_condition: decap_asymmetric_thermal
+    symptom_keywords:
+      - "0402 0603 capacitor tombstoning reflow"
+      - "missing thermal relief solid ground plane"
+      - "贴片电容立碑 虚焊 十字花连接 热焊盘"
+      - "大铜皮散热不均 焊锡拉偏"
+    root_cause: "When one pad of a small 0402/0603 passive connects solidly into a large copper flood without thermal relief while the other pad attaches via a thin trace, uneven reflow heating melts one end first and surface tension pulls the component upright (tombstoning)."
+    recommendation: "Enable thermal relief spokes (crossed spokes) on pours for 0402/0603 SMT pads and balance copper trace exit widths on both pads."
+    source: builtin
+
+  - id: legacy_ldo_ultra_low_esr_mlcc_oscillation
+    title: "Legacy 1117 LDO Ultra-Low-ESR Pure MLCC Output Oscillation (老型号1117纯陶瓷电容ESR过低引发自激振荡)"
+    severity: WARNING
+    category: power_decoupling
+    tags: [power, ldo, esr, mlcc, stability, oscillation, ams1117, lm1117]
+    enabled: true
+    match_criteria:
+      part_regex: "(?i)\\b(?:AMS1117|LM1117|LD1117|NCP1117)[A-Z0-9-]*\\b"
+      package_regex: ""
+      net_regex: ""
+      pin_condition: legacy_ldo_mlcc_esr
+    symptom_keywords:
+      - "AMS1117 LM1117 oscillation MLCC ESR"
+      - "LDO phase margin ceramic capacitor ringing"
+      - "1117输出自激振荡 陶瓷电容ESR太低 钽电容"
+    root_cause: "Legacy 1117 LDO feedback loops rely on 0.1-2 Ohm output capacitor ESR to place a stabilizing zero; ultra-low-ESR (~5 mOhm) ceramic MLCCs alone remove that zero and erode phase margin into oscillation."
+    recommendation: "Use a 10-22uF tantalum/electrolytic output capacitor, add a 0.5-1 Ohm series damping resistor with an MLCC, or upgrade to a ceramic-stable LDO (e.g., AP2112, RT9193, ME6211)."
+    source: builtin
+
+  - id: rf_dc_block_cap_exceeds_srf
+    title: "RF Series DC-Blocking Capacitor Package/Value Exceeds SRF (射频隔直电容封装过大或容值超自谐振频率)"
+    severity: WARNING
+    category: rf_high_freq
+    tags: [rf, capacitor, srf, impedance, matching, 2.4ghz]
+    enabled: true
+    match_criteria:
+      part_regex: ""
+      package_regex: "(?i)(?<![0-9])(?:0603|0805|1206)(?![0-9])"
+      net_regex: "(?i)(?:RF|ANT|50OHM|LNA|PA)"
+      pin_condition: rf_series_cap_srf
+    symptom_keywords:
+      - "RF DC block capacitor SRF inductive S11"
+      - "100pF 0603 2.4GHz self resonant frequency"
+      - "射频隔直电容超过自谐振频率 呈感性 回波损耗变差"
+    root_cause: "At GHz RF frequencies, 0603/0805 capacitors of >= 100 pF operate above their self-resonant frequency (SRF) and behave inductively with high insertion loss and degraded S11 input match."
+    recommendation: "Use 0402 C0G/NP0 capacitors sized near band resonance (typically 10-22 pF for 2.4 GHz) for RF series DC blocking."
+    source: builtin
+
+  - id: bringup_current_limit_cc_short_diagnosis
+    title: "Current-Limited Bring-Up CC Mode & Safe Short-Circuit Localization (限流上电恒流保护与短路发热点定位)"
+    severity: INFO
+    category: power_decoupling
+    tags: [bringup, debug, short_circuit, power, thermal, lab]
+    enabled: true
+    match_criteria:
+      part_regex: ""
+      package_regex: ""
+      net_regex: ""
+      pin_condition: ""
+    symptom_keywords:
+      - "bench power supply CC mode voltage drops to 0.7V"
+      - "board short circuit localization thermal camera alcohol"
+      - "限流上电 亮CC灯 电压掉到0.7V 器件焊反 短路定位"
+      - "酒精挥发 热成像 排查短路"
+    root_cause: "A current-limited bench supply collapsing to ~0.7 V in CC mode typically indicates a reversed IC/diode forward-conducting through its silicon PN junction or a hard power-to-GND bridge; raising current limit blindly burns copper traces and destroys silicon."
+    recommendation: "Power off immediately when CC trips. Inspect IC/diode polarity first, then inject low voltage (1-3 V) with a safe current limit (200-300 mA) and localize the exact shorted component using a thermal camera or isopropyl alcohol evaporation."
+    source: builtin
+
+  - id: cascade_opamp_cold_solder_in_circuit_resistance
+    title: "Cascade Op-Amp Rail Saturation & Parallel-Resistance Cold-Solder Rule (多级运放撞轨与在板阻值判虚焊)"
+    severity: INFO
+    category: low_freq_analog
+    tags: [bringup, debug, opamp, soldering, resistance, lab, analog]
+    enabled: true
+    match_criteria:
+      part_regex: ""
+      package_regex: ""
+      net_regex: ""
+      pin_condition: ""
+    symptom_keywords:
+      - "op-amp output stuck at rail 0V 5V saturation"
+      - "in-circuit resistance higher than nominal cold solder open"
+      - "virtual ground check before desoldering op-amp"
+      - "运放静态撞轨 饱和 输出纯噪音 虚焊开路"
+      - "并联阻值不大于标称值 测虚地"
+    root_cause: "In DC-coupled multi-stage op-amp chains, a single open feedback/bias solder joint in stage 1 drives all downstream stages into saturation. Because parallel circuit paths can only reduce resistance, any power-off in-circuit resistance reading above nominal proves an open or cold joint."
+    recommendation: "Troubleshoot from the earliest abnormal stage forward: verify virtual ground (0 V dual-supply or VCC/2 single-supply) to confirm IC health before desoldering, then power off and probe directly across resistor/IC pins applying R_measured <= R_nominal."
+    source: builtin

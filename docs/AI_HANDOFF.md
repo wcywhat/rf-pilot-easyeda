@@ -199,3 +199,15 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 - **7 标签页 Showcase 2.0 发行包验签**：`rf-pilot showcase --out output/showcase_release` 生成 7 标签页离线交互式展示页验签通过（`ok=true`）。
 - **全局 Agent Skill 逐字节同步**：本机全局技能目录 `C:\Users\Lenovo\.gemini\config\skills\rf-pilot-easyeda\` 中的精简 `SKILL.md`（77 行）与 `references/` 已与仓库逐字节同步一致。
 - **`benchmarks/LEADERBOARD.md` 真实实机刷新**：在最终代码提交 `707740b` 上通过 Google Antigravity MCP 宿主真实重跑 Cases 1–3 并完成归档刷新。
+
+---
+
+## 十一、Wave-4 开发进度断点记录（`wip/wave4-done`）
+
+- **Phase 1 Checkpoint（5 条独立文件赛道并行完成，59 项新单测+健康守护全绿，`pyflakes=0`）**：
+  - Track A (`pitfall_memory.py` 1,126L + `default_pitfalls.yaml` 326L + `default_profiles.yaml` 171L)：可进化踩坑记忆（YAML + BM25）、数据驱动无限自定义工程师画像（5 套模板 + 多继承）与 `PACKAGE_PINOUT_MISMATCH` 封装脚序核查（#14, #2）。
+  - Track B (`analog_dfm_audit.py` 1,137L)：全板贴片电阻 50% 功率降额、模拟三大深审、射频级联功率预算与 DFM 手工焊/可测性三大审计（#3, #4, #5, #6）。
+  - Track C (`lab_diagnostics.py` 1,138L + `circuit_sim.py` 1,097L)：全模型兼容实测波形归因（`.s1p/.s2p`、示波器 CSV、Pillow+NumPy 兜底像素分析）与纯 Python MNA Bode 图 + 可选 SPICE `.cir` 桥（#1, #13）。
+  - Track D (`outline_geom.py` 574L + `dfm_thermal_fixer.py` 1,025L)：复杂异形板框几何引擎（圆/弧/L/U 缺口）、L1 模拟快捷补丁、L2 反焊盘挖空、L2 散热过孔阵列与 DFM 发散连接/极性丝印执行器（#8, #9, #10, #11, #12）。
+  - Track E (`lcsc_pricing.py` 882L)：实时立创库存与阶梯价回填（活跃 `lceda-pro` + 短 TTL 缓存 + 诚实离线回退）（#7）。
+- **Next**: Phase 2 统一接线（`preflight.py`, `tool_registry.py` 38→42, `mcp_server.py`, `cli.py`, `wave2_reshape_bridge.py`, `outline_geom` 接入、`showcase` 扩展）、隔离实机闭环验证与需求驱动自主寻板对抗压测。

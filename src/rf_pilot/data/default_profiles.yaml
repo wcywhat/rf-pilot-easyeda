@@ -1,0 +1,171 @@
+schema_version: 1
+profiles:
+  - profile_name: full
+    display_name: "Full Hardware Sign-Off (全能硬件签核)"
+    description: "Balanced whole-board sign-off across connectivity, power integrity, pinout safety, RF, high-speed SI, thermal/MCAD, and DFM."
+    extends: []
+    priority_categories:
+      connectivity: 1.5
+      package_pinout: 1.5
+      power_decoupling: 1.3
+      boot_interface: 1.3
+      pitfall_memory: 1.3
+      pi_power: 1.2
+      pi_pmic: 1.2
+      rf_high_freq: 1.2
+      rf_module_keepout: 1.2
+      high_speed_diff: 1.2
+      hs_bus_timing: 1.2
+      si_return_path: 1.2
+      clock_crystal: 1.2
+      thermal_mcad: 1.1
+      mcad_mating_overhang: 1.1
+      emc_grounding: 1.1
+      emc_dcdc: 1.1
+      emc_esd: 1.1
+      emc_edge: 1.0
+      rlc_power: 1.1
+      rlc_rf: 1.1
+      rlc_clock_reset: 1.1
+      rlc_interface: 1.1
+      rlc_bom: 1.0
+      low_freq_analog: 1.1
+      layout_assembly: 1.0
+      layout_silkscreen: 1.0
+      team_rules: 1.2
+    fast_scan_categories: []
+    pitfall_tags: [bringup, power, pinout, rf, highspeed, usb, dfm, analog, emc]
+    preferred_packages: ["0603", "0402", SOT-23, SOIC-8, LQFP]
+    forbidden_packages: []
+    preferred_parts: []
+    report_focus_notes:
+      - "Full pre-tapeout hardware sign-off across connectivity, power, package pinout, RF, high-speed, thermal, and DFM."
+
+  - profile_name: power
+    display_name: "Power & Analog Engineer (电源与模拟工程师)"
+    description: "Focuses on regulator pinouts, power tree stability, DC-DC hot loops, IR drop, MLCC DC bias derating, op-amp biasing, and thermal limits."
+    extends: [full]
+    priority_categories:
+      package_pinout: 3.0
+      power_decoupling: 3.0
+      pi_power: 2.8
+      pi_pmic: 2.8
+      rlc_power: 2.6
+      emc_dcdc: 2.6
+      thermal_mcad: 2.6
+      low_freq_analog: 2.5
+      pitfall_memory: 2.4
+      connectivity: 2.2
+    fast_scan_categories:
+      - connectivity
+      - package_pinout
+      - power_decoupling
+      - pi_power
+      - pi_pmic
+      - rlc_power
+      - emc_dcdc
+      - thermal_mcad
+      - low_freq_analog
+      - pitfall_memory
+    pitfall_tags: [power, ldo, pinout, esr, thermal, analog, opamp, bringup, "0402"]
+    preferred_packages: ["0603", "0805", "1206", TO-252, SOT-223, SOIC-8]
+    forbidden_packages: ["0201"]
+    preferred_parts: [AP2112K-3.3, ME6211C33, RT9193-33]
+    report_focus_notes:
+      - "Prioritize regulator package pinout verification, DC-DC hot loops, IR drop, MLCC DC bias derating, LDO ESR stability, and junction thermal rise."
+
+  - profile_name: rf
+    display_name: "RF & Wireless Engineer (射频与无线工程师)"
+    description: "Focuses on 50-ohm impedance continuity, RF launch antipads, antenna keepouts, DC-block SRF margin, shielding, and continuous reference planes."
+    extends: [full]
+    priority_categories:
+      rf_high_freq: 3.0
+      rf_module_keepout: 3.0
+      rlc_rf: 2.8
+      emc_grounding: 2.6
+      emc_edge: 2.5
+      si_return_path: 2.5
+      clock_crystal: 2.2
+      pitfall_memory: 2.3
+      power_decoupling: 2.0
+    fast_scan_categories:
+      - connectivity
+      - rf_high_freq
+      - rf_module_keepout
+      - rlc_rf
+      - emc_grounding
+      - emc_edge
+      - si_return_path
+      - clock_crystal
+      - pitfall_memory
+    pitfall_tags: [rf, sma, impedance, srf, grounding, emc, matching, 2.4ghz]
+    preferred_packages: ["0402", SMA-EDGE, IPEX-1, QFN]
+    forbidden_packages: [SMA-TH-STRAIGHT]
+    preferred_parts: ["0402 C0G/NP0"]
+    report_focus_notes:
+      - "Prioritize 50-ohm impedance continuity, edge-launch SMA antipads, antenna keepout clearance, C0G DC-block SRF margin, and continuous L2 reference ground."
+
+  - profile_name: highspeed
+    display_name: "High-Speed Digital & SI/PI Engineer (高速数字与信号完整性工程师)"
+    description: "Focuses on differential impedance and skew, bus flight-time tuning, return vias, split-plane avoidance, ESD routing order, and boot/interface integrity."
+    extends: [full]
+    priority_categories:
+      high_speed_diff: 3.0
+      hs_bus_timing: 3.0
+      si_return_path: 2.8
+      emc_grounding: 2.6
+      clock_crystal: 2.5
+      rlc_clock_reset: 2.4
+      boot_interface: 2.4
+      emc_esd: 2.4
+      pi_pmic: 2.2
+      pitfall_memory: 2.3
+    fast_scan_categories:
+      - connectivity
+      - high_speed_diff
+      - hs_bus_timing
+      - si_return_path
+      - emc_grounding
+      - clock_crystal
+      - rlc_clock_reset
+      - boot_interface
+      - emc_esd
+      - pitfall_memory
+    pitfall_tags: [highspeed, usb, typec, ch340, grounding, emc, boot, reset]
+    preferred_packages: ["0402", "0603", QFN, LQFP, BGA]
+    forbidden_packages: []
+    preferred_parts: [USBLC6-2SC6, CH340C]
+    report_focus_notes:
+      - "Prioritize differential impedance and skew, layer-change return vias, split-plane avoidance, ESD routing order, and boot/interface strap reliability."
+
+  - profile_name: test_dfm
+    display_name: "DFM, Assembly & Bring-Up Engineer (可制造性与上板测试工程师)"
+    description: "Focuses on SMT solderability, tombstoning prevention, silkscreen legibility, package pinout verification, BOM compliance, and safe lab bring-up."
+    extends: [full]
+    priority_categories:
+      layout_assembly: 3.0
+      layout_silkscreen: 2.8
+      team_rules: 2.8
+      package_pinout: 2.8
+      rlc_bom: 2.6
+      mcad_mating_overhang: 2.5
+      boot_interface: 2.4
+      pitfall_memory: 2.5
+      connectivity: 2.4
+      thermal_mcad: 2.2
+    fast_scan_categories:
+      - connectivity
+      - layout_assembly
+      - layout_silkscreen
+      - team_rules
+      - package_pinout
+      - rlc_bom
+      - mcad_mating_overhang
+      - boot_interface
+      - pitfall_memory
+    pitfall_tags: [dfm, assembly, smt, tombstoning, pinout, bringup, soldering, "0402"]
+    preferred_packages: ["0603", "0805", SOT-23, SOIC-8, LQFP]
+    forbidden_packages: ["0201", "01005", WLCSP]
+    preferred_parts: []
+    report_focus_notes:
+      - "Prioritize SMT solderability, tombstoning prevention, silkscreen legibility, package pinout sanity, JLCPCB Basic Part BOM compliance, and safe bring-up."
