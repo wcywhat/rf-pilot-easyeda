@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（357 项测试实机全绿；38 个 MCP/Agent/CLI 100% 对称工具；103 条前置体检 + 6 条 PDN/固件协同规则 = 109 条；全仓 `pyflakes = 0`）
+## 二、当前已完成的核心架构与功能（418 项测试实机全绿，0 跳过；42 个 MCP/Agent/CLI 100% 对称工具；113 条前置体检 + 6 条 PDN/固件协同规则 = 119 条；全仓 `pyflakes = 0`）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -61,10 +61,10 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 357 项自动化与实机测试（主力机 lceda-pro 实机 357 passed, 0 skipped, 0 failed；无 lceda-pro 时离线 330 passed, 27 skipped, 0 failed）
+# 1. 跑全套 418 项自动化与实机测试（主力机 lceda-pro 实机 418 passed, 0 skipped, 0 failed）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
-# 1b. 一键生成零构建 7 标签页离线交互式 HTML5+SVG+JS 评委展示页（不改动 cases/）
+# 1b. 一键生成零构建 8 标签页离线交互式 HTML5+SVG+JS 评委展示页（不改动 cases/）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli showcase --out output/showcase
 
 # 2. 一键跑嘉立创客户端三步实机闭环核验（只读巡检 + Case 5 零飞线全绿 + 同封装换芯二次收敛）
@@ -218,4 +218,8 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 - **Phase 2b 野生开源板对抗压测与硬化 Checkpoint（15 块既有野板 + 5 块新拉取 GitHub `.epro2` 野生板全过）**：
   - 通过 OSHWHub 自主筛选低星专业版工程并配合 GitHub 公开 `.epro2` 拉取 5 块全新野生板（含 8 层凹异形可穿戴 `gh_loop0_wearable` `convexity=0.858`、`gh_feedback_sticky`、`gh_sensing_sticky`、`gh_tactile_mux_fpcb`、`gh_easyeda_viewer`）至隔离目录 `output/wave4_wild_boards/` 实跑全套 Wave-4 体检、异形轮廓、改版规划、DFM/热过孔执行与 `lceda-pro format validate`（全部 0 新增格式错、0 崩溃、0 误报 `CRITICAL`）。
   - 实测撞出并当场根治 4 项硬伤 + 沉淀离线回归单测 `tests/test_wave4_wild_hardening.py`：① `outline_geom.py` 增加板框多边形缓存键；② `preflight.py` 200+ 器件大板将 `analog_dfm_audit` + `pitfall_memory` 与 GEOS 线程池并行重叠，使 1,060 器件 `H610` 全板预检稳压至 **`18.71s`**（低于 Wave-3 的 `19.41s` 与 `25s` 红线）；③ `pitfall_memory.py` 豁免 `FUSB303BTMX` 等主动 USB-PD 控制器（消灭 `gh_esp32s31` 2 处假 `CRITICAL`，保留 `watch_board` 真短接 `CC1==CC2` 拦截）；④ `decap_solid_pour_tombstoning` 升级为焊盘-铜皮精确几何包含判定 + 批量聚合防刷屏。
-- **Next**: Phase 3 独立首席红军对抗终审（`P0=0, P1=0`）→ 全量实机 `pytest` + 15+ 野板回归 + 全局 Skill / `LEADERBOARD.md` 同步 + 合入 `main` 推送 GitHub。
+- **Phase 3 独立 `Gemini Neon (XHigh)` 首席红军对抗终审 & 实机闭环签收（最终代码提交 `d7e3baa`，已合入 `main`）**：
+  - **独立首席红军两轮对抗复审**：Round-1 查出 `P0=5, P1=7, P2=8`（含 `LM317` SOIC-8 与 `CH340E/X` 脚序表纠偏、热过孔多地网隔离防 `PGND↔GND` 短路、非显式电压双轨电阻降额防误报、运放 `VP/VN` 电源脚防覆写、`default_profiles.yaml` 补齐 Wave-4 分类、桥接与 Showcase 字段对齐、异形板框原地变异缓存键强化、PCB-only 电压跟随器披露、多 IC 干跑 `max` 结温、科学计数法 YAML 序列化与隐私路径脱敏）；逐条根治并沉淀回归测试后，Round-2 复审签发 **`VERDICT: APPROVED (P0=0, P1=0)`**，其余 3 项非阻断 P2 亦已顺手清零。
+  - **20 块野生开源真板回归 + 实机闭环加固**：15 块既有野板 + 5 块新拉取 GitHub 野生板实跑 **20/20 零崩溃、0 误报 `CRITICAL`**（实测在 `local_watch_board` 上揪出并经立创系统库 `C968586` 核实 `CH340K` ESSOP-10 官方脚序 `7=VCC, 8=TXD, 9=RXD, 10=V3`；`H610` 1,060 器件全板预检优化至 **`18.66s`**，通过 O(1) `outline_geom` 缓存与 O(1) 前缀桶匹配）；同步根治畸形 `FILL` 容错、`sch_block_layout.py::orientTwoPin` 实测旋转角对齐、为 `mcu_contract.py` `AMS1117-3.3` 输出换装已验极性立创基础库钽电容 `C7171`（`TAJA106K016RNJ`, `10uF 16V 3Ω ESR`），并将板边极性丝印接入 `self_heal.py`。
+  - **全仓单次实机 `pytest -q` 全绿**：**`418 passed, 0 skipped, 0 failed`**（全部 `lceda-pro` 实机测试 100% 激活通过，含四套跨封装 E2E 零告警签收）；`pyflakes src tests = 0`、`git diff --check = 0`、`cases/` 与 `pyproject.toml` 零改动。
+  - **最终交付同步**：全局 Skill（83 行 `SKILL.md` + `references/`）与本机全局目录 SHA-256 逐字节一致；`rf-pilot showcase --out output/showcase_release`（8 标签页 `ok=true`）验签通过；在最终代码提交 `d7e3baa` 上通过 Google Antigravity MCP 宿主实机重跑 Cases 1–3 并刷新 `benchmarks/LEADERBOARD.md`。

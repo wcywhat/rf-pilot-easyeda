@@ -431,26 +431,26 @@ rf-pilot-easyeda/
 ├── docs/
 │   ├── assets/                  # 纯 Python 离线导出的真实 Case 5 PDN / 热力 3D MCAD / V1-V2 Diff 高清 PNG 预览图
 │   ├── ENGINEER_PROMPTS.md      # 工程师大白话使用指南、可复制提示词模板与能力边界对照表
-│   ├── AI_HANDOFF.md            # AI 跨平台无缝交接档案（含 Wave-1/2/3 全历程与主力机实机终审签收记录）
+│   ├── AI_HANDOFF.md            # AI 跨平台无缝交接档案（含 Wave-1/2/3/4 全历程与主力机实机终审签收记录）
 │   └── WAVE3_ITERATION_LOG.md   # Wave-3 多轮 6 维自评演进与双线独立红军对抗验签日志
 ├── references/                  # 渐进式低 Token 按需参考手册（tools_catalog.md / rules_and_physics.md / workflows.md）
 ├── scripts/
 │   ├── build_full_board_reshape_case.py # Case 5 标准样板工程确定性生成脚本
 │   └── verify_live_reshape.py   # lceda-pro --live 非破坏式巡检 + Case 5 实机闭环 + STM32 同封装换芯核验脚本
 ├── src/rf_pilot/
-│   ├── data/                    # verified_parts.py（7 大嵌入式器件表单一真值核验）+ distilled_open_priors.json
+│   ├── data/                    # verified_parts.py（7 大嵌入式器件表）+ default_pitfalls.yaml + default_profiles.yaml + distilled_open_priors.json
 │   ├── eprj3/                   # parser.py 薄门面 (72L) → pcb_reader.py / pcb_patcher.py / pcb_patcher_footprints.py + sch_parser.py
 │   ├── physics/                 # 6 拓扑传输线阻抗/损耗引擎 + 嘉立创/Rogers 叠层材料库
-│   ├── engine/                  # 103 项前置体检 + 6 项 PDN/固件规则（共 109 项）：含 team_rules.py (rfpilot.rules.yaml)、wave2_reshape_bridge.py、reshape_planner.py (879L) + reshape_executor.py (1682L)、Wave-2 五大模块、layout_router.py 薄门面 (92L) → 4 子模块、cross_pkg_upgrade.py 薄门面 (64L) → 4 子模块、self_heal.py 全局自愈门、mcu_contract.py 与 8 层总线/PMIC 审计
+│   ├── engine/                  # 113 项前置体检 + 6 项 PDN/固件规则（共 119 项）：含 Wave-4 七大核心模块（pitfall_memory / analog_dfm_audit / lab_diagnostics / circuit_sim / dfm_thermal_fixer / outline_geom / lcsc_pricing）、team_rules.py、wave2_reshape_bridge.py、reshape_planner + reshape_executor、Wave-2 五大模块、layout_router、cross_pkg_upgrade、self_heal.py 全局自愈门、mcu_contract.py 与 8 层总线/PMIC 审计
 │   ├── eda/                     # lceda_cli.py 薄门面 (78L) → lceda_bridge / lceda_drc / lceda_lcsc / lceda_live_canvas / lceda_live_sch / lceda_live_sch_js + workspace_pull.py
-│   ├── report/                  # 射频/差分/防呆 SVG 报告、report_reshape_plan.html 与 7 标签页零构建交互展示页 (showcase_report.py + showcase_demos.py)
+│   ├── report/                  # 射频/差分/防呆 SVG 报告、report_reshape_plan.html 与 8 标签页零构建交互展示页 (showcase_report + showcase_demos + showcase_wave4)
 │   ├── agent/                   # 12 厂商 OpenAI 兼容适配层、由 tool_registry.py 自动驱动的 ReAct Orchestrator (272L) 与 recovery_hints.py
 │   ├── tool_registry.py         # 42 个工具单一真值注册中心（MCP / Orchestrator / 42/42 CLI 零漂移）
 │   ├── mcp_server.py            # 标准 MCP Server（42 个确定性工具 + 结构化 recovery_hint + 宿主调用自动留痕）
 │   └── cli.py                   # rf-pilot 命令行入口（42/42 全对称子命令 + 8-Tab showcase / init / verify-all / bench）
-├── tests/                       # 357 项测试（主力机 lceda-pro 实机 357 passed, 0 skipped, 0 failed；离线 330 passed, 27 skipped, 0 failed）：含全仓 pyflakes=0 & AST 代码健康守护 (test_code_health_guards.py)、团队规则本与精简 Skill、Wave-2/3/3.5 闭环与红军回归、Wave-1 保孤岛与开源美学蒸馏、三厂商通用换芯、15 块野生真板回归硬化、多模态视觉审板、V1/V2 Diff 与 lceda-pro 实机测试
-├── rfpilot.rules.example.yaml   # 项目/团队级硬件规范记忆模板（禁封/板厂红线/白黑名单/丝印/热上限）
-├── SKILL.md                     # 精简低 Token Agent Skill 操作手册（77 行 + 意图路由表 + references/ 索引）
+├── tests/                       # 418 项测试（主力机 lceda-pro 实机 418 passed, 0 skipped, 0 failed）：含全仓 pyflakes=0 & AST 代码健康守护 (test_code_health_guards.py)、Wave-4 全部 14 项能力与野板/红军回归、Wave-2/3/3.5 闭环、Wave-1 保孤岛与开源美学蒸馏、三厂商通用换芯、20 块野生真板回归硬化、多模态视觉审板、V1/V2 Diff 与 lceda-pro 实机测试
+├── rfpilot.rules.example.yaml   # 项目/团队级硬件规范记忆模板（禁封/板厂红线/白黑名单/丝印/热上限/engineer_profile）
+├── SKILL.md                     # 精简低 Token Agent Skill 操作手册（83 行 + 42 工具意图路由表 + references/ 索引）
 └── vendors.example.yaml         # 多厂商模型配置模板（不含密钥）
 ```
 
