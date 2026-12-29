@@ -61,6 +61,8 @@ _WAVE4_MODULAR_ENGINES = (
     "engine/dfm_thermal_fixer.py",
     "engine/lcsc_pricing.py",
     "engine/mutation_guard.py",
+    "compact_tools.py",
+    "agent/tool_router.py",
 )
 
 
@@ -272,8 +274,12 @@ def test_single_source_of_truth_tool_registry_zero_drift(
     from rf_pilot.agent.orchestrator import TOOL_SCHEMAS, _default_tool_dispatch
     from rf_pilot.tool_registry import TOOL_REGISTRY, verify_registry_parity
 
+    from rf_pilot.compact_tools import COMPACT_TOOL_NAMES, verify_compact_covers_all_42_tools
+
     assert len(TOOL_REGISTRY) == 42
     assert len({s.name for s in TOOL_REGISTRY}) == 42
+    assert len(COMPACT_TOOL_NAMES) == 8
+    assert verify_compact_covers_all_42_tools() == []
     issues = verify_registry_parity(mcp_mod.mcp, TOOL_SCHEMAS, _default_tool_dispatch())
     assert issues == [], "Tool registry parity issues:\n" + "\n".join(issues)
 

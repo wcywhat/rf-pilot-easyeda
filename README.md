@@ -22,7 +22,14 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli showcase --out
 
 # 3. 运行全仓离线自动化测试、AST 代码健康度守护与全仓 pyflakes=0 校验（无 lceda-pro 时实机测试自动 skip，离线测试 0 失败）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
+
+# 4. 中小模型（DeepSeek / 千问 / Kimi / Ollama 7B~32B）防选错工具紧凑模式（8 个正交门面覆盖全部 42 能力，上下文直降 84%）
+Copy-Item .env.example .env   # 填入任意厂商 API Key（.env 已 gitignore 保护）
+$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli mcp --toolset compact
+$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --vendors configured --toolset dynamic --out benchmarks
 ```
+
+> 🎬 **3 分钟参赛演示视频逐字分镜脚本**：[docs/DEMO_VIDEO_3MIN.md](docs/DEMO_VIDEO_3MIN.md) ｜ ⚙️ **12 厂商零密钥配置模板**：[.env.example](.env.example)
 
 ### 📊 真实引擎视觉成果一览（由本仓库 `cases/full_board_reshape_4layer` 纯 Python 离线生成）
 
@@ -88,7 +95,7 @@ flowchart LR
 | **4. HITL 协同重塑与自研布线** | `reshape_planner` (879L) + `reshape_executor` (1682L) + `layout_router` (92L 门面) + `self_heal` | 确认门禁下联动改 SCH+PCB+BOM+`board_pins.h`+`pinmux_diff.patch`；自研 45° 多层 A\*、差分蛇形、LDO↔Buck、2L→4L、保孤岛跨封装换芯 | 未传 `confirmed=True` 一律 `CONFIRMATION_REQUIRED`；所有改板过统一 `self_heal` 自愈门 |
 | **5. 实机闭环、看图审板与对比** | `lceda_cli` (78L 门面) + `visual_review` + `project_diff` + `manufacturing` | 直连 `lceda-pro` 在线巡检/飞镜头高亮/立创商城搜料/拉取工作区、高清 PNG 视觉审板、V1↔V2 Diff、DRC 门禁生产包 | 改前自动备份 `.epru`；原生 `ERC=0` + 重铺铜 `DRC=0` 未跑通自动拦截 `BLOCKED_BY_DRC` |
 | **6. Wave-4 实测归因、仿真与 DFM/热执行** | `pitfall_memory` / `analog_dfm_audit` / `lab_diagnostics` / `circuit_sim` / `dfm_thermal_fixer` / `outline_geom` / `lcsc_pricing` | 踩坑记忆 YAML+BM25 与无限自定义画像、封装脚序核查、VNA/示波器/波形图归因、纯 Python MNA Bode+SPICE 桥、反焊盘/热过孔阵/DIVERGENCE/异形板框与 ECO 实时库存价 | 20 块野板 0 崩溃 0 误报 `CRITICAL`（`H610` `18.66s`）；`Case 5` 热过孔 `T_J 121.1→89.3°C` + 凹 L 异形板实机 `format=0 / DRC=0` |
-| **7. 零漂移 42 工具与低 Token Skill** | `tool_registry.py` + `mcp_server.py` + `orchestrator.py` + `SKILL.md` + `showcase` (8-Tab) | 单一真值注册中心驱动 MCP / ReAct Agent / 42/42 CLI 与 8-Tab 离线交互演示页 | 全仓 `pyflakes = 0`、业务静默 `except: pass = 0`、全线模块严守行数红线 |
+| **7. 防误伤回滚门禁与中小模型精简路由** | `mutation_guard` + `compact_tools` (8 门面) + `tool_router` (0ms BM25) + `tool_registry` (42/42) + `SKILL.md` | 全板焊盘网络防误伤自动回滚（`H610` 6,529 焊盘仅 `38.2 ms`）、ERC/DRC 签名级假健康差集、同封装焊盘几何预检；`RF_PILOT_TOOLSET=compact`（`-84%` Token）与 `dynamic` 0ms 路由根治中小模型选错工具 | 42/42 零漂移、8 门面 100% 覆盖、全仓 `pyflakes = 0`、业务静默 `except: pass = 0` |
 
 <details>
 <summary><strong>📖 展开查看完整底层技术细节（V3 解析 · TXLINE 6 拓扑 · 109 项规则 · Wave-1/2/3 全场景 A~O 说明）</strong></summary>

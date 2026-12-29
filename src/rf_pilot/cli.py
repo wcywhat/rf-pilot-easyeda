@@ -49,6 +49,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_mcp = sub.add_parser("mcp", help="Start RF-Pilot MCP Server (stdio) for Antigravity/Claude/Cursor/EasyEDA Agent")
     p_mcp.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
+    p_mcp.add_argument(
+        "--toolset",
+        default=None,
+        choices=["full", "compact"],
+        help="MCP tool surface: 'full' (42 atomic tools) or 'compact' (8 orthogonal facade tools, -84%% tokens for small/medium LLMs)",
+    )
 
     p_agent = sub.add_parser("agent", help="Run autonomous AI Agent with any of 12+ global LLM vendors")
     p_agent.add_argument("prompt", help="Natural-language RF engineering instruction")
@@ -57,6 +63,12 @@ def main(argv: list[str] | None = None) -> int:
     p_agent.add_argument("--base-url", default=None, help="Optional custom OpenAI-compatible base URL")
     p_agent.add_argument("--out", required=True, help="Output directory for trace.jsonl, run_record.json & patched PCB")
     p_agent.add_argument("--max-turns", type=int, default=10)
+    p_agent.add_argument(
+        "--toolset",
+        default=None,
+        choices=["full", "compact", "dynamic"],
+        help="Agent tool surface: 'full' (42 tools), 'compact' (8 orthogonal facades), or 'dynamic' (0ms BM25 Top-8 + discover_tools)",
+    )
 
     p_diff = sub.add_parser("fix-diff", help="Diagnose & optimize a high-speed differential pair (e.g., USB 90Ω)")
     p_diff.add_argument("project", help="Path to .eprj3 directory or .epcb2 file")
@@ -128,6 +140,12 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--max-turns", type=int, default=10)
     p_bench.add_argument("--dotenv", default=".env", help="Path to local .env file with vendor API keys")
     p_bench.add_argument("--status", action="store_true", help="Only display API key readiness for all 12 vendors")
+    p_bench.add_argument(
+        "--toolset",
+        default=None,
+        choices=["full", "compact", "dynamic"],
+        help="Agent tool surface for benchmark runs: 'full' (42 tools), 'compact' (8 facades), or 'dynamic' (0ms BM25 Top-8)",
+    )
 
     p_lcsc = sub.add_parser("search-lcsc", help="Search real LCSC Mall C-number parts via EasyEDA System Library")
     p_lcsc.add_argument("--keyword", default="", help="Free-text keyword (e.g. 'AMS1117', 'X5R')")
@@ -624,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "mcp":
         from rf_pilot.mcp_server import run_mcp_server
 
-        run_mcp_server(transport=args.transport)
+        run_mcp_server(transport=args.transport, toolset=args.toolset)
         return 0
 
     if args.cmd == "fix-diff":
@@ -797,13 +815,15 @@ def main(argv: list[str] | None = None) -> int:
             model_name=args.model,
             base_url=args.base_url,
         )
-        cmd_hint = f"rf-pilot agent --vendor {args.vendor} --model {provider.model_name} --out {args.out} \"{args.prompt}\""
+        ts_flag = f" --toolset {args.toolset}" if args.toolset else ""
+        cmd_hint = f"rf-pilot agent --vendor {args.vendor} --model {provider.model_name}{ts_flag} --out {args.out} \"{args.prompt}\""
         res = run_rf_agent(
             provider=provider,
             user_prompt=args.prompt,
             output_dir=args.out,
             max_turns=args.max_turns,
             cli_command_hint=cmd_hint,
+            tool_mode=args.toolset,
         )
         print(res.final_answer)
         print(
@@ -846,6 +866,7 @@ def main(argv: list[str] | None = None) -> int:
             native_drc=args.native_drc,
             max_turns=args.max_turns,
             dotenv_path=args.dotenv,
+            tool_mode=args.toolset,
         )
         print(f"Leaderboard : {summary.leaderboard_path}")
         print(f"Summary JSON: {summary.summary_json_path}")

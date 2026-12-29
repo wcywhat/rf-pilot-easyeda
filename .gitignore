@@ -12,6 +12,7 @@ build/
 # Secrets & local configs (NEVER commit API keys!)
 .env
 .env.*
+!.env.example
 vendors.local.yaml
 
 # Local outputs / scratch

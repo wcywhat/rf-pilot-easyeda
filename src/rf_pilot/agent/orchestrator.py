@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from dataclasses import asdict, dataclass
@@ -10,6 +11,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from rf_pilot.agent.recovery_hints import enrich_tool_response_with_recovery
+from rf_pilot.agent.tool_router import build_dynamic_system_prompt, handle_discover_tools, route_tools_for_prompt
+from rf_pilot.compact_tools import (
+    COMPACT_SYSTEM_PROMPT,
+    build_compact_orchestrator_schemas,
+    build_compact_tool_dispatch,
+)
 import rf_pilot.mcp_server as _mcp_mod
 from rf_pilot.tool_registry import build_orchestrator_tool_schemas, build_tool_dispatch
 from .providers import LLMProvider
@@ -137,6 +144,8 @@ def run_rf_agent(
     max_turns: int = 10,
     tool_overrides: dict[str, Callable[..., dict[str, Any]]] | None = None,
     cli_command_hint: str = "",
+    tool_mode: str | None = None,
+    dynamic_top_k: int = 8,
 ) -> AgentRunResult:
     """Execute the full autonomous RF-Pilot ReAct tool loop and persist competition-ready run logs."""
     out_dir = Path(output_dir)
@@ -144,12 +153,32 @@ def run_rf_agent(
     trace_path = out_dir / "trace.jsonl"
     record_path = out_dir / "run_record.json"
 
-    dispatch = _default_tool_dispatch()
+    eff_mode = (tool_mode or os.environ.get("RF_PILOT_TOOLSET") or "full").strip().lower()
+    if eff_mode not in ("full", "compact", "dynamic"):
+        raise ValueError(f"Unsupported tool_mode={eff_mode!r}. Expected 'full', 'compact', or 'dynamic'.")
+
+    unlocked_tools: set[str] = set()
+    if eff_mode == "compact":
+        dispatch = build_compact_tool_dispatch()
+        active_schemas = build_compact_orchestrator_schemas()
+        active_sys_prompt = COMPACT_SYSTEM_PROMPT
+    elif eff_mode == "dynamic":
+        dispatch = _default_tool_dispatch()
+        route_init = route_tools_for_prompt(
+            user_prompt, TOOL_SCHEMAS, top_k=dynamic_top_k, extra_unlocked=unlocked_tools, include_discover_tool=True
+        )
+        active_schemas = route_init["schemas"]
+        active_sys_prompt = build_dynamic_system_prompt(route_init["selected_names"])
+    else:
+        dispatch = _default_tool_dispatch()
+        active_schemas = TOOL_SCHEMAS
+        active_sys_prompt = SYSTEM_PROMPT
+
     if tool_overrides:
         dispatch.update(tool_overrides)
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": active_sys_prompt},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -167,10 +196,26 @@ def run_rf_agent(
             trace_f.write(json.dumps(event, ensure_ascii=False) + "\n")
             trace_f.flush()
 
-        _log({"event": "start", "vendor": provider.vendor_id, "model": provider.model_name, "prompt": user_prompt})
+        _log(
+            {
+                "event": "start",
+                "vendor": provider.vendor_id,
+                "model": provider.model_name,
+                "tool_mode": eff_mode,
+                "active_tool_count": len(active_schemas),
+                "prompt": user_prompt,
+            }
+        )
 
         for turn in range(1, max_turns + 1):
-            resp = provider.chat(messages, TOOL_SCHEMAS)
+            if eff_mode == "dynamic" and turn > 1 and unlocked_tools:
+                route_t = route_tools_for_prompt(
+                    user_prompt, TOOL_SCHEMAS, top_k=dynamic_top_k, extra_unlocked=unlocked_tools, include_discover_tool=True
+                )
+                active_schemas = route_t["schemas"]
+                messages[0]["content"] = build_dynamic_system_prompt(route_t["selected_names"])
+
+            resp = provider.chat(messages, active_schemas)
             total_prompt_tok += resp.prompt_tokens
             total_comp_tok += resp.completion_tokens
             if resp.model_version:
@@ -207,27 +252,44 @@ def run_rf_agent(
 
             for tc in resp.tool_calls:
                 total_tool_calls += 1
-                fn = dispatch.get(tc.name)
-                if fn is None:
-                    result_obj: dict[str, Any] = {"error": f"Unknown tool: {tc.name}"}
+                if eff_mode == "dynamic" and tc.name == "discover_tools":
+                    result_obj = handle_discover_tools(
+                        query=str(tc.arguments.get("query") or ""),
+                        max_results=int(tc.arguments.get("max_results") or 6),
+                    )
+                    unlocked_tools.update(result_obj.get("unlocked_tools") or [])
                 else:
-                    try:
-                        result_obj = fn(**tc.arguments)
-                    except Exception as exc:
-                        result_obj = {"error": f"{type(exc).__name__}: {exc}"}
-                if isinstance(result_obj, dict):
-                    result_obj = enrich_tool_response_with_recovery(tc.name, result_obj)
+                    fn = dispatch.get(tc.name)
+                    if fn is None:
+                        result_obj = {"error": f"Unknown tool: {tc.name}"}
+                    else:
+                        try:
+                            result_obj = fn(**tc.arguments)
+                        except Exception as exc:
+                            result_obj = {"error": f"{type(exc).__name__}: {exc}"}
+                    if isinstance(result_obj, dict):
+                        result_obj = enrich_tool_response_with_recovery(tc.name, result_obj)
 
-                if tc.name in ("apply_rf_fix", "apply_diff_pair_fix", "apply_board_fix") and "error" not in result_obj:
+                act_arg = str((tc.arguments or {}).get("action") or "").strip().lower()
+                is_fix_call = tc.name in ("apply_rf_fix", "apply_diff_pair_fix", "apply_board_fix") or (
+                    tc.name == "route_and_dfm_fix" and act_arg in ("rf_fix", "diff_pair_fix", "board_fix")
+                )
+                is_reshape_call = tc.name == "execute_board_reshape" or (
+                    tc.name == "plan_and_reshape" and act_arg == "board_reshape"
+                )
+                is_validate_call = tc.name == "validate_with_lceda" or (
+                    tc.name == "validate_and_export" and act_arg == "validate_lceda"
+                )
+                if is_fix_call and "error" not in result_obj and result_obj.get("ok") is not False:
                     if "acceptance_passed" not in result_obj:
                         result_obj["acceptance_passed"] = True
                     last_fix = result_obj
-                elif tc.name == "execute_board_reshape" and "error" not in result_obj:
+                elif is_reshape_call and "error" not in result_obj:
                     if result_obj.get("executed") is True:
                         if "acceptance_passed" not in result_obj:
                             result_obj["acceptance_passed"] = True
                         last_fix = result_obj
-                elif tc.name == "validate_with_lceda" and "error" not in result_obj:
+                elif is_validate_call and "error" not in result_obj:
                     last_lceda = result_obj
 
                 _log({"event": "tool_result", "turn": turn, "tool": tc.name, "args": tc.arguments, "result": result_obj})
@@ -271,6 +333,7 @@ def run_rf_agent(
     )
 
     record_payload = run_res.to_dict()
+    record_payload["tool_mode"] = eff_mode
     if cli_command_hint:
         record_payload["command"] = cli_command_hint
     record_path.write_text(json.dumps(record_payload, indent=2, ensure_ascii=False), encoding="utf-8")

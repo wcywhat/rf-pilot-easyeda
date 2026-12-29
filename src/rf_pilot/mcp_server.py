@@ -1602,7 +1602,15 @@ from rf_pilot.tool_registry import register_mcp_tools as _register_mcp_tools
 _REGISTERED_MCP_TOOLS = _register_mcp_tools(mcp, globals(), _mcp_json_with_trace)
 
 
-def run_mcp_server(transport: str = "stdio") -> None:
+def run_mcp_server(transport: str = "stdio", toolset: str | None = None) -> None:
+    mode = (toolset or os.environ.get("RF_PILOT_TOOLSET") or "full").strip().lower()
+    if mode == "compact":
+        from rf_pilot.compact_tools import create_compact_mcp_server
+
+        create_compact_mcp_server("rf-pilot-easyeda").run(transport=transport)
+        return
+    if mode != "full":
+        raise ValueError(f"Unsupported RF_PILOT_TOOLSET={mode!r}. Expected 'full' or 'compact'.")
     mcp.run(transport=transport)  # type: ignore[arg-type]
 
 

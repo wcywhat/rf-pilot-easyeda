@@ -414,6 +414,7 @@ def run_multi_vendor_benchmark(
     dotenv_path: str | Path = ".env",
     provider_factory: Callable[[str], LLMProvider] | None = None,
     tool_overrides: dict[str, Callable[..., dict[str, Any]]] | None = None,
+    tool_mode: str | None = None,
 ) -> BenchmarkSuiteSummary:
     """Run Cases 1–3 across target LLM vendors and generate `benchmarks/LEADERBOARD.md`."""
     load_local_dotenv(dotenv_path)
@@ -485,8 +486,9 @@ def run_multi_vendor_benchmark(
                 work_dir=case_work_dir.as_posix(),
                 drc_clause=drc_clause,
             )
+            ts_flag = f" --toolset {tool_mode}" if tool_mode else ""
             cmd_hint = (
-                f'rf-pilot agent --vendor {vid} --model {provider.model_name} '
+                f'rf-pilot agent --vendor {vid} --model {provider.model_name}{ts_flag} '
                 f'--out {case_work_dir.as_posix()} "{prompt}"'
             )
             log_dir = bench_root / "runs" / vid / case.case_id
@@ -499,6 +501,7 @@ def run_multi_vendor_benchmark(
                     max_turns=max_turns,
                     tool_overrides=tool_overrides,
                     cli_command_hint=cmd_hint,
+                    tool_mode=tool_mode,
                 )
                 _copy_log_artifacts(case_work_dir, log_dir)
                 # Tag case_id & expected_summary into persisted run_record.json

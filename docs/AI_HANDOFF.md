@@ -223,3 +223,17 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   - **20 块野生开源真板回归 + 实机闭环加固**：15 块既有野板 + 5 块新拉取 GitHub 野生板实跑 **20/20 零崩溃、0 误报 `CRITICAL`**（实测在 `local_watch_board` 上揪出并经立创系统库 `C968586` 核实 `CH340K` ESSOP-10 官方脚序 `7=VCC, 8=TXD, 9=RXD, 10=V3`；`H610` 1,060 器件全板预检优化至 **`18.66s`**，通过 O(1) `outline_geom` 缓存与 O(1) 前缀桶匹配）；同步根治畸形 `FILL` 容错、`sch_block_layout.py::orientTwoPin` 实测旋转角对齐、为 `mcu_contract.py` `AMS1117-3.3` 输出换装已验极性立创基础库钽电容 `C7171`（`TAJA106K016RNJ`, `10uF 16V 3Ω ESR`），并将板边极性丝印接入 `self_heal.py`。
   - **全仓单次实机 `pytest -q` 全绿**：**`418 passed, 0 skipped, 0 failed`**（全部 `lceda-pro` 实机测试 100% 激活通过，含四套跨封装 E2E 零告警签收）；`pyflakes src tests = 0`、`git diff --check = 0`、`cases/` 与 `pyproject.toml` 零改动。
   - **最终交付同步**：全局 Skill（83 行 `SKILL.md` + `references/`）与本机全局目录 SHA-256 逐字节一致；`rf-pilot showcase --out output/showcase_release`（8 标签页 `ok=true`）验签通过；在最终代码提交 `d7e3baa` 上通过 Google Antigravity MCP 宿主实机重跑 Cases 1–3 并刷新 `benchmarks/LEADERBOARD.md`。
+
+---
+
+## 十二、Wave-4.1 防误伤安全保险与中小模型低 Token 工具路由升级（`mutation_guard` + `compact_tools` + `tool_router`）
+
+- **全板焊盘网络防误伤保险、签名级 Diff 与同封装几何预检（`src/rf_pilot/engine/mutation_guard.py`, 835L）**：
+  - 零新增 MCP 工具，薄接入 `self_heal.py`、`reshape_executor.py`（`1697/1700` 行）与 `dfm_thermal_fixer.py`（`1134/1200` 行）；
+  - 全板 `(DESIGNATOR, PIN) -> NET` O(N) 快照比对（`H610` 1,060 器件 / 6,529 焊盘仅 **38.2 ms**），未授权器件漂移或误删自动原子回滚并阻断实机写入；
+  - ERC/DRC/体检签名级多重集差集，揪出总数下降（如 `2 → 1`）却藏有新错的 `masked_regression`；
+  - 同封装 4 旋转角焊盘几何兼容预检，明确区分 `PAD_GEOMETRY_MISMATCH` 与 `PIN_ORDER_PERMUTATION`。
+- **中小模型防选错工具双轨架构（0 功能缩水，100% 覆盖全部 42 工具与 HITL 门禁）**：
+  - **8 工具正交门面模式（`src/rf_pilot/compact_tools.py`, 759L）**：支持 `RF_PILOT_TOOLSET=compact` 与 `rf-pilot mcp/agent/bench --toolset compact`；`42 → 8` 工具（`-81.0%`）、`316 → 27` 参数（`-91.5%`）、开场 Prompt+Schema 由 `39,355 → 6,666` 字符（**Token 估算 `13,552 → 2,165`，直降 `84.0%`**）。
+  - **0ms 动态 BM25 渐进式工具路由（`src/rf_pilot/agent/tool_router.py`, 553L）**：支持 `rf-pilot agent/bench --toolset dynamic`；16+4 场景 **100% 命中**、平均耗时 **`0.083 ms`**、上下文均值压缩 **`79.7%`**，配合 `discover_tools` 按需动态解锁工具。
+- **大赛演示与多厂商开箱就绪**：新增 3 分钟逐字分镜脚本 `docs/DEMO_VIDEO_3MIN.md`（179.8s 精确控时）与 12 厂商零密钥模板 `.env.example`（`.gitignore` 放行 `!.env.example`）。
