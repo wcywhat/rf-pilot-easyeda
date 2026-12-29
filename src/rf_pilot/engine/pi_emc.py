@@ -25,9 +25,8 @@ from rf_pilot.eprj3.geometry import (
     build_layer_copper_geometry,
     line_to_geometry,
     pad_to_geometry,
-    via_to_geometry,
 )
-from rf_pilot.eprj3.parser import MIL_TO_MM, PadPrimitive, PcbDocument
+from rf_pilot.eprj3.parser import MIL_TO_MM, ArcPrimitive, LinePrimitive, PadPrimitive, PcbDocument
 from .rf_chain import GROUND_NET_EXACT, POWER_PREFIXES, _build_comp_net_maps, _extract_device_name, discover_rf_chains
 
 
@@ -243,6 +242,47 @@ def check_power_trunk_capacity(
         if len(c_pwr_nets) >= 2:
             power_bridge_cids.add(cid)
 
+    # Pre-bucket lines, arcs, vias, and pours by upper-case power net ONCE (O(N) instead of O(P*N))
+    lines_by_unet: dict[str, list[LinePrimitive]] = {}
+    for ln in doc.lines.values():
+        if ln.net_name:
+            uk = ln.net_name.upper()
+            if uk in pads_by_unet:
+                lines_by_unet.setdefault(uk, []).append(ln)
+    arcs_by_unet: dict[str, list[ArcPrimitive]] = {}
+    for ar in doc.arcs.values():
+        if ar.net_name:
+            uk = ar.net_name.upper()
+            if uk in pads_by_unet:
+                arcs_by_unet.setdefault(uk, []).append(ar)
+    vias_by_unet: dict[str, list[Any]] = {}
+    for v in doc.vias.values():
+        if v.net_name:
+            uk = v.net_name.upper()
+            if uk in pads_by_unet:
+                vias_by_unet.setdefault(uk, []).append(v)
+    pours_by_unet: dict[str, list[Any]] = {}
+    for pr in doc.pours.values():
+        if pr.net_name:
+            uk = pr.net_name.upper()
+            if uk in pads_by_unet:
+                pours_by_unet.setdefault(uk, []).append(pr)
+
+    def _pt_seg_dist_sq(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+        dx = x2 - x1
+        dy = y2 - y1
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            return (px - x1) * (px - x1) + (py - y1) * (py - y1)
+        t = ((px - x1) * dx + (py - y1) * dy) / l2
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        cx = x1 + t * dx
+        cy = y1 + t * dy
+        return (px - cx) * (px - cx) + (py - cy) * (py - cy)
+
     for unet, net_pads in sorted(pads_by_unet.items()):
         net_name = net_disp[unet]
         is_primary_high_curr = any(k in unet for k in ("5V", "VBUS", "VBAT", "VSYS", "12V", "VIN", "24V", "MOTOR"))
@@ -309,21 +349,22 @@ def check_power_trunk_capacity(
         if not source_pad_indices or not load_pad_indices:
             continue
 
-        net_lines = [ln for ln in doc.lines.values() if ln.net_name.upper() == unet]
-        net_arcs = [ar for ar in doc.arcs.values() if ar.net_name.upper() == unet]
-        net_vias = [v for v in doc.vias.values() if v.net_name.upper() == unet]
+        net_lines = lines_by_unet.get(unet, [])
+        net_arcs = arcs_by_unet.get(unet, [])
+        net_vias = vias_by_unet.get(unet, [])
         if not net_lines and not net_arcs and not net_vias:
             continue
 
         # Build same-net copper pours by layer (a pour acts as a 999A supernode!)
         pours_by_layer: dict[int, Any] = {}
-        for pr in doc.pours.values():
-            if pr.net_name.upper() == unet:
-                g = build_layer_copper_geometry(doc, pr.layer_id, pr.net_name)
-                if not g.is_empty:
-                    pours_by_layer[pr.layer_id] = (
-                        pours_by_layer[pr.layer_id].union(g) if pr.layer_id in pours_by_layer else g
-                    )
+        seen_pour_layers: set[int] = set()
+        for pr in pours_by_unet.get(unet, []):
+            if pr.layer_id in seen_pour_layers:
+                continue
+            seen_pour_layers.add(pr.layer_id)
+            g = build_layer_copper_geometry(doc, pr.layer_id, pr.net_name)
+            if not g.is_empty:
+                pours_by_layer[pr.layer_id] = g
 
         # Build conductive item nodes for Max-Min Widest-Path capacity analysis:
         # Each node i has (geom, layers_set, node_capacity_amp, meta_dict)
@@ -332,7 +373,7 @@ def check_power_trunk_capacity(
 
         for idx, pad in enumerate(net_pads):
             p_layers = set(copper_layers) if (pad.layer_id == 12 or pad.hole is not None) else {pad.layer_id}
-            nodes.append((pad_to_geometry(pad).buffer(2.5), p_layers, INF_AMP, {"kind": "pad", "pad_idx": idx}))
+            nodes.append((pad_to_geometry(pad).buffer(2.5, quad_segs=3), p_layers, INF_AMP, {"kind": "pad", "pad_idx": idx}))
 
         pour_node_indices: list[tuple[int, int, Any]] = []
         for lid, pgeom in pours_by_layer.items():
@@ -340,18 +381,30 @@ def check_power_trunk_capacity(
             nodes.append((pgeom, {lid}, INF_AMP, {"kind": "pour", "layer": lid}))
             pour_node_indices.append((p_node_idx, lid, pgeom))
 
-        # Precompute IC pad centers for short QFN/BGA fanout dogbone exemption (<= 65 mil)
-        ic_pad_pts = [Point(net_pads[i].center_x, net_pads[i].center_y) for i in load_pad_indices + source_pad_indices]
+        # Precompute IC pad coords for fast O(1)-float short QFN/BGA fanout dogbone exemption (<= 65 mil)
+        ic_pad_xy = [(net_pads[i].center_x, net_pads[i].center_y) for i in load_pad_indices + source_pad_indices]
 
         for ln in net_lines:
-            seg_ls = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
-            seg_len = seg_ls.length
-            lg = line_to_geometry(ln)
+            x1, y1, x2, y2 = ln.start_x, ln.start_y, ln.end_x, ln.end_y
+            seg_len = math.hypot(x2 - x1, y2 - y1)
+            seg_ls = LineString([(x1, y1), (x2, y2)])
             # Check if trace is already flooded inside a same-layer copper pour (>= 65% covered)
             p_same = pours_by_layer.get(ln.layer_id)
-            in_pour = (p_same is not None and not p_same.is_empty and lg.intersection(p_same).area / max(lg.area, 1.0) >= 0.65)
+            in_pour = False
+            if p_same is not None and not p_same.is_empty and p_same.intersects(seg_ls):
+                lg = seg_ls.buffer(max(ln.width, 0.5) / 2.0, quad_segs=3)
+                in_pour = (lg.intersection(p_same).area / max(lg.area, 1.0)) >= 0.65
             # Exempt short pin-escape dogbones (<= 65 mil right next to an IC/regulator pad)
-            is_short_fanout = seg_len <= 65.0 and any(seg_ls.distance(pt) <= 25.0 for pt in ic_pad_pts)
+            is_short_fanout = False
+            if not in_pour and seg_len <= 65.0 and ic_pad_xy:
+                min_x = (x1 if x1 < x2 else x2) - 25.0
+                max_x = (x2 if x2 > x1 else x1) + 25.0
+                min_y = (y1 if y1 < y2 else y2) - 25.0
+                max_y = (y2 if y2 > y1 else y1) + 25.0
+                for px, py in ic_pad_xy:
+                    if min_x <= px <= max_x and min_y <= py <= max_y and _pt_seg_dist_sq(px, py, x1, y1, x2, y2) <= 625.0:
+                        is_short_fanout = True
+                        break
             if in_pour or is_short_fanout:
                 cap_amp = INF_AMP
             else:
@@ -363,7 +416,7 @@ def check_power_trunk_capacity(
                 cap_amp = ipc2152_trace_current_amp(ln.width, copper_thk_mil=cu_thk, is_internal=(ln.layer_id not in outer_layers))
             nodes.append(
                 (
-                    lg.buffer(1.8),
+                    seg_ls.buffer(max(ln.width, 0.5) / 2.0 + 1.8, quad_segs=3),
                     {ln.layer_id},
                     cap_amp,
                     {
@@ -372,7 +425,7 @@ def check_power_trunk_capacity(
                         "width_mil": ln.width,
                         "length_mil": round(seg_len, 1),
                         "layer": ln.layer_id,
-                        "mid": ((ln.start_x + ln.end_x) / 2.0, (ln.start_y + ln.end_y) / 2.0),
+                        "mid": ((x1 + x2) / 2.0, (y1 + y2) / 2.0),
                     },
                 )
             )
@@ -384,7 +437,7 @@ def check_power_trunk_capacity(
             )
             nodes.append(
                 (
-                    als.buffer(ar.width / 2.0 + 1.8),
+                    als.buffer(ar.width / 2.0 + 1.8, quad_segs=3),
                     {ar.layer_id},
                     cap_amp,
                     {
@@ -398,17 +451,18 @@ def check_power_trunk_capacity(
                 )
             )
 
-        # Group nearby parallel vias (within 80 mil of each other) so stitched dual/quad power vias sum their capacity!
+        # Group nearby parallel vias (within 85 mil of each other) so stitched dual/quad power vias sum their capacity!
         via_caps: list[float] = [ipc_via_current_amp(v.hole_diameter) for v in net_vias]
         for vi, v in enumerate(net_vias):
+            vx, vy = v.center_x, v.center_y
             group_amp = sum(
                 via_caps[vj]
                 for vj, ov in enumerate(net_vias)
-                if math.hypot(v.center_x - ov.center_x, v.center_y - ov.center_y) <= 85.0
+                if abs(vx - ov.center_x) <= 85.0 and abs(vy - ov.center_y) <= 85.0 and math.hypot(vx - ov.center_x, vy - ov.center_y) <= 85.0
             )
             nodes.append(
                 (
-                    via_to_geometry(v).buffer(2.2),
+                    Point(vx, vy).buffer(max(v.via_diameter, v.hole_diameter, 8.0) / 2.0 + 2.2, quad_segs=3),
                     set(copper_layers),
                     group_amp,
                     {
@@ -416,7 +470,7 @@ def check_power_trunk_capacity(
                         "id": v.id,
                         "hole_mil": round(v.hole_diameter, 1),
                         "group_amp": round(group_amp, 2),
-                        "mid": (v.center_x, v.center_y),
+                        "mid": (vx, vy),
                     },
                 )
             )

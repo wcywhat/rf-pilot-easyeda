@@ -627,3 +627,47 @@ def test_gate_blocks_component_body_overlap_even_offline(tmp_path: Path, monkeyp
     assert res["status"] == "BLOCKED_BY_DRC"
     assert "U3/LED3" in res["reason"]
     assert not (tmp_path / "o").exists()
+
+
+def test_live_gerber_export_retries_once_on_transient_null(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure `_export_live_lceda_artifacts` retries Gerber export once on transient cold-start null."""
+    import base64
+    import io
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("board.GTL", "G04 mock top*")
+    zip_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    gerber_calls = {"n": 0}
+
+    class _StubCli:
+        def open_project(self, path, headless=True):
+            return "sid-stub"
+
+        def close_session(self, sid, destroy=True):
+            return None
+
+        def invoke(self, sid, js, timeout=60):
+            if "getAllPcbsInfo" in js:
+                return {"ok": True, "value": {"pcbs": [{"uuid": "pcb-1"}]}}
+            if "openDocument" in js:
+                return {"ok": True, "value": {"ok": True}}
+            if "getGerberFile" in js:
+                gerber_calls["n"] += 1
+                if gerber_calls["n"] == 1:
+                    return {"ok": True, "value": {"ok": False, "error": "getGerberFile returned undefined/null"}}
+                return {"ok": True, "value": {"ok": True, "file": {"encoding": "base64", "data": zip_b64}}}
+            if "getPickAndPlaceFile" in js:
+                return {"ok": True, "value": {"ok": True, "file": {"encoding": "utf-8", "data": "Des,X,Y\n"}}}
+            if "getBomFile" in js:
+                return {"ok": True, "value": {"ok": True, "file": {"encoding": "utf-8", "data": "Comment,Des\n"}}}
+            return {"ok": True, "value": {"ok": True}}
+
+    monkeypatch.setattr(mfg_mod.time, "sleep", lambda _s: None)
+    out_dir = tmp_path / "retry_out"
+    out_dir.mkdir()
+    res = mfg_mod._export_live_lceda_artifacts(_StubCli(), tmp_path / "demo.eprj3", out_dir, "demo")
+    assert gerber_calls["n"] == 2
+    assert res["gerber_zip_path"] is not None and Path(res["gerber_zip_path"]).is_file()
+    assert "gerber" not in res["errors"]

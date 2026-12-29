@@ -992,7 +992,7 @@ class _LcedaLiveCanvasMixin:
           drcDetail
         }};
         """
-        res = self.invoke(sid, js, timeout=60)
+        res = self.invoke(sid, js, timeout=90)
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
             raise RuntimeError(f"嘉立创EDA 画布实时修改失败: {val.get('errors') or val.get('error') or res}")
@@ -1177,7 +1177,7 @@ class _LcedaLiveCanvasMixin:
           drcDetail
         }};
         """
-        res = self.invoke(sid, js, timeout=60)
+        res = self.invoke(sid, js, timeout=90)
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
             raise RuntimeError(f"嘉立创EDA 原理图+PCB 实时器件属性同步失败: {val.get('error') or res}")
@@ -1228,14 +1228,22 @@ class _LcedaLiveCanvasMixin:
         sid = str(chosen["sessionId"])
         title = str(chosen.get("title") or chosen.get("windowTitle") or "")
         js = """
-        for (let _try = 0; _try < 14; _try++) {
-          const _pcbs = (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo)
-            ? ((await eda.dmt_Pcb.getAllPcbsInfo()) || [])
-            : [];
-          const _schs = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
-            ? ((await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [])
-            : [];
-          if (_pcbs.length > 0 || _schs.length > 0) break;
+        for (let _try = 0; _try < 30; _try++) {
+          let _pcbs = [];
+          let _schs = [];
+          let _bds = [];
+          try {
+            if (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo) _pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
+          } catch (_eP) { _pcbs = []; }
+          try {
+            if (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo) _schs = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
+          } catch (_eS) { _schs = []; }
+          try {
+            if (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo) _bds = (await eda.dmt_Board.getAllBoardsInfo()) || [];
+          } catch (_eB) { _bds = []; }
+          const _expectsPcb = Array.isArray(_bds) && _bds.some(b => b && b.pcb && b.pcb.uuid);
+          if (Array.isArray(_pcbs) && _pcbs.length > 0 && ((Array.isArray(_schs) && _schs.length > 0) || _try >= 4)) break;
+          if (!_expectsPcb && Array.isArray(_schs) && _schs.length > 0 && _try >= 6) break;
           await new Promise(r => setTimeout(r, 600));
         }
         const initDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
@@ -1352,7 +1360,7 @@ class _LcedaLiveCanvasMixin:
           drcDetail
         };
         """
-        res = self.invoke(sid, js, timeout=60)
+        res = self.invoke(sid, js, timeout=90)
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
             err = val.get("error") or res

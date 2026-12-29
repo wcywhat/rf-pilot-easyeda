@@ -1876,16 +1876,16 @@ def run_preflight_audit(
             build_layer_any_ground_geometry(doc, lid_w)
 
         ir_view = _build_pruned_ir_drop_doc_view(doc, pad_to_comp)
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             fut_conn = pool.submit(_check_copper_connectivity, doc, pad_to_comp, out_cids)
             fut_ir = pool.submit(check_power_ir_drop, ir_view, pad_to_comp)
             fut_gnd = pool.submit(audit_multi_domain_grounding, doc)
             fut_ret = pool.submit(audit_high_speed_return_paths, doc)
-            fut_bus = pool.submit(check_highspeed_bus_timing, doc)
-            fut_pmic = pool.submit(check_pmic_and_bga_power, doc, pad_to_comp)
-            fut_sch = pool.submit(check_schematic_semantics_for_preflight, doc)
-            fut_thm = pool.submit(check_thermal_mcad_for_preflight_with_report, doc)
 
+            raw_sch_sem = check_schematic_semantics_for_preflight(doc)
+            raw_thm, base_thermal_rep = check_thermal_mcad_for_preflight_with_report(doc)
+            raw_bus = check_highspeed_bus_timing(doc)
+            raw_pmic = check_pmic_and_bga_power(doc, pad_to_comp)
             pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
             xtal_findings = _check_crystal_layout(doc)
             boot_findings = _check_boot_and_interfaces(doc) + audit_mcu_pinmux_traps(doc)
@@ -1903,10 +1903,6 @@ def run_preflight_audit(
             ir_issues = fut_ir.result()
             gnd_issues = fut_gnd.result()
             ret_issues = fut_ret.result()
-            raw_bus = fut_bus.result()
-            raw_pmic = fut_pmic.result()
-            raw_sch_sem = fut_sch.result()
-            raw_thm, base_thermal_rep = fut_thm.result()
 
         conn_findings = outline_findings + inner_conn_findings
         mod_findings = [

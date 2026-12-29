@@ -375,9 +375,37 @@ class _UnionFind:
             self.parent[rb] = ra
 
 
+_SCH_SEMANTIC_RECORD_BYTES_RE = re.compile(
+    rb'"type"\s*:\s*"(?:DOCHEAD|META|PIN|ATTR|COMPONENT|WIRE|LINE)"'
+)
+
+
+def _filter_sch_bytes_to_lines(raw_bytes: bytes) -> list[str]:
+    """Fast C-level byte pre-filter skipping BLOB/FOOTPRINT/drawing records before UTF-8 decode.
+
+    Slices strictly up to the V3 outer-header `||` delimiter so reordered JSON keys can never
+    be truncated and inner-payload text never causes false matches.
+    """
+    keep_re = _SCH_SEMANTIC_RECORD_BYTES_RE
+    out: list[str] = []
+    for ln in raw_bytes.splitlines():
+        if not ln:
+            continue
+        sep = ln.find(b"||")
+        hdr = ln[:sep] if sep != -1 else ln[:256]
+        if keep_re.search(hdr) is not None:
+            out.append(ln.decode("utf-8", errors="replace"))
+    return out
+
+
 def _read_lines_from_sch_file(path: Path) -> list[str]:
-    if path.suffix.lower() == ".epro2" or (path.is_file() and zipfile.is_zipfile(path)):
-        with zipfile.ZipFile(path, "r") as zf:
+    if not path.is_file():
+        return []
+    raw_bytes = path.read_bytes()
+    if path.suffix.lower() == ".epro2" or raw_bytes[:4] == b"PK\x03\x04":
+        import io as _io
+
+        with zipfile.ZipFile(_io.BytesIO(raw_bytes), "r") as zf:
             names = zf.namelist()
             target = next(
                 (n for n in names if n.lower().endswith(".epru")),
@@ -385,12 +413,17 @@ def _read_lines_from_sch_file(path: Path) -> list[str]:
             )
             if not target:
                 return []
-            return zf.read(target).decode("utf-8", errors="replace").splitlines()
-    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return _filter_sch_bytes_to_lines(zf.read(target))
+    return _filter_sch_bytes_to_lines(raw_bytes)
 
 
 def _stream_parse_multi_esch2(esch2_files: list[Path], proj_root: Path | None) -> list[SchematicDocument]:
-    """Parse multi-page `.esch2` sets rapidly by deduplicating repeated SYMBOL/DEVICE blocks across files."""
+    """Parse multi-page `.esch2` sets rapidly for read-only semantic graph extraction.
+
+    Deduplicates repeated SYMBOL/DEVICE blocks across files and pre-filters non-electrical
+    records; returned `SchematicDocument` instances are strictly read-only (line indices
+    reflect filtered records and must not be passed to `SafeEschPatcher`).
+    """
     symbol_records: dict[str, dict[tuple[str, str], RawRecord]] = {}
     symbol_meta: dict[str, dict[str, Any]] = {}
     device_meta: dict[str, dict[str, Any]] = {}
@@ -479,6 +512,14 @@ def _stream_parse_multi_esch2(esch2_files: list[Path], proj_root: Path | None) -
                 if str(outer.get("type", "")) == "META" and isinstance(inner, dict):
                     device_meta[cur_uuid] = dict(inner)
             elif in_sch:
+                if (
+                    '"ATTR"' not in raw_line
+                    and '"LINE"' not in raw_line
+                    and '"WIRE"' not in raw_line
+                    and '"COMPONENT"' not in raw_line
+                    and '"META"' not in raw_line
+                ):
+                    continue
                 parsed = parse_epcb2_line(raw_line)
                 if parsed is None:
                     continue
@@ -508,7 +549,7 @@ def _stream_parse_multi_esch2(esch2_files: list[Path], proj_root: Path | None) -
         for ext in (".elib2", ".esym2", ".edev2"):
             for lib_f in sorted(proj_root.rglob(f"*{ext}")):
                 try:
-                    _scan_lines(lib_f.read_text(encoding="utf-8", errors="replace").splitlines(), collect_sch=False)
+                    _scan_lines(_filter_sch_bytes_to_lines(lib_f.read_bytes()), collect_sch=False)
                 except OSError:
                     continue
 

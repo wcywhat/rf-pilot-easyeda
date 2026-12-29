@@ -2727,7 +2727,7 @@ if ((clearPage || forceSheetFrame || !hasExistingSheetFrame) && blockFrameDetail
 }}
 
 await eda.sch_Document.save();
-await new Promise(r => setTimeout(r, 800));
+await new Promise(r => setTimeout(r, 1200));
 const ercPassed = await eda.sch_Drc.check(false, false, false);
 const ercRaw = await eda.sch_Drc.check(false, false, true);
 
@@ -2781,13 +2781,28 @@ if (runImportChanges) {{
     || (schList[0] && schList[0].uuid)
     || '';
 
-  const totalDeclaredPins = specs.reduce(
-    (acc, s) => acc + Object.values((s && s.nets) || {{}}).filter(v => String(v || '').trim().length > 0).length,
-    0
+  const placedDesSet = new Set(
+    placed.map(p => String((p && p.des) || '').trim().toUpperCase()).filter(Boolean)
   );
-  const minExpectedNetPads = Math.max(6, Math.floor(totalDeclaredPins * 0.82));
+  const expectedNamedByDes = new Map();
+  let totalDeclaredPins = 0;
+  for (const s of specs) {{
+    const dKey = String((s && s.des) || '').trim().toUpperCase();
+    if (placedDesSet.size > 0 && dKey && !placedDesSet.has(dKey)) continue;
+    const namedVals = Object.values((s && s.nets) || {{}}).filter(v => {{
+      const t = String(v || '').trim();
+      return t.length > 0 && !t.startsWith('$');
+    }});
+    totalDeclaredPins += namedVals.length;
+    if (dKey && namedVals.length >= 2) {{
+      expectedNamedByDes.set(dKey, namedVals.length);
+    }}
+  }}
+  const minExpectedNetPads = totalDeclaredPins > 0
+    ? Math.min(totalDeclaredPins, Math.max(Math.min(6, totalDeclaredPins), Math.floor(totalDeclaredPins * 0.90)))
+    : 0;
 
-  const countNonEmptyPcbPads = async () => {{
+  const inspectPcbNetReadiness = async (compsNow, checkPerComp) => {{
     const allPadsNow = (eda.pcb_PrimitivePad && eda.pcb_PrimitivePad.getAll)
       ? ((await eda.pcb_PrimitivePad.getAll()) || [])
       : [];
@@ -2796,11 +2811,46 @@ if (runImportChanges) {{
       const pn = (pd && pd.getState_Net) ? String(pd.getState_Net() || '').trim() : '';
       if (pn && !pn.startsWith('$')) cnt += 1;
     }}
-    return cnt;
+    const missingComps = [];
+    if (
+      checkPerComp
+      && cnt >= minExpectedNetPads
+      && expectedNamedByDes.size > 0
+      && eda.pcb_PrimitiveComponent
+      && eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId
+    ) {{
+      const compsList = Array.isArray(compsNow) ? compsNow : ((await eda.pcb_PrimitiveComponent.getAll()) || []);
+      const compByDes = new Map();
+      for (const c of compsList) {{
+        const d = String((c && c.getState_Designator) ? (c.getState_Designator() || '') : '').trim().toUpperCase();
+        if (d) compByDes.set(d, c);
+      }}
+      const checks = [];
+      for (const [d, expCnt] of expectedNamedByDes.entries()) {{
+        const c = compByDes.get(d);
+        if (!c) {{ missingComps.push(d); continue; }}
+        const cid = c.getState_PrimitiveId ? String(c.getState_PrimitiveId() || '') : '';
+        if (!cid) continue;
+        checks.push(
+          eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cid).then(cpads => {{
+            const padArr = Array.isArray(cpads) ? cpads : [];
+            let namedHere = 0;
+            for (const pd of padArr) {{
+              const pn = (pd && pd.getState_Net) ? String(pd.getState_Net() || '').trim() : '';
+              if (pn && !pn.startsWith('$')) namedHere += 1;
+            }}
+            const reqHere = Math.min(padArr.length, Math.max(2, Math.floor(expCnt * 0.75)));
+            if (reqHere > 0 && namedHere < reqHere) missingComps.push(d);
+          }}).catch(() => {{ missingComps.push(d); }})
+        );
+      }}
+      if (checks.length) await Promise.all(checks);
+    }}
+    return {{ netPads: cnt, missingComps }};
   }};
 
   let newPComps = [];
-  for (let impTry = 0; impTry < 4; impTry++) {{
+  for (let impTry = 0; impTry < 3; impTry++) {{
     try {{
       imported = Boolean(await eda.pcb_Document.importChanges(schUuid || undefined, true));
     }} catch (e) {{
@@ -2813,32 +2863,34 @@ if (runImportChanges) {{
     }}
     let prevNetPads = -1;
     let stableTicks = 0;
-    for (let w = 0; w < 30; w++) {{
+    for (let w = 0; w < 14; w++) {{
       await new Promise(r => setTimeout(r, 450));
       newPComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
       if (placed.length > 0 && newPComps.length >= placed.length) {{
-        const netPads = await countNonEmptyPcbPads();
-        if (netPads >= minExpectedNetPads && netPads === prevNetPads) {{
+        const rd = await inspectPcbNetReadiness(newPComps, w > 0);
+        if (rd.netPads >= minExpectedNetPads && rd.missingComps.length === 0 && rd.netPads === prevNetPads) {{
           stableTicks += 1;
           if (stableTicks >= 2) break;
         }} else {{
           stableTicks = 0;
         }}
-        prevNetPads = netPads;
+        prevNetPads = rd.netPads;
       }}
     }}
     if (placed.length > 0 && newPComps.length >= placed.length) {{
-      // Second confirming netlist sync pass + poll until named pad count reaches minExpectedNetPads
+      // Second confirming netlist sync pass + poll until named pad count and every component reach readiness
       try {{
         await eda.pcb_Document.importChanges(schUuid || undefined, true);
       }} catch (_eSync) {{}}
-      for (let w2 = 0; w2 < 14; w2++) {{
+      for (let w2 = 0; w2 < 8; w2++) {{
         await new Promise(r => setTimeout(r, 450));
-        const np2 = await countNonEmptyPcbPads();
-        if (np2 >= minExpectedNetPads) break;
+        const rd2 = await inspectPcbNetReadiness(newPComps, true);
+        if (rd2.netPads >= minExpectedNetPads && rd2.missingComps.length === 0) break;
       }}
-      await new Promise(r => setTimeout(r, 700));
-      if ((await countNonEmptyPcbPads()) >= minExpectedNetPads || impTry === 3) break;
+      await new Promise(r => setTimeout(r, 600));
+      const rdFinal = await inspectPcbNetReadiness(newPComps, true);
+      if ((rdFinal.netPads >= minExpectedNetPads && rdFinal.missingComps.length === 0) || impTry === 2) break;
+      await new Promise(r => setTimeout(r, 900));
     }}
   }}
   pcbCompCount = newPComps.length;

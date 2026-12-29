@@ -27,7 +27,7 @@ class _LcedaDrcMixin:
         headless: bool = True,
         rebuild_copper: bool = True,
         save_after_rebuild: bool = True,
-        load_retries: int = 10,
+        load_retries: int = 20,
         sync_from_sch: bool = False,
     ) -> NativeDrcResult:
         """Open .eprj3 in EasyEDA Pro, optionally sync from linked SCH, rebuild copper pours, save, and run native DRC."""
@@ -108,7 +108,7 @@ class _LcedaDrcMixin:
               drcDetail: drcDetail
             }};
             """
-            res = self.invoke(sid, js, timeout=60)
+            res = self.invoke(sid, js, timeout=90)
             val = res.get("value") or {}
             ok_exec = bool(res.get("ok"))
             drc_ok = bool(val.get("drcOk"))
@@ -150,7 +150,7 @@ class _LcedaDrcMixin:
         self,
         eprj3_file: str | Path,
         headless: bool = True,
-        load_retries: int = 8,
+        load_retries: int = 20,
     ) -> NativeErcResult:
         """Open project (.eprj3 / .epru / .epro2) in EasyEDA Pro and run official native Schematic ERC (`eda.sch_Drc.check`)."""
         import time
@@ -159,19 +159,38 @@ class _LcedaDrcMixin:
         try:
             pages: list[dict[str, Any]] = []
             probe: dict[str, Any] = {}
-            for _ in range(load_retries):
+            for _try in range(load_retries):
                 probe = self.invoke(
                     sid,
                     """
-                    const pages = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
-                      ? (await eda.dmt_Schematic.getAllSchematicPagesInfo())
-                      : [];
-                    return { pages: pages || [] };
+                    let pages = [];
+                    let pcbs = [];
+                    let boards = [];
+                    try {
+                      if (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo) {
+                        pages = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
+                      }
+                    } catch (e) { pages = []; }
+                    try {
+                      if (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo) {
+                        pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
+                      }
+                    } catch (e) { pcbs = []; }
+                    try {
+                      if (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo) {
+                        boards = (await eda.dmt_Board.getAllBoardsInfo()) || [];
+                      }
+                    } catch (e) { boards = []; }
+                    const expectsSch = Array.isArray(boards) && boards.some(b => b && b.schematic && b.schematic.uuid);
+                    return { pages, pcbCount: Array.isArray(pcbs) ? pcbs.length : 0, expectsSch };
                     """,
                     timeout=30,
                 )
-                pages = (probe.get("value") or {}).get("pages") or []
+                pv = probe.get("value") or {}
+                pages = pv.get("pages") or []
                 if pages:
+                    break
+                if int(pv.get("pcbCount") or 0) > 0 and not bool(pv.get("expectsSch")) and _try >= 5:
                     break
                 time.sleep(0.8)
 
@@ -192,7 +211,7 @@ class _LcedaDrcMixin:
             const detail = await eda.sch_Drc.check(true, false, true);
             return {{ tabId, strictOk, detail }};
             """
-            res = self.invoke(sid, js, timeout=45)
+            res = self.invoke(sid, js, timeout=75)
             val = res.get("value") or {}
             ok_exec = bool(res.get("ok"))
             strict_ok = bool(val.get("strictOk"))

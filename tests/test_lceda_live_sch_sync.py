@@ -687,3 +687,44 @@ def test_live_isolated_project_snapshot_schematic_ops_and_pcb_pour_sync(tmp_path
         assert pour_upd_res["pour_readbacks"][0]["pourName"] == "M2_LIVE_GND_POUR_UPDATED"
     finally:
         cli.close_session(sid, destroy=True)
+
+
+def test_live_snapshot_and_import_changes_readiness_guards() -> None:
+    """Verify cold-load PCB readiness polling, per-component netlist sync, and reordered-key byte prefilter."""
+    import inspect
+    from rf_pilot.eda.lceda_drc import _LcedaDrcMixin
+    from rf_pilot.eda.lceda_lcsc import _LcedaLcscMixin
+    from rf_pilot.eda.lceda_live_canvas import _LcedaLiveCanvasMixin
+    from rf_pilot.engine.sch_block_layout import generate_framed_schematic_builder_js
+    from rf_pilot.engine.sch_semantic_graph import _filter_sch_bytes_to_lines
+
+    snap_src = inspect.getsource(_LcedaLiveCanvasMixin.export_active_project_snapshot)
+    assert "_expectsPcb" in snap_src
+    assert "Array.isArray(_bds)" in snap_src
+    assert "_try < 30" in snap_src
+
+    js = generate_framed_schematic_builder_js(
+        {"specs": [{"des": "H3", "nets": {"1": "5V", "2": "3V3"}}], "blocks": [], "motifs": []},
+        "page-1",
+    )
+    assert "inspectPcbNetReadiness" in js
+    assert "expectedNamedByDes" in js
+    assert "Promise.all(checks)" in js
+    assert "Math.min(totalDeclaredPins" in js
+    assert "namedHere < reqHere" in js
+
+    assert inspect.signature(_LcedaDrcMixin.run_native_erc).parameters["load_retries"].default >= 20
+    assert inspect.signature(_LcedaDrcMixin.run_native_drc).parameters["load_retries"].default >= 20
+    erc_src = inspect.getsource(_LcedaDrcMixin.run_native_erc)
+    assert "expectsSch" in erc_src
+    lcsc_src = inspect.getsource(_LcedaLcscMixin.fetch_lcsc_device_and_datasheet)
+    assert "_sTry < 4" in lcsc_src and "_qTry < 3" in lcsc_src and "Promise.race" in lcsc_src
+
+    # Behavioral guard: reordered JSON outer header > 160 bytes before `||` must NOT be dropped, while BLOB is skipped
+    long_id = "x" * 200
+    raw = (
+        f'{{"id":"{long_id}","ticket":1,"type":"COMPONENT"}}||{{"x":10,"y":20}}|\n'
+        f'{{"id":"b1","ticket":2,"type":"BLOB"}}||{{"data":"{long_id}"}}|\n'
+    ).encode("utf-8")
+    kept = _filter_sch_bytes_to_lines(raw)
+    assert len(kept) == 1 and '"type":"COMPONENT"' in kept[0]

@@ -895,7 +895,7 @@ def _export_live_lceda_artifacts(
     safe_project_name: str,
     *,
     include_3d_step: bool = False,
-    load_retries: int = 10,
+    load_retries: int = 20,
 ) -> dict[str, Any]:
     """Open `.eprj3` headlessly in EasyEDA Pro and export Gerber ZIP, official CPL, BOM, and optional STEP."""
     result: dict[str, Any] = {
@@ -941,42 +941,47 @@ def _export_live_lceda_artifacts(
             result["errors"]["open_pcb"] = f"Failed to open PCB document tab: {open_res.get('error') or open_res}"
             return result
 
-        # 1. Gerber ZIP
+        # 1. Gerber ZIP (retry once after settle on transient cold-start null/empty response)
         gerber_base = f"Gerber_{safe_project_name}"
-        try:
-            g_js = (
-                _JS_FILE_SERIALIZER
-                + f"""
-                const gf = await eda.pcb_ManufactureData.getGerberFile({json.dumps(gerber_base)});
-                if (!gf) return {{ ok: false, error: 'getGerberFile returned undefined/null' }};
-                return {{ ok: true, file: await __rfpFileToPayload(gf) }};
-                """
-            )
-            g_res = cli.invoke(sid, g_js, timeout=75)
-            g_val = g_res.get("value") or {}
-            if not g_res.get("ok") or not g_val.get("ok"):
-                result["errors"]["gerber"] = str(g_val.get("error") or g_res.get("error") or g_res)
-            else:
-                raw_zip = _decode_js_file_payload(g_val.get("file"))
-                if not raw_zip:
-                    result["errors"]["gerber"] = "getGerberFile produced an empty payload"
+        g_js = (
+            _JS_FILE_SERIALIZER
+            + f"""
+            const gf = await eda.pcb_ManufactureData.getGerberFile({json.dumps(gerber_base)});
+            if (!gf) return {{ ok: false, error: 'getGerberFile returned undefined/null' }};
+            return {{ ok: true, file: await __rfpFileToPayload(gf) }};
+            """
+        )
+        for _g_try in range(2):
+            if _g_try > 0:
+                time.sleep(2.0)
+            result["errors"].pop("gerber", None)
+            try:
+                g_res = cli.invoke(sid, g_js, timeout=90)
+                g_val = g_res.get("value") or {}
+                if not g_res.get("ok") or not g_val.get("ok"):
+                    result["errors"]["gerber"] = str(g_val.get("error") or g_res.get("error") or g_res)
                 else:
-                    try:
-                        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
-                            bad_member = zf.testzip()
-                            if bad_member is not None:
-                                raise zipfile.BadZipFile(f"Corrupt ZIP entry: {bad_member}")
-                            gerber_names = list(zf.namelist())
-                    except zipfile.BadZipFile as zexc:
-                        result["errors"]["gerber"] = f"Invalid Gerber ZIP archive: {zexc}"
+                    raw_zip = _decode_js_file_payload(g_val.get("file"))
+                    if not raw_zip:
+                        result["errors"]["gerber"] = "getGerberFile produced an empty payload"
                     else:
-                        gerber_zip_path = out_dir / f"{gerber_base}.zip"
-                        gerber_zip_path.write_bytes(raw_zip)
-                        result["gerber_zip_path"] = gerber_zip_path
-                        result["gerber_files"] = gerber_names
-                        result["gerber_size_bytes"] = len(raw_zip)
-        except Exception as exc:
-            result["errors"]["gerber"] = f"{type(exc).__name__}: {exc}"
+                        try:
+                            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                                bad_member = zf.testzip()
+                                if bad_member is not None:
+                                    raise zipfile.BadZipFile(f"Corrupt ZIP entry: {bad_member}")
+                                gerber_names = list(zf.namelist())
+                        except zipfile.BadZipFile as zexc:
+                            result["errors"]["gerber"] = f"Invalid Gerber ZIP archive: {zexc}"
+                        else:
+                            gerber_zip_path = out_dir / f"{gerber_base}.zip"
+                            gerber_zip_path.write_bytes(raw_zip)
+                            result["gerber_zip_path"] = gerber_zip_path
+                            result["gerber_files"] = gerber_names
+                            result["gerber_size_bytes"] = len(raw_zip)
+                            break
+            except Exception as exc:
+                result["errors"]["gerber"] = f"{type(exc).__name__}: {exc}"
 
         # 2. Official Pick-and-Place CSV
         try:

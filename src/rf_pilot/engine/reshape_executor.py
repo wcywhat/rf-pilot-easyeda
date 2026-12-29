@@ -1411,6 +1411,10 @@ def execute_board_reshape(
         )
         if open_candidates:
             erc_res = cli.run_native_erc(open_candidates[0], headless=True)
+            if not erc_res.ran and patched_esch_files:
+                import time as _t_erc
+                _t_erc.sleep(2.0)
+                erc_res = cli.run_native_erc(open_candidates[0], headless=True)
             native_erc_dict = erc_res.to_dict()
             has_sch_mutations = bool(patched_esch_files) and any(
                 it.get("execution_mode") in ("sch_primitive_patch", "gpio_remap", "bom_3way_sync")

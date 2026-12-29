@@ -167,15 +167,19 @@ class _LcedaLcscMixin:
         const q = {json.dumps(q, ensure_ascii=False)};
         const isLcsc = {json.dumps(is_lcsc_id)};
         let items = [];
-        try {{
-          if (isLcsc && eda.lib_Device && eda.lib_Device.getByLcscIds) {{
-            items = (await eda.lib_Device.getByLcscIds([q.toUpperCase()])) || [];
-          }}
-        }} catch (e) {{ items = []; }}
-        if (!Array.isArray(items) || items.length === 0) {{
+        for (let _qTry = 0; _qTry < 3; _qTry++) {{
+          if (_qTry > 0) await new Promise(r => setTimeout(r, 900));
           try {{
-            items = (await eda.lib_Device.search(q, undefined, undefined, undefined, 12, 1)) || [];
+            if (isLcsc && eda.lib_Device && eda.lib_Device.getByLcscIds) {{
+              items = (await eda.lib_Device.getByLcscIds([q.toUpperCase()])) || [];
+            }}
           }} catch (e) {{ items = []; }}
+          if (!Array.isArray(items) || items.length === 0) {{
+            try {{
+              items = (await eda.lib_Device.search(q, undefined, undefined, undefined, 12, 1)) || [];
+            }} catch (e) {{ items = []; }}
+          }}
+          if (Array.isArray(items) && items.length > 0) break;
         }}
         if (!Array.isArray(items) || items.length === 0) {{
           return {{ ok: false, error: '在嘉立创系统库中未找到匹配器件: ' + q }};
@@ -204,13 +208,24 @@ class _LcedaLcscMixin:
         const op = (best && best.otherProperty) || {{}};
 
         let symSrc = '';
-        try {{
-          const symUuid = best.symbolUuid || (best.symbol && best.symbol.uuid) || op['Symbol'] || '';
-          const libUuid = best.libraryUuid || (best.symbol && best.symbol.libraryUuid) || '';
-          if (symUuid && libUuid && eda.lib_Symbol && eda.lib_Symbol.getDocumentSource) {{
-            symSrc = (await eda.lib_Symbol.getDocumentSource(symUuid, libUuid)) || '';
+        const symUuid = best.symbolUuid || (best.symbol && best.symbol.uuid) || op['Symbol'] || '';
+        let libUuid = best.libraryUuid || (best.symbol && best.symbol.libraryUuid) || '';
+        if (!libUuid && eda.lib_LibrariesList && eda.lib_LibrariesList.getSystemLibraryUuid) {{
+          try {{ libUuid = (await eda.lib_LibrariesList.getSystemLibraryUuid()) || ''; }} catch (e) {{}}
+        }}
+        if (symUuid && eda.lib_Symbol && eda.lib_Symbol.getDocumentSource) {{
+          for (let _sTry = 0; _sTry < 4; _sTry++) {{
+            if (_sTry > 0) await new Promise(r => setTimeout(r, 800));
+            try {{
+              const _symRes = await Promise.race([
+                eda.lib_Symbol.getDocumentSource(symUuid, libUuid || undefined),
+                new Promise(r => setTimeout(() => r(''), 15000)),
+              ]);
+              symSrc = (typeof _symRes === 'string') ? _symRes : '';
+            }} catch (e) {{ symSrc = ''; }}
+            if (typeof symSrc === 'string' && symSrc.includes('ATTR')) break;
           }}
-        }} catch (e) {{ symSrc = ''; }}
+        }}
 
         const dsUrl = String(op['Datasheet'] || '').trim();
         let pdfUrl = '';
@@ -257,7 +272,7 @@ class _LcedaLcscMixin:
           dsHttpStatus,
         }};
         """
-        inv = self.invoke(sid, js_search, timeout=45)
+        inv = self.invoke(sid, js_search, timeout=75)
         val = inv.get("value") or {}
         if not inv.get("ok") or not val.get("ok"):
             raise RuntimeError(str(val.get("error") or inv.get("error") or f"查询嘉立创系统库失败: {q}"))
