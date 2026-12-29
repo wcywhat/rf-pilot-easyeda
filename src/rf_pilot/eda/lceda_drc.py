@@ -12,7 +12,7 @@ from typing import Any
 from .lceda_bridge import (
     NativeDrcResult,
     NativeErcResult,
-    _flatten_drc_categories,
+    _derive_drc_passed,
     _summarize_erc_detail,
 )
 
@@ -92,8 +92,20 @@ class _LcedaDrcMixin:
             {save_js}
             const rfLines = await eda.pcb_PrimitiveLine.getAll({json.dumps(rf_net)});
             const gndVias = await eda.pcb_PrimitiveVia.getAll('GND');
-            const drcOk = await eda.pcb_Drc.check(true, false, false);
             const drcDetail = await eda.pcb_Drc.check(true, false, true);
+            const _drcLeaf = (det) => {{
+              if (typeof det === 'boolean') return det ? 0 : 1;
+              if (!Array.isArray(det)) return -1;
+              let tot = 0;
+              for (const c of det) {{
+                if (!c || typeof c !== 'object') continue;
+                for (const sub of (Array.isArray(c.list) ? c.list : [])) {{
+                  tot += (sub && typeof sub === 'object' && Array.isArray(sub.list)) ? sub.list.length : 1;
+                }}
+              }}
+              return tot;
+            }};
+            const drcOk = (typeof drcDetail === 'boolean') ? drcDetail : (_drcLeaf(drcDetail) === 0);
             return {{
               tabId,
               importedFromSch,
@@ -111,7 +123,10 @@ class _LcedaDrcMixin:
             res = self.invoke(sid, js, timeout=90)
             val = res.get("value") or {}
             ok_exec = bool(res.get("ok"))
-            drc_ok = bool(val.get("drcOk"))
+            drc_ok, by_cat, total_leaf = _derive_drc_passed(
+                val.get("drcDetail"),
+                explicit_drc_ok=val.get("drcOk"),
+            )
             passed = ok_exec and drc_ok
             comp_before = val.get("compCountBefore")
             comp_after = val.get("compCountAfter")
@@ -127,7 +142,6 @@ class _LcedaDrcMixin:
                         f" [SYNC MISMATCH: importChanges altered PCB component count "
                         f"from {comp_before} to {comp_after}; offline PCB patch missed component sync]"
                     )
-            by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
             clearance_errs = by_cat.get("Clearance Error", 0)
             return NativeDrcResult(
                 ran=ok_exec,

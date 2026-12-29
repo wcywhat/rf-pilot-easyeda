@@ -61,6 +61,7 @@ _WAVE4_MODULAR_ENGINES = (
     "engine/dfm_thermal_fixer.py",
     "engine/lcsc_pricing.py",
     "engine/mutation_guard.py",
+    "engine/review_packet.py",
     "compact_tools.py",
     "agent/tool_router.py",
 )

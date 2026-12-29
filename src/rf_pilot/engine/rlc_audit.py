@@ -103,7 +103,7 @@ def format_inductance(henries: float) -> str:
 
 def _candidate_value_strings(comp: ComponentPrimitive, specific_key: str) -> list[str]:
     out: list[str] = []
-    for k in ("Value", specific_key, "LCSC Part Name", "Description"):
+    for k in ("Value", specific_key, "LCSC Part Name", "Description", "Manufacturer Part"):
         v = comp.attrs.get(k)
         if v is not None:
             s = str(v).strip()
@@ -209,6 +209,10 @@ def _decode_resistor_mpn_ohm(mpn: str) -> float | None:
     if m:
         num, sep = float(m.group(1)), m.group(2)
         return num * (1e6 if sep == "M" else (1e3 if sep == "K" else 1.0))
+    # 5b) FOJAN / Fenghua thick-film SMD resistors: FRC0603F3601TS (3.6k), FRC0402J103TS (10k), FRC0603F4R70TS (4.7R), FRC0603J000TS (0R)
+    m = re.match(r"^FRC(?:0201|0402|0603|0805|1206|1210|2010|2512)[BDFGJK](0000|000|R\d+|\d+R\d+|\d{4}|\d{3})(?:[A-Z]{1,4}|$)", s)
+    if m:
+        return _decode_eia_digit_code(m.group(1), 1.0)
     # 6) Bourns / precision cermet trimmer potentiometers: JT3296X-1-502LF (5k), 3296W-1-103LF (10k)
     m = re.search(r"(?:3296|3266|3362|3386)[A-Z0-9-]*-([1-9]\d[0-6])(?:[A-Z]|$)", s)
     if m:

@@ -21,7 +21,7 @@ from rf_pilot.eda.lceda_cli import (
     _norm_part_value_token,
     search_lcsc_components,
 )
-from rf_pilot.eprj3.parser import ComponentPrimitive, PcbDocument
+from rf_pilot.eprj3.parser import ComponentPrimitive, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
 from .rf_chain import RF_NET_KEYWORDS, _build_comp_net_maps, discover_rf_chains
 from .rlc_audit import (
     _infer_nominal_rail_voltage,
@@ -36,11 +36,25 @@ from .rlc_audit import (
     parse_resistance_ohm,
 )
 
-_PACKAGE_ORDER = ("0201", "0402", "0603", "0805", "1206", "1210")
+EXTENDED_PART_FEEDER_FEE_CNY = 20.0
+FEEDER_FEE_REFERENCE_NOTE = "约 ¥20/款参考值，以嘉立创 SMT 下单实时计价为准"
+
+_PACKAGE_ORDER = ("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512")
+_STANDARD_2PIN_SMD_PACKAGES = frozenset(_PACKAGE_ORDER)
 _CATALOG_BY_LCSC: dict[str, dict[str, Any]] = {
     str(item["lcsc_id"]).upper(): dict(item) for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG
 }
 _DNP_ATTR_FALSY = frozenset({"NO", "FALSE", "0", "N", "DNP", "NC", "NF", "NM", "DO NOT POPULATE", "NOT MOUNTED"})
+_POT_TRIMMER_CJK_MARKERS = ("电位器", "可调电阻", "微调", "排阻", "可变电阻", "压敏电阻", "电阻排")
+_POT_TRIMMER_SERIES_RE = re.compile(r"(?<![0-9])(?:3296|3266|3362|3386|3006)(?![0-9])")
+_POT_TRIMMER_TOKEN_RE = re.compile(
+    r"(?<![A-Z])(?:TRIMPOT|TRIMMER|POTENTIOMETER|VARISTOR|RPACK|RES[_-]?ADJ|RES[_-]?ARRAY|R[_-]?ARRAY|RN[248])(?![A-Z0-9])"
+    r"|(?<![A-Z0-9])(?:POT|TRIM|VR|RV)(?![A-Z])"
+)
+_POT_DESIGNATOR_RE = re.compile(r"^(?:VR|RV|POT|RP|RN)[0-9_]")
+_NON_SMD_PACKAGE_RE = re.compile(
+    r"(?:插件|直插|(?<![A-Z])(?:THT|TH|RADIAL|AXIAL|DIP|SIP|TO-?92|TO-?220|TO-?247|DO-?41|DO-?35|WIREWOUND)(?![A-Z]))"
+)
 
 
 def _is_effective_dnp(comp: ComponentPrimitive) -> bool:
@@ -67,12 +81,14 @@ class CostDownCandidate:
     current_voltage_v: float | None
     attached_rail_max_v: float | None
     required_min_voltage_v: float | None
-    action: str  # "keep_basic" | "auto_swap_basic" | "manual_review_package_change" | "manual_review_rf_precision" | "skip_protected" | "no_basic_match"
+    action: str  # "keep_basic" | "auto_swap_basic" | "manual_review_package_change" | "manual_review_rf_precision" | "manual_review_protected_passive" | "skip_protected" | "no_basic_match"
     recommended_candidate: dict[str, Any] | None = None
     package_change_required: bool = False
     exempt_reason: str = ""
     plain_summary: str = ""
     risk_note: str = ""
+    counts_toward_feeder_savings: bool = False
+    guard_reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -89,25 +105,133 @@ class CostDownReport:
     manual_review_count: int
     skipped_protected_count: int
     entries: list[CostDownCandidate] = field(default_factory=list)
+    unique_extended_parts_total: int = 0
+    unique_extended_parts_eliminated: int = 0
+    eliminated_extended_part_keys: list[str] = field(default_factory=list)
+    missing_part_fill_count: int = 0
+    feeder_fee_per_part_cny: float = EXTENDED_PART_FEEDER_FEE_CNY
+    estimated_feeder_savings_cny: float = 0.0
+    feeder_fee_note: str = FEEDER_FEE_REFERENCE_NOTE
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 def _extract_smd_package(comp: ComponentPrimitive) -> str:
-    blobs = [
+    primary_blobs = [
         str(comp.attrs.get("Supplier Footprint") or ""),
         str(comp.attrs.get("Package") or ""),
         str(comp.attrs.get("FootprintName") or ""),
+    ]
+    primary_joined = " ".join(primary_blobs).upper()
+    if _NON_SMD_PACKAGE_RE.search(primary_joined):
+        return ""
+    for pkg in _PACKAGE_ORDER:
+        if re.search(rf"(?<![0-9]){pkg}(?![0-9])", primary_joined):
+            return pkg
+    secondary_blobs = [
         str(comp.attrs.get("Manufacturer Part") or ""),
         str(comp.attrs.get("LCSC Part Name") or ""),
         str(comp.attrs.get("Description") or ""),
     ]
-    joined = " ".join(blobs).upper()
+    secondary_joined = " ".join(secondary_blobs).upper()
     for pkg in _PACKAGE_ORDER:
-        if pkg in joined:
+        if re.search(rf"(?<![0-9]){pkg}(?![0-9])", secondary_joined):
             return pkg
     return ""
+
+
+def _build_comp_pad_map(doc: PcbDocument) -> dict[str, list[PadPrimitive]]:
+    """Group board pads by component ID for O(1) pad-count and TH checks."""
+    comp_pads: dict[str, list[PadPrimitive]] = {}
+    if not doc.pads or not doc.components:
+        return comp_pads
+    by_p2: dict[str, list[str]] = {}
+    short: list[str] = []
+    for cid in sorted(doc.components.keys(), key=len, reverse=True):
+        (by_p2.setdefault(cid[:2], []) if len(cid) >= 2 else short).append(cid)
+    for pid, pad in doc.pads.items():
+        cands = (by_p2.get(pid[:2], []) if len(pid) > 2 else []) + short
+        matched = next((cid for cid in cands if pad_belongs_to_comp_id(pid, cid)), None)
+        if matched is not None:
+            comp_pads.setdefault(matched, []).append(pad)
+    return comp_pads
+
+
+def _is_potentiometer_or_variable_resistor(comp: ComponentPrimitive) -> bool:
+    """Detect potentiometers, trimmers, varistors, and resistor arrays that must never swap to fixed 2-pin SMD."""
+    des_u = (comp.designator or "").strip().upper()
+    if _POT_DESIGNATOR_RE.match(des_u):
+        return True
+    parts: list[str] = [des_u]
+    for key in (
+        "DeviceName",
+        "Manufacturer Part",
+        "Value",
+        "LCSC Part Name",
+        "Description",
+        "FootprintName",
+        "Supplier Footprint",
+        "Package",
+    ):
+        raw = comp.attrs.get(key)
+        if raw is not None:
+            s = str(raw).strip()
+            if s and not s.startswith("={"):
+                parts.append(s)
+    tags = comp.attrs.get("DeviceTags")
+    if isinstance(tags, (list, tuple)):
+        parts.extend(str(t) for t in tags if t is not None)
+    elif isinstance(tags, str) and tags.strip():
+        parts.append(tags.strip())
+    joined = " ".join(parts)
+    if any(mk in joined for mk in _POT_TRIMMER_CJK_MARKERS):
+        return True
+    joined_u = joined.upper()
+    if _POT_TRIMMER_SERIES_RE.search(joined_u):
+        return True
+    if _POT_TRIMMER_TOKEN_RE.search(joined_u):
+        return True
+    return False
+
+
+def _evaluate_passive_rigid_gates(
+    doc: PcbDocument,
+    cid: str,
+    comp: ComponentPrimitive,
+    pkg: str,
+    board_pads: list[PadPrimitive],
+    comp_pins_for_cid: dict[str, str],
+) -> list[str]:
+    """Enforce Rigid Gates A (pad/pin count != 2), B (pot/trimmer/array), and C (explicit standard SMD package)."""
+    reasons: list[str] = []
+
+    # Rigid Gate A: physical pad / pin count must be exactly 2
+    n_pads = len(board_pads)
+    n_pin_meta = len(doc.component_pin_meta.get(cid) or {})
+    n_nets_max = max(len(comp_pins_for_cid), len(doc.component_pin_nets.get(cid) or {}))
+    if (
+        (n_pads > 0 and n_pads != 2)
+        or (n_pin_meta > 0 and n_pin_meta != 2)
+        or (n_nets_max > 2)
+        or (n_pads == 0 and n_pin_meta == 0 and n_nets_max == 1)
+    ):
+        reasons.append("multi_pin_passive_not_2pin_smd")
+
+    # Rigid Gate B: potentiometer / trimmer / varistor / resistor array protection
+    if _is_potentiometer_or_variable_resistor(comp):
+        reasons.append("variable_resistor_or_potentiometer_protected")
+
+    # Rigid Gate C: explicit standard 2-pin SMD chip package required (never guess SMD for blank/TH/radial/axial)
+    has_th_pad = any(p.layer_id == 12 or bool(p.hole) for p in board_pads)
+    primary_fp_blob = " ".join(
+        str(comp.attrs.get(k) or "") for k in ("Supplier Footprint", "Package", "FootprintName")
+    ).upper()
+    has_non_smd_fp = bool(_NON_SMD_PACKAGE_RE.search(primary_fp_blob))
+    if has_th_pad or has_non_smd_fp or not pkg or pkg.upper() not in _STANDARD_2PIN_SMD_PACKAGES:
+        reasons.append("missing_or_non_smd_source_package")
+
+    return reasons
 
 
 def _parse_tolerance_pct(comp: ComponentPrimitive) -> float | None:
@@ -166,27 +290,30 @@ def _query_basic_parts(
     allow_live_lookup: bool = False,
     live_session_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query JLCPCB Basic Parts matching SI value, min voltage, and package."""
+    """Query JLCPCB Basic Parts matching SI value, min voltage, and explicit standard SMD package."""
+    pkg_u = (package or "").strip().upper()
+    if not pkg_u or pkg_u not in _STANDARD_2PIN_SMD_PACKAGES:
+        return []
     candidates: list[dict[str, Any]] = []
 
     if allow_live_lookup and live_session_id:
         try:
             res = search_lcsc_components(
                 value=value_str,
-                package=package,
+                package=pkg_u,
                 min_voltage_v=min_voltage_v,
                 prefer_basic=True,
                 limit=8,
                 session_id=live_session_id,
             )
             for c in res.get("candidates") or []:
-                if c.get("is_basic_part") and (not package or package.upper() in str(c.get("package", "")).upper()):
+                if c.get("is_basic_part") and pkg_u == str(c.get("package", "")).strip().upper():
                     candidates.append(dict(c))
         except (FileNotFoundError, OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
             logging.getLogger(__name__).debug(
                 "Live LCSC basic-part lookup unavailable for %s %s (%s); using offline catalog.",
                 value_str,
-                package,
+                pkg_u,
                 exc,
             )
 
@@ -194,7 +321,7 @@ def _query_basic_parts(
     for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG:
         if not item.get("is_basic_part"):
             continue
-        if package and package.upper() != str(item.get("package", "")).upper():
+        if pkg_u != str(item.get("package", "")).strip().upper():
             continue
         # Role sanity check
         desc_u = f"{item.get('description', '')} {item.get('value', '')}".upper()
@@ -260,6 +387,7 @@ def analyze_cost_down_basic_bom(
 ) -> CostDownReport:
     """Analyze populated non-DNP components for Extended -> JLCPCB Basic Library substitution."""
     comp_pins, _ = _build_comp_net_maps(doc)
+    comp_pads = _build_comp_pad_map(doc)
     roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
 
     # Discover RF matching components (must never be silently swapped)
@@ -310,6 +438,9 @@ def analyze_cost_down_basic_bom(
     auto_cnt = 0
     manual_cnt = 0
     prot_skipped = 0
+    missing_fill_cnt = 0
+    all_extended_species_to_cids: dict[str, set[str]] = {}
+    swapped_extended_species_to_cids: dict[str, set[str]] = {}
 
     for cid, comp in sorted(doc.components.items(), key=lambda kv: (kv[1].designator or kv[0])):
         des = (comp.designator or "").strip()
@@ -339,6 +470,11 @@ def analyze_cost_down_basic_bom(
         mpn = str(comp.attrs.get("Manufacturer Part") or "").strip()
         if mpn.startswith("={"):
             mpn = ""
+        ext_species_key = ""
+        if part_class == "Extended Part":
+            ext_species_key = lcsc_id if lcsc_id else (f"MPN:{mpn.upper()}" if mpn else "")
+            if ext_species_key:
+                all_extended_species_to_cids.setdefault(ext_species_key, set()).add(cid)
         existing_v = parse_capacitor_voltage_rating(comp) if role == "capacitor" else None
 
         nets = [n for n in comp_pins.get(cid, {}).values() if n]
@@ -420,7 +556,53 @@ def analyze_cost_down_basic_bom(
             continue
 
         # Only passive R/C/L can be automatically matched into standard SMT Basic parts
-        if role not in ("resistor", "capacitor", "inductor") or not val_fmt:
+        if role not in ("resistor", "capacitor", "inductor"):
+            continue
+
+        # Rigid Gates A / B / C: block non-2-pin passives, pots/trimmers/arrays, and missing/non-SMD packages
+        gate_reasons = _evaluate_passive_rigid_gates(
+            doc, cid, comp, pkg, comp_pads.get(cid, []), comp_pins.get(cid, {})
+        )
+        if gate_reasons:
+            manual_cnt += 1
+            reason_code_str = "; ".join(gate_reasons)
+            human_reasons: list[str] = []
+            if "multi_pin_passive_not_2pin_smd" in gate_reasons:
+                human_reasons.append(f"物理焊盘/引脚数 != 2（当前 {len(comp_pads.get(cid, [])) or len(doc.component_pin_meta.get(cid) or {}) or len(comp_pins.get(cid, {}))} 引脚）")
+            if "variable_resistor_or_potentiometer_protected" in gate_reasons:
+                human_reasons.append("属于电位器/可调微调电阻/压敏电阻或排阻，严禁替换为固定贴片电阻")
+            if "missing_or_non_smd_source_package" in gate_reasons:
+                fp_disp = str(comp.attrs.get("Supplier Footprint") or comp.attrs.get("FootprintName") or "未指定封装")
+                human_reasons.append(f"原封装为插件/非标准贴片或缺失（{fp_disp}），严禁猜测替换为标准 2 脚贴片封装")
+            detail_zh = "；".join(human_reasons)
+            entries.append(
+                CostDownCandidate(
+                    designator=des,
+                    comp_id=cid,
+                    role=role,
+                    current_class=part_class,
+                    current_lcsc_id=lcsc_id,
+                    current_mpn=mpn,
+                    current_package=pkg,
+                    current_value=val_fmt,
+                    current_voltage_v=existing_v,
+                    attached_rail_max_v=attached_rail_max_v,
+                    required_min_voltage_v=req_min_v,
+                    action="manual_review_protected_passive",
+                    recommended_candidate=None,
+                    package_change_required=False,
+                    exempt_reason=reason_code_str,
+                    guard_reasons=list(gate_reasons),
+                    plain_summary=(
+                        f"{des} ({mpn or val_fmt or role}) 触发刚性换料保护闸门（{detail_zh}），"
+                        f"系统已严禁自动替换为 2 脚贴片基础库器件，已转入人工核查。"
+                    ),
+                    risk_note=f"刚性保护拦截 [{reason_code_str}]：{detail_zh}。",
+                )
+            )
+            continue
+
+        if not val_fmt:
             continue
 
         # Check RF / Precision exemptions
@@ -485,9 +667,25 @@ def analyze_cost_down_basic_bom(
 
         if same_pkg_cands:
             top = same_pkg_cands[0]
-            # Extra resistor tolerance safety: if current has <=1% it was already exempted; still keep clean
             auto_cnt += 1
             v_txt = f"、耐压 {top.get('voltage_rating')}" if role == "capacitor" and top.get("voltage_rating") else ""
+            is_real_extended = part_class == "Extended Part" and bool(ext_species_key)
+            if is_real_extended:
+                swapped_extended_species_to_cids.setdefault(ext_species_key, set()).add(cid)
+                summary_txt = (
+                    f"把 {des}（当前 {part_class}: {lcsc_id or mpn} / {pkg} {val_fmt}）"
+                    f"替换为同封装嘉立创 SMT 基础库料号 {top['lcsc_id']}（{top['mpn']}，{top['package']} {top['value']}{v_txt}），"
+                    f"若该扩展库料号整板清零可免除换料费（{FEEDER_FEE_REFERENCE_NOTE}）。"
+                )
+                risk_txt = "同封装同容值/阻值且满足耐压降额，原则上可直接替换，建议核对采购库存。"
+            else:
+                missing_fill_cnt += 1
+                summary_txt = (
+                    f"推荐补齐基础库料号：{des}（当前 {part_class} / {pkg} {val_fmt}）"
+                    f"建议直接选用同封装嘉立创 SMT 基础库料号 {top['lcsc_id']}（{top['mpn']}，{top['package']} {top['value']}{v_txt}）；"
+                    f"原位号未绑定扩展库料号，不计入扩展库换料费节省（{FEEDER_FEE_REFERENCE_NOTE}）。"
+                )
+                risk_txt = "原位号缺少供应商料号，补齐同封装基础库料号可避免人工选料失误，但不计为扩展库换料费节省。"
             entries.append(
                 CostDownCandidate(
                     designator=des,
@@ -503,12 +701,9 @@ def analyze_cost_down_basic_bom(
                     required_min_voltage_v=req_min_v,
                     action="auto_swap_basic",
                     recommended_candidate=top,
-                    plain_summary=(
-                        f"把 {des}（当前 {part_class}: {lcsc_id or '未填料号'} / {pkg} {val_fmt}）"
-                        f"替换为同封装嘉立创 SMT 基础库料号 {top['lcsc_id']}（{top['mpn']}，{top['package']} {top['value']}{v_txt}），"
-                        f"可免除 3 元/种扩展库换料费。"
-                    ),
-                    risk_note="同封装同容值/阻值且满足耐压降额，原则上可直接替换，建议核对采购库存。",
+                    counts_toward_feeder_savings=is_real_extended,
+                    plain_summary=summary_txt,
+                    risk_note=risk_txt,
                 )
             )
             continue
@@ -560,6 +755,14 @@ def analyze_cost_down_basic_bom(
                 )
             )
 
+    eliminated_keys = sorted(
+        sp
+        for sp, swapped_cids in swapped_extended_species_to_cids.items()
+        if swapped_cids and swapped_cids == all_extended_species_to_cids.get(sp)
+    )
+    unique_ext_eliminated = len(eliminated_keys)
+    est_feeder_savings_cny = round(unique_ext_eliminated * EXTENDED_PART_FEEDER_FEE_CNY, 2)
+
     return CostDownReport(
         total_populated=total_populated,
         dnp_skipped_count=dnp_skipped,
@@ -570,6 +773,13 @@ def analyze_cost_down_basic_bom(
         manual_review_count=manual_cnt,
         skipped_protected_count=prot_skipped,
         entries=entries,
+        unique_extended_parts_total=len(all_extended_species_to_cids),
+        unique_extended_parts_eliminated=unique_ext_eliminated,
+        eliminated_extended_part_keys=eliminated_keys,
+        missing_part_fill_count=missing_fill_cnt,
+        feeder_fee_per_part_cny=EXTENDED_PART_FEEDER_FEE_CNY,
+        estimated_feeder_savings_cny=est_feeder_savings_cny,
+        feeder_fee_note=FEEDER_FEE_REFERENCE_NOTE,
     )
 
 
@@ -593,13 +803,25 @@ def build_cost_down_reshape_items(
     for entry in report.entries:
         if entry.action == "auto_swap_basic" and entry.recommended_candidate:
             cand = entry.recommended_candidate
+            is_ext_swap = entry.counts_toward_feeder_savings
+            title_txt = (
+                f"基础库降本替换 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
+                if is_ext_swap
+                else f"推荐补齐基础库料号 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
+            )
+            fcode = "COST_DOWN_EXTENDED_PART" if is_ext_swap else "COST_DOWN_MISSING_PART_BASIC_FILL"
+            reason_txt = (
+                f"嘉立创 SMT 基础库换型降本 ({entry.current_class} -> Basic Part，{FEEDER_FEE_REFERENCE_NOTE})"
+                if is_ext_swap
+                else f"推荐补齐嘉立创 SMT 基础库料号 ({entry.current_class} -> Basic Part，不计入换料费节省)"
+            )
             items.append(
                 {
                     "tier": "P2_OPTIMIZE",
                     "domain": "cost_down",
-                    "title": f"基础库降本替换 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})",
+                    "title": title_txt,
                     "plain_summary": entry.plain_summary,
-                    "finding_codes": ["COST_DOWN_EXTENDED_PART"],
+                    "finding_codes": [fcode],
                     "designators": [entry.designator],
                     "nets": [],
                     "automatable": True,
@@ -614,24 +836,31 @@ def build_cost_down_reshape_items(
                         "voltage_rating": cand.get("voltage_rating", ""),
                         "package": cand.get("package", entry.current_package),
                         "jlcpcb_part_class": "Basic Part",
-                        "reason": f"嘉立创 SMT 基础库换型降本 ({entry.current_class} -> Basic Part)",
+                        "old_lcsc_id": entry.current_lcsc_id,
+                        "old_mpn": entry.current_mpn,
+                        "old_jlcpcb_part_class": entry.current_class,
+                        "counts_toward_feeder_savings": is_ext_swap,
+                        "reason": reason_txt,
                     },
                     "adjustable_fields": ["lcsc_id", "value", "voltage_rating", "mpn", "manufacturer"],
                     "risk_note": entry.risk_note,
                 }
             )
-        elif entry.action in ("manual_review_package_change", "manual_review_rf_precision"):
+        elif entry.action in (
+            "manual_review_package_change",
+            "manual_review_rf_precision",
+            "manual_review_protected_passive",
+        ):
             cand = entry.recommended_candidate or {}
-            code = (
-                "COST_DOWN_PACKAGE_CHANGE_REQUIRED"
-                if entry.package_change_required
-                else "COST_DOWN_RF_PRECISION_EXEMPT"
-            )
-            title = (
-                f"需确认封装变更 {entry.designator} ({entry.current_package} -> {cand.get('package', '?')})"
-                if entry.package_change_required
-                else f"射频/精密器件豁免核查 {entry.designator} ({entry.current_value})"
-            )
+            if entry.action == "manual_review_protected_passive":
+                code = "COST_DOWN_PASSIVE_SWAP_BLOCKED"
+                title = f"刚性保护禁止自动换料 {entry.designator} ({entry.current_mpn or entry.current_value or entry.role})"
+            elif entry.package_change_required:
+                code = "COST_DOWN_PACKAGE_CHANGE_REQUIRED"
+                title = f"需确认封装变更 {entry.designator} ({entry.current_package} -> {cand.get('package', '?')})"
+            else:
+                code = "COST_DOWN_RF_PRECISION_EXEMPT"
+                title = f"射频/精密器件豁免核查 {entry.designator} ({entry.current_value})"
             items.append(
                 {
                     "tier": "MANUAL_REVIEW",
@@ -648,7 +877,8 @@ def build_cost_down_reshape_items(
                         "designator": entry.designator,
                         "package_change_required": entry.package_change_required,
                         "exempt_reason": entry.exempt_reason,
-                        "candidate": cand,
+                        "guard_reasons": list(entry.guard_reasons),
+                        "candidate": cand or None,
                     },
                     "adjustable_fields": [],
                     "risk_note": entry.risk_note,

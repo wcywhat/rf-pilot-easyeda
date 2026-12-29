@@ -9,10 +9,12 @@ executor (`execute_board_reshape`).
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -564,8 +566,11 @@ def plan_board_reshape(
     target_mcu_datasheet: str | Path | dict[str, Any] | None = None,
     current_mcu_datasheet: str | Path | dict[str, Any] | None = None,
     mcu_designator: str = "",
+    run_drc: bool = True,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Strictly read-only whole-board audit + tiered reshape proposal generator."""
+    t_total0 = time.perf_counter()
     norm_goals = {str(g).strip().lower() for g in goals if str(g).strip()} if goals else None
     if norm_goals is not None and "mcu_swap" in norm_goals and not target_mcu_datasheet:
         raise ValueError("goals 包含 'mcu_swap' 时必须提供 target_mcu_datasheet 参数")
@@ -581,27 +586,47 @@ def plan_board_reshape(
     resolved_sid = live_session_id
     source_pcb_uuid = ""
     actual_project_path: Path
+    live_snap: Any = None
+    lceda_ipc_ms = 0.0
 
     is_live_req = project_path is None or str(project_path).strip().lower() in ("", "live", "active")
     if is_live_req:
         source_mode = "live_easyeda"
         snap_root = Path(output_dir) / "live_snapshot" if output_dir else Path(tempfile.mkdtemp(prefix="rf_pilot_plan_"))
         cli = LcedaCli()
-        snap = cli.export_active_project_snapshot(snap_root, session_id=live_session_id)
-        resolved_sid = snap.session_id
-        source_pcb_uuid = snap.pcb_uuid
-        actual_project_path = Path(snap.pcb_snapshot_path or snap.snapshot_path)
+        t_ipc0 = time.perf_counter()
+        proj_snap_kwargs: dict[str, Any] = {"session_id": live_session_id}
+        try:
+            sig_params = inspect.signature(cli.export_active_project_snapshot).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            if has_varkw or "run_drc" in sig_params:
+                proj_snap_kwargs["run_drc"] = run_drc
+            if has_varkw or "force_refresh" in sig_params:
+                proj_snap_kwargs["force_refresh"] = force_refresh
+            if has_varkw or "allow_pcb_snapshot_reuse" in sig_params:
+                proj_snap_kwargs["allow_pcb_snapshot_reuse"] = True
+        except (TypeError, ValueError):
+            pass
+        live_snap = cli.export_active_project_snapshot(snap_root, **proj_snap_kwargs)
+        lceda_ipc_ms = (time.perf_counter() - t_ipc0) * 1000.0
+        resolved_sid = live_snap.session_id
+        source_pcb_uuid = live_snap.pcb_uuid
+        actual_project_path = Path(live_snap.pcb_snapshot_path or live_snap.snapshot_path)
     else:
         actual_project_path = Path(project_path)
 
+    t_parse0 = time.perf_counter()
     epcb2_path = find_epcb2_files(actual_project_path)[0]
     doc = parse_epcb2(epcb2_path)
     if not source_pcb_uuid:
         source_pcb_uuid = doc.doc_uuid
     sch_doc = _try_parse_sch(actual_project_path)
     src_fp = compute_source_fingerprint(actual_project_path)
+    parse_ms = (time.perf_counter() - t_parse0) * 1000.0
 
-    preflight_report = run_preflight_audit(doc)
+    t_ana0 = time.perf_counter()
+    live_native_drc = getattr(live_snap, "native_drc", None) if live_snap is not None else None
+    preflight_report = run_preflight_audit(doc, native_drc=live_native_drc)
     digest = extract_circuit_digest(doc)
 
     # Always compute power_upgrade voltage protections so cost_down never downgrades capacitor ratings
@@ -676,6 +701,13 @@ def plan_board_reshape(
             "auto_swappable_count": cd_rep.auto_swappable_count,
             "manual_review_count": cd_rep.manual_review_count,
             "skipped_protected_count": cd_rep.skipped_protected_count,
+            "unique_extended_parts_total": cd_rep.unique_extended_parts_total,
+            "unique_extended_parts_eliminated": cd_rep.unique_extended_parts_eliminated,
+            "eliminated_extended_part_keys": list(cd_rep.eliminated_extended_part_keys),
+            "missing_part_fill_count": cd_rep.missing_part_fill_count,
+            "feeder_fee_per_part_cny": cd_rep.feeder_fee_per_part_cny,
+            "estimated_feeder_savings_cny": cd_rep.estimated_feeder_savings_cny,
+            "feeder_fee_note": cd_rep.feeder_fee_note,
         }
 
     mcu_swap_summary: dict[str, Any] | None = None
@@ -838,6 +870,24 @@ def plan_board_reshape(
     )
 
     plan_dict = plan.to_dict()
+    if live_snap is not None:
+        analysis_ms = (time.perf_counter() - t_ana0) * 1000.0
+        total_ms = (time.perf_counter() - t_total0) * 1000.0
+        snap_dict = live_snap.to_dict() if hasattr(live_snap, "to_dict") else {}
+        plan_dict["cache_hit"] = bool(getattr(live_snap, "cache_hit", False))
+        plan_dict["force_refresh_hint"] = (
+            "若刚刚在嘉立创EDA中修改并希望忽略 60s 会话缓存重新抓取最新画布，请传 force_refresh=True。"
+        )
+        if isinstance(snap_dict.get("native_drc"), dict):
+            plan_dict["native_drc"] = snap_dict["native_drc"]
+        plan_dict["timing_breakdown_ms"] = {
+            "lceda_ipc_ms": round(lceda_ipc_ms, 2),
+            "parse_ms": round(parse_ms, 2),
+            "analysis_ms": round(analysis_ms, 2),
+            "total_ms": round(total_ms, 2),
+            "cache_hit": bool(getattr(live_snap, "cache_hit", False)),
+            "snapshot_timing_ms": dict(getattr(live_snap, "timing_breakdown_ms", {}) or {}),
+        }
     try:
         from .lcsc_pricing import enrich_reshape_items_with_lcsc_pricing, format_eco_pricing_markdown
 

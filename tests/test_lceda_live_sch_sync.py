@@ -394,6 +394,7 @@ def test_remap_component_pins_non_empty_sheet_new_signal_net_and_canvas_window_t
         }
 
     cli = _make_mock_cli(monkeypatch, tmp_path, fake_invoke)
+    assert cli._pick_alive_session("mock-sid-1") is not None
     canvas_res = cli.apply_live_canvas_operations(
         {"line_width_updates": [{"id": "l1", "width_mil": 12.0}]},
         session_id="mock-sid-1",

@@ -15,6 +15,7 @@ Single-responsibility module (keeping `lceda_cli.py` zero-bloat):
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import subprocess
@@ -30,6 +31,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from rf_pilot.eda.lceda_bridge import invoke_gui_session_fast
 from rf_pilot.eda.lceda_cli import LcedaCli, _merge_epru_libs_with_live_pcb, detect_lceda_executable
 from rf_pilot.eprj3.parser import PcbDocument, find_epcb2_files, parse_epcb2, parse_epcb2_line
 
@@ -59,52 +61,36 @@ def _live_window_not_open_error(
     }
 
 
-def _pick_alive_gui_session(
-    cli: LcedaCli,
-    session_id: str | None = None,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Select an alive user GUI EasyEDA session (refusing closed or background headless CLI sessions unless explicitly targeted)."""
-    try:
-        sessions = cli.list_sessions()
-    except Exception as exc:
-        return None, _live_window_not_open_error(
-            f"Unable to query EasyEDA sessions: {exc}",
-            session_id=session_id,
-        )
-
-    alive = [s for s in sessions if isinstance(s, dict) and s.get("status") == "alive"]
-    if session_id:
-        matched = next((s for s in alive if str(s.get("sessionId")) == str(session_id)), None)
-        if matched is None:
-            return None, _live_window_not_open_error(
-                f"Requested EasyEDA session '{session_id}' is not alive.",
-                session_id=session_id,
-            )
-        return matched, None
-
-    gui_user = [s for s in alive if not s.get("headless", False) and s.get("origin") == "user"]
-    gui_any = [s for s in alive if not s.get("headless", False)]
-    chosen = (gui_user or gui_any or [None])[0]
-    if chosen is None:
-        return None, _live_window_not_open_error(session_id=None)
-    return chosen, None
+def _invoke_gui_session(
+    cli: Any,
+    session_id: str | None,
+    js: str,
+    *,
+    timeout: int = 50,
+) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None]:
+    sid, title, inv, err_msg = invoke_gui_session_fast(cli, session_id, js, timeout=timeout)
+    if err_msg is not None:
+        return sid, title, None, _live_window_not_open_error(err_msg, session_id=sid or session_id)
+    return sid, title, inv, None
 
 
-def list_workspace_projects(session_id: str | None = None) -> dict[str, Any]:
+def list_workspace_projects(session_id: str | None = None, *, _cli: Any = None) -> dict[str, Any]:
     """Connect to an alive user GUI EasyEDA session and enumerate all teams, folders, and projects read-only."""
     try:
-        cli = LcedaCli()
+        cli = _cli if _cli is not None else LcedaCli()
     except FileNotFoundError as exc:
         return _live_window_not_open_error(str(exc), session_id=session_id)
 
-    chosen, err_resp = _pick_alive_gui_session(cli, session_id=session_id)
-    if chosen is None:
-        return err_resp or _live_window_not_open_error(session_id=session_id)
-
-    sid = str(chosen["sessionId"])
-    title = str(chosen.get("title") or chosen.get("windowTitle") or "")
-
     js = """
+    const CHUNK = 8;
+    const runBatched = async (items, fn) => {
+      const out = [];
+      for (let i = 0; i < items.length; i += CHUNK) {
+        const part = await Promise.all(items.slice(i, i + CHUNK).map(fn));
+        for (const r of part) out.push(r);
+      }
+      return out;
+    };
     const curProj = (eda.dmt_Project && eda.dmt_Project.getCurrentProjectInfo)
       ? (await eda.dmt_Project.getCurrentProjectInfo())
       : null;
@@ -122,84 +108,63 @@ def list_workspace_projects(session_id: str | None = None) -> dict[str, Any]:
       } catch (e) {}
     }
 
-    const projects = [];
+    const queue = [];
     const seen = new Set();
-
-    const recordProject = async (pUuid, teamName, teamUuid, folderName, folderUuid) => {
+    const enqueue = (pUuid, teamName, teamUuid, folderName, folderUuid) => {
       const uid = String(pUuid || '').trim();
       if (!uid || seen.has(uid)) return;
       seen.add(uid);
-      let info = null;
-      try {
-        info = await eda.dmt_Project.getProjectInfo(uid);
-      } catch (e) {
-        info = null;
-      }
-      const rawName = String((info && info.name) || (info && info.friendlyName) || uid);
-      const friendlyName = String((info && info.friendlyName) || (info && info.name) || rawName);
-      projects.push({
-        uuid: uid,
-        name: rawName,
-        friendly_name: friendlyName,
-        team: String(teamName || 'Personal'),
-        team_uuid: String(teamUuid || (info && info.teamUuid) || ''),
-        folder: String(folderName || ''),
-        folder_uuid: String(folderUuid || (info && info.folderUuid) || ''),
-        is_active: Boolean(curUuid && uid === curUuid)
-      });
+      queue.push({ uid, teamName: String(teamName || 'Personal'), teamUuid: String(teamUuid || ''), folderName: String(folderName || ''), folderUuid: String(folderUuid || '') });
     };
 
     for (const team of (teams || [])) {
       if (!team || !team.uuid) continue;
       const tUuid = String(team.uuid);
       const tName = String(team.name || 'Personal');
+      const [rootUuids, folderUuids] = await Promise.all([
+        (async () => { try { return (await eda.dmt_Project.getAllProjectsUuid(tUuid)) || []; } catch (e) { return []; } })(),
+        (async () => {
+          if (!(eda.dmt_Folder && eda.dmt_Folder.getAllFoldersUuid)) return [];
+          try { return (await eda.dmt_Folder.getAllFoldersUuid(tUuid)) || []; } catch (e) { return []; }
+        })()
+      ]);
+      for (const pUuid of rootUuids) enqueue(pUuid, tName, tUuid, '', '');
 
-      let rootUuids = [];
-      try {
-        rootUuids = (await eda.dmt_Project.getAllProjectsUuid(tUuid)) || [];
-      } catch (e) {
-        rootUuids = [];
-      }
-      for (const pUuid of rootUuids) {
-        await recordProject(pUuid, tName, tUuid, '', '');
-      }
-
-      let folderUuids = [];
-      if (eda.dmt_Folder && eda.dmt_Folder.getAllFoldersUuid) {
-        try {
-          folderUuids = (await eda.dmt_Folder.getAllFoldersUuid(tUuid)) || [];
-        } catch (e) {
-          folderUuids = [];
-        }
-      }
-      for (const fUuid of folderUuids) {
-        if (!fUuid) continue;
+      const folderRows = await runBatched(folderUuids.filter(Boolean), async (fUuid) => {
         let fName = String(fUuid);
         if (eda.dmt_Folder && eda.dmt_Folder.getFolderInfo) {
-          try {
-            const fInfo = await eda.dmt_Folder.getFolderInfo(tUuid, fUuid);
-            if (fInfo && fInfo.name) fName = String(fInfo.name);
-          } catch (e) {}
+          try { const fi = await eda.dmt_Folder.getFolderInfo(tUuid, fUuid); if (fi && fi.name) fName = String(fi.name); } catch (e) {}
         }
-        let fProjUuids = [];
-        try {
-          fProjUuids = (await eda.dmt_Project.getAllProjectsUuid(tUuid, fUuid)) || [];
-        } catch (e) {
-          fProjUuids = [];
+        let fp = [];
+        try { fp = (await eda.dmt_Project.getAllProjectsUuid(tUuid, fUuid)) || []; } catch (e) { fp = []; }
+        if (!Array.isArray(fp) || fp.length === 0) {
+          try { fp = (await eda.dmt_Project.getAllProjectsUuid(undefined, fUuid)) || []; } catch (e) {}
         }
-        if (!Array.isArray(fProjUuids) || fProjUuids.length === 0) {
-          try {
-            fProjUuids = (await eda.dmt_Project.getAllProjectsUuid(undefined, fUuid)) || [];
-          } catch (e) {}
-        }
-        for (const pUuid of (fProjUuids || [])) {
-          await recordProject(pUuid, tName, tUuid, fName, String(fUuid));
-        }
+        return { fUuid: String(fUuid), fName, fp: Array.isArray(fp) ? fp : [] };
+      });
+      for (const row of folderRows) {
+        for (const pUuid of row.fp) enqueue(pUuid, tName, tUuid, row.fName, row.fUuid);
       }
     }
 
+    const projects = await runBatched(queue, async (item) => {
+      let info = null;
+      try { info = await eda.dmt_Project.getProjectInfo(item.uid); } catch (e) { info = null; }
+      const rawName = String((info && info.name) || (info && info.friendlyName) || item.uid);
+      const friendlyName = String((info && info.friendlyName) || (info && info.name) || rawName);
+      return {
+        uuid: item.uid,
+        name: rawName,
+        friendly_name: friendlyName,
+        team: item.teamName,
+        team_uuid: String(item.teamUuid || (info && info.teamUuid) || ''),
+        folder: item.folderName,
+        folder_uuid: String(item.folderUuid || (info && info.folderUuid) || ''),
+        is_active: Boolean(curUuid && item.uid === curUuid)
+      };
+    });
+
     if (curUuid && !seen.has(curUuid)) {
-      seen.add(curUuid);
       projects.push({
         uuid: curUuid,
         name: String(curProj.name || curName || curUuid),
@@ -212,17 +177,11 @@ def list_workspace_projects(session_id: str | None = None) -> dict[str, Any]:
       });
     }
 
-    return {
-      ok: true,
-      currentProjectUuid: curUuid,
-      currentProjectName: curName,
-      projects
-    };
+    return { ok: true, currentProjectUuid: curUuid, currentProjectName: curName, projects };
     """
-    try:
-        inv = cli.invoke(sid, js, timeout=50)
-    except Exception as exc:
-        return _live_window_not_open_error(f"Failed to enumerate workspace projects: {exc}", session_id=sid)
+    sid, title, inv, err_resp = _invoke_gui_session(cli, session_id, js, timeout=50)
+    if err_resp is not None or inv is None:
+        return err_resp or _live_window_not_open_error(session_id=session_id)
 
     val = inv.get("value") if isinstance(inv.get("value"), dict) else {}
     if not inv.get("ok") or not val.get("ok"):
@@ -274,6 +233,147 @@ def _match_workspace_project(
     return None
 
 
+def _materialize_pulled_epro2(
+    b64_str: str,
+    out_root: Path,
+    safe_slug: str,
+    *,
+    sid: str,
+    target_uuid: str,
+    target_name: str,
+    is_current_open: bool,
+    live_pcb_src: str,
+) -> dict[str, Any]:
+    """Unpack pulled `.epro2` bytes directly in memory when V3 `.epru`/`.epcb2` is inside; fallback to V2 converter."""
+    raw_bytes = base64.b64decode(b64_str)
+    project_dir = out_root / safe_slug / _sanitize_slug(target_name, fallback=safe_slug)
+    prep: dict[str, Any] | None = None
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            if project_dir.exists():
+                shutil.rmtree(project_dir)
+            mem = _extract_v3_zip_in_memory(zf, project_dir, fallback_title=target_name)
+            if mem is not None:
+                _, _, _, anomalies = mem
+                primary_pcb, _, parsed_doc, pcb_anoms = _select_and_normalize_primary_pcb(project_dir)
+                esch2_files = sorted(project_dir.rglob("*.esch2"))
+                resolved_epcb2 = ""
+                if primary_pcb is not None:
+                    found = find_epcb2_files(project_dir)
+                    resolved_epcb2 = str(found[0].resolve()) if found else str(primary_pcb.resolve())
+                prep = {
+                    "ok": True,
+                    "local_project_path": str(project_dir.resolve()),
+                    "epcb2_path": resolved_epcb2,
+                    "esch2_paths": [str(p.resolve()) for p in esch2_files],
+                    "copper_layers": parsed_doc.copper_layer_ids() if parsed_doc is not None else [],
+                    "component_count": len(parsed_doc.components) if parsed_doc is not None else 0,
+                    "anomalies": [*anomalies, *pcb_anoms],
+                }
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        logging.getLogger(__name__).debug("In-memory epro2 unpack fallback: %s", exc)
+        prep = None
+
+    if prep is None:
+        archive_dir = out_root / "_pulled_archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archive_file = archive_dir / f"{safe_slug}.epro2"
+        archive_file.write_bytes(raw_bytes)
+        prep = prepare_wild_board_archive(archive_file, out_root / safe_slug)
+        if not prep.get("ok"):
+            return prep
+
+    epcb2_str = str(prep.get("epcb2_path") or "")
+    if is_current_open and live_pcb_src.strip() and epcb2_str and Path(epcb2_str).is_file():
+        epcb2_p = Path(epcb2_str)
+        merged_txt = _merge_epru_libs_with_live_pcb(epcb2_p.read_text(encoding="utf-8", errors="replace"), live_pcb_src)
+        epcb2_p.write_text(merged_txt, encoding="utf-8", newline="\n")
+        doc = parse_epcb2(epcb2_p)
+        prep["copper_layers"] = doc.copper_layer_ids()
+        prep["component_count"] = len(doc.components)
+
+    return {
+        "ok": True,
+        "status": "PULLED",
+        "session_id": sid,
+        "project_uuid": target_uuid,
+        "project_name": target_name,
+        "local_project_path": prep["local_project_path"],
+        "epcb2_path": prep["epcb2_path"],
+        "esch2_paths": prep["esch2_paths"],
+        "copper_layers": prep["copper_layers"],
+        "component_count": prep["component_count"],
+        "preserved_active_tab": True,
+    }
+
+
+_JS_EXPORT_HELPERS = """
+const _fileToB64 = async (pf) => {
+  if (!pf || !pf.arrayBuffer) return null;
+  const ab = await pf.arrayBuffer();
+  const bytes = new Uint8Array(ab);
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 8192) chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
+  return btoa(chunks.join(''));
+};
+const _exportProj = async (targetUuid, fileName, isCurrentOpen) => {
+  let archiveB64 = null, archiveName = null, exportErr = '';
+  if (eda.sys_FileManager && eda.sys_FileManager.getProjectFileByProjectUuid) {
+    try {
+      const pf = await eda.sys_FileManager.getProjectFileByProjectUuid(targetUuid, fileName, undefined, 'epro2');
+      if (pf) { archiveName = pf.name || (fileName ? (fileName + '.epro2') : null); archiveB64 = await _fileToB64(pf); }
+    } catch (e) { exportErr = String(e && e.message ? e.message : e); }
+  }
+  if (!archiveB64 && isCurrentOpen && eda.sys_FileManager && eda.sys_FileManager.getProjectFile) {
+    try {
+      const pf2 = await eda.sys_FileManager.getProjectFile(fileName, undefined, 'epro2');
+      if (pf2) { archiveName = pf2.name || (fileName ? (fileName + '.epro2') : null); archiveB64 = await _fileToB64(pf2); }
+    } catch (e) { if (!exportErr) exportErr = String(e && e.message ? e.message : e); }
+  }
+  let livePcbSource = '';
+  if (isCurrentOpen) {
+    try {
+      const initDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo) ? (await eda.dmt_SelectControl.getCurrentDocumentInfo()) : null;
+      const pcbs = (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo) ? ((await eda.dmt_Pcb.getAllPcbsInfo()) || []) : [];
+      if (pcbs.length > 0) {
+        const targetPcb = (initDoc && initDoc.documentType === 3) ? (pcbs.find(p => p.uuid === initDoc.uuid) || pcbs[0]) : pcbs[0];
+        if (!initDoc || initDoc.documentType !== 3 || initDoc.uuid !== targetPcb.uuid) {
+          await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
+          await new Promise(r => setTimeout(r, 400));
+        }
+        livePcbSource = (await eda.sys_FileManager.getDocumentSource()) || '';
+        if (initDoc && initDoc.uuid && initDoc.uuid !== targetPcb.uuid) await eda.dmt_EditorControl.openDocument(initDoc.uuid);
+      }
+    } catch (e) {}
+  }
+  return { archiveB64, archiveName, livePcbSource, exportErr };
+};
+"""
+
+
+def _fallback_live_snapshot_pull(
+    cli: Any, sid: str, target_uuid: str, target_name: str, out_root: Path, safe_slug: str
+) -> dict[str, Any]:
+    snap_dir = out_root / safe_slug
+    snap = cli.export_active_project_snapshot(snap_dir, session_id=sid)
+    epcb2_path = snap.pcb_snapshot_path or (snap.snapshot_path if snap.snapshot_path.endswith((".epcb2", ".epru")) else "")
+    esch2_paths = [p["source_path"] for p in snap.schematic_pages if p.get("source_path")]
+    doc = parse_epcb2(epcb2_path) if (epcb2_path and Path(epcb2_path).is_file()) else None
+    return {
+        "ok": True,
+        "status": "PULLED",
+        "session_id": sid,
+        "project_uuid": target_uuid,
+        "project_name": target_name,
+        "local_project_path": str(snap_dir.resolve()),
+        "epcb2_path": str(Path(epcb2_path).resolve()) if epcb2_path else "",
+        "esch2_paths": [str(Path(p).resolve()) for p in esch2_paths],
+        "copper_layers": doc.copper_layer_ids() if doc is not None else [],
+        "component_count": len(doc.components) if doc is not None else 0,
+        "preserved_active_tab": True,
+    }
+
+
 def pull_workspace_project(
     project_name_or_uuid: str = "",
     *,
@@ -286,7 +386,44 @@ def pull_workspace_project(
     if list_only or not query:
         return list_workspace_projects(session_id=session_id)
 
-    listing = list_workspace_projects(session_id=session_id)
+    try:
+        cli = LcedaCli()
+    except FileNotFoundError as exc:
+        return _live_window_not_open_error(str(exc), session_id=session_id)
+
+    out_root = Path(output_dir)
+    # FAST-PATH: Check getCurrentProjectInfo() BEFORE enumerating the entire account!
+    js_fast_cur = _JS_EXPORT_HELPERS + f"""
+    const qLow = {json.dumps(query.lower(), ensure_ascii=False)};
+    const curProj = (eda.dmt_Project && eda.dmt_Project.getCurrentProjectInfo) ? (await eda.dmt_Project.getCurrentProjectInfo()) : null;
+    if (!curProj || !curProj.uuid) return {{ ok: true, matchedCurrent: false }};
+    const curUuid = String(curProj.uuid).trim();
+    const curName = String(curProj.friendlyName || curProj.name || curUuid).trim();
+    const rawName = String(curProj.name || '').trim();
+    if (curUuid.toLowerCase() !== qLow && curName.toLowerCase() !== qLow && rawName.toLowerCase() !== qLow) {{
+      return {{ ok: true, matchedCurrent: false, currentProjectUuid: curUuid, currentProjectName: curName }};
+    }}
+    const exp = await _exportProj(curUuid, undefined, true);
+    return Object.assign({{ ok: true, matchedCurrent: true, isCurrentOpen: true, projectUuid: curUuid, projectName: curName }}, exp);
+    """
+    fast_sid, _, fast_inv, fast_err = _invoke_gui_session(cli, session_id, js_fast_cur, timeout=60)
+    if fast_err is not None:
+        return fast_err
+    fast_val = fast_inv.get("value") if isinstance(fast_inv, dict) and isinstance(fast_inv.get("value"), dict) else {}
+    if isinstance(fast_inv, dict) and fast_inv.get("ok") and fast_val.get("matchedCurrent") is True:
+        cur_uuid = str(fast_val.get("projectUuid") or query)
+        cur_name = str(fast_val.get("projectName") or query)
+        safe_slug = _sanitize_slug(cur_name, fallback="pulled_project")
+        out_root.mkdir(parents=True, exist_ok=True)
+        b64_fast = fast_val.get("archiveB64")
+        if isinstance(b64_fast, str) and b64_fast:
+            return _materialize_pulled_epro2(
+                b64_fast, out_root, safe_slug, sid=fast_sid, target_uuid=cur_uuid, target_name=cur_name,
+                is_current_open=True, live_pcb_src=str(fast_val.get("livePcbSource") or ""),
+            )
+        return _fallback_live_snapshot_pull(cli, fast_sid, cur_uuid, cur_name, out_root, safe_slug)
+
+    listing = list_workspace_projects(session_id=fast_sid or session_id, _cli=cli)
     if not listing.get("ok"):
         return listing
 
@@ -304,13 +441,7 @@ def pull_workspace_project(
             ),
             "session_id": listing.get("session_id"),
             "available_projects": [
-                {
-                    "uuid": p.get("uuid"),
-                    "friendly_name": p.get("friendly_name"),
-                    "name": p.get("name"),
-                    "team": p.get("team"),
-                    "folder": p.get("folder"),
-                }
+                {"uuid": p.get("uuid"), "friendly_name": p.get("friendly_name"), "name": p.get("name"), "team": p.get("team"), "folder": p.get("folder")}
                 for p in projects[:50]
             ],
         }
@@ -319,92 +450,16 @@ def pull_workspace_project(
     target_uuid = str(matched["uuid"])
     target_name = str(matched.get("friendly_name") or matched.get("name") or target_uuid)
     safe_slug = _sanitize_slug(target_name, fallback="pulled_project")
-    out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    cli = LcedaCli()
-    # CRITICAL SAFETY INVARIANT:
-    # Check getCurrentProjectInfo() inside the live session and NEVER call eda.dmt_Project.openProject()
-    # over a different currently open project, because openProject() discards unsaved user changes!
+    # CRITICAL SAFETY INVARIANT: NEVER call eda.dmt_Project.openProject() over another active project!
     req_json = json.dumps({"targetUuid": target_uuid, "fileName": safe_slug}, ensure_ascii=False)
-    js_export = f"""
+    js_export = _JS_EXPORT_HELPERS + f"""
     const req = {req_json};
-    const curProj = (eda.dmt_Project && eda.dmt_Project.getCurrentProjectInfo)
-      ? (await eda.dmt_Project.getCurrentProjectInfo())
-      : null;
-    const curUuid = curProj && curProj.uuid ? String(curProj.uuid) : '';
-    const isCurrentOpen = Boolean(curUuid && curUuid === req.targetUuid);
-    const initDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
-      ? (await eda.dmt_SelectControl.getCurrentDocumentInfo())
-      : null;
-
-    const fileToB64 = async (pf) => {{
-      if (!pf || !pf.arrayBuffer) return null;
-      const ab = await pf.arrayBuffer();
-      const bytes = new Uint8Array(ab);
-      const chunks = [];
-      for (let i = 0; i < bytes.length; i += 8192) {{
-        chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
-      }}
-      return btoa(chunks.join(''));
-    }};
-
-    let archiveB64 = null;
-    let archiveName = null;
-    let exportErr = '';
-
-    if (eda.sys_FileManager && eda.sys_FileManager.getProjectFileByProjectUuid) {{
-      try {{
-        const pf = await eda.sys_FileManager.getProjectFileByProjectUuid(req.targetUuid, req.fileName, undefined, 'epro2');
-        if (pf) {{
-          archiveName = pf.name || (req.fileName + '.epro2');
-          archiveB64 = await fileToB64(pf);
-        }}
-      }} catch (e) {{
-        exportErr = String(e && e.message ? e.message : e);
-      }}
-    }}
-
-    if (!archiveB64 && isCurrentOpen && eda.sys_FileManager && eda.sys_FileManager.getProjectFile) {{
-      try {{
-        const pf2 = await eda.sys_FileManager.getProjectFile(req.fileName, undefined, 'epro2');
-        if (pf2) {{
-          archiveName = pf2.name || (req.fileName + '.epro2');
-          archiveB64 = await fileToB64(pf2);
-        }}
-      }} catch (e) {{
-        if (!exportErr) exportErr = String(e && e.message ? e.message : e);
-      }}
-    }}
-
-    let livePcbSource = '';
-    if (isCurrentOpen) {{
-      try {{
-        const pcbs = (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo) ? ((await eda.dmt_Pcb.getAllPcbsInfo()) || []) : [];
-        if (pcbs.length > 0) {{
-          const targetPcb = (initDoc && initDoc.documentType === 3)
-            ? (pcbs.find(p => p.uuid === initDoc.uuid) || pcbs[0])
-            : pcbs[0];
-          if (!initDoc || initDoc.documentType !== 3 || initDoc.uuid !== targetPcb.uuid) {{
-            await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
-            await new Promise(r => setTimeout(r, 400));
-          }}
-          livePcbSource = (await eda.sys_FileManager.getDocumentSource()) || '';
-          if (initDoc && initDoc.uuid && initDoc.uuid !== targetPcb.uuid) {{
-            await eda.dmt_EditorControl.openDocument(initDoc.uuid);
-          }}
-        }}
-      }} catch (e) {{}}
-    }}
-
-    return {{
-      ok: Boolean(archiveB64 || isCurrentOpen),
-      isCurrentOpen,
-      archiveName,
-      archiveB64,
-      livePcbSource,
-      exportErr
-    }};
+    const curProj = (eda.dmt_Project && eda.dmt_Project.getCurrentProjectInfo) ? (await eda.dmt_Project.getCurrentProjectInfo()) : null;
+    const isCurrentOpen = Boolean(curProj && curProj.uuid && String(curProj.uuid) === req.targetUuid);
+    const exp = await _exportProj(req.targetUuid, req.fileName, isCurrentOpen);
+    return Object.assign({{ ok: Boolean(exp.archiveB64 || isCurrentOpen), isCurrentOpen }}, exp);
     """
 
     inv = cli.invoke(sid, js_export, timeout=60)
@@ -414,64 +469,13 @@ def pull_workspace_project(
     live_pcb_src = str(val.get("livePcbSource") or "")
 
     if isinstance(b64_str, str) and b64_str:
-        archive_dir = out_root / "_pulled_archive"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        archive_file = archive_dir / f"{safe_slug}.epro2"
-        archive_file.write_bytes(base64.b64decode(b64_str))
-
-        prep = prepare_wild_board_archive(archive_file, out_root / safe_slug)
-        if not prep.get("ok"):
-            return prep
-
-        # Overlay unsaved in-memory PCB edits if this was the currently active tab
-        epcb2_str = str(prep.get("epcb2_path") or "")
-        if is_current_open and live_pcb_src.strip() and epcb2_str and Path(epcb2_str).is_file():
-            epcb2_p = Path(epcb2_str)
-            merged_txt = _merge_epru_libs_with_live_pcb(epcb2_p.read_text(encoding="utf-8", errors="replace"), live_pcb_src)
-            epcb2_p.write_text(merged_txt, encoding="utf-8", newline="\n")
-            doc = parse_epcb2(epcb2_p)
-            prep["copper_layers"] = doc.copper_layer_ids()
-            prep["component_count"] = len(doc.components)
-
-        return {
-            "ok": True,
-            "status": "PULLED",
-            "session_id": sid,
-            "project_uuid": target_uuid,
-            "project_name": target_name,
-            "local_project_path": prep["local_project_path"],
-            "epcb2_path": prep["epcb2_path"],
-            "esch2_paths": prep["esch2_paths"],
-            "copper_layers": prep["copper_layers"],
-            "component_count": prep["component_count"],
-            "preserved_active_tab": True,
-        }
+        return _materialize_pulled_epro2(
+            b64_str, out_root, safe_slug, sid=sid, target_uuid=target_uuid, target_name=target_name,
+            is_current_open=is_current_open, live_pcb_src=live_pcb_src,
+        )
 
     if is_current_open:
-        # Fallback when team download permission blocks getProjectFile*: read-only live document snapshot
-        snap_dir = out_root / safe_slug
-        snap = cli.export_active_project_snapshot(snap_dir, session_id=sid)
-        epcb2_path = snap.pcb_snapshot_path or (snap.snapshot_path if snap.snapshot_path.endswith((".epcb2", ".epru")) else "")
-        esch2_paths = [p["source_path"] for p in snap.schematic_pages if p.get("source_path")]
-        copper_layers: list[int] = []
-        comp_count = 0
-        if epcb2_path and Path(epcb2_path).is_file():
-            doc = parse_epcb2(epcb2_path)
-            copper_layers = doc.copper_layer_ids()
-            comp_count = len(doc.components)
-        return {
-            "ok": True,
-            "status": "PULLED",
-            "session_id": sid,
-            "project_uuid": target_uuid,
-            "project_name": target_name,
-            "local_project_path": str(snap_dir.resolve()),
-            "epcb2_path": str(Path(epcb2_path).resolve()) if epcb2_path else "",
-            "esch2_paths": [str(Path(p).resolve()) for p in esch2_paths],
-            "copper_layers": copper_layers,
-            "component_count": comp_count,
-            "preserved_active_tab": True,
-        }
+        return _fallback_live_snapshot_pull(cli, sid, target_uuid, target_name, out_root, safe_slug)
 
     return {
         "ok": False,
@@ -490,48 +494,71 @@ def pull_workspace_project(
     }
 
 
-def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
-    """Extract a ZIP/epro2 archive into `dest_dir` while blocking zip-slip path traversal."""
-    dest_resolved = dest_dir.resolve()
-    dest_resolved.mkdir(parents=True, exist_ok=True)
-    extracted: list[Path] = []
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.infolist():
-            rel_parts = [pt for pt in Path(member.filename).parts if pt not in ("", ".", "..")]
-            if not rel_parts:
-                continue
-            target = (dest_resolved / Path(*rel_parts)).resolve()
-            if not str(target).startswith(str(dest_resolved)):
-                raise ValueError(f"Blocked unsafe ZIP member path: {member.filename}")
-            if member.is_dir() or member.filename.endswith("/"):
-                target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member, "r") as src_f, target.open("wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f)
-                extracted.append(target)
-    return extracted
-
-
-def _is_v3_dochead_file(file_path: Path) -> bool:
-    """Return True if `file_path` contains EasyEDA V3 `outer||inner|` DOCHEAD log lines."""
-    try:
-        with file_path.open("r", encoding="utf-8", errors="replace") as f:
-            for _ in range(40):
-                ln = f.readline()
-                if not ln:
-                    break
-                s = ln.strip()
-                if not s:
-                    continue
-                if "||" in s and '"DOCHEAD"' in s:
-                    return True
-                parsed = parse_epcb2_line(s)
-                if parsed is not None:
-                    return True
-    except OSError:
-        return False
+def _is_v3_dochead_text(text: str) -> bool:
+    """Return True if text begins with EasyEDA V3 `outer||inner|` DOCHEAD log lines."""
+    for ln in text.splitlines()[:40]:
+        s = ln.strip()
+        if not s:
+            continue
+        if "||" in s and '"DOCHEAD"' in s:
+            return True
+        if parse_epcb2_line(s) is not None:
+            return True
     return False
+
+
+def _extract_v3_zip_in_memory(
+    zf: zipfile.ZipFile,
+    project_dir: Path,
+    *,
+    fallback_title: str = "",
+) -> tuple[str, str, str, list[str]] | None:
+    """Unpack a V3 `.epro2`/`.zip` archive directly in memory via Python `zipfile` without spawning `lceda-pro`."""
+    infos = [m for m in zf.infolist() if not m.is_dir() and not m.filename.endswith("/")]
+    project_name = fallback_title
+    for meta_name in ("project2.json", "project.json"):
+        meta_m = next((m for m in infos if Path(m.filename).name.lower() == meta_name), None)
+        if meta_m is not None:
+            try:
+                m_obj = json.loads(zf.read(meta_m).decode("utf-8", errors="replace"))
+                if isinstance(m_obj, dict) and m_obj.get("title"):
+                    project_name = str(m_obj["title"]).strip()
+                    break
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                logging.getLogger(__name__).warning("Failed reading archive title metadata from %s: %s", meta_m.filename, exc)
+
+    eprj3_m = sorted((m for m in infos if m.filename.lower().endswith(".eprj3")), key=lambda m: m.filename)
+    epcb2_m = sorted((m for m in infos if m.filename.lower().endswith(".epcb2")), key=lambda m: m.filename)
+    if eprj3_m or epcb2_m:
+        anchor = eprj3_m[0] if eprj3_m else epcb2_m[0]
+        anchor_parts = [pt for pt in Path(anchor.filename).parts if pt not in ("", ".", "..")]
+        prefix = anchor_parts[:-1]
+        if not eprj3_m and prefix and prefix[-1].lower() == "pcb":
+            prefix = prefix[:-1]
+        dest_resolved = project_dir.resolve()
+        dest_resolved.mkdir(parents=True, exist_ok=True)
+        for m in infos:
+            parts = [pt for pt in Path(m.filename).parts if pt not in ("", ".", "..")]
+            if not parts or (prefix and parts[: len(prefix)] != prefix):
+                continue
+            rel = parts[len(prefix) :]
+            if not rel:
+                continue
+            target = (dest_resolved / Path(*rel)).resolve()
+            if not str(target).startswith(str(dest_resolved)):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(m, "r") as src_f, target.open("wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+        return project_name, "eprj3_zip", "zip_extract", []
+
+    epru_m = sorted((m for m in infos if m.filename.lower().endswith(".epru")), key=lambda m: m.filename)
+    if epru_m:
+        epru_text = zf.read(epru_m[0]).decode("utf-8", errors="replace")
+        if _is_v3_dochead_text(epru_text):
+            unpack_info = _unpack_v3_epru_text_to_eprj3_dir(epru_text, project_dir, project_title=project_name)
+            return project_name, "epro2_v3", "python_v3_unpack", list(unpack_info["anomalies"])
+    return None
 
 
 def _find_template_eprj3_dir() -> Path | None:
@@ -727,13 +754,22 @@ def _unpack_v3_epru_to_eprj3_dir(
     *,
     project_title: str = "",
 ) -> dict[str, Any]:
-    """Deterministically unpack a monolithic V3 `.epru` log into an `.eprj3` folder (`pcb/*.epcb2`, `sch/.../*.esch2`).
+    """Deterministically unpack a monolithic V3 `.epru` file into an `.eprj3` folder."""
+    return _unpack_v3_epru_text_to_eprj3_dir(
+        epru_path.read_text(encoding="utf-8", errors="replace"),
+        project_dir,
+        project_title=project_title or epru_path.stem,
+    )
 
-    Crucially separates distinct `PCB` and `SCH_PAGE` documents by `(docType, uuid)` and filters out
-    `DELETE_DOC` (`isDelete: true`) tombs so multi-board `.epro2` archives never suffer cross-PCB layer
-    or ghost-component contamination in `parse_epcb2`.
-    """
-    raw_lines = epru_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+def _unpack_v3_epru_text_to_eprj3_dir(
+    epru_text: str,
+    project_dir: Path,
+    *,
+    project_title: str = "",
+) -> dict[str, Any]:
+    """Deterministically unpack in-memory V3 `.epru` log text into an `.eprj3` folder (`pcb/*.epcb2`, `sch/.../*.esch2`)."""
+    raw_lines = epru_text.splitlines()
 
     blocks: list[tuple[str, str, list[str]]] = []
     deleted_docs: set[tuple[str, str]] = set()
@@ -854,7 +890,7 @@ def _unpack_v3_epru_to_eprj3_dir(
                 "source": "",
             }
 
-    slug = _sanitize_slug(project_title or epru_path.stem, fallback="project")
+    slug = _sanitize_slug(project_title, fallback="project")
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
     eprj3_payload = {
         "name": project_title or slug,
@@ -1035,60 +1071,39 @@ def prepare_wild_board_archive(
 
     # Case B: ZIP-based EasyEDA Pro archives (`.epro2`, `.epro`, backup `.zip`)
     elif src.is_file() and (src.suffix.lower() in (".epro2", ".epro", ".zip") or zipfile.is_zipfile(src)):
-        raw_extract = out_root / "_raw_extracted"
-        if raw_extract.exists():
-            shutil.rmtree(raw_extract)
-        extracted_files = _safe_extract_zip(src, raw_extract)
+        mem_result: tuple[str, str, str, list[str]] | None = None
+        has_v2_or_epru = False
+        with zipfile.ZipFile(src, "r") as zf:
+            names_low = [m.filename.lower() for m in zf.infolist() if not m.is_dir()]
+            has_v2_or_epru = any(n.endswith((".epcb", ".epru")) for n in names_low)
+            if prefer_headless_lceda is not True:
+                mem_result = _extract_v3_zip_in_memory(zf, project_dir, fallback_title=project_name)
 
-        # Check project2.json / project.json title if present
-        for meta_name in ("project2.json", "project.json"):
-            meta_hit = next((p for p in extracted_files if p.name.lower() == meta_name), None)
-            if meta_hit is not None:
-                try:
-                    m_obj = json.loads(meta_hit.read_text(encoding="utf-8", errors="replace"))
-                    if isinstance(m_obj, dict) and m_obj.get("title"):
-                        project_name = str(m_obj["title"]).strip()
-                        break
-                except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
-                    logging.getLogger(__name__).warning("Failed reading archive title metadata from %s: %s", meta_hit, exc)
-
-        eprj3_in_zip = sorted(raw_extract.rglob("*.eprj3"))
-        epcb2_in_zip = sorted(raw_extract.rglob("*.epcb2"))
-        epru_in_zip = sorted(raw_extract.rglob("*.epru"))
-        v2_epcb_in_zip = [p for p in sorted(raw_extract.rglob("*.epcb")) if p.suffix.lower() == ".epcb"]
-
-        if eprj3_in_zip or epcb2_in_zip:
-            source_format = "eprj3_zip"
-            conversion_method = "zip_extract"
-            inner_root = eprj3_in_zip[0].parent if eprj3_in_zip else (
-                epcb2_in_zip[0].parent.parent
-                if epcb2_in_zip[0].parent.name.lower() == "pcb"
-                else epcb2_in_zip[0].parent
-            )
-            shutil.copytree(inner_root, project_dir)
-
-        elif epru_in_zip and _is_v3_dochead_file(epru_in_zip[0]):
+        if mem_result is not None:
+            project_name, src_fmt, conversion_method, mem_anoms = mem_result
+            source_format = "backup_zip_v3" if (src_fmt == "epro2_v3" and src.suffix.lower() == ".zip") else src_fmt
+            anomalies.extend(mem_anoms)
+        elif prefer_headless_lceda is True and detect_lceda_executable() is not None:
             source_format = "backup_zip_v3" if src.suffix.lower() == ".zip" else "epro2_v3"
-            if prefer_headless_lceda is True and detect_lceda_executable() is not None:
-                try:
-                    _convert_archive_via_headless_lceda(src, project_dir)
-                    conversion_method = "headless_lceda_import"
-                except Exception as exc:
-                    anomalies.append(f"headless_import_fallback_to_python({type(exc).__name__})")
-                    unpack_info = _unpack_v3_epru_to_eprj3_dir(
-                        epru_in_zip[0], project_dir, project_title=project_name
-                    )
-                    conversion_method = "python_v3_unpack"
-                    anomalies.extend(unpack_info["anomalies"])
-            else:
-                unpack_info = _unpack_v3_epru_to_eprj3_dir(
-                    epru_in_zip[0], project_dir, project_title=project_name
-                )
-                conversion_method = "python_v3_unpack"
-                anomalies.extend(unpack_info["anomalies"])
-
-        elif v2_epcb_in_zip or epru_in_zip or prefer_headless_lceda is not False:
-            # Older EasyEDA Pro V2 `.epro2` / `.epro` (`PCB/*.epcb`, `SCH/*.esch`, `project.json`) -> convert via headless lceda-pro!
+            try:
+                _convert_archive_via_headless_lceda(src, project_dir)
+                conversion_method = "headless_lceda_import"
+            except Exception as exc:
+                anomalies.append(f"headless_import_fallback_to_python({type(exc).__name__})")
+                with zipfile.ZipFile(src, "r") as zf:
+                    fb = _extract_v3_zip_in_memory(zf, project_dir, fallback_title=project_name)
+                if fb is None:
+                    return {
+                        "ok": False,
+                        "status": "CONVERSION_FAILED",
+                        "error_code": "ARCHIVE_CONVERSION_FAILED",
+                        "error": str(exc),
+                        "source_path": str(src.resolve()),
+                        "source_format": source_format,
+                    }
+                project_name, _, conversion_method, fb_anoms = fb
+                anomalies.extend(fb_anoms)
+        elif has_v2_or_epru or prefer_headless_lceda is not False:
             source_format = "epro2_v2_converted"
             conversion_method = "headless_lceda_import"
             try:

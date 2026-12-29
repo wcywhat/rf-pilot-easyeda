@@ -635,6 +635,22 @@ def _pad_width_mil(pad: PadPrimitive) -> float:
     return 0.0
 
 
+def _is_through_hole_pad(pad: PadPrimitive) -> bool:
+    """Return True when a pad is a plated through-hole bridging Top/Inner/Bottom copper (layer 12 or drilled hole)."""
+    return pad.layer_id == 12 or bool(pad.hole)
+
+
+def _pad_radius_mil(pad: PadPrimitive) -> float:
+    pw = _pad_width_mil(pad)
+    if pw > 0.0:
+        return pw / 2.0
+    if isinstance(pad.hole, dict):
+        hw = float(max(pad.hole.get("width", 0.0), pad.hole.get("height", 0.0)))
+        if hw > 0.0:
+            return hw / 2.0
+    return 0.0
+
+
 def _detect_pad_parasitics_and_antipad(
     doc: PcbDocument,
     net_name: str,
@@ -645,7 +661,10 @@ def _detect_pad_parasitics_and_antipad(
     """Check shunt matching pad GND via inductance and oversized RF pad L2 anti-pad compensation."""
     defects: list[DefectItem] = []
     gnd_vias = [v for v in doc.vias.values() if is_ground_net_name(v.net_name)]
-    gnd_via_pts = [Point(v.center_x, v.center_y) for v in gnd_vias]
+    th_gnd_pads = [p for p in doc.pads.values() if is_ground_net_name(p.net_name) and _is_through_hole_pad(p)]
+    gnd_via_pts = [Point(v.center_x, v.center_y) for v in gnd_vias] + [
+        Point(p.center_x, p.center_y) for p in th_gnd_pads
+    ]
 
     # Group expanded component pads by component prefix (world_id = f"{comp_id}{pad_elem_id}")
     comp_pads: dict[str, list[PadPrimitive]] = {}
@@ -661,6 +680,9 @@ def _detect_pad_parasitics_and_antipad(
         if has_rf and gnd_pads:
             des = doc.components[comp_id].designator or comp_id[:8]
             for gp in gnd_pads:
+                if _is_through_hole_pad(gp):
+                    # Plated through-hole GND pad itself bridges Top & Bottom ground planes (distance = 0.0 mil)
+                    continue
                 pt = Point(gp.center_x, gp.center_y)
                 nearest_mil = min((pt.distance(vp) for vp in gnd_via_pts), default=float("inf"))
                 if nearest_mil > 40.0:
@@ -691,7 +713,7 @@ def _detect_pad_parasitics_and_antipad(
     # 2) Oversized RF SMD pad directly over solid L2 GND -> parasitic capacitance / anti-pad cutout hint
     if ref_gnd_poly is not None and not ref_gnd_poly.is_empty:
         for pad in doc.pads.values():
-            if pad.net_name != net_name:
+            if pad.net_name != net_name or _is_through_hole_pad(pad):
                 continue
             pw = _pad_width_mil(pad)
             if pw >= max(1.8 * rec_width_mil, 35.0):
@@ -765,6 +787,11 @@ def analyze_rf_pcb(
     max_pitch_mil = max_stitching_via_pitch_mil(freq_ghz, rec.er_eff, fraction=20.0)
 
     rf_pad_pts = [Point(p.center_x, p.center_y) for p in doc.pads.values() if p.net_name == net_name]
+    same_net_th_pads: list[tuple[Point, float]] = [
+        (Point(p.center_x, p.center_y), _pad_radius_mil(p))
+        for p in doc.pads.values()
+        if p.net_name == net_name and _is_through_hole_pad(p)
+    ]
 
     segments: list[SegmentProfile] = []
     defects: list[DefectItem] = []
@@ -828,16 +855,23 @@ def analyze_rf_pcb(
         if not is_short_pin_escape:
             max_err_pct = max(max_err_pct, err_pct)
 
-        # Reference GND split check
+        # Reference GND split check (exempt ONLY same-net TH pad antipad disc <= pad_radius + 15.0 mil at endpoints)
         split_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
         if seg_ref_gnd.is_empty:
             cov_len = 0.0
             split_segs.append(((ln.start_x, ln.start_y), (ln.end_x, ln.end_y)))
         else:
-            inter = ls.intersection(seg_ref_gnd)
+            eff_ref_gnd = seg_ref_gnd
+            if same_net_th_pads:
+                p_start = Point(ln.start_x, ln.start_y)
+                p_end = Point(ln.end_x, ln.end_y)
+                for th_center, th_radius in same_net_th_pads:
+                    if p_start.distance(th_center) <= th_radius + 5.0 or p_end.distance(th_center) <= th_radius + 5.0:
+                        eff_ref_gnd = eff_ref_gnd.union(th_center.buffer(th_radius + 15.0))
+            inter = ls.intersection(eff_ref_gnd)
             cov_ratio = (inter.length / ls.length) if ls.length > 1e-6 else 1.0
             cov_len = min(1.0, cov_ratio) * length
-            uncovered = ls.difference(seg_ref_gnd)
+            uncovered = ls.difference(eff_ref_gnd)
             if not uncovered.is_empty and uncovered.length > 1.0:
                 if isinstance(uncovered, LineString):
                     coords = list(uncovered.coords)

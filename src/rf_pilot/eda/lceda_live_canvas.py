@@ -5,11 +5,9 @@ Split out of `eda/lceda_cli.py`.
 
 from __future__ import annotations
 
-import base64
-import io
 import json
 import re
-import zipfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +16,20 @@ from .lceda_bridge import (
     ActiveSnapshotResult,
     HighlightResult,
     NativeDrcResult,
-    _flatten_drc_categories,
-    _merge_epru_libs_with_live_pcb,
+    _JS_DRC_LEAF_HELPER,
+    _JS_FALLBACK_PADS_HELPER,
+    _JS_FETCH_ARCHIVE_HELPER,
+    _LIVE_SNAPSHOT_CACHE_TTL_SEC,
+    _derive_drc_passed,
+    _get_cached_pcb_snapshot,
+    _get_cached_project_snapshot,
+    _materialize_pcb_snapshot_file,
+    _normalize_viewport_region_mil,
+    _store_cached_pcb_snapshot,
+    _store_cached_project_snapshot,
     _summarize_erc_detail,
+    get_cached_session_title,
+    invalidate_live_snapshot_cache,
 )
 
 
@@ -31,105 +40,101 @@ class _LcedaLiveCanvasMixin:
         self,
         output_dir: str | Path,
         session_id: str | None = None,
+        run_drc: bool = True,
+        force_refresh: bool = False,
+        ttl_sec: float = _LIVE_SNAPSHOT_CACHE_TTL_SEC,
     ) -> ActiveSnapshotResult:
-        """Read-only export of the active PCB + embedded library metadata + live DRC from an open EasyEDA window."""
-        sessions = [s for s in self.list_sessions() if s.get("status") == "alive"]
-        chosen: dict[str, Any] | None = None
-        if session_id:
-            chosen = next((s for s in sessions if str(s.get("sessionId")) == str(session_id)), None)
-            if chosen is None:
-                raise RuntimeError(f"Requested EasyEDA session '{session_id}' is not alive. Active: {sessions}")
+        """Read-only export of the active PCB + embedded library metadata + optional single-pass live DRC."""
+        t_total0 = time.perf_counter()
+        t_res0 = time.perf_counter()
+        explicit_sid = bool(session_id is not None and str(session_id).strip())
+        if explicit_sid:
+            target_sid = str(session_id).strip()
         else:
-            # Prefer user's interactive GUI window over background headless sessions
-            gui_user = [s for s in sessions if not s.get("headless", False) and s.get("origin") == "user"]
-            gui_any = [s for s in sessions if not s.get("headless", False)]
-            chosen = (gui_user or gui_any or sessions or [None])[0]
+            chosen = self._pick_alive_session(None, use_cache=True)
+            if chosen is None:
+                raise RuntimeError(
+                    "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA (V4.1.70+) 中打开目标工程窗口。"
+                )
+            target_sid = str(chosen["sessionId"])
+        pre_resolve_ms = (time.perf_counter() - t_res0) * 1000.0
 
-        if chosen is None:
-            raise RuntimeError(
-                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA (V4.1.70+) 中打开目标工程窗口。"
+        if not force_refresh:
+            cached = _get_cached_pcb_snapshot(
+                self,
+                target_sid,
+                bool(run_drc),
+                output_dir,
+                ttl_sec=ttl_sec,
+                session_resolve_ms=pre_resolve_ms,
             )
+            if cached is not None:
+                return cached
 
-        sid = str(chosen["sessionId"])
-        title = str(chosen.get("title") or "")
-        js = """
-        const projInfo = (eda.dmt_Project && eda.dmt_Project.getCurrentProjectInfo)
+        run_drc_js = "true" if run_drc else "false"
+        js = (
+            _JS_FETCH_ARCHIVE_HELPER
+            + _JS_FALLBACK_PADS_HELPER
+            + _JS_DRC_LEAF_HELPER
+            + f"""
+        const curProj = (eda.dmt_Project && eda.dmt_Project.getCurrentProjectInfo)
           ? await eda.dmt_Project.getCurrentProjectInfo()
           : null;
         const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
-        if (!Array.isArray(pcbs) || pcbs.length === 0) {
-          return { ok: false, error: '当前打开的嘉立创EDA工程中没有 PCB 文档。' };
-        }
+        if (!Array.isArray(pcbs) || pcbs.length === 0) {{
+          return {{ ok: false, error: '当前打开的嘉立创EDA工程中没有 PCB 文档。' }};
+        }}
         let curDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
           ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
           : null;
         const targetPcb = (curDoc && curDoc.documentType === 3)
           ? (pcbs.find(p => p.uuid === curDoc.uuid) || pcbs[0])
           : pcbs[0];
-        if (!curDoc || curDoc.documentType !== 3 || curDoc.uuid !== targetPcb.uuid) {
+        if (!curDoc || curDoc.documentType !== 3 || curDoc.uuid !== targetPcb.uuid) {{
           await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
           await new Promise(r => setTimeout(r, 800));
-        }
+        }}
         const livePcbSource = await eda.sys_FileManager.getDocumentSource();
-        let projectArchiveB64 = null;
-        let projectArchiveName = null;
-        try {
-          const pf = await eda.sys_FileManager.getProjectFile();
-          if (pf && pf.arrayBuffer) {
-            projectArchiveName = pf.name || null;
-            const ab = await pf.arrayBuffer();
-            const bytes = new Uint8Array(ab);
-            const chunks = [];
-            for (let i = 0; i < bytes.length; i += 8192) {
-              chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
-            }
-            projectArchiveB64 = btoa(chunks.join(''));
-          }
-        } catch (e) {}
+        const arch = await _fetchProjectArchive(curProj);
         let drcOk = false;
         let drcDetail = [];
         let drcRan = false;
-        try {
-          drcOk = Boolean(await eda.pcb_Drc.check(true, false, false));
-          drcDetail = await eda.pcb_Drc.check(true, false, true);
-          drcRan = true;
-        } catch (e) {}
-        let fallbackPads = [];
-        if (!projectArchiveB64) {
-          try {
-            const rawPads = await eda.pcb_PrimitivePad.getAll();
-            if (Array.isArray(rawPads)) {
-              fallbackPads = rawPads.slice(0, 4000).map(p => ({
-                id: p.getState_PrimitiveId ? p.getState_PrimitiveId() : '',
-                net: p.getState_Net ? p.getState_Net() : '',
-                layer: p.getState_Layer ? p.getState_Layer() : 1,
-                num: p.getState_PadNumber ? String(p.getState_PadNumber()) : '',
-                x: p.getState_X ? Number(p.getState_X()) : 0,
-                y: p.getState_Y ? Number(p.getState_Y()) : 0,
-                rot: p.getState_Rotation ? Number(p.getState_Rotation()) : 0
-              }));
-            }
-          } catch (e) {}
-        }
-        return {
+        if ({run_drc_js}) {{
+          try {{
+            drcDetail = await eda.pcb_Drc.check(true, false, true);
+            drcOk = _drcPassedFromDetail(drcDetail);
+            drcRan = true;
+          }} catch (e) {{}}
+        }}
+        const fallbackPads = arch.b64 ? [] : (await _extractFallbackPads());
+        return {{
           ok: true,
-          projectInfo: projInfo,
+          projectInfo: curProj,
           pcbInfo: targetPcb,
           livePcbSource: livePcbSource,
-          projectArchiveName: projectArchiveName,
-          projectArchiveB64: projectArchiveB64,
+          projectArchiveName: arch.name,
+          projectArchiveB64: arch.b64,
+          projectArchiveSource: arch.source,
           fallbackPads: fallbackPads,
           drcRan: drcRan,
           drcOk: drcOk,
           drcDetail: drcDetail
-        };
+        }};
         """
-        res = self.invoke(sid, js, timeout=55)
+        )
+        t_inv0 = time.perf_counter()
+        sid, title, res, invoke_resolve_ms = self._invoke_session_fast(
+            target_sid if explicit_sid else None,
+            js,
+            timeout=55,
+        )
+        invoke_ms = max(0.0, (time.perf_counter() - t_inv0) * 1000.0 - invoke_resolve_ms)
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
             err = val.get("error") or res
             raise RuntimeError(f"只读抓取活跃嘉立创EDA PCB 失败: {err}")
 
+        t_unpack0 = time.perf_counter()
         proj_info = val.get("projectInfo") or {}
         pcb_info = val.get("pcbInfo") or {}
         raw_proj_name = (
@@ -141,67 +146,44 @@ class _LcedaLiveCanvasMixin:
         safe_slug = re.sub(r"[^\w\-.]+", "_", str(raw_proj_name)).strip("_") or "active_project"
         pcb_name = str(pcb_info.get("name") or "PCB1")
         pcb_uuid = str(pcb_info.get("uuid") or "")
+        proj_uuid = str(proj_info.get("uuid") or "")
         live_src = str(val.get("livePcbSource") or "")
 
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
+        snapshot_file, has_libs, snap_bytes = _materialize_pcb_snapshot_file(
+            out_path,
+            safe_slug,
+            val.get("projectArchiveB64"),
+            live_src,
+            val.get("fallbackPads"),
+            require_live_on_fallback=True,
+        )
+        unpack_ms = (time.perf_counter() - t_unpack0) * 1000.0
 
-        has_libs = False
-        snapshot_file = out_path / f"{safe_slug}.epcb2"
-        b64_data = val.get("projectArchiveB64")
-        if isinstance(b64_data, str) and b64_data:
-            try:
-                raw_zip = base64.b64decode(b64_data)
-                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
-                    epru_entry = next((n for n in zf.namelist() if n.lower().endswith(".epru")), None)
-                    if epru_entry:
-                        epru_text = zf.read(epru_entry).decode("utf-8", errors="replace")
-                        merged = _merge_epru_libs_with_live_pcb(epru_text, live_src)
-                        snapshot_file = out_path / f"{safe_slug}.epru"
-                        snapshot_file.write_text(merged, encoding="utf-8", newline="\n")
-                        has_libs = True
-            except Exception:
-                has_libs = False
-
-        if not has_libs:
-            if not live_src.strip():
-                raise RuntimeError("嘉立创EDA 返回了空的活跃 PCB 文档内容。")
-            extra_pad_lines: list[str] = []
-            if '"docType":"FOOTPRINT"' not in live_src and isinstance(val.get("fallbackPads"), list):
-                base_t = 900000
-                for idx_p, fp in enumerate(val["fallbackPads"]):
-                    if not isinstance(fp, dict):
-                        continue
-                    pid = str(fp.get("id") or f"live_pad_{idx_p}")
-                    outer = json.dumps({"type": "PAD", "ticket": base_t + idx_p, "id": pid}, separators=(",", ":"))
-                    inner = json.dumps(
-                        {
-                            "netName": str(fp.get("net") or ""),
-                            "layerId": int(fp.get("layer") or 1),
-                            "num": str(fp.get("num") or ""),
-                            "centerX": float(fp.get("x") or 0.0),
-                            "centerY": float(fp.get("y") or 0.0),
-                            "padAngle": float(fp.get("rot") or 0.0),
-                            "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0},
-                        },
-                        separators=(",", ":"),
-                    )
-                    extra_pad_lines.append(f"{outer}||{inner}|")
-            full_text = live_src.rstrip("\n") + ("\n" + "\n".join(extra_pad_lines) if extra_pad_lines else "") + "\n"
-            snapshot_file.write_text(full_text, encoding="utf-8", newline="\n")
-
-        by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
-        clearance_errs = by_cat.get("Clearance Error", 0)
         drc_ran = bool(val.get("drcRan"))
+        if drc_ran:
+            drc_passed, by_cat, total_leaf = _derive_drc_passed(
+                val.get("drcDetail"),
+                explicit_drc_ok=val.get("drcOk"),
+            )
+        else:
+            drc_passed, by_cat, total_leaf = False, {}, 0
+        clearance_errs = by_cat.get("Clearance Error", 0)
         drc_res = NativeDrcResult(
             ran=drc_ran,
-            passed=drc_ran and bool(val.get("drcOk")),
-            summary=f"totalErrors={total_leaf}, clearanceErrors={clearance_errs}, byCategory={by_cat}",
+            passed=drc_ran and drc_passed,
+            summary=(
+                f"totalErrors={total_leaf}, clearanceErrors={clearance_errs}, byCategory={by_cat}"
+                if drc_ran
+                else "skipped (run_drc=False)"
+            ),
             clearance_error_count=clearance_errs,
             total_leaf_errors=total_leaf,
             by_category=by_cat,
         )
-        return ActiveSnapshotResult(
+        total_ms = (time.perf_counter() - t_total0) * 1000.0
+        result = ActiveSnapshotResult(
             session_id=sid,
             window_title=title,
             project_name=str(raw_proj_name),
@@ -210,7 +192,23 @@ class _LcedaLiveCanvasMixin:
             snapshot_path=str(snapshot_file),
             has_embedded_libraries=has_libs,
             native_drc=drc_res,
+            cache_hit=False,
+            timing_breakdown_ms={
+                "session_resolve_ms": round(pre_resolve_ms + invoke_resolve_ms, 2),
+                "invoke_ms": round(invoke_ms, 2),
+                "unpack_merge_ms": round(unpack_ms, 2),
+                "total_ms": round(total_ms, 2),
+            },
         )
+        _store_cached_pcb_snapshot(
+            self,
+            sid,
+            bool(run_drc),
+            project_uuid=proj_uuid,
+            result=result,
+            snapshot_bytes=snap_bytes,
+        )
+        return result
 
     def highlight_in_active_pcb(
         self,
@@ -224,24 +222,7 @@ class _LcedaLiveCanvasMixin:
         session_id: str | None = None,
     ) -> HighlightResult:
         """Select, highlight, place non-destructive radar markers, and zoom camera in the active EasyEDA PCB window."""
-        sessions = [s for s in self.list_sessions() if s.get("status") == "alive"]
-        chosen: dict[str, Any] | None = None
-        if session_id:
-            chosen = next((s for s in sessions if str(s.get("sessionId")) == str(session_id)), None)
-            if chosen is None:
-                raise RuntimeError(f"指定的嘉立创EDA会话 '{session_id}' 未运行。当前在线会话: {sessions}")
-        else:
-            gui_user = [s for s in sessions if not s.get("headless", False) and s.get("origin") == "user"]
-            gui_any = [s for s in sessions if not s.get("headless", False)]
-            chosen = (gui_user or gui_any or sessions or [None])[0]
-
-        if chosen is None:
-            raise RuntimeError(
-                "未检测到正在运行的嘉立创EDA客户端窗口。请先在嘉立创EDA (V4.1.70+) 中打开目标工程。"
-            )
-
-        sid = str(chosen["sessionId"])
-        title = str(chosen.get("title") or "")
+        t_total0 = time.perf_counter()
         des_list = [str(d).strip() for d in (designators or []) if str(d).strip()]
         net_list = [str(n).strip() for n in (nets or []) if str(n).strip()]
         pid_list = [str(p).strip() for p in (primitive_ids or []) if str(p).strip()]
@@ -489,8 +470,10 @@ class _LcedaLiveCanvasMixin:
         }}
 
         let viewport = null;
+        let usedScaleRatio = null;
         if (!Number.isNaN(focusX) && !Number.isNaN(focusY)) {{
           const scaleRatio = Math.max(9, Math.min(65, Math.round(13500 / Math.max(focusSpan, 200))));
+          usedScaleRatio = scaleRatio;
           try {{
             const zb = await eda.dmt_EditorControl.zoomTo(focusX, focusY, scaleRatio, tabId);
             if (zb && typeof zb === 'object') {{
@@ -518,7 +501,10 @@ class _LcedaLiveCanvasMixin:
           matchedNets.length ? ('网络 ' + matchedNets.join(',')) : '',
           req.locationMil ? ('坐标 (' + req.locationMil[0] + ',' + req.locationMil[1] + ') mil') : ''
         ].filter(Boolean).join(' | ');
-        const toastTxt = req.message || ('RF-Pilot 已定位高亮: ' + (autoLabel || (selectedCount + ' 个图元')));
+        const toastTxt = req.message || (
+          'RF-Pilot: 无损临时雷达定位（未改动铜皮，支持一键清除或 Ctrl+Z）'
+          + (autoLabel ? (' — ' + autoLabel) : (' — ' + selectedCount + ' 个图元'))
+        );
         const toastShown = showToast(toastTxt, 'warn');
 
         return {{
@@ -529,10 +515,15 @@ class _LcedaLiveCanvasMixin:
           matchedNets: matchedNets,
           markerCount: markers.length,
           viewport,
+          focusMil: (!Number.isNaN(focusX) && !Number.isNaN(focusY)) ? [focusX, focusY] : null,
+          focusSpanMil: focusSpan,
+          scaleRatio: usedScaleRatio,
           toastShown
         }};
         """
-        res = self.invoke(sid, js, timeout=35)
+        t_inv0 = time.perf_counter()
+        sid, title, res, resolve_ms = self._invoke_session_fast(session_id, js, timeout=35)
+        invoke_ms = max(0.0, (time.perf_counter() - t_inv0) * 1000.0 - resolve_ms)
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
             err = val.get("error") or res
@@ -542,8 +533,24 @@ class _LcedaLiveCanvasMixin:
         m_des = [str(x) for x in (val.get("matchedDesignators") or [])]
         m_nets = [str(x) for x in (val.get("matchedNets") or [])]
         mk_cnt = int(val.get("markerCount") or 0)
-        vp = val.get("viewport") if isinstance(val.get("viewport"), dict) else None
+        raw_focus = val.get("focusMil")
+        focus_xy: tuple[float, float] | None = (
+            (float(raw_focus[0]), float(raw_focus[1]))
+            if isinstance(raw_focus, list) and len(raw_focus) >= 2
+            else (
+                (float(location_mil[0]), float(location_mil[1]))
+                if location_mil is not None
+                else None
+            )
+        )
+        vp = _normalize_viewport_region_mil(
+            val.get("viewport") if isinstance(val.get("viewport"), dict) else None,
+            focus_xy,
+            focus_span_mil=val.get("focusSpanMil"),
+            scale_ratio=val.get("scaleRatio"),
+        )
         pcb_name = str(val.get("pcbName") or "PCB")
+        total_ms = (time.perf_counter() - t_total0) * 1000.0
         return HighlightResult(
             ok=True,
             session_id=sid,
@@ -559,6 +566,11 @@ class _LcedaLiveCanvasMixin:
                 f"已在 [{title}] 画布定位高亮: 选中图元={sel_cnt}, 器件={m_des}, "
                 f"网络={m_nets}, 雷达标记={mk_cnt}, 视口={vp}"
             ),
+            timing_breakdown_ms={
+                "session_resolve_ms": round(resolve_ms, 2),
+                "lceda_ipc_ms": round(invoke_ms, 2),
+                "total_ms": round(total_ms, 2),
+            },
         )
 
     def apply_live_canvas_operations(
@@ -572,18 +584,26 @@ class _LcedaLiveCanvasMixin:
         save_after: bool = False,
     ) -> dict[str, Any]:
         """Execute collision-checked PCB surgeries directly on the active EasyEDA canvas (with backup & Ctrl+Z support)."""
-        chosen = self._pick_alive_session(session_id)
-        if chosen is None:
-            raise RuntimeError(
-                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
-            )
-        sid = str(chosen["sessionId"])
-        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
+        explicit_sid = bool(session_id is not None and str(session_id).strip())
+        if explicit_sid:
+            sid = str(session_id).strip()
+            title = get_cached_session_title(sid)
+        else:
+            chosen = self._pick_alive_session(None, use_cache=True)
+            if chosen is None:
+                raise RuntimeError(
+                    "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
+                )
+            sid = str(chosen["sessionId"])
+            title = str(chosen.get("title") or chosen.get("windowTitle") or "")
 
-        # 1. Always export a safety backup snapshot BEFORE modifying live canvas
+        # 1. Invalidate snapshot cache & always export a fresh safety backup BEFORE modifying live canvas
+        invalidate_live_snapshot_cache(sid)
         bdir = Path(backup_dir)
         bdir.mkdir(parents=True, exist_ok=True)
         backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
+        if not title:
+            title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
 
         payload = {
             "componentMoves": operations.get("component_moves") or [],
@@ -936,8 +956,10 @@ class _LcedaLiveCanvasMixin:
         let drcDetail = null;
         if (ops.runDrc) {{
           try {{
-            drcOk = await eda.pcb_Drc.check(true, false, false);
             drcDetail = await eda.pcb_Drc.check(true, false, true);
+            drcOk = (typeof drcDetail === 'boolean')
+              ? drcDetail
+              : (Array.isArray(drcDetail) && drcDetail.every(c => !c || !Array.isArray(c.list) || c.list.every(s => s && Array.isArray(s.list) && s.list.length === 0)));
           }} catch (e) {{}}
         }}
 
@@ -992,12 +1014,20 @@ class _LcedaLiveCanvasMixin:
           drcDetail
         }};
         """
-        res = self.invoke(sid, js, timeout=90)
+        try:
+            sid, inv_title, res, _ = self._invoke_session_fast(sid, js, timeout=90)
+        finally:
+            invalidate_live_snapshot_cache(sid)
+        if not title and inv_title:
+            title = inv_title
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
             raise RuntimeError(f"嘉立创EDA 画布实时修改失败: {val.get('errors') or val.get('error') or res}")
 
-        by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
+        drc_passed, by_cat, total_leaf = _derive_drc_passed(
+            val.get("drcDetail"),
+            explicit_drc_ok=val.get("drcOk"),
+        )
         return {
             "ok": True,
             "saved": bool(val.get("saved", False)),
@@ -1017,7 +1047,7 @@ class _LcedaLiveCanvasMixin:
             "repour_executed": bool(val.get("repourOk")),
             "native_drc": {
                 "ran": bool(run_drc),
-                "passed": bool(val.get("drcOk")),
+                "passed": bool(run_drc) and drc_passed,
                 "clearance_error_count": by_cat.get("Clearance Error", 0),
                 "total_leaf_errors": total_leaf,
                 "by_category": by_cat,
@@ -1033,17 +1063,25 @@ class _LcedaLiveCanvasMixin:
         run_drc: bool = True,
     ) -> dict[str, Any]:
         """Synchronize component attributes across BOTH Schematic & PCB in an open EasyEDA window + run native ERC & DRC."""
-        chosen = self._pick_alive_session(session_id)
-        if chosen is None:
-            raise RuntimeError(
-                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
-            )
-        sid = str(chosen["sessionId"])
-        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
+        explicit_sid = bool(session_id is not None and str(session_id).strip())
+        if explicit_sid:
+            sid = str(session_id).strip()
+            title = get_cached_session_title(sid)
+        else:
+            chosen = self._pick_alive_session(None, use_cache=True)
+            if chosen is None:
+                raise RuntimeError(
+                    "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
+                )
+            sid = str(chosen["sessionId"])
+            title = str(chosen.get("title") or chosen.get("windowTitle") or "")
 
+        invalidate_live_snapshot_cache(sid)
         bdir = Path(backup_dir)
         bdir.mkdir(parents=True, exist_ok=True)
         backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
+        if not title:
+            title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
 
         req_payload = {
             "replacements": replacements,
@@ -1149,8 +1187,10 @@ class _LcedaLiveCanvasMixin:
           }}
           if (req.runDrc && eda.pcb_Drc && eda.pcb_Drc.check) {{
             try {{
-              drcOk = Boolean(await eda.pcb_Drc.check(true, false, false));
               drcDetail = await eda.pcb_Drc.check(true, false, true);
+              drcOk = (typeof drcDetail === 'boolean')
+                ? drcDetail
+                : (Array.isArray(drcDetail) && drcDetail.every(c => !c || !Array.isArray(c.list) || c.list.every(s => s && Array.isArray(s.list) && s.list.length === 0)));
             }} catch (e) {{}}
           }}
         }}
@@ -1177,13 +1217,21 @@ class _LcedaLiveCanvasMixin:
           drcDetail
         }};
         """
-        res = self.invoke(sid, js, timeout=90)
+        try:
+            sid, inv_title, res, _ = self._invoke_session_fast(sid, js, timeout=90)
+        finally:
+            invalidate_live_snapshot_cache(sid)
+        if not title and inv_title:
+            title = inv_title
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
             raise RuntimeError(f"嘉立创EDA 原理图+PCB 实时器件属性同步失败: {val.get('error') or res}")
 
         erc_err, erc_warn, erc_rules, erc_viols = _summarize_erc_detail(val.get("ercDetail"))
-        drc_cat, drc_leaf = _flatten_drc_categories(val.get("drcDetail"))
+        drc_passed, drc_cat, drc_leaf = _derive_drc_passed(
+            val.get("drcDetail"),
+            explicit_drc_ok=val.get("drcOk"),
+        )
         return {
             "ok": True,
             "session_id": sid,
@@ -1204,7 +1252,7 @@ class _LcedaLiveCanvasMixin:
             },
             "native_drc": {
                 "ran": bool(run_drc),
-                "passed": bool(val.get("drcOk")),
+                "passed": bool(run_drc) and drc_passed,
                 "clearance_error_count": drc_cat.get("Clearance Error", 0),
                 "total_leaf_errors": drc_leaf,
                 "by_category": drc_cat,
@@ -1215,37 +1263,63 @@ class _LcedaLiveCanvasMixin:
         self,
         output_dir: str | Path,
         session_id: str | None = None,
+        run_drc: bool = True,
+        force_refresh: bool = False,
+        ttl_sec: float = _LIVE_SNAPSHOT_CACHE_TTL_SEC,
+        allow_pcb_snapshot_reuse: bool = False,
     ) -> ActiveProjectSnapshotResult:
         """Read-only snapshot capturing BOTH active PCB and all active schematic pages from an open EasyEDA session."""
-        chosen = self._pick_alive_session(session_id)
-        if chosen is None:
-            if session_id:
-                raise RuntimeError(f"Requested EasyEDA session '{session_id}' is not alive.")
-            raise RuntimeError(
-                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA (V4.1.70+) 中打开目标工程窗口。"
-            )
+        t_total0 = time.perf_counter()
+        t_res0 = time.perf_counter()
+        explicit_sid = bool(session_id is not None and str(session_id).strip())
+        if explicit_sid:
+            target_sid = str(session_id).strip()
+        else:
+            chosen = self._pick_alive_session(None, use_cache=True)
+            if chosen is None:
+                raise RuntimeError(
+                    "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA (V4.1.70+) 中打开目标工程窗口。"
+                )
+            target_sid = str(chosen["sessionId"])
+        pre_resolve_ms = (time.perf_counter() - t_res0) * 1000.0
 
-        sid = str(chosen["sessionId"])
-        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
-        js = """
-        for (let _try = 0; _try < 30; _try++) {
+        if not force_refresh:
+            cached = _get_cached_project_snapshot(
+                self,
+                target_sid,
+                bool(run_drc),
+                output_dir,
+                ttl_sec=ttl_sec,
+                session_resolve_ms=pre_resolve_ms,
+                allow_pcb_snapshot_reuse=allow_pcb_snapshot_reuse,
+            )
+            if cached is not None:
+                return cached
+
+        run_drc_js = "true" if run_drc else "false"
+        js = (
+            _JS_FETCH_ARCHIVE_HELPER
+            + _JS_FALLBACK_PADS_HELPER
+            + _JS_DRC_LEAF_HELPER
+            + f"""
+        for (let _try = 0; _try < 30; _try++) {{
           let _pcbs = [];
           let _schs = [];
           let _bds = [];
-          try {
+          try {{
             if (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo) _pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
-          } catch (_eP) { _pcbs = []; }
-          try {
+          }} catch (_eP) {{ _pcbs = []; }}
+          try {{
             if (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo) _schs = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
-          } catch (_eS) { _schs = []; }
-          try {
+          }} catch (_eS) {{ _schs = []; }}
+          try {{
             if (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo) _bds = (await eda.dmt_Board.getAllBoardsInfo()) || [];
-          } catch (_eB) { _bds = []; }
+          }} catch (_eB) {{ _bds = []; }}
           const _expectsPcb = Array.isArray(_bds) && _bds.some(b => b && b.pcb && b.pcb.uuid);
           if (Array.isArray(_pcbs) && _pcbs.length > 0 && ((Array.isArray(_schs) && _schs.length > 0) || _try >= 4)) break;
           if (!_expectsPcb && Array.isArray(_schs) && _schs.length > 0 && _try >= 6) break;
           await new Promise(r => setTimeout(r, 600));
-        }
+        }}
         const initDoc = (eda.dmt_SelectControl && eda.dmt_SelectControl.getCurrentDocumentInfo)
           ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
           : null;
@@ -1262,21 +1336,7 @@ class _LcedaLiveCanvasMixin:
           ? ((await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [])
           : [];
 
-        let projectArchiveB64 = null;
-        let projectArchiveName = null;
-        try {
-          const pf = await eda.sys_FileManager.getProjectFile();
-          if (pf && pf.arrayBuffer) {
-            projectArchiveName = pf.name || null;
-            const ab = await pf.arrayBuffer();
-            const bytes = new Uint8Array(ab);
-            const chunks = [];
-            for (let i = 0; i < bytes.length; i += 8192) {
-              chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
-            }
-            projectArchiveB64 = btoa(chunks.join(''));
-          }
-        } catch (e) {}
+        const arch = await _fetchProjectArchive(projInfo);
 
         let targetPcb = null;
         let livePcbSource = '';
@@ -1284,88 +1344,85 @@ class _LcedaLiveCanvasMixin:
         let drcRan = false;
         let drcOk = false;
         let drcDetail = [];
-        if (pcbs.length > 0) {
+        if (pcbs.length > 0) {{
           targetPcb = (initDoc && initDoc.documentType === 3)
             ? (pcbs.find(p => p.uuid === initDoc.uuid) || pcbs[0])
             : pcbs[0];
-          if (!initDoc || initDoc.documentType !== 3 || initDoc.uuid !== targetPcb.uuid) {
+          if (!initDoc || initDoc.documentType !== 3 || initDoc.uuid !== targetPcb.uuid) {{
             await eda.dmt_EditorControl.openDocument(targetPcb.uuid);
             await new Promise(r => setTimeout(r, 500));
-          }
+          }}
           livePcbSource = (await eda.sys_FileManager.getDocumentSource()) || '';
-          try {
-            drcOk = Boolean(await eda.pcb_Drc.check(true, false, false));
-            drcDetail = await eda.pcb_Drc.check(true, false, true);
-            drcRan = true;
-          } catch (e) {}
-          if (!projectArchiveB64) {
-            try {
-              const rawPads = await eda.pcb_PrimitivePad.getAll();
-              if (Array.isArray(rawPads)) {
-                fallbackPads = rawPads.slice(0, 4000).map(p => ({
-                  id: p.getState_PrimitiveId ? p.getState_PrimitiveId() : '',
-                  net: p.getState_Net ? p.getState_Net() : '',
-                  layer: p.getState_Layer ? p.getState_Layer() : 1,
-                  num: p.getState_PadNumber ? String(p.getState_PadNumber()) : '',
-                  x: p.getState_X ? Number(p.getState_X()) : 0,
-                  y: p.getState_Y ? Number(p.getState_Y()) : 0,
-                  rot: p.getState_Rotation ? Number(p.getState_Rotation()) : 0
-                }));
-              }
-            } catch (e) {}
-          }
-        }
+          if ({run_drc_js}) {{
+            try {{
+              drcDetail = await eda.pcb_Drc.check(true, false, true);
+              drcOk = _drcPassedFromDetail(drcDetail);
+              drcRan = true;
+            }} catch (e) {{}}
+          }}
+          if (!arch.b64) {{
+            fallbackPads = await _extractFallbackPads();
+          }}
+        }}
 
         const schPages = [];
-        for (const pg of schPagesInfo) {
-          try {
+        for (const pg of schPagesInfo) {{
+          try {{
             await eda.dmt_EditorControl.openDocument(pg.uuid);
             await new Promise(r => setTimeout(r, 320));
             const src = (await eda.sys_FileManager.getDocumentSource()) || '';
             let compCnt = 0;
             let wireCnt = 0;
-            try { compCnt = ((await eda.sch_PrimitiveComponent.getAll()) || []).length; } catch (e) {}
-            try { wireCnt = ((await eda.sch_PrimitiveWire.getAll()) || []).length; } catch (e) {}
-            schPages.push({
+            try {{ compCnt = ((await eda.sch_PrimitiveComponent.getAll()) || []).length; }} catch (e) {{}}
+            try {{ wireCnt = ((await eda.sch_PrimitiveWire.getAll()) || []).length; }} catch (e) {{}}
+            schPages.push({{
               uuid: pg.uuid,
               name: pg.name || 'P1',
               schematicUuid: pg.parentSchematicUuid || pg.schematicUuid || '',
               source: src,
               componentCount: compCnt,
               wireCount: wireCnt
-            });
-          } catch (e) {}
-        }
+            }});
+          }} catch (e) {{}}
+        }}
 
-        if (initDoc && initDoc.uuid) {
-          try { await eda.dmt_EditorControl.openDocument(initDoc.uuid); } catch (e) {}
-        }
+        if (initDoc && initDoc.uuid) {{
+          try {{ await eda.dmt_EditorControl.openDocument(initDoc.uuid); }} catch (e) {{}}
+        }}
 
-        return {
+        return {{
           ok: true,
           projectInfo: projInfo,
-          boards: boards.map(b => ({
+          boards: boards.map(b => ({{
             name: b.name || '',
             schematicUuid: b.schematic ? b.schematic.uuid : '',
             pcbUuid: b.pcb ? b.pcb.uuid : ''
-          })),
+          }})),
           pcbInfo: targetPcb,
           livePcbSource,
-          projectArchiveName,
-          projectArchiveB64,
+          projectArchiveName: arch.name,
+          projectArchiveB64: arch.b64,
           fallbackPads,
           schPages,
           drcRan,
           drcOk,
           drcDetail
-        };
+        }};
         """
-        res = self.invoke(sid, js, timeout=90)
+        )
+        t_inv0 = time.perf_counter()
+        sid, title, res, invoke_resolve_ms = self._invoke_session_fast(
+            target_sid if explicit_sid else None,
+            js,
+            timeout=90,
+        )
+        invoke_ms = max(0.0, (time.perf_counter() - t_inv0) * 1000.0 - invoke_resolve_ms)
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
             err = val.get("error") or res
             raise RuntimeError(f"只读抓取活跃嘉立创EDA工程快照失败: {err}")
 
+        t_unpack0 = time.perf_counter()
         proj_info = val.get("projectInfo") or {}
         pcb_info = val.get("pcbInfo") or {}
         raw_proj_name = (
@@ -1377,57 +1434,23 @@ class _LcedaLiveCanvasMixin:
         safe_slug = re.sub(r"[^\w\-.]+", "_", str(raw_proj_name)).strip("_") or "active_project"
         pcb_name = str(pcb_info.get("name") or "")
         pcb_uuid = str(pcb_info.get("uuid") or "")
+        proj_uuid = str(proj_info.get("uuid") or "")
         live_src = str(val.get("livePcbSource") or "")
 
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
-
-        has_libs = False
-        snapshot_file = out_path / f"{safe_slug}.epcb2"
-        pcb_snapshot_path = ""
-        b64_data = val.get("projectArchiveB64")
-        if isinstance(b64_data, str) and b64_data:
-            try:
-                raw_zip = base64.b64decode(b64_data)
-                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
-                    epru_entry = next((n for n in zf.namelist() if n.lower().endswith(".epru")), None)
-                    if epru_entry:
-                        epru_text = zf.read(epru_entry).decode("utf-8", errors="replace")
-                        merged = _merge_epru_libs_with_live_pcb(epru_text, live_src) if live_src.strip() else epru_text
-                        snapshot_file = out_path / f"{safe_slug}.epru"
-                        snapshot_file.write_text(merged, encoding="utf-8", newline="\n")
-                        pcb_snapshot_path = str(snapshot_file)
-                        has_libs = True
-            except Exception:
-                has_libs = False
-
-        if not has_libs and live_src.strip():
-            extra_pad_lines: list[str] = []
-            if '"docType":"FOOTPRINT"' not in live_src and isinstance(val.get("fallbackPads"), list):
-                base_t = 900000
-                for idx_p, fp in enumerate(val["fallbackPads"]):
-                    if not isinstance(fp, dict):
-                        continue
-                    pid = str(fp.get("id") or f"live_pad_{idx_p}")
-                    outer = json.dumps({"type": "PAD", "ticket": base_t + idx_p, "id": pid}, separators=(",", ":"))
-                    inner = json.dumps(
-                        {
-                            "netName": str(fp.get("net") or ""),
-                            "layerId": int(fp.get("layer") or 1),
-                            "num": str(fp.get("num") or ""),
-                            "centerX": float(fp.get("x") or 0.0),
-                            "centerY": float(fp.get("y") or 0.0),
-                            "padAngle": float(fp.get("rot") or 0.0),
-                            "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0},
-                        },
-                        separators=(",", ":"),
-                    )
-                    extra_pad_lines.append(f"{outer}||{inner}|")
-            full_text = live_src.rstrip("\n") + ("\n" + "\n".join(extra_pad_lines) if extra_pad_lines else "") + "\n"
-            snapshot_file.write_text(full_text, encoding="utf-8", newline="\n")
-            pcb_snapshot_path = str(snapshot_file)
+        snapshot_file, has_libs, pcb_bytes = _materialize_pcb_snapshot_file(
+            out_path,
+            safe_slug,
+            val.get("projectArchiveB64"),
+            live_src,
+            val.get("fallbackPads"),
+            require_live_on_fallback=False,
+        )
+        pcb_snapshot_path = str(snapshot_file) if (has_libs or live_src.strip()) else ""
 
         sch_pages_meta: list[dict[str, Any]] = []
+        sch_files_cache: list[tuple[int, str, bytes]] = []
         for idx_s, pg in enumerate(val.get("schPages") or []):
             if not isinstance(pg, dict):
                 continue
@@ -1436,7 +1459,9 @@ class _LcedaLiveCanvasMixin:
             pg_src = str(pg.get("source") or "")
             pg_file = out_path / f"{safe_slug}_sch_{idx_s + 1}_{pg_slug}.esch2"
             if pg_src.strip():
-                pg_file.write_text(pg_src.rstrip("\n") + "\n", encoding="utf-8", newline="\n")
+                pg_bytes = (pg_src.rstrip("\n") + "\n").encode("utf-8")
+                pg_file.write_bytes(pg_bytes)
+                sch_files_cache.append((len(sch_pages_meta), pg_file.name, pg_bytes))
             sch_pages_meta.append(
                 {
                     "uuid": str(pg.get("uuid") or ""),
@@ -1449,22 +1474,34 @@ class _LcedaLiveCanvasMixin:
             )
         if not has_libs and not live_src.strip() and sch_pages_meta and sch_pages_meta[0]["source_path"]:
             snapshot_file = Path(sch_pages_meta[0]["source_path"])
+        unpack_ms = (time.perf_counter() - t_unpack0) * 1000.0
 
         drc_res: NativeDrcResult | None = None
         if pcb_uuid:
-            by_cat, total_leaf = _flatten_drc_categories(val.get("drcDetail"))
-            clearance_errs = by_cat.get("Clearance Error", 0)
             drc_ran = bool(val.get("drcRan"))
+            if drc_ran:
+                drc_passed, by_cat, total_leaf = _derive_drc_passed(
+                    val.get("drcDetail"),
+                    explicit_drc_ok=val.get("drcOk"),
+                )
+            else:
+                drc_passed, by_cat, total_leaf = False, {}, 0
+            clearance_errs = by_cat.get("Clearance Error", 0)
             drc_res = NativeDrcResult(
                 ran=drc_ran,
-                passed=drc_ran and bool(val.get("drcOk")),
-                summary=f"totalErrors={total_leaf}, clearanceErrors={clearance_errs}, byCategory={by_cat}",
+                passed=drc_ran and drc_passed,
+                summary=(
+                    f"totalErrors={total_leaf}, clearanceErrors={clearance_errs}, byCategory={by_cat}"
+                    if drc_ran
+                    else "skipped (run_drc=False)"
+                ),
                 clearance_error_count=clearance_errs,
                 total_leaf_errors=total_leaf,
                 by_category=by_cat,
             )
 
-        return ActiveProjectSnapshotResult(
+        total_ms = (time.perf_counter() - t_total0) * 1000.0
+        result = ActiveProjectSnapshotResult(
             session_id=sid,
             window_title=title,
             project_name=str(raw_proj_name),
@@ -1476,4 +1513,21 @@ class _LcedaLiveCanvasMixin:
             schematic_pages=sch_pages_meta,
             boards=list(val.get("boards") or []),
             native_drc=drc_res,
+            cache_hit=False,
+            timing_breakdown_ms={
+                "session_resolve_ms": round(pre_resolve_ms + invoke_resolve_ms, 2),
+                "invoke_ms": round(invoke_ms, 2),
+                "unpack_merge_ms": round(unpack_ms, 2),
+                "total_ms": round(total_ms, 2),
+            },
         )
+        _store_cached_project_snapshot(
+            self,
+            sid,
+            bool(run_drc),
+            project_uuid=proj_uuid,
+            result=result,
+            pcb_bytes=pcb_bytes if pcb_snapshot_path else None,
+            sch_files=sch_files_cache,
+        )
+        return result

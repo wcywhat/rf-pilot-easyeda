@@ -19,26 +19,35 @@ Implements advanced SI/EMC grounding & return-current physics:
    - `HS_VIA_MISSING_RETURN_VIA`: checks `GND<->GND` layer transitions for a nearby return via (`<= 90 mil`).
    - `HS_VIA_REF_PLANE_CHANGE_NO_STITCH_CAP`: checks `GND<->PWR` reference-plane transitions (e.g. L1[ref L2=GND]
      -> L4[ref L3=3V3]) for a nearby high-frequency stitching decoupling capacitor (`<= 180 mil`)!
+5. Ground-plane integrity & stitching-via referee (`audit_ground_plane_integrity`):
+   - `DUPLICATE_OVERLAPPING_POUR`: flags redundant heavily overlapping same-net pours on the same copper layer
+     (and highlights pour outlines grossly exceeding the board outline).
+   - `GND_PLANES_NO_STITCHING_VIAS`: flags multi-layer substantial ground pours with zero GND stitching vias.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
 from rf_pilot.eprj3.geometry import (
     arc_to_linestring,
+    build_layer_any_ground_geometry,
     build_layer_copper_geometry,
     build_layer_ground_domains,
     is_ground_net_name,
     pad_to_geometry,
+    parse_complex_polygon,
 )
 from rf_pilot.eprj3.parser import MIL_TO_MM, ArcPrimitive, LinePrimitive, PcbDocument
+from .outline_geom import build_board_outline_polygon
 from .pi_emc import _is_power_net
 from .rf_chain import RF_TRANSCEIVER_KEYWORDS, _build_comp_net_maps, _extract_device_name
 from .rlc_audit import (
@@ -818,5 +827,275 @@ def audit_high_speed_return_paths(doc: PcbDocument) -> list[GroundingSiIssue]:
                             },
                         )
                     )
+
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# 4. Ground-Plane Integrity Audit (Duplicate Overlapping Pours & Stitching Vias)
+# ---------------------------------------------------------------------------
+def _natural_pour_sort_key(label: str) -> list[tuple[int, int | str]]:
+    """Sort pour names naturally so POUR2 precedes POUR12."""
+    parts = re.split(r"(\d+)", label.strip().upper())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+
+
+def _native_drc_connection_clean(native_drc: dict[str, Any] | Any | None) -> bool:
+    """Return True iff EasyEDA native DRC ran and reported zero connection / unrouted / incomplete net errors."""
+    if native_drc is None:
+        return False
+    is_d = isinstance(native_drc, dict)
+    if not (bool(native_drc.get("ran", False)) if is_d else bool(getattr(native_drc, "ran", False))):
+        return False
+    by_cat = (native_drc.get("by_category") if is_d else getattr(native_drc, "by_category", None)) or {}
+    if not isinstance(by_cat, dict):
+        return True
+    for k in ("Connection Error", "Unrouted Net", "Incomplete Net"):
+        if int(by_cat.get(k, 0) or 0) != 0:
+            return False
+    for k, v in by_cat.items():
+        ku = str(k).strip().lower()
+        if int(v or 0) != 0 and any(
+            t in ku for t in ("connection error", "unrouted", "incomplete net", "incomplete connection", "未连接", "飞线")
+        ):
+            return False
+    return True
+
+
+def reconcile_unrouted_findings_with_native_drc(
+    report_or_findings: Any,
+    native_drc: dict[str, Any] | Any | None,
+    out_of_outline_designators: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> Any:
+    """Downgrade offline `UNROUTED_NET` to `INFO` + `NEEDS_MANUAL_CHECK` when native DRC confirms 0 Connection Errors
+    and none of the net's components sit outside the board outline.
+
+    Accepts a `PreflightReport`, a serialized report `dict`, or a `list` of findings (`PreflightFinding` / `dict`).
+    """
+    if not _native_drc_connection_clean(native_drc):
+        return report_or_findings
+
+    is_report_obj = hasattr(report_or_findings, "findings") and hasattr(report_or_findings, "bringup_ready")
+    is_report_dict = isinstance(report_or_findings, dict) and "findings" in report_or_findings
+    findings = (
+        report_or_findings.findings
+        if is_report_obj
+        else (report_or_findings.get("findings") or [])
+        if is_report_dict
+        else report_or_findings
+    )
+    out_upper = {str(d).strip().upper() for d in (out_of_outline_designators or ()) if str(d).strip()}
+    for f in findings:
+        f_code = f.get("code") if isinstance(f, dict) else getattr(f, "code", "")
+        if f_code == "COMPONENT_OUTSIDE_BOARD_OUTLINE":
+            f_des_list = f.get("designators") if isinstance(f, dict) else getattr(f, "designators", ())
+            out_upper.update(str(d).strip().upper() for d in (f_des_list or ()) if str(d).strip())
+
+    note = " [官方原生 DRC 交叉复核：Connection Error=0，离线铜皮连通图差异已降级为 INFO，建议人工复核]"
+    for f in findings:
+        is_d = isinstance(f, dict)
+        code = f.get("code") if is_d else getattr(f, "code", "")
+        sev = f.get("severity") if is_d else getattr(f, "severity", "")
+        if code != "UNROUTED_NET" or sev != "CRITICAL":
+            continue
+        des_list = (f.get("designators") if is_d else getattr(f, "designators", ())) or ()
+        if {str(d).strip().upper() for d in des_list if str(d).strip()} & out_upper:
+            continue
+        if is_d:
+            f["severity"] = "INFO"
+            f["confidence"] = "NEEDS_MANUAL_CHECK"
+            metrics_d = f.get("metrics") if isinstance(f.get("metrics"), dict) else {}
+            metrics_d["drc_cross_verified"] = True
+            f["metrics"] = metrics_d
+            if "官方原生 DRC" not in str(f.get("message") or ""):
+                f["message"] = str(f.get("message") or "") + note
+        else:
+            f.severity = "INFO"
+            f.confidence = "NEEDS_MANUAL_CHECK"
+            f.metrics["drc_cross_verified"] = True
+            if "官方原生 DRC" not in f.message:
+                f.message += note
+
+    if is_report_obj:
+        report_or_findings.confirmed_critical_count = sum(
+            1 for f in findings if f.severity == "CRITICAL" and f.confidence == "CONFIRMED"
+        )
+        report_or_findings.needs_manual_check_count = sum(
+            1 for f in findings if f.confidence == "NEEDS_MANUAL_CHECK"
+        )
+        report_or_findings.unrouted_net_count = sum(
+            1 for f in findings if f.category == "connectivity" and f.severity != "INFO"
+        )
+        report_or_findings.bringup_ready = report_or_findings.confirmed_critical_count == 0
+    elif is_report_dict:
+        crit_cnt = sum(
+            1
+            for f in findings
+            if (f.get("severity") if isinstance(f, dict) else f.severity) == "CRITICAL"
+            and (f.get("confidence") if isinstance(f, dict) else f.confidence) == "CONFIRMED"
+        )
+        report_or_findings["confirmed_critical_count"] = crit_cnt
+        report_or_findings["needs_manual_check_count"] = sum(
+            1 for f in findings if (f.get("confidence") if isinstance(f, dict) else f.confidence) == "NEEDS_MANUAL_CHECK"
+        )
+        report_or_findings["unrouted_net_count"] = sum(
+            1
+            for f in findings
+            if (f.get("category") if isinstance(f, dict) else f.category) == "connectivity"
+            and (f.get("severity") if isinstance(f, dict) else f.severity) != "INFO"
+        )
+        report_or_findings["bringup_ready"] = crit_cnt == 0
+    return report_or_findings
+
+
+def audit_ground_plane_integrity(doc: PcbDocument) -> list[GroundingSiIssue]:
+    """Audit copper-pour stacking duplication and multi-layer ground-plane stitching vias.
+
+    Rule A (`DUPLICATE_OVERLAPPING_POUR`, WARNING):
+      Flags copper layers carrying >= 2 heavily overlapping pours on the same net
+      (`intersection.area / min(a.area, b.area) >= 0.80`), noting oversized outlines (`> 1.20 * board_area`).
+    Rule B (`GND_PLANES_NO_STITCHING_VIAS`, WARNING):
+      Flags boards where >= 2 copper layers have substantial ground copper
+      (`area >= 0.30 * board_area` AND `>= 100,000 mil²`) yet total GND vias == 0.
+    """
+    issues: list[GroundingSiIssue] = []
+    copper_layers = doc.copper_layer_ids() or [1, 2]
+    copper_layer_set = set(copper_layers)
+
+    board_poly = build_board_outline_polygon(doc)
+    board_area = float(board_poly.area) if (board_poly is not None and not board_poly.is_empty) else 0.0
+
+    # --- Rule A: DUPLICATE_OVERLAPPING_POUR ---
+    pours_by_layer_net: dict[tuple[int, str], list[tuple[str, str, Polygon, float]]] = defaultdict(list)
+    for pid, pr in doc.pours.items():
+        net_disp = (pr.net_name or "").strip()
+        if not net_disp or pr.layer_id not in copper_layer_set:
+            continue
+        pg = parse_complex_polygon(pr.path)
+        if pg is None or pg.is_empty:
+            continue
+        if not pg.is_valid:
+            try:
+                pg = pg.buffer(0)
+            except (GEOSException, ValueError):
+                continue
+        if pg.is_empty or pg.area < 1000.0:
+            continue
+        label = (pr.name or pid).strip()
+        pours_by_layer_net[(pr.layer_id, net_disp.upper())].append((label, net_disp, pg, float(pg.area)))
+
+    for (lid, _unet), items in sorted(pours_by_layer_net.items()):
+        if len(items) < 2:
+            continue
+        bounds_list = [it[2].bounds for it in items]
+        ov_indices: set[int] = set()
+        max_ov_ratio = 0.0
+        for i in range(len(items)):
+            bi = bounds_list[i]
+            pg_i, area_i = items[i][2], items[i][3]
+            for j in range(i + 1, len(items)):
+                bj = bounds_list[j]
+                if bi[2] < bj[0] or bj[2] < bi[0] or bi[3] < bj[1] or bj[3] < bi[1]:
+                    continue
+                pg_j, area_j = items[j][2], items[j][3]
+                try:
+                    if not pg_i.intersects(pg_j):
+                        continue
+                    ov_area = float(pg_i.intersection(pg_j).area)
+                except (GEOSException, ValueError):
+                    continue
+                ratio = ov_area / max(min(area_i, area_j), 1.0)
+                if ratio >= 0.80:
+                    ov_indices.add(i)
+                    ov_indices.add(j)
+                    if ratio > max_ov_ratio:
+                        max_ov_ratio = ratio
+
+        if not ov_indices:
+            continue
+
+        ov_items = sorted((items[idx] for idx in ov_indices), key=lambda it: _natural_pour_sort_key(it[0]))
+        ov_names = [it[0] for it in ov_items]
+        display_net = ov_items[0][1]
+        oversized_names = [
+            it[0] for it in ov_items if board_area > 0.0 and it[3] > 1.20 * board_area
+        ]
+        max_board_ratio = (
+            max((it[3] / board_area for it in ov_items), default=0.0) if board_area > 0.0 else 0.0
+        )
+        c_pt = ov_items[0][2].centroid
+        oversized_note = ""
+        if oversized_names:
+            oversized_note = (
+                f"；且外框严重超出板框范围（最大达板面积 {max_board_ratio * 100:.0f}% > 120%："
+                f"{'/'.join(oversized_names)}）"
+            )
+        issues.append(
+            GroundingSiIssue(
+                code="DUPLICATE_OVERLAPPING_POUR",
+                severity="WARNING",
+                confidence="CONFIRMED",
+                category="emc_grounding",
+                message=(
+                    f"同层重复叠铜警告：L{lid} 层网络 '{display_net}' 存在 {len(ov_names)} 个高度重叠的重复铺铜区 "
+                    f"({'/'.join(ov_names)}，最高重叠率 {max_ov_ratio * 100:.0f}%){oversized_note}，"
+                    f"易造成铺铜优先级混乱、重铺耗时或孤岛异常，建议删除冗余铺铜并仅保留单个贴合板框内缩的完整铺铜"
+                ),
+                net_name=display_net,
+                location_mil=(round(c_pt.x, 1), round(c_pt.y, 1)),
+                metrics={
+                    "layer_id": lid,
+                    "net_name": display_net,
+                    "overlapping_pour_count": len(ov_names),
+                    "pour_names": ov_names,
+                    "max_overlap_ratio": round(max_ov_ratio, 3),
+                    "oversized_pour_names": oversized_names,
+                    "max_pour_to_board_ratio": round(max_board_ratio, 2) if board_area > 0.0 else None,
+                },
+            )
+        )
+
+    # --- Rule B: GND_PLANES_NO_STITCHING_VIAS ---
+    if board_poly is not None and not board_poly.is_empty and board_area > 0.0 and len(copper_layers) >= 2:
+        substantial_gnd_layers: list[tuple[int, float, float]] = []
+        for lid in copper_layers:
+            ggeom = build_layer_any_ground_geometry(doc, lid)
+            if ggeom.is_empty:
+                continue
+            eff_area = float(ggeom.area)
+            if eff_area > board_area:
+                try:
+                    eff_area = float(ggeom.intersection(board_poly).area)
+                except (GEOSException, ValueError):
+                    eff_area = min(eff_area, board_area)
+            if eff_area >= 0.30 * board_area and eff_area >= 100000.0:
+                substantial_gnd_layers.append((lid, round(100.0 * eff_area / board_area, 1), round(eff_area, 1)))
+
+        if len(substantial_gnd_layers) >= 2:
+            gnd_via_count = sum(1 for v in doc.vias.values() if is_ground_net_name(v.net_name))
+            if gnd_via_count == 0:
+                bc = board_poly.centroid
+                layer_summary = "、".join(f"L{lid} ({pct:.1f}%)" for lid, pct, _ in substantial_gnd_layers)
+                issues.append(
+                    GroundingSiIssue(
+                        code="GND_PLANES_NO_STITCHING_VIAS",
+                        severity="WARNING",
+                        confidence="CONFIRMED",
+                        category="emc_grounding",
+                        message=(
+                            f"多层地平面缺失缝合过孔：{layer_summary} 共 {len(substantial_gnd_layers)} 个铜层均存在大面积地铜，"
+                            f"但全板 GND 过孔数为 0！上下/内层地平面仅靠零散插件引脚互连会导致高频回流阻抗升高与腔体谐振，"
+                            f"建议按 <= λ/20 或 300~500 mil 网格均匀添加 GND 缝合过孔（并在芯片/连接器地焊盘旁就近打孔）"
+                        ),
+                        net_name="GND",
+                        location_mil=(round(bc.x, 1), round(bc.y, 1)),
+                        metrics={
+                            "gnd_via_count": 0,
+                            "gnd_layers": [lid for lid, _, _ in substantial_gnd_layers],
+                            "layer_coverage_pct": {f"L{lid}": pct for lid, pct, _ in substantial_gnd_layers},
+                            "board_area_mil2": round(board_area, 1),
+                        },
+                    )
+                )
 
     return issues

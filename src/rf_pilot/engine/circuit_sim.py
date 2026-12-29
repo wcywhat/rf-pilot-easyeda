@@ -736,12 +736,42 @@ def _nice_range(vals: list[np.ndarray], *, min_span: float, step_choices: tuple[
     return float(y_min), float(y_max), float(step)
 
 
+def _pick_bode_boxes(
+    freqs_hz: np.ndarray, ys_list: list[np.ndarray], x_fn: Any, y_fn: Any,
+    ml: int, pw: int, y0: int, y1: int, lw: int, lh: int, scale: int,
+    *, fc_pt: tuple[float, float] | None = None, callout_size: tuple[int, int] | None = None,
+) -> tuple[tuple[int, int], tuple[int, int] | None]:
+    """Choose curve- & legend-collision-free boxes (bottom-left preferred for LPF/BPF)."""
+    pts = [(float(x_fn(fx)), float(y_fn(fy))) for ys in ys_list for fx, fy in zip(freqs_hz, ys)]
+    pad = 8 * scale
+    _hits = lambda bx, by, bw, bh: sum(1 for px, py in pts if (bx - pad) <= px <= (bx + bw + pad) and (by - pad) <= py <= (by + bh + pad))
+    _ov = lambda a, b, g: not (a[2] + g < b[0] or b[2] + g < a[0] or a[3] + g < b[1] or b[3] + g < a[1])
+    corners = [(ml + 14 * scale, y1 - lh - 12 * scale), (ml + pw - lw - 14 * scale, y1 - lh - 12 * scale), (ml + 14 * scale, y0 + 12 * scale), (ml + pw - lw - 14 * scale, y0 + 12 * scale)]
+    lx, ly = min(corners, key=lambda c: _hits(c[0], c[1], lw, lh))
+    if fc_pt is None or callout_size is None:
+        return (lx, ly), None
+    xfc, ym3 = fc_pt
+    cw, ch = callout_size
+    leg_box = (lx, ly, lx + lw, ly + lh)
+    dot_box = (int(xfc) - 10 * scale, int(ym3) - 10 * scale, int(xfc) + 10 * scale, int(ym3) + 10 * scale)
+    cands = [(int(round(xfc)) - cw - 16 * scale, int(round(ym3)) + 16 * scale), (int(round(xfc)) - cw - 16 * scale, int(round(ym3)) - ch - 16 * scale), (int(round(xfc)) + 16 * scale, int(round(ym3)) + 16 * scale), (int(round(xfc)) + 16 * scale, int(round(ym3)) - ch - 16 * scale)]
+    best_c, best_cost = cands[0], 10**9
+    for cx0, cy0 in cands:
+        cx, cy = max(ml + 10 * scale, min(ml + pw - cw - 10 * scale, cx0)), max(y0 + 10 * scale, min(y1 - ch - 10 * scale, cy0))
+        cbox = (cx, cy, cx + cw, cy + ch)
+        cost = _hits(cx, cy, cw, ch) * 10 + (10000 if _ov(cbox, leg_box, 10 * scale) else 0) + (5000 if _ov(cbox, dot_box, 6 * scale) else 0)
+        if cost < best_cost:
+            best_c, best_cost = (cx, cy), cost
+    return (lx, ly), best_c
+
+
 def _prepare_bode_plot_layout(
     freqs_hz: np.ndarray, mag_db: np.ndarray, phase_deg: np.ndarray, metrics: dict[str, Any],
-    mod_mag_db: np.ndarray | None, mod_phase_deg: np.ndarray | None, engine_label: str, scale: int = 1,
+    mod_mag_db: np.ndarray | None, mod_phase_deg: np.ndarray | None, mod_metrics: dict[str, Any] | None,
+    engine_label: str, scale: int = 1,
 ) -> dict[str, Any]:
-    w, h, ml, mr = 1100 * scale, 760 * scale, 86 * scale, 36 * scale
-    top_y0, top_y1, bot_y0, bot_y1 = 92 * scale, 392 * scale, 442 * scale, 704 * scale
+    w, h, ml, mr = 1100 * scale, 760 * scale, 92 * scale, 36 * scale
+    top_y0, top_y1, bot_y0, bot_y1 = 104 * scale, 396 * scale, 446 * scale, 702 * scale
     pw = w - ml - mr
     f_min, f_max = float(freqs_hz[0]), float(freqs_hz[-1])
     lf_min, lf_max = math.log10(f_min), math.log10(f_max)
@@ -751,18 +781,33 @@ def _prepare_bode_plot_layout(
     dec_ticks = [10.0 ** p for p in range(p0, p1 + 1) if f_min * 0.999 <= 10.0 ** p <= f_max * 1.001] or [f_min, f_max]
     fc = metrics.get("cutoff_3db_hz")
     fc_str = _format_freq_label(fc) if fc else "N/A"
+    mfc_str = _format_freq_label(mod_metrics["cutoff_3db_hz"]) if (mod_metrics and mod_metrics.get("cutoff_3db_hz")) else "N/A"
+    x_fn = lambda f: ml + (math.log10(max(float(f), 1e-12)) - lf_min) / max(lf_max - lf_min, 1e-9) * pw
+    ym_fn = lambda v: top_y1 - (float(v) - m_min) / max(m_max - m_min, 1e-9) * (top_y1 - top_y0)
+    yp_fn = lambda v: bot_y1 - (float(v) - p_min) / max(p_max - p_min, 1e-9) * (bot_y1 - bot_y0)
+    has_fc = fc is not None and f_min <= fc <= f_max
+    fc_txt = f"-3 dB: {fc_str}"
+    cw, ch = max(136, len(fc_txt) * 8 + 22) * scale, 26 * scale
+    lw, lh = 240 * scale, (54 if mod_mag_db is not None else 32) * scale
+    fc_pt = (x_fn(fc), ym_fn(metrics["passband_gain_db"] - 3.0)) if has_fc else None
+    mag_leg, fc_box = _pick_bode_boxes(
+        freqs_hz, [mag_db] + ([mod_mag_db] if mod_mag_db is not None else []), x_fn, ym_fn,
+        ml, pw, top_y0, top_y1, lw, lh, scale, fc_pt=fc_pt, callout_size=(cw, ch) if has_fc else None,
+    )
+    plw, plh = 186 * scale, (50 if mod_phase_deg is not None else 28) * scale
+    ph_leg, _ = _pick_bode_boxes(
+        freqs_hz, [phase_deg] + ([mod_phase_deg] if mod_phase_deg is not None else []), x_fn, yp_fn,
+        ml, pw, bot_y0, bot_y1, plw, plh, scale,
+    )
     kpi = (
         f"Passband: {metrics['passband_gain_db']:+.2f} dB  |  -3 dB Cutoff: {fc_str}  |  "
         f"Ripple: {metrics['passband_ripple_db']:.2f} dB  |  Stopband: {metrics['stopband_attenuation_db']:.1f} dB  |  Engine: {engine_label}"
     )
     return {
         "w": w, "h": h, "ml": ml, "pw": pw, "top_y0": top_y0, "top_y1": top_y1, "bot_y0": bot_y0, "bot_y1": bot_y1,
-        "f_min": f_min, "f_max": f_max, "dec_ticks": dec_ticks,
-        "m_range": (m_min, m_max, m_step), "p_range": (p_min, p_max, p_step),
-        "x_fn": lambda f: ml + (math.log10(max(float(f), 1e-12)) - lf_min) / max(lf_max - lf_min, 1e-9) * pw,
-        "ym_fn": lambda v: top_y1 - (float(v) - m_min) / max(m_max - m_min, 1e-9) * (top_y1 - top_y0),
-        "yp_fn": lambda v: bot_y1 - (float(v) - p_min) / max(p_max - p_min, 1e-9) * (bot_y1 - bot_y0),
-        "fc": fc, "fc_str": fc_str, "kpi": kpi,
+        "f_min": f_min, "f_max": f_max, "dec_ticks": dec_ticks, "m_range": (m_min, m_max, m_step), "p_range": (p_min, p_max, p_step),
+        "x_fn": x_fn, "ym_fn": ym_fn, "yp_fn": yp_fn, "fc_str": fc_str, "mfc_str": mfc_str, "fc_txt": fc_txt,
+        "fc_pt": fc_pt, "fc_box": fc_box, "csize": (cw, ch), "mag_leg": (*mag_leg, lw, lh), "ph_leg": (*ph_leg, plw, plh), "kpi": kpi,
     }
 
 
@@ -773,75 +818,70 @@ def render_bode_svg(
     mod_metrics: dict[str, Any] | None = None,
     title: str = "Circuit Frequency Response (Bode Plot)", engine_label: str = "python_mna_exact",
 ) -> str:
-    """Render a crisp, standalone interactive SVG dual-panel Bode plot (Magnitude + Phase)."""
-    L = _prepare_bode_plot_layout(freqs_hz, mag_db, phase_deg, metrics, mod_mag_db, mod_phase_deg, engine_label, scale=1)
-    w, h, ml, pw = L["w"], L["h"], L["ml"], L["pw"]
-    top_y0, top_y1, bot_y0, bot_y1 = L["top_y0"], L["top_y1"], L["bot_y0"], L["bot_y1"]
+    """Render a crisp dark-theme standalone SVG dual-panel Bode plot (Magnitude + Phase)."""
+    L = _prepare_bode_plot_layout(freqs_hz, mag_db, phase_deg, metrics, mod_mag_db, mod_phase_deg, mod_metrics, engine_label, scale=1)
+    w, h, ml, pw, top_y0, top_y1, bot_y0, bot_y1 = L["w"], L["h"], L["ml"], L["pw"], L["top_y0"], L["top_y1"], L["bot_y0"], L["bot_y1"]
     _x, _ym, _yp = L["x_fn"], L["ym_fn"], L["yp_fn"]
-
     parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" style="font-family:Segoe UI,Arial,sans-serif;background:#ffffff;">',
-        f'<rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>',
-        f'<rect x="0" y="0" width="{w}" height="74" fill="#f8fafc"/><line x1="0" y1="74" x2="{w}" y2="74" stroke="#e2e8f0"/>',
-        f'<text x="24" y="32" font-size="19" font-weight="700" fill="#0f172a">{html.escape(title)}</text>',
-        f'<text x="24" y="56" font-size="12.5" fill="#475569">{html.escape(L["kpi"])}</text>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" style="font-family:Segoe UI,Arial,sans-serif;background:#0b1020;">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" fill="#0b1020"/>',
+        f'<rect x="0" y="0" width="{w}" height="74" fill="#111827"/><line x1="0" y1="74" x2="{w}" y2="74" stroke="#1e293b"/>',
+        f'<text x="24" y="32" font-size="19" font-weight="700" fill="#f8fafc">{html.escape(title)}</text>',
+        f'<text x="24" y="56" font-size="12.5" fill="#94a3b8">{html.escape(L["kpi"])}</text>',
+        f'<text x="{ml}" y="{top_y0 - 8}" font-size="12.5" font-weight="600" fill="#e2e8f0">Magnitude Response (dB)</text>',
+        f'<text x="{ml}" y="{bot_y0 - 8}" font-size="12.5" font-weight="600" fill="#e2e8f0">Phase Response (deg)</text>',
     ]
     for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
-        parts.append(f'<rect x="{ml}" y="{y0}" width="{pw}" height="{y1 - y0}" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>')
-
+        parts.append(f'<rect x="{ml}" y="{y0}" width="{pw}" height="{y1 - y0}" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>')
     for ft in L["dec_ticks"]:
         xv = _x(ft)
         for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
-            parts.append(f'<line x1="{xv:.1f}" y1="{y0}" x2="{xv:.1f}" y2="{y1}" stroke="#cbd5e1"/>')
-        parts.append(f'<text x="{xv:.1f}" y="{bot_y1 + 20}" text-anchor="middle" font-size="11.5" fill="#334155">{_format_freq_tick(ft)}</text>')
+            parts.append(f'<line x1="{xv:.1f}" y1="{y0}" x2="{xv:.1f}" y2="{y1}" stroke="#263449"/>')
+        parts.append(f'<text x="{xv:.1f}" y="{bot_y1 + 20}" text-anchor="middle" font-size="11.5" fill="#94a3b8">{_format_freq_tick(ft)}</text>')
         for sub in (2, 3, 4, 5, 6, 7, 8, 9):
             if L["f_min"] < ft * sub < L["f_max"]:
                 xs = _x(ft * sub)
                 for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
-                    parts.append(f'<line x1="{xs:.1f}" y1="{y0}" x2="{xs:.1f}" y2="{y1}" stroke="#f1f5f9" stroke-width="0.8"/>')
-
-    for (y_min, y_max, y_step), y_fn, unit in ((L["m_range"], _ym, ""), (L["p_range"], _yp, "°")):
+                    parts.append(f'<line x1="{xs:.1f}" y1="{y0}" x2="{xs:.1f}" y2="{y1}" stroke="#162134" stroke-width="0.8"/>')
+    for (y_min, y_max, y_step), y_fn, unit in ((L["m_range"], _ym, " dB"), (L["p_range"], _yp, "°")):
         yv = y_min
         while yv <= y_max + 1e-6:
             py = y_fn(yv)
-            parts.append(f'<line x1="{ml}" y1="{py:.1f}" x2="{ml + pw}" y2="{py:.1f}" stroke="#e2e8f0"/>')
-            parts.append(f'<text x="{ml - 10}" y="{py + 4:.1f}" text-anchor="end" font-size="11.5" fill="#334155">{yv:g}{unit}</text>')
+            parts.append(f'<line x1="{ml}" y1="{py:.1f}" x2="{ml + pw}" y2="{py:.1f}" stroke="#1e293b"/>')
+            parts.append(f'<text x="{ml - 10}" y="{py + 4:.1f}" text-anchor="end" font-size="11.5" fill="#94a3b8">{yv:g}{unit}</text>')
             yv += y_step
-
-    parts.extend([
-        f'<text x="24" y="{(top_y0 + top_y1) / 2:.1f}" transform="rotate(-90 24 {(top_y0 + top_y1) / 2:.1f})" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">Magnitude (dB)</text>',
-        f'<text x="24" y="{(bot_y0 + bot_y1) / 2:.1f}" transform="rotate(-90 24 {(bot_y0 + bot_y1) / 2:.1f})" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">Phase (deg)</text>',
-        f'<text x="{ml + pw / 2:.1f}" y="{h - 14}" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">Frequency (Hz)</text>',
-    ])
+    parts.append(f'<text x="{ml + pw / 2:.1f}" y="{h - 14}" text-anchor="middle" font-size="13" font-weight="600" fill="#cbd5e1">Frequency (Hz — Log Scale)</text>')
 
     def _poly(ys: np.ndarray, y_fn: Any, color: str, dash: str, label: str) -> str:
         pts = " ".join(f"{_x(fx):.1f},{y_fn(fy):.1f}" for fx, fy in zip(freqs_hz, ys))
         da = f' stroke-dasharray="{dash}"' if dash else ""
-        return f'<polyline fill="none" stroke="{color}" stroke-width="2.4"{da} points="{pts}"><title>{html.escape(label)}</title></polyline>'
+        return f'<polyline fill="none" stroke="{color}" stroke-width="2.5"{da} points="{pts}"><title>{html.escape(label)}</title></polyline>'
 
-    parts.append(_poly(mag_db, _ym, "#1d4ed8", "", "Baseline Magnitude (dB)"))
-    parts.append(_poly(phase_deg, _yp, "#0f766e", "", "Baseline Phase (deg)"))
+    parts.extend([_poly(mag_db, _ym, "#38bdf8", "", "Baseline Magnitude (dB)"), _poly(phase_deg, _yp, "#10b981", "", "Baseline Phase (deg)")])
     if mod_mag_db is not None and mod_phase_deg is not None:
-        parts.append(_poly(mod_mag_db, _ym, "#dc2626", "7,5", "Modified Magnitude (dB)"))
-        parts.append(_poly(mod_phase_deg, _yp, "#ea580c", "7,5", "Modified Phase (deg)"))
-
-    fc = L["fc"]
-    if fc is not None and L["f_min"] <= fc <= L["f_max"]:
-        xfc, ym3 = _x(fc), _ym(metrics["passband_gain_db"] - 3.0)
+        parts.extend([_poly(mod_mag_db, _ym, "#fb7185", "7,5", "Modified Magnitude (dB)"), _poly(mod_phase_deg, _yp, "#f59e0b", "7,5", "Modified Phase (deg)")])
+    if L["fc_pt"] is not None and L["fc_box"] is not None:
+        xfc, ym3 = L["fc_pt"]
+        cx, cy = L["fc_box"]
+        cw, ch = L["csize"]
         for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
-            parts.append(f'<line x1="{xfc:.1f}" y1="{y0}" x2="{xfc:.1f}" y2="{y1}" stroke="#059669" stroke-width="1.2" stroke-dasharray="4,4"/>')
-        parts.append(f'<circle cx="{xfc:.1f}" cy="{ym3:.1f}" r="5" fill="#059669"><title>-3 dB Cutoff: {L["fc_str"]}</title></circle>')
-        lbl_x = xfc + 8 if xfc < ml + pw - 160 else xfc - 140
-        parts.append(f'<text x="{lbl_x:.1f}" y="{max(top_y0 + 16, ym3 - 8):.1f}" font-size="11.5" font-weight="600" fill="#047857">-3 dB: {L["fc_str"]}</text>')
-
-    lx, ly, lh = ml + pw - 235, top_y0 + 10, 52 if mod_mag_db is not None else 30
-    parts.append(f'<rect x="{lx}" y="{ly}" width="225" height="{lh}" rx="4" fill="#ffffff" fill-opacity="0.92" stroke="#cbd5e1"/>')
-    parts.append(f'<line x1="{lx + 10}" y1="{ly + 15}" x2="{lx + 38}" y2="{ly + 15}" stroke="#1d4ed8" stroke-width="2.5"/>')
-    parts.append(f'<text x="{lx + 46}" y="{ly + 19}" font-size="11.5" fill="#0f172a">Baseline ({L["fc_str"]})</text>')
-    if mod_mag_db is not None and mod_metrics is not None:
-        mfc_s = _format_freq_label(mod_metrics["cutoff_3db_hz"]) if mod_metrics.get("cutoff_3db_hz") else "N/A"
-        parts.append(f'<line x1="{lx + 10}" y1="{ly + 37}" x2="{lx + 38}" y2="{ly + 37}" stroke="#dc2626" stroke-width="2.5" stroke-dasharray="6,4"/>')
-        parts.append(f'<text x="{lx + 46}" y="{ly + 41}" font-size="11.5" fill="#0f172a">Modified ({mfc_s})</text>')
+            parts.append(f'<line x1="{xfc:.1f}" y1="{y0}" x2="{xfc:.1f}" y2="{y1}" stroke="#10b981" stroke-width="1.3" stroke-dasharray="4,4" opacity="0.85"/>')
+        parts.extend([
+            f'<line x1="{xfc:.1f}" y1="{ym3:.1f}" x2="{cx + cw / 2:.1f}" y2="{cy + ch / 2:.1f}" stroke="#10b981" stroke-width="1.2" opacity="0.8"/>',
+            f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="5" fill="#062e26" fill-opacity="0.95" stroke="#10b981" stroke-width="1.3"/>',
+            f'<text x="{cx + cw / 2:.1f}" y="{cy + 17}" text-anchor="middle" font-size="11.5" font-weight="700" fill="#6ee7b7">{html.escape(L["fc_txt"])}</text>',
+            f'<circle cx="{xfc:.1f}" cy="{ym3:.1f}" r="5.5" fill="#10b981" stroke="#f8fafc" stroke-width="1.5"><title>{html.escape(L["fc_txt"])}</title></circle>',
+        ])
+    for (bx, by, bw, bh), items in (
+        (L["mag_leg"], [("#38bdf8", False, f"Baseline ({L['fc_str']})")] + ([("#fb7185", True, f"Modified ({L['mfc_str']})")] if mod_mag_db is not None else [])),
+        (L["ph_leg"], [("#10b981", False, "Baseline Phase")] + ([("#f59e0b", True, "Modified Phase")] if mod_phase_deg is not None else [])),
+    ):
+        parts.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="6" fill="#0b1020" fill-opacity="0.94" stroke="#334155"/>')
+        for idx_i, (col, dsh, txt) in enumerate(items):
+            yy = by + 16 + idx_i * 22
+            da = ' stroke-dasharray="6,4"' if dsh else ""
+            parts.append(f'<line x1="{bx + 12}" y1="{yy}" x2="{bx + 40}" y2="{yy}" stroke="{col}" stroke-width="2.5"{da}/>')
+            parts.append(f'<text x="{bx + 48}" y="{yy + 4}" font-size="11.5" fill="#e2e8f0">{html.escape(txt)}</text>')
     parts.append("</svg>")
     return "\n".join(parts)
 
@@ -853,78 +893,88 @@ def render_bode_png(
     mod_metrics: dict[str, Any] | None = None,
     title: str = "Circuit Frequency Response (Bode Plot)", engine_label: str = "python_mna_exact",
 ) -> bytes:
-    """Render a crisp 2x-supersampled Pillow PNG dual-panel Bode plot (ZERO matplotlib)."""
+    """Render a crisp 2x-supersampled dark-theme Pillow PNG dual-panel Bode plot (ZERO matplotlib)."""
     scale = 2
-    L = _prepare_bode_plot_layout(freqs_hz, mag_db, phase_deg, metrics, mod_mag_db, mod_phase_deg, engine_label, scale=scale)
-    w, h, ml, pw = L["w"], L["h"], L["ml"], L["pw"]
-    top_y0, top_y1, bot_y0, bot_y1 = L["top_y0"], L["top_y1"], L["bot_y0"], L["bot_y1"]
+    L = _prepare_bode_plot_layout(freqs_hz, mag_db, phase_deg, metrics, mod_mag_db, mod_phase_deg, mod_metrics, engine_label, scale=scale)
+    w, h, ml, pw, top_y0, top_y1, bot_y0, bot_y1 = L["w"], L["h"], L["ml"], L["pw"], L["top_y0"], L["top_y1"], L["bot_y0"], L["bot_y1"]
     _x, _ym, _yp = L["x_fn"], L["ym_fn"], L["yp_fn"]
-
-    img = Image.new("RGB", (w, h), (255, 255, 255))
+    img = Image.new("RGB", (w, h), (11, 16, 32))
     draw = ImageDraw.Draw(img)
-    f_title, f_kpi, f_tick, f_axis = _load_font(19 * scale), _load_font(12 * scale), _load_font(11 * scale), _load_font(13 * scale)
+    f_title, f_kpi, f_tick, f_axis, f_panel = _load_font(19 * scale), _load_font(12 * scale), _load_font(11 * scale), _load_font(13 * scale), _load_font(12 * scale)
+    _tw = lambda txt, fnt: int(draw.textbbox((0, 0), txt, font=fnt)[2] - draw.textbbox((0, 0), txt, font=fnt)[0])
 
-    draw.rectangle([0, 0, w, 74 * scale], fill=(248, 250, 252))
-    draw.line([(0, 74 * scale), (w, 74 * scale)], fill=(226, 232, 240), width=scale)
-    draw.text((24 * scale, 12 * scale), title, fill=(15, 23, 42), font=f_title)
-    draw.text((24 * scale, 42 * scale), L["kpi"], fill=(71, 85, 105), font=f_kpi)
-
+    draw.rectangle([0, 0, w, 74 * scale], fill=(17, 24, 39))
+    draw.line([(0, 74 * scale), (w, 74 * scale)], fill=(30, 41, 59), width=scale)
+    draw.text((24 * scale, 13 * scale), title, fill=(248, 250, 252), font=f_title)
+    draw.text((24 * scale, 44 * scale), L["kpi"], fill=(148, 163, 184), font=f_kpi)
+    draw.text((ml, top_y0 - 20 * scale), "Magnitude Response (dB)", fill=(226, 232, 240), font=f_panel)
+    draw.text((ml, bot_y0 - 20 * scale), "Phase Response (deg)", fill=(226, 232, 240), font=f_panel)
+    for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
+        draw.rectangle([ml, y0, ml + pw, y1], fill=(15, 23, 42))
     for ft in L["dec_ticks"]:
         xv = int(round(_x(ft)))
         for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
-            draw.line([(xv, y0), (xv, y1)], fill=(203, 213, 225), width=scale)
-        draw.text((xv - 14 * scale, bot_y1 + 8 * scale), _format_freq_tick(ft), fill=(51, 65, 85), font=f_tick)
+            draw.line([(xv, y0), (xv, y1)], fill=(38, 52, 73), width=scale)
+        tlbl = _format_freq_tick(ft)
+        draw.text((xv - _tw(tlbl, f_tick) // 2, bot_y1 + 8 * scale), tlbl, fill=(148, 163, 184), font=f_tick)
         for sub in (2, 3, 4, 5, 6, 7, 8, 9):
             if L["f_min"] < ft * sub < L["f_max"]:
                 xs = int(round(_x(ft * sub)))
                 for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
-                    draw.line([(xs, y0), (xs, y1)], fill=(241, 245, 249), width=1)
-
+                    draw.line([(xs, y0), (xs, y1)], fill=(22, 33, 52), width=1)
     for (y_min, y_max, y_step), y_fn, unit in ((L["m_range"], _ym, " dB"), (L["p_range"], _yp, " deg")):
         yv = y_min
         while yv <= y_max + 1e-6:
             py = int(round(y_fn(yv)))
-            draw.line([(ml, py), (ml + pw, py)], fill=(226, 232, 240), width=scale)
-            draw.text((16 * scale, py - 7 * scale), f"{yv:g}{unit}", fill=(51, 65, 85), font=f_tick)
+            draw.line([(ml, py), (ml + pw, py)], fill=(30, 41, 59), width=scale)
+            ylbl = f"{yv:g}{unit}"
+            draw.text((ml - 10 * scale - _tw(ylbl, f_tick), py - 7 * scale), ylbl, fill=(148, 163, 184), font=f_tick)
             yv += y_step
-
     for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
-        draw.rectangle([ml, y0, ml + pw, y1], outline=(148, 163, 184), width=scale)
+        draw.rectangle([ml, y0, ml + pw, y1], outline=(51, 65, 85), width=scale)
 
     def _draw_curve(ys: np.ndarray, y_fn: Any, color: tuple[int, int, int], dashed: bool) -> None:
         pts = [(float(_x(fx)), float(y_fn(fy))) for fx, fy in zip(freqs_hz, ys)]
         if not dashed:
-            draw.line(pts, fill=color, width=int(2.4 * scale))
+            draw.line(pts, fill=color, width=int(2.6 * scale))
         else:
             for idx in range(0, len(pts) - 1, 2):
-                draw.line([pts[idx], pts[idx + 1]], fill=color, width=int(2.4 * scale))
+                draw.line([pts[idx], pts[idx + 1]], fill=color, width=int(2.6 * scale))
 
-    _draw_curve(mag_db, _ym, (29, 78, 216), False)
-    _draw_curve(phase_deg, _yp, (15, 118, 110), False)
+    _draw_curve(mag_db, _ym, (56, 189, 248), False)
+    _draw_curve(phase_deg, _yp, (16, 185, 129), False)
     if mod_mag_db is not None and mod_phase_deg is not None:
-        _draw_curve(mod_mag_db, _ym, (220, 38, 38), True)
-        _draw_curve(mod_phase_deg, _yp, (234, 88, 12), True)
+        _draw_curve(mod_mag_db, _ym, (251, 113, 133), True)
+        _draw_curve(mod_phase_deg, _yp, (245, 158, 11), True)
 
-    fc = L["fc"]
-    if fc is not None and L["f_min"] <= fc <= L["f_max"]:
-        xfc, ym3 = int(round(_x(fc))), int(round(_ym(metrics["passband_gain_db"] - 3.0)))
+    if L["fc_pt"] is not None and L["fc_box"] is not None:
+        xfc, ym3 = int(round(L["fc_pt"][0])), int(round(L["fc_pt"][1]))
+        cx, cy = L["fc_box"]
+        cw, ch = L["csize"]
         for y0, y1 in ((top_y0, top_y1), (bot_y0, bot_y1)):
             for yd in range(y0, y1, 12 * scale):
-                draw.line([(xfc, yd), (xfc, min(y1, yd + 6 * scale))], fill=(5, 150, 105), width=scale)
-        r = 5 * scale
-        draw.ellipse([xfc - r, ym3 - r, xfc + r, ym3 + r], fill=(5, 150, 105))
-        draw.text((xfc + 8 * scale, max(top_y0 + 8 * scale, ym3 - 14 * scale)), f"-3 dB: {L['fc_str']}", fill=(4, 120, 87), font=f_kpi)
+                draw.line([(xfc, yd), (xfc, min(y1, yd + 6 * scale))], fill=(16, 185, 129), width=scale)
+        draw.line([(xfc, ym3), (cx + cw // 2, cy + ch // 2)], fill=(16, 185, 129), width=scale)
+        draw.rounded_rectangle([cx, cy, cx + cw, cy + ch], radius=5 * scale, fill=(6, 46, 38), outline=(16, 185, 129), width=scale)
+        draw.text((cx + (cw - _tw(L["fc_txt"], f_kpi)) // 2, cy + 5 * scale), L["fc_txt"], fill=(110, 231, 183), font=f_kpi)
+        r = 6 * scale
+        draw.ellipse([xfc - r, ym3 - r, xfc + r, ym3 + r], fill=(16, 185, 129), outline=(248, 250, 252), width=scale)
 
-    draw.text((ml + pw // 2 - 48 * scale, h - 28 * scale), "Frequency (Hz)", fill=(15, 23, 42), font=f_axis)
-    lx, ly, lh = ml + pw - 240 * scale, top_y0 + 10 * scale, (54 if mod_mag_db is not None else 32) * scale
-    draw.rectangle([lx, ly, lx + 230 * scale, ly + lh], fill=(255, 255, 255), outline=(203, 213, 225), width=scale)
-    draw.line([(lx + 10 * scale, ly + 15 * scale), (lx + 38 * scale, ly + 15 * scale)], fill=(29, 78, 216), width=int(2.5 * scale))
-    draw.text((lx + 46 * scale, ly + 8 * scale), f"Baseline ({L['fc_str']})", fill=(15, 23, 42), font=f_tick)
-    if mod_mag_db is not None and mod_metrics is not None:
-        mfc_s = _format_freq_label(mod_metrics["cutoff_3db_hz"]) if mod_metrics.get("cutoff_3db_hz") else "N/A"
-        for xd in range(lx + 10 * scale, lx + 36 * scale, 8 * scale):
-            draw.line([(xd, ly + 38 * scale), (min(lx + 38 * scale, xd + 5 * scale), ly + 38 * scale)], fill=(220, 38, 38), width=int(2.5 * scale))
-        draw.text((lx + 46 * scale, ly + 31 * scale), f"Modified ({mfc_s})", fill=(15, 23, 42), font=f_tick)
+    xlbl = "Frequency (Hz — Log Scale)"
+    draw.text((ml + (pw - _tw(xlbl, f_axis)) // 2, h - 26 * scale), xlbl, fill=(203, 213, 225), font=f_axis)
+    for (bx, by, bw, bh), items in (
+        (L["mag_leg"], [((56, 189, 248), False, f"Baseline ({L['fc_str']})")] + ([((251, 113, 133), True, f"Modified ({L['mfc_str']})")] if mod_mag_db is not None else [])),
+        (L["ph_leg"], [((16, 185, 129), False, "Baseline Phase")] + ([((245, 158, 11), True, "Modified Phase")] if mod_phase_deg is not None else [])),
+    ):
+        draw.rounded_rectangle([bx, by, bx + bw, by + bh], radius=6 * scale, fill=(11, 16, 32), outline=(51, 65, 85), width=scale)
+        for idx_i, (col, dsh, txt) in enumerate(items):
+            yy = by + (16 + idx_i * 22) * scale
+            if not dsh:
+                draw.line([(bx + 12 * scale, yy), (bx + 40 * scale, yy)], fill=col, width=int(2.6 * scale))
+            else:
+                for xd in range(bx + 12 * scale, bx + 38 * scale, 8 * scale):
+                    draw.line([(xd, yy), (min(bx + 40 * scale, xd + 5 * scale), yy)], fill=col, width=int(2.6 * scale))
+            draw.text((bx + 48 * scale, yy - 7 * scale), txt, fill=(226, 232, 240), font=f_tick)
 
     buf = io.BytesIO()
     img.resize((w // scale, h // scale), Image.Resampling.LANCZOS).save(buf, format="PNG")
@@ -1067,7 +1117,7 @@ def simulate_circuit_bode(
         svg_p, png_p, html_p, cir_p = out_p / "bode_plot.svg", out_p / "bode_plot.png", out_p / "bode_plot.html", out_p / "circuit.cir"
         svg_p.write_text(svg_str, encoding="utf-8")
         png_p.write_bytes(png_bytes)
-        html_p.write_text(f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>{html.escape(plot_title)}</title></head><body style='margin:16px;background:#f8fafc;'>{svg_str}</body></html>\n", encoding="utf-8")
+        html_p.write_text(f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>{html.escape(plot_title)}</title></head><body style='margin:16px;background:#0b1020;'>{svg_str}</body></html>\n", encoding="utf-8")
         cir_p.write_text(cir_text, encoding="utf-8")
         artifacts = {"bode_svg_path": str(svg_p), "bode_png_path": str(png_p), "bode_html_path": str(html_p), "spice_netlist_path": str(cir_p)}
         if mod_cir_text is not None:

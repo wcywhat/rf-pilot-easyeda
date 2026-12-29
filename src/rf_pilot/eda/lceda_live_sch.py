@@ -9,7 +9,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .lceda_bridge import _flatten_drc_categories, _summarize_erc_detail
+from .lceda_bridge import (
+    _flatten_drc_categories,
+    _summarize_erc_detail,
+    invalidate_live_snapshot_cache,
+)
 from .lceda_live_sch_js import (
     _build_live_pcb_pour_sync_js,
     _build_live_schematic_ops_js,
@@ -50,7 +54,10 @@ class _LcedaLiveSchematicMixin:
             settle_ms=settle_ms,
         )
         js = _build_live_schematic_ops_js(payload)
-        res = self.invoke(sid, js, timeout=75)
+        try:
+            res = self.invoke(sid, js, timeout=75)
+        finally:
+            invalidate_live_snapshot_cache(sid)
         val = res.get("value") or {}
         if not res.get("ok"):
             raise RuntimeError(f"嘉立创EDA 原理图实时调用失败: {res}")
@@ -131,7 +138,10 @@ class _LcedaLiveSchematicMixin:
             save_after=save_after,
         )
         js = _build_live_pcb_pour_sync_js(payload)
-        res = self.invoke(sid, js, timeout=75)
+        try:
+            res = self.invoke(sid, js, timeout=75)
+        finally:
+            invalidate_live_snapshot_cache(sid)
         val = res.get("value") or {}
         if not res.get("ok"):
             raise RuntimeError(f"嘉立创EDA PCB 铺铜/同步实时调用失败: {res}")

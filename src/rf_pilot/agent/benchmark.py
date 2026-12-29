@@ -537,6 +537,21 @@ def run_multi_vendor_benchmark(
     return render_leaderboard_markdown(bench_root, current_commit=current_commit, readiness=readiness)
 
 
+_PYTEST_PATH_MARKERS: tuple[str, ...] = ("pytest-of-", "\\temp\\pytest", "/tmp/pytest", "pytest_cache")
+
+
+def _contains_pytest_temp_path(obj: Any) -> bool:
+    """Return True if serialized `obj` references a pytest temp or cache path."""
+    blob = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+    normalized = blob.lower().replace("\\\\", "\\")
+    return any(marker in normalized for marker in _PYTEST_PATH_MARKERS)
+
+
+def _event_has_pytest_temp_path(ev: dict[str, Any]) -> bool:
+    """Return True if an MCP trace event's `args` or `result` contains pytest/temp scratch paths."""
+    return _contains_pytest_temp_path(ev.get("args") or {}) or _contains_pytest_temp_path(ev.get("result"))
+
+
 def archive_mcp_host_benchmark(
     vendor_id: str,
     host_name: str,
@@ -565,20 +580,37 @@ def archive_mcp_host_benchmark(
             continue
 
     bench_root = Path(bench_dir)
+    in_pytest_sandbox = _contains_pytest_temp_path(str(bench_root.resolve())) and (
+        trace_file is not None and _contains_pytest_temp_path(str(tpath.resolve()))
+    )
     for case in BENCHMARK_CASES:
-        case_events = [
+        matched_events = [
             ev
             for ev in events
-            if case.rel_project_dir in json.dumps(ev.get("args") or {}, ensure_ascii=False)
-            or case.case_id in json.dumps(ev.get("args") or {}, ensure_ascii=False)
+            if (
+                case.rel_project_dir in json.dumps(ev.get("args") or {}, ensure_ascii=False)
+                or case.case_id in json.dumps(ev.get("args") or {}, ensure_ascii=False)
+            )
+            and not _contains_pytest_temp_path((ev.get("args") or {}).get("project_path", ""))
         ]
-        fix_events = [
-            ev
-            for ev in case_events
-            if ev.get("tool") in ("apply_rf_fix", "apply_diff_pair_fix")
-            and isinstance(ev.get("result"), dict)
-            and bool(ev["result"].get("acceptance_passed"))
-        ]
+        clean_events = [ev for ev in matched_events if not _event_has_pytest_temp_path(ev)]
+
+        def _passing_fixes(ev_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                ev
+                for ev in ev_list
+                if ev.get("tool") in ("apply_rf_fix", "apply_diff_pair_fix")
+                and isinstance(ev.get("result"), dict)
+                and bool(ev["result"].get("acceptance_passed"))
+            ]
+
+        clean_fixes = _passing_fixes(clean_events)
+        if clean_fixes or not in_pytest_sandbox:
+            case_events = clean_events
+            fix_events = clean_fixes
+        else:
+            case_events = matched_events
+            fix_events = _passing_fixes(matched_events)
         if not fix_events:
             raise RuntimeError(
                 f"No passing MCP host execution found on commit {current_commit} for {case.case_id} ({case.rel_project_dir})."

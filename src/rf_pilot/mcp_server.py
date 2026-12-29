@@ -7,6 +7,7 @@ so even lightweight models across 10+ vendors can orchestrate reliably with zero
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -62,6 +63,7 @@ from rf_pilot.engine.power_topology import (
 )
 from rf_pilot.engine.preflight import run_preflight_audit
 from rf_pilot.engine.project_diff import diff_project_versions as engine_diff_project_versions
+from rf_pilot.engine.review_packet import build_design_review_packet
 from rf_pilot.engine.rf_chain import discover_rf_chains
 from rf_pilot.engine.supply_chain_alt import find_alternative_part as engine_find_alternative_part
 from rf_pilot.engine.thermal_mcad import (
@@ -479,11 +481,14 @@ def trace_rf_chain_json(project_path: str, max_hops: int = 6) -> dict[str, Any]:
     return discover_rf_chains(doc, max_hops=max_hops)
 
 
-def extract_circuit_digest_json(project_path: str) -> dict[str, Any]:
-    """Extract compact whole-board circuit netlist, power tree, IC pin wiring, RF ABCD matching, and R/L/C BOM values."""
+def extract_circuit_digest_json(
+    project_path: str,
+    include_review_packet: bool = True,
+) -> dict[str, Any]:
+    """Extract compact whole-board circuit netlist, power tree, IC pin wiring, RF ABCD matching, R/L/C BOM values, and universal First-Principles review_packet."""
     files = find_epcb2_files(project_path)
     doc = parse_epcb2(files[0])
-    return extract_circuit_digest(doc)
+    return extract_circuit_digest(doc, include_review_packet=include_review_packet)
 
 
 def preflight_check_json(
@@ -564,10 +569,13 @@ def inspect_active_easyeda_json(
     output_dir: str = "output/active_easyeda",
     session_id: str | None = None,
     freq_ghz: float = 2.45,
+    run_drc: bool = True,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Read-only capture of active PCB from open EasyEDA window + preflight + RF chain/diff-pair diagnosis + live DRC."""
+    """Read-only capture of active PCB from open EasyEDA window + preflight + RF chain/diff-pair diagnosis + live DRC + compact First-Principles review_packet."""
     from rf_pilot.eda.lceda_cli import LcedaCli, detect_lceda_executable
 
+    t_total0 = time.perf_counter()
     if detect_lceda_executable() is None:
         return {
             "available": False,
@@ -577,11 +585,27 @@ def inspect_active_easyeda_json(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     cli = LcedaCli()
-    snap = cli.export_active_pcb_snapshot(output_dir=out, session_id=session_id)
-    doc = parse_epcb2(snap.snapshot_path)
+    t_ipc0 = time.perf_counter()
+    snap_kwargs: dict[str, Any] = {"output_dir": out, "session_id": session_id}
+    try:
+        sig_params = inspect.signature(cli.export_active_pcb_snapshot).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        if has_varkw or "run_drc" in sig_params:
+            snap_kwargs["run_drc"] = run_drc
+        if has_varkw or "force_refresh" in sig_params:
+            snap_kwargs["force_refresh"] = force_refresh
+    except (TypeError, ValueError):
+        pass
+    snap = cli.export_active_pcb_snapshot(**snap_kwargs)
+    lceda_ipc_ms = (time.perf_counter() - t_ipc0) * 1000.0
 
+    t_parse0 = time.perf_counter()
+    doc = parse_epcb2(snap.snapshot_path)
+    parse_ms = (time.perf_counter() - t_parse0) * 1000.0
+
+    t_ana0 = time.perf_counter()
     overview = inspect_project_overview(snap.snapshot_path)
-    preflight_rep = run_preflight_audit(doc)
+    preflight_rep = run_preflight_audit(doc, native_drc=snap.native_drc)
     preflight_dict = preflight_rep.to_dict()
     try:
         from rf_pilot.report.html_report import generate_preflight_html_report
@@ -618,16 +642,33 @@ def inspect_active_easyeda_json(
         analyze_diff_pair(doc, pos_net=pos, neg_net=neg).to_dict()
         for pos, neg in diff_pairs[:4]
     ]
+    review_packet = build_design_review_packet(doc, compact_for_live=True)
+    analysis_ms = (time.perf_counter() - t_ana0) * 1000.0
+    total_ms = (time.perf_counter() - t_total0) * 1000.0
 
+    snap_dict = snap.to_dict()
     payload = {
         "available": True,
-        "session": snap.to_dict(),
+        "cache_hit": bool(snap.cache_hit),
+        "force_refresh_hint": (
+            "若刚刚在嘉立创EDA中修改并希望忽略 60s 会话缓存重新抓取最新画布，请传 force_refresh=True。"
+        ),
+        "timing_breakdown_ms": {
+            "lceda_ipc_ms": round(lceda_ipc_ms, 2),
+            "parse_ms": round(parse_ms, 2),
+            "analysis_ms": round(analysis_ms, 2),
+            "total_ms": round(total_ms, 2),
+            "cache_hit": bool(snap.cache_hit),
+            "snapshot_timing_ms": dict(snap.timing_breakdown_ms),
+        },
+        "session": snap_dict,
         "project_overview": overview,
         "preflight": preflight_dict,
+        "review_packet": review_packet,
         "rf_chains": rf_chains,
         "rf_diagnoses": rf_diagnoses,
         "diff_pair_diagnoses": diff_diagnoses,
-        "native_drc": snap.to_dict()["native_drc"],
+        "native_drc": snap_dict["native_drc"],
     }
     (out / "live_inspection.json").write_text(
         json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -774,6 +815,8 @@ def plan_board_reshape_json(
     target_mcu_datasheet: str | None = None,
     current_mcu_datasheet: str | None = None,
     mcu_designator: str = "",
+    run_drc: bool = True,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Read-only whole-board audit and tiered HITL reshape proposal generator (`P0_CRITICAL`, `P1_RECOMMENDED`, `P2_OPTIMIZE`, `MANUAL_REVIEW`)."""
     from rf_pilot.engine.reshape_planner import plan_board_reshape
@@ -805,6 +848,8 @@ def plan_board_reshape_json(
             target_mcu_datasheet=target_ds,
             current_mcu_datasheet=current_ds,
             mcu_designator=mcu_designator,
+            run_drc=run_drc,
+            force_refresh=force_refresh,
         )
     except (FileNotFoundError, ValueError) as exc:
         return {"error": str(exc)}
@@ -1291,6 +1336,7 @@ def pull_workspace_project_json(
     session_id: str | None = None,
 ) -> dict[str, Any]:
     """List or pull a project from the open EasyEDA workspace into an isolated local `.eprj3` directory without discarding unsaved user edits."""
+    t0 = time.perf_counter()
     try:
         res = engine_pull_workspace_project(
             project_name_or_uuid=project_name_or_uuid,
@@ -1298,6 +1344,8 @@ def pull_workspace_project_json(
             list_only=list_only,
             session_id=session_id,
         )
+        if isinstance(res, dict) and "timing_breakdown_ms" not in res:
+            res = {**res, "timing_breakdown_ms": {"total_ms": round((time.perf_counter() - t0) * 1000.0, 2)}}
         return enrich_tool_response_with_recovery("pull_workspace_project", res)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return enrich_tool_response_with_recovery("pull_workspace_project", {"ok": False, "error": str(exc)})

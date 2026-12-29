@@ -237,3 +237,22 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   - **8 工具正交门面模式（`src/rf_pilot/compact_tools.py`, 759L）**：支持 `RF_PILOT_TOOLSET=compact` 与 `rf-pilot mcp/agent/bench --toolset compact`；`42 → 8` 工具（`-81.0%`）、`316 → 27` 参数（`-91.5%`）、开场 Prompt+Schema 由 `39,355 → 6,666` 字符（**Token 估算 `13,552 → 2,165`，直降 `84.0%`**）。
   - **0ms 动态 BM25 渐进式工具路由（`src/rf_pilot/agent/tool_router.py`, 553L）**：支持 `rf-pilot agent/bench --toolset dynamic`；16+4 场景 **100% 命中**、平均耗时 **`0.083 ms`**、上下文均值压缩 **`79.7%`**，配合 `discover_tools` 按需动态解锁工具。
 - **大赛演示与多厂商开箱就绪**：新增 3 分钟逐字分镜脚本 `docs/DEMO_VIDEO_3MIN.md`（179.8s 精确控时）与 12 厂商零密钥模板 `.env.example`（`.gitignore` 放行 `!.env.example`）。
+
+---
+
+## 十三、Wave-4.2 `Lab1` 真板实战硬化、嘉立创极速访问与第一性原理通用审板卷宗（`wip/lab1-hardening-v42`）
+
+- **P0 嘉立创EDA 访问极速重构（`lceda_bridge.py`、`lceda_live_canvas.py`、`lceda_drc.py`、`workspace_pull.py`）**：
+  - 进程级缓存 `detect_lceda_executable()`（消除反复扫 3 棵 Windows 注册表树）；15s 进程级会话缓存 + 显式 `session_id` 直连 `invoke`（跳过冗余 `session list` 子进程冷启动，仅会话失效时重查）；
+  - 删除重复第一遍 `eda.pcb_Drc.check(true,false,false)`，仅跑单遍详细 DRC 并支持 `run_drc: bool = True` 参数；
+  - 单次 `invoke` 内优先 `getProjectFileByProjectUuid(uuid)` 抓取含 `.esch2` 与内嵌器件库的完整 `.epro2` 归档，并**强制用内存 `livePcbSource` 覆盖归档包旧 PCB 块**（绝不覆盖未 `Ctrl+S` 保存的手改走线），保底 `fallbackPads` 读取真实焊盘形状/尺寸/孔径；`workspace_pull` 优先直拉当前打开工程并用 `Promise.all` + 内存 `zipfile` 直解；
+  - 60s 进程级实时快照会话缓存（支持 `inspect_active_easyeda` -> `plan_board_reshape("live")` 跨缓存 0ms IPC 复用，写画布/改图操作 `try/finally` 自动失效，支持 `force_refresh=True`），全 live 工具返回 `timing_breakdown_ms`；校准 `highlight_in_easyeda` 10-mil 视口换算与无损定位 Toast 文案。
+- **P0 工程底线硬伤与 `Lab1` 真 Bug 根治（`pyproject.toml`、`cost_down.py`、`lcsc_pricing.py`、`pdn_impedance.py`、`analyzer.py`、`rlc_audit.py`、`grounding_si.py`、`preflight.py`）**：
+  - 补全 `pyproject.toml` 缺失依赖 `pillow`、`pypdf` 与 dev `pyflakes`；
+  - 换料刚性三门控：拦截焊盘数 `!= 2` 的电位器/排阻（如 3 脚 `R2 JT3296X-1-502LF`）、电位器关键词与非标准贴片/空封装；全仓统一 `¥20/款` 扩展库换料费参考口径，按去重真实 `Extended Part` SKU 核算（缺失料号仅推荐补齐基础库，不虚算省钱，`cost_down.py` 与 `lcsc_pricing.py` 100% 一致）；
+  - `pdn_impedance.py` 识别运放输出（`LM321/LM358/...`）与精密基准源（`LT1009/TL431/...`）驱动轨，豁免数字大容值低 ESR MLCC 补容并告警 `OPAMP_CAPACITIVE_LOAD_STABILITY_RISK`，按板载芯片动态设定模拟板评估带宽；
+  - `analyzer.py` 将同网 `L12` 通孔 GND 焊盘纳入顶底层直通地通路（消灭 `inf mil`），`REF_GND_SPLIT` 通孔反焊盘豁免严卡 `<= pad_radius + 15 mil`（严守 `Case 2` 跨分割回归防线）；`rlc_audit.py` 补齐裸 MPN `FRC0603F3601TS` 4 位 EIA 码识别；
+  - `preflight.py` 校准嘉立创默认矢量丝印字宽包围框（消灭 `Lab1` `U4/C7/C9` 压盘误报，保留 `U5` 出框检出）并接入 `native_drc` 交叉核验仲裁；`grounding_si.py` 新增 `DUPLICATE_OVERLAPPING_POUR`（同层叠罗汉铺铜/出框垃圾）与 `GND_PLANES_NO_STITCHING_VIAS`（双面大铜皮 0 地孔）。
+- **核心架构升维 — 通用第一性原理审板卷宗（`src/rf_pilot/engine/review_packet.py`, `circuit_digest.py`, `SKILL.md`, `references/workflows.md`）**：
+  - 0 新增 MCP 工具（严守 42/42 与 8/8 紧凑覆盖），`extract_circuit_digest(..., include_review_packet=True)` 与 `inspect_active_easyeda()` 直接吐出零坐标垃圾、自动控容 `<= 12 KB` 的 `review_packet`（有源引脚符号功能拓扑、修正驱动源的电源树与运放直挂容值/隔离电阻、无源电容空间距离与同值扎堆矩阵、踩坑记忆命中），配合双轨自由盲审 + 反幻觉交叉验真门禁。
+- **P1 视觉与门面收口**：修复 `wave4_bode_demo.png` 深色主题与图例避让；`benchmark.py` 归档自动过滤 `pytest` 临时脏日志；主 `README.md` 瘦身至 25.5 KB 并拆出 `docs/CHANGELOG.md`，全篇口径统一。

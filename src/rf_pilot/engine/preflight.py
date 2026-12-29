@@ -44,9 +44,11 @@ from rf_pilot.eprj3.geometry import (
 from rf_pilot.eprj3.parser import MIL_TO_MM, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
 from .analyzer import audit_module_antenna_keepouts
 from .grounding_si import (
+    audit_ground_plane_integrity,
     audit_high_speed_return_paths,
     audit_multi_domain_grounding,
     check_out_of_outline_components,
+    reconcile_unrouted_findings_with_native_drc,
 )
 from .bus_timing import check_highspeed_bus_timing
 from .ir_drop import check_power_ir_drop
@@ -1384,8 +1386,12 @@ def _check_differential_pairs(doc: PcbDocument) -> list[PreflightFinding]:
     return findings
 
 
-def designator_text_polygon(attr_data: dict[str, Any]) -> Polygon | None:
-    """Compute approximate world-space bounding polygon (mil) of an EasyEDA Pro silkscreen Designator ATTR."""
+def designator_text_polygon(attr_data: dict[str, Any], *, tight: bool = False) -> Polygon | None:
+    """Compute approximate world-space bounding polygon (mil) of an EasyEDA Pro silkscreen Designator ATTR.
+
+    When `tight=False` (default), returns the conservative visual-crowding / placement clearance envelope.
+    When `tight=True`, uses EasyEDA Pro's calibrated default vector-font ink extent for bare-pad overlap checks.
+    """
     if not isinstance(attr_data, dict):
         return None
     val = str(attr_data.get("value") or "").strip()
@@ -1403,19 +1409,23 @@ def designator_text_polygon(attr_data: dict[str, Any]) -> Polygon | None:
     except (TypeError, ValueError):
         return None
 
-    # Calibrated against EasyEDA Pro's real vector stroke glyph widths (~0.78 * fs + wide-glyph bonus + strokeWidth)
+    m_wm, m_wide, m_narrow, m_norm = (0.66, 0.61, 0.42, 0.57) if tight else (0.88, 0.82, 0.68, 0.78)
     glyph_sum = 0.0
     for ch in val.upper():
         if ch in ("W", "M"):
-            glyph_sum += fs * 0.88
+            glyph_sum += fs * m_wm
         elif ch in ("S", "R", "U", "C", "D", "G", "O", "Q", "0", "3", "8"):
-            glyph_sum += fs * 0.82
+            glyph_sum += fs * m_wide
         elif ch in ("I", "1", ".", "-", ":", "'"):
-            glyph_sum += fs * 0.68
+            glyph_sum += fs * m_narrow
         else:
-            glyph_sum += fs * 0.78
-    w = max(fs * 0.78 + stroke_w, glyph_sum + stroke_w)
-    h = fs * 1.05 + stroke_w * 0.5
+            glyph_sum += fs * m_norm
+    if tight:
+        w = max(fs * 0.56 + stroke_w * 0.5, glyph_sum + stroke_w * 0.5)
+        h = fs * 0.96 + stroke_w * 0.4
+    else:
+        w = max(fs * 0.78 + stroke_w, glyph_sum + stroke_w)
+        h = fs * 1.05 + stroke_w * 0.5
     origin = str(attr_data.get("origin") or "LEFT_BOTTOM").upper()
     if "CENTER" in origin and "LEFT" not in origin and "RIGHT" not in origin:
         lx0, lx1 = -0.5 * w, 0.5 * w
@@ -1476,7 +1486,7 @@ def _check_silkscreen_and_pour_layout(
         if pid in skip_cids:
             continue
         des = str(ad.get("value") or "").strip()
-        tpoly = designator_text_polygon(ad)
+        tpoly = designator_text_polygon(ad, tight=True)
         if tpoly is None:
             continue
         tc = tpoly.centroid
@@ -1838,6 +1848,7 @@ def run_preflight_audit(
     team_rules_path: str | Any | None = None,
     engineer_profile: str | list[str] | None = None,
     fast_scan: bool = False,
+    native_drc: dict[str, Any] | Any | None = None,
 ) -> PreflightReport:
     """Execute full deterministic Pre-Flight Board Bring-Up, Semantic, Thermal/MCAD & Team Rules Audit."""
     pad_to_comp = _match_pad_to_comp(doc)
@@ -1999,6 +2010,7 @@ def run_preflight_audit(
             include_pinout_audit=True,
         )
 
+    raw_pi_emc = list(raw_pi_emc) + audit_ground_plane_integrity(doc)
     pi_emc_findings = [
         PreflightFinding(
             code=it.code,
@@ -2101,7 +2113,7 @@ def run_preflight_audit(
     project_name = (
         doc.source_path.parent.parent.name if doc.source_path.parent.name == "pcb" else doc.source_path.stem
     )
-    return PreflightReport(
+    report = PreflightReport(
         project_name=project_name,
         has_embedded_symbol_pins=has_sym_pins,
         total_nets_checked=nets_checked,
@@ -2131,3 +2143,6 @@ def run_preflight_audit(
         bringup_ready=(confirmed_crit == 0),
         findings=all_findings,
     )
+    if native_drc is not None:
+        reconcile_unrouted_findings_with_native_drc(report, native_drc, out_of_outline_designators=out_des_set)
+    return report

@@ -43,8 +43,8 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = (
         category='live_eda',
         read_only=True,
         requires_confirmation=False,
-        description='Directly capture the active PCB (read-only) from the currently open EasyEDA client window and run preflight, RF chain discovery, RF/differential diagnosis, and live native DRC.',
-        agent_description='直接从用户当前打开的嘉立创EDA客户端窗口只读抓取活跃 PCB（含未保存画布与内嵌器件库），一键执行上电防呆前置体检、射频链追踪、射频/差分诊断与实时原生 DRC。',
+        description='Directly capture the active PCB (read-only, with 60s session cache, optional run_drc/force_refresh, and timing_breakdown_ms) from the currently open EasyEDA client window and run preflight, RF chain discovery, RF/differential diagnosis, compact First-Principles review_packet, and single-pass live native DRC.',
+        agent_description='直接从用户当前打开的嘉立创EDA客户端窗口只读抓取活跃 PCB（含未保存画布、内嵌器件库、60s 会话缓存与 timing_breakdown_ms），一键执行上电防呆前置体检、通用第一性原理审板卷宗 review_packet、射频链追踪、射频/差分诊断与单遍实时原生 DRC（支持 run_drc/force_refresh）。',
         param_hints={},
     ),
     ToolSpec(
@@ -79,8 +79,8 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = (
         category='inspection',
         read_only=True,
         requires_confirmation=False,
-        description='Extract a compact, zero-coordinate-noise whole-board circuit topology & R/L/C value digest (power tree, IC pin wiring, RF ABCD matching, interfaces) for AI Agent schematic-level reasoning.',
-        agent_description='提取整板浓缩电路拓扑摘要（电源树与稳压芯片耐压/压差规格、主控每个引脚连接与外围阻容感真实数值、射频匹配网络 ABCD 矩阵阻抗、接口/晶振/LED 清单），供原理级审查使用。',
+        description='Extract a compact, zero-coordinate-noise whole-board circuit topology, R/L/C value digest, and universal First-Principles `review_packet` (active IC pin functions, true power-tree drivers, op-amp capacitive loading, decoupling cap spatial clustering, and pitfall memory hits) for AI Agent schematic-level reasoning.',
+        agent_description='提取整板浓缩电路拓扑摘要与通用第一性原理审板卷宗 `review_packet`（有源芯片真实符号引脚名、修正驱动源的电源树与运放容性负载、无源退耦电容空间距离/扎堆矩阵、射频匹配 ABCD 与命中踩坑提示），供总工级自由盲审使用。',
         param_hints={},
     ),
     ToolSpec(

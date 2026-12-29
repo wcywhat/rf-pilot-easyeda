@@ -676,11 +676,18 @@ def _is_item_new_addition(item: dict[str, Any], old_lcsc_id: str) -> bool:
 def _resolve_part_extended_flags(item: dict[str, Any], old_quote: LcscPartQuote | None, new_quote: LcscPartQuote) -> tuple[bool | None, bool | None]:
     params = item.get("params") if isinstance(item.get("params"), dict) else {}
     old_is_ext: bool | None = None
-    for raw_cls in (params.get("old_jlcpcb_part_class"), item.get("old_jlcpcb_part_class"), params.get("current_class"), item.get("current_class")):
-        cls_n, is_b = normalize_part_class(raw_cls)
-        if cls_n:
-            old_is_ext = not is_b
-            break
+    if params.get("counts_toward_feeder_savings") is False or item.get("counts_toward_feeder_savings") is False:
+        old_is_ext = False
+    if old_is_ext is None:
+        for raw_cls in (params.get("old_jlcpcb_part_class"), item.get("old_jlcpcb_part_class"), params.get("current_class"), item.get("current_class")):
+            raw_s = str(raw_cls or "").strip().lower()
+            if "unset" in raw_s or "missing" in raw_s:
+                old_is_ext = False
+                break
+            cls_n, is_b = normalize_part_class(raw_cls)
+            if cls_n:
+                old_is_ext = not is_b
+                break
     if old_is_ext is None and old_quote is not None and old_quote.jlcpcb_part_class:
         old_is_ext = not old_quote.is_basic_part
     if old_is_ext is None and ("COST_DOWN_EXTENDED_PART" in {str(c) for c in (item.get("finding_codes") or [])} or "Extended Part -> Basic Part" in str(params.get("reason") or "")):
@@ -758,7 +765,10 @@ def enrich_reshape_items_with_lcsc_pricing(
         old_is_ext, new_is_ext = _resolve_part_extended_flags(item, old_q, base_q)
         if target_cid != old_cid:
             if old_is_ext is True and new_is_ext is False:
-                saved_ext_keys.add(old_cid or f"__item_{item.get('item_id') or idx}")
+                item_params = item.get("params") if isinstance(item.get("params"), dict) else {}
+                old_mpn_key = str(item_params.get("old_mpn") or item.get("old_mpn") or "").strip().upper()
+                dedup_ext_key = old_cid or (f"MPN:{old_mpn_key}" if old_mpn_key else f"__item_{item.get('item_id') or idx}")
+                saved_ext_keys.add(dedup_ext_key)
             elif new_is_ext is True and old_is_ext is not True:
                 added_ext_keys.add(target_cid)
 
@@ -846,7 +856,7 @@ def format_eco_pricing_markdown(items: list[dict[str, Any]], summary: dict[str, 
     lines.extend([
         f"- **批量核算基数**: `{int(summary.get('board_qty') or 5)}` 片 | 涉及物料项 `{len(enriched)}` 项（去重 `{summary.get('unique_lcsc_count', len(enriched))}` 颗）",
         f"- **目标物料单板成本**: `{_fmt_cny(summary.get('total_new_parts_cost_cny_per_board'))}/板`（预估单板 BOM 差价：{delta_txt}）",
-        f"- **嘉立创 SMT 扩展库换料费变化**: `{_fmt_cny(float(summary.get('extended_part_fee_delta_cny') or 0.0), signed=True)}`（按 ¥20/款：省去 `{int(summary.get('extended_parts_saved_count') or 0)}` 款 / 新增 `{int(summary.get('extended_parts_added_count') or 0)}` 款）",
+        f"- **嘉立创 SMT 扩展库换料费变化**: `{_fmt_cny(float(summary.get('extended_part_fee_delta_cny') or 0.0), signed=True)}`（约 ¥20/款参考值，以嘉立创 SMT 下单实时计价为准：去重省去 `{int(summary.get('extended_parts_saved_count') or 0)}` 款 / 新增 `{int(summary.get('extended_parts_added_count') or 0)}` 款）",
         f"- **库存风险分布**: `IN_STOCK={rc.get('IN_STOCK', 0)}`, `LOW_STOCK={rc.get('LOW_STOCK', 0)}`, `OUT_OF_STOCK={rc.get('OUT_OF_STOCK', 0)}`, `UNVERIFIED={rc.get('UNVERIFIED', 0)}`",
         f"- **数据来源分布**: {', '.join(f'`{k}`={v}' for k, v in sorted(src_map.items())) or '-'}",
         "",

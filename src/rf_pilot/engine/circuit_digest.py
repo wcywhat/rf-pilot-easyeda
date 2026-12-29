@@ -19,6 +19,7 @@ from rf_pilot.physics.stackups import resolve_stackup_with_source
 from .grounding_si import classify_grounding_topology
 from .pi_emc import _is_gnd_net, _is_power_net
 from .rf_chain import _build_comp_net_maps, _extract_device_name, discover_rf_chains
+from .review_packet import build_design_review_packet
 from .rlc_audit import (
     _infer_nominal_rail_voltage,
     audit_rf_net_rlc,
@@ -50,7 +51,11 @@ _SPEC_KEYS = (
 )
 
 
-def extract_circuit_digest(doc: PcbDocument) -> dict[str, Any]:
+def extract_circuit_digest(
+    doc: PcbDocument,
+    *,
+    include_review_packet: bool = True,
+) -> dict[str, Any]:
     """Generate a compact, token-efficient whole-board circuit connectivity & R/L/C parameter digest."""
     comp_pins, net_to_comps = _build_comp_net_maps(doc)
     roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
@@ -122,8 +127,13 @@ def extract_circuit_digest(doc: PcbDocument) -> dict[str, Any]:
             desc_list.append(f"{passive_label[ocid]}->{other}" if other else passive_label[ocid])
         return desc_list[:6]
 
-    # 1. Power Tree Summary
+    # 1. Power Tree Summary (backed by true driver/load classification when review_packet is built)
     all_nets = sorted({n for pmap in comp_pins.values() for n in pmap.values() if n})
+    review_packet = build_design_review_packet(doc) if include_review_packet else None
+    loops_by_rail = {
+        lp["rail"]: lp
+        for lp in ((review_packet or {}).get("power_and_analog_loops") or [])
+    }
     power_tree: list[dict[str, Any]] = []
     for net_name in all_nets:
         if not _is_power_net(net_name):
@@ -133,6 +143,8 @@ def extract_circuit_digest(doc: PcbDocument) -> dict[str, Any]:
         ic_loads: list[str] = []
         caps: list[str] = []
         bridges_and_others: list[str] = []
+        ext_headers: list[str] = []
+        loop_info = loops_by_rail.get(net_name)
         for cid in cids:
             comp = doc.components.get(cid)
             if comp is None:
@@ -140,39 +152,46 @@ def extract_circuit_digest(doc: PcbDocument) -> dict[str, Any]:
             des = comp.designator or cid
             dev = _extract_device_name(comp)
             r = roles[cid]
-            if r in ("ldo", "dcdc"):
-                v_sup = comp.attrs.get("Voltage - Supply") or ""
-                v_out = comp.attrs.get("Output Voltage") or ""
-                v_drp = comp.attrs.get("Voltage Dropout") or ""
-                spec_bits = ", ".join(
-                    s
-                    for s in (
-                        f"Vin_max={v_sup}" if v_sup else "",
-                        f"Vout={v_out}" if v_out else "",
-                        f"Vdrop={v_drp}" if v_drp else "",
-                    )
-                    if s
-                )
-                sources_regs.append(f"{des}({dev}{': ' + spec_bits if spec_bits else ''})")
-            elif r == "connector":
-                sources_regs.append(f"{des}({dev})")
-            elif r == "ic":
-                ic_loads.append(f"{des}({dev})")
-            elif r == "capacitor":
+            if r == "capacitor":
                 caps.append(passive_label.get(cid, des))
             elif r in ("switch", "inductor", "ferrite_bead", "resistor", "diode", "tvs_esd"):
                 bridges_and_others.append(passive_label.get(cid, f"{des}({r}:{dev})"))
+            elif loop_info is None:
+                if r in ("ldo", "dcdc"):
+                    v_sup = comp.attrs.get("Voltage - Supply") or ""
+                    v_out = comp.attrs.get("Output Voltage") or ""
+                    v_drp = comp.attrs.get("Voltage Dropout") or ""
+                    spec_bits = ", ".join(
+                        s
+                        for s in (
+                            f"Vin_max={v_sup}" if v_sup else "",
+                            f"Vout={v_out}" if v_out else "",
+                            f"Vdrop={v_drp}" if v_drp else "",
+                        )
+                        if s
+                    )
+                    sources_regs.append(f"{des}({dev}{': ' + spec_bits if spec_bits else ''})")
+                elif r == "connector":
+                    sources_regs.append(f"{des}({dev})")
+                elif r == "ic":
+                    ic_loads.append(f"{des}({dev})")
 
-        power_tree.append(
-            {
-                "rail": net_name,
-                "nominal_v": _infer_nominal_rail_voltage(net_name),
-                "sources_and_regulators": sources_regs,
-                "ic_loads": ic_loads,
-                "decoupling_and_bulk_caps": caps[:16],
-                "switches_inductors_and_passives": bridges_and_others[:12],
-            }
-        )
+        if loop_info is not None:
+            sources_regs = [d["label"] for d in loop_info.get("drivers") or []]
+            ic_loads = [l["label"] for l in loop_info.get("ic_loads") or []]
+            ext_headers = list(loop_info.get("external_headers") or [])
+
+        entry_pt: dict[str, Any] = {
+            "rail": net_name,
+            "nominal_v": _infer_nominal_rail_voltage(net_name),
+            "sources_and_regulators": sources_regs,
+            "ic_loads": ic_loads,
+            "decoupling_and_bulk_caps": caps[:16],
+            "switches_inductors_and_passives": bridges_and_others[:12],
+        }
+        if ext_headers:
+            entry_pt["external_headers"] = ext_headers
+        power_tree.append(entry_pt)
 
     # 2. Active ICs, LDOs, DC-DCs & Wireless Modules
     active_components: list[dict[str, Any]] = []
@@ -268,7 +287,7 @@ def extract_circuit_digest(doc: PcbDocument) -> dict[str, Any]:
     project_name = (
         doc.source_path.parent.parent.name if doc.source_path.parent.name == "pcb" else doc.source_path.stem
     )
-    return {
+    result: dict[str, Any] = {
         "board_overview": {
             "project_name": project_name,
             "copper_layers": doc.copper_layer_ids(),
@@ -290,3 +309,6 @@ def extract_circuit_digest(doc: PcbDocument) -> dict[str, Any]:
         "interfaces_clocks_and_leds": interfaces,
         "passives_bom": passives_table,
     }
+    if review_packet is not None:
+        result["review_packet"] = review_packet
+    return result

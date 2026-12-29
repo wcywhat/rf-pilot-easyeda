@@ -62,6 +62,32 @@ _METRIC_TO_EIA_PKG: tuple[tuple[float, float, str], ...] = (
     (0.45, 0.25, "01005"), (0.75, 0.42, "0201"), (1.25, 0.70, "0402"),
     (1.85, 1.05, "0603"), (2.40, 1.50, "0805"), (3.50, 1.95, "1206"), (3.60, 2.80, "1210"),
 )
+_OPAMP_DRIVER_RE = re.compile(
+    r"(?<![A-Z])(?:LM321|LM358|LM324|LM258|LM224|LM2904|LM2902|LMV321|LMV358|LMV324|"
+    r"OPA\d|OP07|OP27|TL07\d?|TL08\d?|TL97\d?|NE5532|NJM4558|RC4558|JRC4558|"
+    r"AD8\d{2,3}|MCP60\d{2}|TLV23\d{2}|TLV90\d{2}|GS85\d{2}|SGM85\d{2}|"
+    r"TSV91\d|LMC64\d{2}|THS\d{3,4}|LMH6\d{3}|INA\d{3})|运放|运算放大器"
+)
+_OPAMP_OUT_PIN_RE = re.compile(r"^(?:(?:[VA]?OUT|VO|O)[_ ]?[1-4A-D]?|[1-4A-D][_ ]?(?:[VA]?OUT|VO))$")
+_OPAMP_INM_PIN_RE = re.compile(r"^(?:(?:-IN|IN-|INN)[_ ]?[1-4A-D]?|[1-4A-D][_ ]?(?:-IN|IN-|INN))$")
+_VREF_DRIVER_RE = re.compile(
+    r"(?<![A-Z])(?:LT1009|TL431|AZ431|TLV431|CJ431|LM4040|LM385|LM285|LM336|"
+    r"REF30\d{2}|REF31\d{2}|REF33\d{2}|REF50\d{2}|REF19\d|REF0[123]|"
+    r"ADR\d{3,4}|MAX6\d{3}|ISL210\d{2}|LM4128|LM4132|MCP15\d{2})|电压基准|基准源|基准电压|基准芯片"
+)
+_SHUNT_VREF_RE = re.compile(r"(?<![A-Z])(?:LT1009|TL431|AZ431|TLV431|CJ431|LM4040|LM385|LM285|LM336)")
+_VREF_OUT_PIN_RE = re.compile(r"^(?:V?OUT|VO|V?REF|REF_?OUT|CATHODE|K|KA|REG)$")
+_POWER_SUPPLY_PIN_NAMES = frozenset({
+    "V+", "V-", "VCC", "VDD", "VSS", "GND", "AGND", "DGND", "VIN", "IN", "ANODE", "A", "EN", "SHDN", "NC",
+})
+_DIGITAL_CORE_KEYWORDS: tuple[str, ...] = (
+    "SX126", "SX127", "SX128", "CC110", "CC25", "CC26", "NRF24", "NRF52", "NRF53",
+    "DW1000", "DW3000", "RTL8", "MT76", "WIFI", "BLE", "LORA", "ZIGBEE",
+    "FPGA", "CPLD", "ZYNQ", "ICE40", "ECP5", "DSP", "TMS320", "CORTEX", "RISC-V",
+    "USB3", "PHY", "LAN87", "W5500", "FT232", "CH340", "CP210", "MCU", "SOC",
+    "DRV8", "TMC2", "单片机", "微控制器", "主控", "处理器", "无线收发",
+)
+
 _RAIL_PRIORITY_EXACT: dict[str, int] = {
     "VDD_CPU": 100, "VDD_ARM": 99, "VDD_BIG": 98, "VDD_LOGIC": 96, "VDD_CORE": 95,
     "VDD_GPU": 94, "VDD_NPU": 92, "VDD_SOC": 91, "VCC_DDR": 90, "VDD_DDR": 90,
@@ -389,10 +415,137 @@ def _rail_base_priority(net_name: str) -> int:
     return 72 if "5V" in u else (66 if "12V" in u else 50)
 
 
-def _infer_pdn_max_freq_hz(net_name: str, vdd_v: float, has_high_speed_soc: bool, f_max_hz: float) -> float:
+def _infer_pdn_max_freq_hz(
+    net_name: str,
+    vdd_v: float,
+    has_high_speed_soc: bool,
+    f_max_hz: float,
+    *,
+    board_speed_profile: str = "digital_mcu_or_rf",
+    driver_class: str = "",
+) -> float:
+    if driver_class in ("opamp_output", "voltage_reference"):
+        return min(1.0e6, float(f_max_hz))
+    if board_speed_profile == "analog_or_low_speed":
+        return min(5.0e6, float(f_max_hz))
     u = net_name.strip().upper()
     is_core = _is_bga_core_rail(u) or "DDR" in u or vdd_v <= 1.55 or (has_high_speed_soc and vdd_v <= 1.95)
     return min(250.0e6 if is_core else 100.0e6, float(f_max_hz))
+
+
+def _classify_board_speed_profile(
+    doc: PcbDocument,
+    comp_pins: dict[str, dict[str, str]],
+    roles: dict[str, str],
+    net_disp: dict[str, str],
+) -> str:
+    """Classify board digital speed regime from actual populated ICs (avoid 100 MHz SoC mask on pure analog boards)."""
+    if any(_is_bga_core_rail(u) or "DDR" in u for u in net_disp):
+        return "high_speed_soc"
+    has_digital = False
+    for cid, comp in doc.components.items():
+        if is_component_dnp(comp):
+            continue
+        blob = _comp_metadata_blob(comp)
+        if any(kw in blob for kw in _HIGH_CURRENT_SOC_KEYWORDS):
+            return "high_speed_soc"
+        if roles.get(cid) == "ic" and len(comp_pins.get(cid, {})) >= 90:
+            return "high_speed_soc"
+        if any(kw in blob for kw in _MCU_KEYWORDS) or any(kw in blob for kw in _DIGITAL_CORE_KEYWORDS):
+            has_digital = True
+    return "digital_mcu_or_rf" if has_digital else "analog_or_low_speed"
+
+
+def _detect_rail_driver_source(
+    ctx: _BoardPdnContext,
+    net_name: str,
+    rail_cids: list[str],
+    reg_kind: str,
+) -> tuple[str, list[str], list[dict[str, Any]]]:
+    """Detect whether a rail is driven by an op-amp output or precision voltage reference via pin metadata & tags."""
+    doc, unet = ctx.doc, net_name.strip().upper()
+    opamp_hits: list[dict[str, Any]] = []
+    vref_hits: list[dict[str, Any]] = []
+
+    for cid in rail_cids:
+        comp = doc.components[cid]
+        blob = _comp_metadata_blob(comp)
+        is_opamp = bool(_OPAMP_DRIVER_RE.search(blob))
+        is_vref = bool(_VREF_DRIVER_RE.search(blob))
+        if not is_opamp and not is_vref:
+            continue
+
+        pmeta = doc.component_pin_meta.get(cid) or {}
+        ppins = dict(doc.component_pin_nets.get(cid) or {})
+        ppins.update(ctx.comp_pins.get(cid) or {})
+        rail_pnums = [
+            pnum for pnum, pnet in ppins.items()
+            if pnet and pnet.strip().upper() == unet
+        ]
+        for pnum, meta in pmeta.items():
+            mnet = str(meta.get("net") or "").strip().upper()
+            if mnet == unet and pnum not in rail_pnums:
+                rail_pnums.append(pnum)
+        if not rail_pnums:
+            continue
+
+        dev_label = _extract_device_name(comp) or str(comp.attrs.get("Manufacturer Part") or comp.attrs.get("Value") or "")
+        des = comp.designator or cid
+
+        if is_opamp:
+            out_pins: list[str] = []
+            has_inm_fb = False
+            for pnum in sorted(rail_pnums):
+                meta = pmeta.get(pnum) or {}
+                pname = str(meta.get("name") or "").strip().upper()
+                ptype = str(meta.get("type") or "").strip().upper()
+                if pname and _OPAMP_INM_PIN_RE.match(pname):
+                    has_inm_fb = True
+                if (pname and _OPAMP_OUT_PIN_RE.match(pname)) or (
+                    ptype in ("OUT", "OUTPUT") and pname not in _POWER_SUPPLY_PIN_NAMES
+                ):
+                    out_pins.append(f"{pnum}({pname or ptype})")
+            if out_pins:
+                opamp_hits.append({
+                    "designator": des,
+                    "device": dev_label,
+                    "driver_class": "opamp_output",
+                    "output_pins": out_pins,
+                    "unity_gain_buffer": has_inm_fb,
+                })
+                continue
+
+        if is_vref:
+            ref_pins: list[str] = []
+            for pnum in sorted(rail_pnums):
+                meta = pmeta.get(pnum) or {}
+                pname = str(meta.get("name") or "").strip().upper()
+                ptype = str(meta.get("type") or "").strip().upper()
+                if (pname and _VREF_OUT_PIN_RE.match(pname)) or (
+                    ptype in ("OUT", "OUTPUT") and pname not in _POWER_SUPPLY_PIN_NAMES
+                ):
+                    ref_pins.append(f"{pnum}({pname or ptype})")
+            # Shunt reference fallback when symbol pin names are absent (2-net device touching rail + GND)
+            if not ref_pins and not pmeta and _SHUNT_VREF_RE.search(blob) and not reg_kind:
+                other_nets = {n.strip().upper() for n in ppins.values() if n and n.strip().upper() != unet}
+                if other_nets and all(is_ground_net_name(n) for n in other_nets):
+                    ref_pins = [f"{p}(SHUNT_REF)" for p in sorted(rail_pnums)]
+            if ref_pins:
+                vref_hits.append({
+                    "designator": des,
+                    "device": dev_label,
+                    "driver_class": "voltage_reference",
+                    "output_pins": ref_pins,
+                    "unity_gain_buffer": False,
+                })
+
+    if opamp_hits:
+        return "opamp_output", [h["designator"] for h in opamp_hits], opamp_hits
+    if vref_hits:
+        return "voltage_reference", [h["designator"] for h in vref_hits], vref_hits
+    if reg_kind in ("pmic", "dcdc", "ldo"):
+        return reg_kind, [], []
+    return "external_or_unclassified", [], []
 
 
 def _fast_outline_union(paths: list[list[Any]]) -> BaseGeometry:
@@ -419,6 +572,7 @@ class _BoardPdnContext(NamedTuple):
     reg_kind_by_unet: dict[str, str]
     gnd_outline_by_layer: dict[int, BaseGeometry]
     pwr_paths_by_layer_unet: dict[tuple[int, str], list[list[Any]]]
+    board_speed_profile: str
 
 
 def _build_board_pdn_context(doc: PcbDocument) -> _BoardPdnContext:
@@ -484,6 +638,8 @@ def _build_board_pdn_context(doc: PcbDocument) -> _BoardPdnContext:
             if is_ground_net_name(v.net_name):
                 gnd_vias.append(v)
 
+    board_speed_profile = _classify_board_speed_profile(doc, comp_pins, roles, net_disp)
+
     return _BoardPdnContext(
         doc=doc, stackup_res=stackup_res, copper_layers=copper_layers, h_board_mm=h_board,
         h_plane_mm=h_plane_mm, h_cavity_mm=h_cavity_mm, has_adjacent_gnd_plane=has_adj_gnd,
@@ -491,6 +647,7 @@ def _build_board_pdn_context(doc: PcbDocument) -> _BoardPdnContext:
         cids_by_unet=cids_by_unet, vias_by_unet=vias_by_unet, gnd_vias=gnd_vias,
         reg_source_cids_by_unet=reg_source_cids_by_unet, reg_kind_by_unet=reg_kind_by_unet,
         gnd_outline_by_layer=gnd_outline, pwr_paths_by_layer_unet=pwr_paths,
+        board_speed_profile=board_speed_profile,
     )
 
 
@@ -629,8 +786,28 @@ def _extract_rail_model(
             if is_ground_net_name(p.net_name):
                 ic_gnd_pts[p.layer_id].append((p.center_x, p.center_y))
 
+    reg_kind = ctx.reg_kind_by_unet.get(unet, "")
+    if not reg_kind and source_cids:
+        sblob = _comp_metadata_blob(doc.components[source_cids[0]])
+        if ctx.roles.get(source_cids[0]) in ("dcdc", "inductor") or any(k in sblob for k in DCDC_IC_KEYWORDS):
+            reg_kind = "dcdc"
+        elif ctx.roles.get(source_cids[0]) == "ldo" or any(k in sblob for k in LDO_OR_PMIC_KEYWORDS):
+            reg_kind = "ldo"
+        else:
+            reg_kind = "external"
+
+    driver_class, driver_designators, driver_details = _detect_rail_driver_source(ctx, net_name, rail_cids, reg_kind)
+    pdn_digital_cap_exempt = driver_class in ("opamp_output", "voltage_reference")
+    if driver_designators:
+        for d_des in driver_designators:
+            for cid in rail_cids:
+                if (doc.components[cid].designator or cid) == d_des and cid not in source_cids:
+                    source_cids.append(cid)
+
     if max_load_pins >= 90 or _is_bga_core_rail(unet):
         c_die_f, r_die_ohm, l_die_h = 5.5e-9, 0.065, 0.38e-9
+    elif pdn_digital_cap_exempt or ctx.board_speed_profile == "analog_or_low_speed":
+        c_die_f, r_die_ohm, l_die_h = 0.0, 0.25, 1.0e-9
     elif load_ic_cids:
         c_die_f, r_die_ohm, l_die_h = min(1.3e-9 + 0.35e-9 * max(total_load_pwr_pins, 1), 3.2e-9), 0.17, 0.80e-9
     else:
@@ -641,28 +818,34 @@ def _extract_rail_model(
         peak_i_a, transient_source = delta_i_a * 2.0, "user_override"
     else:
         prof_peak_a, _ = estimate_rail_peak_current_a(net_name)
-        if _is_bga_core_rail(unet) or "DDR" in unet:
+        if pdn_digital_cap_exempt:
+            peak_i_a = min(prof_peak_a, 0.05)
+            delta_i_a, transient_source = 0.5 * peak_i_a, f"analog_{driver_class}_conservative_default"
+        elif ctx.board_speed_profile == "analog_or_low_speed":
+            peak_i_a = min(prof_peak_a, 0.20)
+            delta_i_a, transient_source = 0.5 * peak_i_a, "analog_board_conservative_default"
+        elif _is_bga_core_rail(unet) or "DDR" in unet:
             peak_i_a = prof_peak_a
+            delta_i_a, transient_source = 0.5 * peak_i_a, "0.5x_estimated_rail_peak"
         elif has_high_speed_soc:
             peak_i_a = max(prof_peak_a, 1.0)
+            delta_i_a, transient_source = 0.5 * peak_i_a, "0.5x_estimated_rail_peak"
         elif has_mcu or load_ic_cids:
             peak_i_a = max(min(prof_peak_a, 0.8) if (not has_high_speed_soc and prof_peak_a <= 1.05) else prof_peak_a, 0.5)
+            delta_i_a, transient_source = 0.5 * peak_i_a, "0.5x_estimated_rail_peak"
         else:
             peak_i_a = max(prof_peak_a, 0.5)
-        delta_i_a, transient_source = 0.5 * peak_i_a, "0.5x_estimated_rail_peak"
+            delta_i_a, transient_source = 0.5 * peak_i_a, "0.5x_estimated_rail_peak"
 
     z_target_ohm = (vdd_v * (max(float(ripple_tolerance_pct), 0.2) / 100.0)) / max(delta_i_a, 1e-4)
-    f_pdn_max_hz = _infer_pdn_max_freq_hz(net_name, vdd_v, has_high_speed_soc, f_max_hz)
-
-    reg_kind = ctx.reg_kind_by_unet.get(unet, "")
-    if not reg_kind and source_cids:
-        sblob = _comp_metadata_blob(doc.components[source_cids[0]])
-        if ctx.roles.get(source_cids[0]) in ("dcdc", "inductor") or any(k in sblob for k in DCDC_IC_KEYWORDS):
-            reg_kind = "dcdc"
-        elif ctx.roles.get(source_cids[0]) == "ldo" or any(k in sblob for k in LDO_OR_PMIC_KEYWORDS):
-            reg_kind = "ldo"
-        else:
-            reg_kind = "external"
+    f_pdn_max_hz = _infer_pdn_max_freq_hz(
+        net_name,
+        vdd_v,
+        has_high_speed_soc,
+        f_max_hz,
+        board_speed_profile=ctx.board_speed_profile,
+        driver_class=driver_class,
+    )
 
     vrm_dist_mm = 12.0
     if source_cids and ic_pin_pts:
@@ -759,6 +942,11 @@ def _extract_rail_model(
         "transient_source": transient_source, "z_target_ohm": z_target_ohm, "f_pdn_max_hz": f_pdn_max_hz,
         "load_designators": sorted({doc.components[c].designator or c for c in target_load_cids}),
         "source_designators": sorted({doc.components[c].designator or c for c in source_cids}),
+        "driver_class": driver_class,
+        "driver_designators": driver_designators,
+        "driver_details": driver_details,
+        "pdn_digital_cap_exempt": pdn_digital_cap_exempt,
+        "board_speed_profile": ctx.board_speed_profile,
         "vrm_model": {
             "regulator_kind": reg_kind or "external", "r_vrm_mohm": round(r_vrm_ohm * 1e3, 2),
             "l_vrm_nh": round(l_vrm_nh, 2), "vrm_to_ic_dist_mm": round(vrm_dist_mm, 2),
@@ -1313,7 +1501,9 @@ def render_pdn_png(report: dict[str, Any], output_path: str | Path | None = None
 
     draw.text((ml + pw // 2 - 125, mt + ph + 44), f"Frequency ({_fmt_freq(f_min)} — {_fmt_freq(f_max)} Log Scale)", fill=(203, 213, 225), font=f_axis)
     opt_d = primary["optimization"]
-    if opt_d.get("recommended_additions"):
+    if primary.get("pdn_digital_cap_exempt"):
+        foot = f"Analog driver exempt ({primary.get('driver_class', 'analog')}): DO NOT add direct low-ESR MLCCs (phase-margin / oscillation risk; use R_iso or in-loop compensation)."
+    elif opt_d.get("recommended_additions"):
         b_z = opt_d["before_max_z_ohm"] if opt_d["before_max_z_ohm"] > z_tgt else opt_d["before_eval_peak_z_ohm"]
         a_z = opt_d["after_max_z_ohm"] if opt_d["before_max_z_ohm"] > z_tgt else opt_d["after_eval_peak_z_ohm"]
         p_str = ", ".join(f"{a['quantity']}x {a['value_label']} {a['package']} ({a['lcsc_part']})" for a in opt_d["recommended_additions"][:4])
@@ -1336,11 +1526,12 @@ def render_pdn_png(report: dict[str, Any], output_path: str | Path | None = None
 # ---------------------------------------------------------------------------
 # Public Entry Points
 # ---------------------------------------------------------------------------
-def _primary_rail_sort_key(r: dict[str, Any]) -> tuple[int, int, int, float]:
+def _primary_rail_sort_key(r: dict[str, Any]) -> tuple[int, int, int, int, float]:
+    not_exempt = 0 if r.get("pdn_digital_cap_exempt") else 1
     viol = int((not r["meets_target"]) or any(p["exceeds_target"] for p in r["anti_resonance_peaks"]))
     has_caps = 1 if r["capacitor_count"] > 0 else 0
     bp = _rail_base_priority(r["power_net"])
-    return (viol and has_caps, viol, 3 if bp >= 83 else (2 if bp >= 72 else 1), float(r["exceedance_ratio"]))
+    return (not_exempt, viol and has_caps, viol, 3 if bp >= 83 else (2 if bp >= 72 else 1), float(r["exceedance_ratio"]))
 
 
 def analyze_pdn_impedance(
@@ -1373,23 +1564,51 @@ def analyze_pdn_impedance(
         rmodel = _extract_rail_model(ctx, r_net, vdd_override_v=vdd_override_v if apply_ov_here else None, transient_current_a=transient_current_a if apply_ov_here else None, ripple_tolerance_pct=ripple_tolerance_pct, f_max_hz=f_hi_eff, apply_dc_bias_derating=apply_dc_bias_derating)
         caps: list[CapacitorBranchModel] = rmodel["capacitors"]
         z_tgt, f_pdn_max = float(rmodel["z_target_ohm"]), float(rmodel["f_pdn_max_hz"])
-        z_cplx, z_mag, y_tot, y_mat = solve_pdn_frequency_response(freqs, capacitors=caps, r_vrm_ohm=rmodel["r_vrm_ohm"], l_vrm_h=rmodel["l_vrm_h"], c_plane_f=rmodel["c_plane_f"], c_die_f=rmodel["c_die_f"], r_die_ohm=rmodel["r_die_ohm"], l_die_h=rmodel["l_die_h"], loss_tangent=rmodel["loss_tangent"])
-        peaks = detect_anti_resonance_peaks(freqs, z_mag, capacitors=caps, y_mat=y_mat, z_target_ohm=z_tgt, f_pdn_max_hz=f_pdn_max, c_plane_f=rmodel["c_plane_f"], c_die_f=rmodel["c_die_f"], l_die_h=rmodel["l_die_h"], l_vrm_nh=float(rmodel["vrm_model"]["l_vrm_nh"]))
-        opt_raw = synthesize_decoupling_optimization(freqs, y_tot, z_mag, peaks_before=peaks, vdd_v=float(rmodel["vdd_v"]), z_target_ohm=z_tgt, f_min_hz=f_lo, f_pdn_max_hz=f_pdn_max, has_adjacent_gnd_plane=ctx.has_adjacent_gnd_plane, h_cavity_mm=ctx.h_cavity_mm, base_via_nh=float(rmodel["base_via_nh"]), apply_dc_bias_derating=apply_dc_bias_derating, is_bga_core=_is_bga_core_rail(r_net))
-        z_opt_mag: np.ndarray = opt_raw.pop("z_optimized_mag")
+        driver_class = str(rmodel["driver_class"])
+        driver_designators: list[str] = list(rmodel["driver_designators"])
+        driver_details: list[dict[str, Any]] = list(rmodel["driver_details"])
+        is_analog_exempt = bool(rmodel["pdn_digital_cap_exempt"])
 
+        z_cplx, z_mag, y_tot, y_mat = solve_pdn_frequency_response(freqs, capacitors=caps, r_vrm_ohm=rmodel["r_vrm_ohm"], l_vrm_h=rmodel["l_vrm_h"], c_plane_f=rmodel["c_plane_f"], c_die_f=rmodel["c_die_f"], r_die_ohm=rmodel["r_die_ohm"], l_die_h=rmodel["l_die_h"], loss_tangent=rmodel["loss_tangent"])
         band_idxs = np.where((freqs >= f_lo * 0.999) & (freqs <= f_pdn_max * 1.001))[0]
         if len(band_idxs) == 0:
             band_idxs = np.arange(len(freqs))
         worst_idx = int(band_idxs[int(np.argmax(z_mag[band_idxs]))])
         max_z_band, max_z_f_mhz = float(z_mag[worst_idx]), float(freqs[worst_idx]) * 1e-6
-        meets_target = bool(max_z_band <= z_tgt)
+
+        if is_analog_exempt:
+            peaks: list[AntiResonancePeak] = []
+            opt_raw: dict[str, Any] = {
+                "optimized": False,
+                "pdn_digital_cap_exempt": True,
+                "exempt_reason": f"analog_driver_{driver_class}_capacitive_load_stability_guard",
+                "meets_target_before": True,
+                "meets_target_after": True,
+                "before_max_z_ohm": round(max_z_band, 4),
+                "after_max_z_ohm": round(max_z_band, 4),
+                "before_eval_peak_z_ohm": round(max_z_band, 4),
+                "after_eval_peak_z_ohm": round(max_z_band, 4),
+                "peak_reduction_db": 0.0,
+                "recommended_additions": [],
+            }
+            z_opt_mag = z_mag.copy()
+            meets_target = True
+        else:
+            peaks = detect_anti_resonance_peaks(freqs, z_mag, capacitors=caps, y_mat=y_mat, z_target_ohm=z_tgt, f_pdn_max_hz=f_pdn_max, c_plane_f=rmodel["c_plane_f"], c_die_f=rmodel["c_die_f"], l_die_h=rmodel["l_die_h"], l_vrm_nh=float(rmodel["vrm_model"]["l_vrm_nh"]))
+            if ctx.board_speed_profile == "analog_or_low_speed":
+                peaks = [p for p in peaks if p.in_target_band]
+            opt_raw = synthesize_decoupling_optimization(freqs, y_tot, z_mag, peaks_before=peaks, vdd_v=float(rmodel["vdd_v"]), z_target_ohm=z_tgt, f_min_hz=f_lo, f_pdn_max_hz=f_pdn_max, has_adjacent_gnd_plane=ctx.has_adjacent_gnd_plane, h_cavity_mm=ctx.h_cavity_mm, base_via_nh=float(rmodel["base_via_nh"]), apply_dc_bias_derating=apply_dc_bias_derating, is_bga_core=_is_bga_core_rail(r_net))
+            z_opt_mag = opt_raw.pop("z_optimized_mag")
+            meets_target = bool(max_z_band <= z_tgt)
 
         nom_uf = sum(c.c_nom_f for c in caps) * 1e6
         eff_uf = sum(c.c_eff_f for c in caps) * 1e6
         dc_loss_pct = round(max(0.0, (1.0 - eff_uf / nom_uf) * 100.0), 1) if nom_uf > 1e-9 else 0.0
         rail_dicts.append({
             "power_net": r_net, "vdd_v": rmodel["vdd_v"], "vdd_source": rmodel["vdd_source"],
+            "driver_class": driver_class, "driver_designators": driver_designators,
+            "driver_details": driver_details, "pdn_digital_cap_exempt": is_analog_exempt,
+            "board_speed_profile": ctx.board_speed_profile,
             "estimated_peak_current_a": rmodel["estimated_peak_current_a"], "transient_current_a": rmodel["transient_current_a"],
             "transient_source": rmodel["transient_source"], "z_target_ohm": round(z_tgt, 5), "z_target_mohm": round(z_tgt * 1e3, 2),
             "f_pdn_max_hz": round(f_pdn_max, 1), "f_pdn_max_mhz": round(f_pdn_max * 1e-6, 2),
@@ -1405,7 +1624,64 @@ def analyze_pdn_impedance(
             "frequency_curve": {"freqs_hz": [round(float(x), 2) for x in freqs], "z_pdn_ohm": [round(float(x), 6) for x in z_mag], "z_pdn_opt_ohm": [round(float(x), 6) for x in z_opt_mag], "z_phase_deg": [round(float(x), 2) for x in np.degrees(np.angle(z_cplx))]},
         })
 
-        if ex_peaks := [p for p in peaks if p.exceeds_target]:
+        if is_analog_exempt:
+            drv_desc = ", ".join(
+                f"{d['designator']}({d['device']} pins={','.join(d['output_pins'])}"
+                f"{', unity-gain buffer' if d.get('unity_gain_buffer') else ''})"
+                for d in driver_details
+            ) or ",".join(driver_designators)
+            cap_summary = (
+                f"{len(caps)} cap(s), {nom_uf:.3g} uF nominal ({eff_uf:.3g} uF eff): "
+                + ", ".join(f"{c.designator}({c.value_label} {c.package})" for c in caps[:6])
+                if caps else "0 direct shunt caps currently attached"
+            )
+            if driver_class == "opamp_output" and caps:
+                f_code = "OPAMP_CAPACITIVE_LOAD_STABILITY_RISK"
+                f_sev = "WARNING"
+                f_msg = (
+                    f"Rail '{r_net}' ({rmodel['vdd_v']:.2f}V) is driven by op-amp output {drv_desc} and is EXEMPT from "
+                    f"digital PDN low-ESR MLCC additions (recommended_additions=[]). Directly paralleling low-ESR MLCCs "
+                    f"on an op-amp output erodes phase margin and triggers oscillation — existing direct capacitive load "
+                    f"already attached: {cap_summary}. Use a series isolation resistor R_iso (10-100 Ω) or in-the-loop "
+                    f"compensation instead of adding parallel MLCCs."
+                )
+            elif driver_class == "opamp_output":
+                f_code = "PDN_ANALOG_DRIVER_EXEMPT"
+                f_sev = "INFO"
+                f_msg = (
+                    f"Rail '{r_net}' ({rmodel['vdd_v']:.2f}V) is driven by op-amp output {drv_desc}; exempt from digital "
+                    f"PDN MLCC synthesis because directly paralleling low-ESR MLCCs degrades phase margin and can oscillate "
+                    f"(existing direct capacitive load: {cap_summary}). Use series R_iso or in-the-loop compensation if filtering is required."
+                )
+            else:
+                f_code = "PDN_ANALOG_DRIVER_EXEMPT"
+                f_sev = "WARNING" if nom_uf >= 0.1 else "INFO"
+                f_msg = (
+                    f"Rail '{r_net}' ({rmodel['vdd_v']:.2f}V) is driven by precision voltage reference {drv_desc}; exempt from "
+                    f"digital PDN low-ESR MLCC additions (recommended_additions=[]). Precision references have strict capacitive-load "
+                    f"ESR stability boundaries and may oscillate with arbitrary low-ESR MLCCs — existing direct capacitive load: "
+                    f"{cap_summary}. Verify datasheet stability boundary or isolate with series R_iso / buffer."
+                )
+            findings.append(PdnImpedanceFinding(
+                code=f_code,
+                severity=f_sev,
+                message=f_msg,
+                designators=(driver_designators + [c.designator for c in caps[:4]])[:6],
+                net_name=r_net,
+                location_mil=caps[0].xy_mil if caps else None,
+                metrics={
+                    "driver_class": driver_class,
+                    "driver_designators": driver_designators,
+                    "driver_details": driver_details,
+                    "pdn_digital_cap_exempt": True,
+                    "existing_cap_count": len(caps),
+                    "existing_total_nominal_uf": round(nom_uf, 4),
+                    "existing_total_effective_uf": round(eff_uf, 4),
+                    "existing_capacitors": [f"{c.designator}({c.value_label} {c.package})" for c in caps],
+                    "recommended_mitigation": "Do not add direct low-ESR MLCCs; insert series isolation resistor R_iso or in-the-loop compensation.",
+                },
+            ))
+        elif ex_peaks := [p for p in peaks if p.exceeds_target]:
             wp = ex_peaks[0]
             rec_t = ", ".join(f"{a['quantity']}x {a['value_label']} {a['package']} ({a['lcsc_part']})" for a in opt_raw.get("recommended_additions", [])[:3])
             msg = f"Power rail '{r_net}' ({rmodel['vdd_v']:.2f}V) exhibits a {wp.q_prominence_db:.1f} dB parallel anti-resonance spike at {wp.f_peak_mhz:.2f} MHz reaching {_fmt_z(wp.z_peak_ohm)} (Z_target = {_fmt_z(z_tgt)}) between {wp.culprits[0]} and {wp.culprits[1]}." + (f" Recommended bridge: {rec_t} (-{opt_raw['peak_reduction_db']:.1f} dB)." if rec_t else "")
@@ -1434,7 +1710,29 @@ def analyze_pdn_impedance(
         "rails_analyzed": len(rail_dicts),
         "primary_capacitor_count": pr["capacitor_count"] if pr else 0,
     }
+    exempt_analog_rails = [r["power_net"] for r in rail_dicts if r.get("pdn_digital_cap_exempt")]
+    note_parts: list[str] = [override_note] if override_note else []
+    if ctx.board_speed_profile == "analog_or_low_speed":
+        note_parts.append(
+            "No high-speed digital MCU/SoC/FPGA/RF core detected (board_speed_profile='analog_or_low_speed'): "
+            "dynamically scaled PDN evaluation bandwidth to <= 5.0 MHz and conservative analog load-step current "
+            "(pass transient_current_a / f_max_hz to override)."
+        )
+    if exempt_analog_rails:
+        note_parts.append(
+            f"Analog-driver rail(s) {exempt_analog_rails} exempted from direct low-ESR MLCC synthesis to protect phase margin."
+        )
+    override_note = " ".join(note_parts)
+
     assumed_params: dict[str, Any] = {
+        "board_speed_profile": ctx.board_speed_profile,
+        "f_pdn_max_adaptation_note": (
+            "Pure analog / LDO / op-amp / low-speed DAC board: scaled f_pdn_max <= 5 MHz (1 MHz for op-amp/vref rails) and conservative transient current."
+            if ctx.board_speed_profile == "analog_or_low_speed"
+            else "Digital MCU/SoC/RF board: evaluated with standard 100 MHz (or 250 MHz core/DDR) PDN bandwidth."
+        ),
+        "per_rail_driver_classes": {r["power_net"]: r.get("driver_class", "external_or_unclassified") for r in rail_dicts},
+        "exempt_analog_rails": exempt_analog_rails,
         "vdd_source": pr["vdd_source"] if pr else ("override" if vdd_override_v is not None else "default_fallback"),
         "transient_source": pr["transient_source"] if pr else ("override" if transient_current_a is not None else "default_fallback"),
         "per_rail_vdd_sources": {r["power_net"]: r["vdd_source"] for r in rail_dicts},
@@ -1469,6 +1767,9 @@ def analyze_pdn_impedance(
         "h_plane_mm": round(ctx.h_plane_mm, 4), "f_min_hz": f_lo, "f_max_hz": f_hi_eff, "num_points": n_pts,
         "ripple_tolerance_pct": float(ripple_tolerance_pct), "apply_dc_bias_derating": bool(apply_dc_bias_derating),
         "primary_rail": pr["power_net"] if pr else "", "power_net": pr["power_net"] if pr else power_net,
+        "board_speed_profile": ctx.board_speed_profile,
+        "driver_class": pr.get("driver_class", "external_or_unclassified") if pr else "external_or_unclassified",
+        "pdn_digital_cap_exempt": bool(pr.get("pdn_digital_cap_exempt", False)) if pr else False,
         "vdd_v": pr["vdd_v"] if pr else empty_vdd, "transient_current_a": pr["transient_current_a"] if pr else empty_di,
         "z_target_ohm": pr["z_target_ohm"] if pr else empty_zt, "z_target_mohm": pr["z_target_mohm"] if pr else round(empty_zt * 1e3, 2),
         "override_note": override_note,

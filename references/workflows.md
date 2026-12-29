@@ -1,5 +1,22 @@
 # RF-Pilot for EasyEDA — Core Engineering Workflows & Playbooks
 
+## Playbook 0: Two-Track First-Principles Design Review & Anti-Hallucination Cross-Verification
+
+1. **Track 1 — Deterministic Physical & DRC Baseline**:
+   - Call `preflight_check(project_path)` (or `inspect_active_easyeda()` on an open EasyEDA window, which embeds both deterministic preflight + single-pass live DRC + compact `review_packet`).
+   - Treat every `CRITICAL` / `WARNING` as your verified floor, respecting `drc_cross_verified=True` when live native DRC confirms `Connection Error == 0`.
+2. **Track 2 — First-Principles Free Design Review (Mandatory for Full Reviews)**:
+   - Read `review_packet` from `extract_circuit_digest(project_path, include_review_packet=True)` (or directly from `inspect_active_easyeda()`), plus rendered PNGs when available.
+   - Step outside fixed rule checklists and examine **5 universal engineering dimensions**:
+     1. **Power flow & driver/load polarity**: verify true rail sources (LDO/Buck/op-amp/reference) vs passive headers/connectors.
+     2. **Analog / op-amp / feedback loop stability**: check `power_and_analog_loops` for op-amp `OUT` / feedback pins driving large direct capacitive loads (`direct_capacitance_uf`) without a series isolation resistor (`has_series_isolation_resistor == False`), virtual-ground deadband, and DC bias paths.
+     3. **Decoupling / filter placement & spatial clustering**: inspect `passive_spatial_matrix` for same-value cap clusters far from their target IC power pins or downstream board-edge headers (`distant_headers_over_10mm`).
+     4. **Active IC polarity, pin roles, pull-ups & enable/boot strapping**: verify each active device pin function (`+IN`/`-IN`/`OUT`/`VDD`/`VREF`/`EN`/`GATE`) against its attached net and passives.
+     5. **Interface protection, silkscreen legibility & testability**: ESD/reverse-polarity, test points, board-edge labels, and ground-plane continuity / stitching vias.
+3. **Anti-Hallucination Cross-Verification Gate**:
+   - Every candidate issue spotted during Track 2 MUST be backed by concrete deterministic evidence before reporting: exact pin-to-net topology from `review_packet`, exact `mm` distances, or a quick `simulate_circuit_bode` MNA check for analog stability / filter response.
+   - Drop unverified hunches; once confirmed by the engineer, persist reusable lessons into `manage_pitfall_memory(action="add")` without overfitting hard-coded rules.
+
 ## Playbook 1: RF / High-Speed Single-Net & Diff-Pair Self-Healing
 
 1. **Inspect**: Call `inspect_project(project_path)` (or `inspect_active_easyeda()` for an open EasyEDA window). If RF nets are anonymous (`$23N...`), call `trace_rf_chain(project_path)`.

@@ -12,9 +12,9 @@ license: MIT
 
 # RF-Pilot for EasyEDA — Agent Skill
 
-Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent) with **42 deterministic hardware engineering tools**, **113 preflight, analog/DFM, pitfall-memory & team rules (119 total with PDN & firmware)**, and **EasyEDA Pro (`lceda-pro v4.1.70+`) native ERC/DRC closed-loop verification**.
+Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent) with **42 deterministic hardware engineering tools** (or **8-tool compact mode** via `RF_PILOT_TOOLSET=compact`), **119 deterministic rules**, and **EasyEDA Pro (`lceda-pro v4.1.70+`) native ERC/DRC closed-loop verification**.
 
-> **Zero Hallucination Principle**: Never hand-calculate microstrip/differential impedance, DC-bias derating, thermal resistance, PDN anti-resonance, or PCB coordinates. Always delegate physics, geometry, and V3 file mutations to the deterministic MCP tools.
+> **Zero Hallucination Principle**: Never hand-calculate microstrip/differential impedance, DC-bias derating, thermal resistance, PDN anti-resonance, or PCB coordinates. Always delegate physics, geometry, simulation, and V3 file mutations to deterministic MCP tools.
 
 ## MCP Server Configuration
 
@@ -24,19 +24,20 @@ Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae
     "rf-pilot-easyeda": {
       "command": "<repo>/.venv/Scripts/python.exe",
       "args": ["-m", "rf_pilot.cli", "mcp"],
-      "env": { "PYTHONPATH": "<repo>/src" }
+      "env": { "PYTHONPATH": "<repo>/src", "RF_PILOT_TOOLSET": "compact" }
     }
   }
 }
 ```
+*(Omit `RF_PILOT_TOOLSET` for the full 42-tool surface; set `"compact"` for the low-token 8-tool surface.)*
 
 ## Intent Decision Router (Pick the First Tool Fast)
 
 | User Intent | First Read-Only Tool | Confirmation-Gated Execution Tool |
 | :--- | :--- | :--- |
-| Audit currently open EasyEDA window | `inspect_active_easyeda` | `apply_board_fix` / `execute_board_reshape` |
+| Audit currently open EasyEDA window | `inspect_active_easyeda` *(embeds `review_packet`)* | `apply_board_fix` / `execute_board_reshape` |
 | Pull cloud/team project from EasyEDA | `pull_workspace_project(list_only=True)` | `pull_workspace_project(project_name_or_uuid=...)` |
-| Full board health check / bring-up audit | `preflight_check` (+ `extract_circuit_digest`) | `plan_board_reshape` → `execute_board_reshape` |
+| Full board health check / bring-up audit | `preflight_check` + `extract_circuit_digest` | `plan_board_reshape` → `execute_board_reshape` |
 | Whole-board revision / Basic-Part cost-down / power / GPIO | `plan_board_reshape` | `execute_board_reshape(confirmed=True)` |
 | Single RF trace (50Ω) or diff-pair (90Ω/100Ω) tune | `diagnose_rf_pcb` / `diagnose_diff_pair` | `apply_rf_fix` / `apply_diff_pair_fix` |
 | Swap MCU (same-pkg or cross-pkg / frozen islands) | `ingest_mcu_datasheet` → `evaluate_mcu_swap` | `upgrade_mcu_cross_package(confirmed=True)` |
@@ -48,36 +49,36 @@ Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae
 | Visual/aesthetic silkscreen & label inspection | `visual_board_review(confirmed=False)` | `visual_board_review(auto_refine=True, confirmed=True)` |
 | Compare V1 vs V2 revisions (BOM/pins/traces/risk) | `diff_project_versions` | *(read-only comparator)* |
 | Substitute part / MLCC DC-bias derating check | `find_alternative_part` | `sync_bom_and_run_erc` |
-| Thermal junction `T_J` / anchors / 3D overhang | `audit_thermal_and_mcad` | *(feeds layout & expansion guards)* |
-| 10 kHz–500 MHz PDN target impedance & spikes | `analyze_pdn_impedance` | `plan_board_reshape` / `execute_board_reshape` |
+| Thermal `T_J` / 3D overhang / 10kHz–500MHz PDN | `audit_thermal_and_mcad` / `analyze_pdn_impedance` | `plan_board_reshape` → `execute_board_reshape` |
 | Firmware `.ioc`/`.dts`/`pins.h` AF & DMA sync | `sync_firmware_pinmux(apply_in_place=False)` | `git apply pinmux_diff.patch` or `apply_in_place=True` |
 | Evolvable pitfall memory & custom engineer profiles | `manage_pitfall_memory(action="search"/"list_profiles")` | `manage_pitfall_memory(action="add"/"save_profile")` |
-| Lab waveform / VNA `.s1p/.s2p` / scope CSV attribution | `diagnose_lab_symptom` | `plan_board_reshape` → `execute_board_reshape` |
-| Filter / op-amp Before vs After Bode & SPICE `.cir` | `simulate_circuit_bode` | *(read-only MNA + optional `ngspice`)* |
-| RF antipads, thermal via arrays, SMD thermal relief & silkscreen | `apply_dfm_and_thermal_fix(confirmed=False)` | `apply_dfm_and_thermal_fix(confirmed=True)` |
+| Lab waveform / VNA `.s1p/.s2p` / Bode & SPICE `.cir` | `diagnose_lab_symptom` / `simulate_circuit_bode` | `plan_board_reshape` → `execute_board_reshape` |
+| RF antipads, thermal vias, SMD thermal relief & silkscreen | `apply_dfm_and_thermal_fix(confirmed=False)` | `apply_dfm_and_thermal_fix(confirmed=True)` |
 | Export JLCPCB Gerber + BOM + CPL (+ 3D STEP) | `export_manufacturing_pack` | *(DRC-gated; never pass `force=True` unapproved)* |
 
-## Core 5-Step Workflow
+## Two-Track First-Principles Design Review & Execution Workflow
 
-1. **Inspect & Discover (Read-Only)**: Start with `inspect_active_easyeda` (if no path given) or `inspect_project` + `preflight_check`. Use `trace_rf_chain` if RF nets are anonymous (e.g. `$23N14149`). Respect any project-level `rfpilot.rules.yaml` automatically loaded by `preflight_check` and `BoardConstraintSet`.
-2. **Never Guess Stackup or `Vref`**: If `stackup_resolution.source == "inferred_fallback"`, confirm the stackup via `list_stackups()`. If a regulator returns `NEEDS_VREF_CONFIRMATION`, stop and ask the engineer.
-3. **Plan & Explain in Plain Language (HITL Gate)**: For board-wide changes, call `plan_*` or pass `confirmed=False`, present `P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW` items, `plan_hash`, adjustable parameters, and honest boundaries, then **stop and wait for explicit approval**.
-4. **Execute & Self-Heal**: After approval, pass literal `confirmed=True` (plus matching `expected_plan_hash` / `live_session_id`). Every PCB-mutating engine automatically runs the unified `self_heal.py` quality gate (offline fast repair + optional `lceda-pro` repour & native DRC). On tight RF channels (`width_clamped_segments`), autonomously switch to a thinner prepreg stackup (e.g. `JLC04161H-3313`) and retry.
-5. **Verify & Deliver**: Run `validate_with_lceda` when EasyEDA Pro is installed; report quantified before/after metrics, LCSC `Cxxxxxx` parts, `report_*.html` / PNG / `ECO.md` / `board_pins.h` paths, and any honest `remaining_findings`.
+1. **Track 1 — Deterministic Engine Audit (Read-Only)**: Start with `inspect_active_easyeda` (embeds `review_packet`) or `preflight_check` + `extract_circuit_digest`. Use `trace_rf_chain` for anonymous RF nets (`$23N14149`). Respect auto-loaded `rfpilot.rules.yaml`. If `stackup_resolution.source == "inferred_fallback"` or `NEEDS_VREF_CONFIRMATION` appears, stop and confirm via `list_stackups()` / engineer input.
+2. **Track 2 — First-Principles Free Design Review**: Read `review_packet` (`active_device_topology`, `power_and_analog_loops`, `spatial_passive_placement_matrix`, `pitfall_hints`) and rendered board PNG when helpful, then systematically audit 5 universal engineering dimensions:
+   - **① Power Flow & True Driver/Load Roles**: Verify true drivers (regulators, op-amps, refs, input connectors) vs IC loads and external headers; check dropout, voltage ratings, and current paths.
+   - **② Analog / Op-Amp / Feedback Stability & Capacitive Loading**: Check `direct_capacitance_uf` and `has_series_isolation_resistor` on op-amp/reference outputs (especially unity-gain followers driving `>= 100 nF` MLCCs directly) and Class-B crossover deadbands.
+   - **③ Decoupling / Filter Sizing & Spatial Placement Proximity**: Inspect exact mm distances (`nearest_active_ic_pin`, `nearest_header_or_conn`) and same-rail cap `clusters` with `distant_headers_over_10mm` to catch lumped/misplaced decoupling.
+   - **④ Active Device Polarity, Pin Functions & Strapping Logic**: Verify physical package pinouts (`pitfall_hints`), diode/cap polarity, and `EN`/`NRST`/`BOOT`/`VREF`/`LDAC#` strapping.
+   - **⑤ Interface Protection & Testability**: Check reverse-polarity, ESD/TVS placement, connector mechanical robustness, and probe/GND return access.
+3. **Anti-Hallucination Cross-Verification Gate**: Every candidate defect found in Track 2 MUST be verified against exact netlist pins (`active_device_topology`), exact mm geometry (`spatial_passive_placement_matrix`), or `simulate_circuit_bode` MNA simulation before reporting. Report ONLY defects backed by deterministic physical/geometric/simulation evidence, and offer to persist confirmed new pitfalls via `manage_pitfall_memory(action="add")`.
+4. **Plan & HITL Approval Gate**: For board mutations, call `plan_*` or `confirmed=False`, present `P0_CRITICAL` / `P1_RECOMMENDED` / `P2_OPTIMIZE` / `MANUAL_REVIEW`, `plan_hash`, and honest boundaries, then **stop and wait for explicit approval**.
+5. **Execute, Self-Heal & Verify**: Pass literal `confirmed=True` (+ `expected_plan_hash` / `live_session_id`). Every mutating engine runs `self_heal.py`; run `validate_with_lceda` when installed and report quantified before/after metrics, LCSC `Cxxxxxx` parts, report/PNG paths, and honest `remaining_findings`.
 
 ## Non-Negotiable Safety Iron Rules
 
-- **Strict Confirmation Gate**: NEVER pass `confirmed=True` without explicit user confirmation on HITL tools (`execute_board_reshape`, `relocate_and_route_pcb`, `upgrade_mcu_cross_package`, `execute_power_topology_swap`, `execute_interface_expansion`, `execute_2layer_to_4layer_upgrade`, `tune_bus_group_delay`, `visual_board_review`, `apply_dfm_and_thermal_fix`).
-- **Waveform & Pricing Honesty**: When `diagnose_lab_symptom` analyzes an uncalibrated screenshot (`needs_scale_confirmation=True`), NEVER invent absolute mV/MHz numbers; when `lcsc_pricing` runs offline (`stock_status="unverified_offline"`), NEVER fabricate live inventory counts.
-- **Manufacturing Pack Gate**: NEVER pass `force=True` to `export_manufacturing_pack` on your own when `BLOCKED_BY_DRC` is returned, and never claim Gerbers exist when `gerber_exported` is false.
-- **Live Canvas Safety**: Always bind matching `live_session_id` on live writes; pre-edit `.epru` backups are automatic and partial failures abort without `save()`.
-- **All-or-Nothing Sub-Circuits**: If `execute_interface_expansion` returns `NOT_APPLIED`, report `error` honestly — never claim a partial board was written.
-- **Honest Physical Boundaries**: Never pretend to auto-route 500-part 8-layer BGA/DDR4 fanouts, multiphase/PMIC/AC-DC power stages, or unmodeled peripherals (`dropped_unmodeled_peripherals` must be disclosed).
+- **Strict Confirmation Gate**: NEVER pass `confirmed=True` without explicit user approval on HITL tools (`execute_board_reshape`, `relocate_and_route_pcb`, `upgrade_mcu_cross_package`, `execute_power_topology_swap`, `execute_interface_expansion`, `execute_2layer_to_4layer_upgrade`, `tune_bus_group_delay`, `visual_board_review`, `apply_dfm_and_thermal_fix`).
+- **Waveform & Pricing Honesty**: Never invent mV/MHz scales when `needs_scale_confirmation=True`, nor fabricate stock when `stock_status="unverified_offline"`.
+- **Manufacturing & Live Canvas Safety**: Never pass `force=True` to `export_manufacturing_pack` unapproved on `BLOCKED_BY_DRC`; always bind matching `live_session_id` on live writes; report `NOT_APPLIED` errors honestly without claiming partial writes.
+- **Honest Physical Boundaries**: Never pretend to auto-route 500-part 8-layer BGA/DDR4 fanouts, multiphase/PMIC/AC-DC power stages, or `dropped_unmodeled_peripherals`.
 
 ## Progressive Reference Docs (Load On Demand)
 
-Read only the specific reference file needed for the current task to minimize token usage:
 - **Complete 42-Tool & CLI Catalog**: [references/tools_catalog.md](references/tools_catalog.md)
-- **113+ Preflight, Wave-2/4, Team Rules & Physics Formulas**: [references/rules_and_physics.md](references/rules_and_physics.md)
+- **119 Preflight, Wave-2/4, Team Rules & Physics Formulas**: [references/rules_and_physics.md](references/rules_and_physics.md)
 - **Step-by-Step Playbooks (RF, HITL Reshape, MCU Swap, Wave-2/4, 8L SoC)**: [references/workflows.md](references/workflows.md)
 - **Plain-Chinese Engineer Prompt Templates**: [docs/ENGINEER_PROMPTS.md](docs/ENGINEER_PROMPTS.md)
