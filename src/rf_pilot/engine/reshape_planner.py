@@ -876,7 +876,7 @@ def plan_board_reshape(
         snap_dict = live_snap.to_dict() if hasattr(live_snap, "to_dict") else {}
         plan_dict["cache_hit"] = bool(getattr(live_snap, "cache_hit", False))
         plan_dict["force_refresh_hint"] = (
-            "若刚刚在嘉立创EDA中修改并希望忽略 60s 会话缓存重新抓取最新画布，请传 force_refresh=True。"
+            "若刚刚在嘉立创EDA中修改了 PCB 或未保存原理图并希望忽略 60s 会话缓存重新抓取最新画布，请传 force_refresh=True。"
         )
         if isinstance(snap_dict.get("native_drc"), dict):
             plan_dict["native_drc"] = snap_dict["native_drc"]

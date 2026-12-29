@@ -50,6 +50,7 @@ class _LcedaLiveCanvasMixin:
         explicit_sid = bool(session_id is not None and str(session_id).strip())
         if explicit_sid:
             target_sid = str(session_id).strip()
+            expected_title = get_cached_session_title(target_sid)
         else:
             chosen = self._pick_alive_session(None, use_cache=True)
             if chosen is None:
@@ -57,6 +58,7 @@ class _LcedaLiveCanvasMixin:
                     "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA (V4.1.70+) 中打开目标工程窗口。"
                 )
             target_sid = str(chosen["sessionId"])
+            expected_title = str(chosen.get("title") or chosen.get("windowTitle") or "")
         pre_resolve_ms = (time.perf_counter() - t_res0) * 1000.0
 
         if not force_refresh:
@@ -67,6 +69,7 @@ class _LcedaLiveCanvasMixin:
                 output_dir,
                 ttl_sec=ttl_sec,
                 session_resolve_ms=pre_resolve_ms,
+                expected_window_title=expected_title,
             )
             if cached is not None:
                 return cached
@@ -176,7 +179,7 @@ class _LcedaLiveCanvasMixin:
             summary=(
                 f"totalErrors={total_leaf}, clearanceErrors={clearance_errs}, byCategory={by_cat}"
                 if drc_ran
-                else "skipped (run_drc=False)"
+                else ("native DRC invocation failed" if run_drc else "skipped (run_drc=False)")
             ),
             clearance_error_count=clearance_errs,
             total_leaf_errors=total_leaf,
@@ -200,14 +203,16 @@ class _LcedaLiveCanvasMixin:
                 "total_ms": round(total_ms, 2),
             },
         )
-        _store_cached_pcb_snapshot(
-            self,
-            sid,
-            bool(run_drc),
-            project_uuid=proj_uuid,
-            result=result,
-            snapshot_bytes=snap_bytes,
-        )
+        # Never poison the `(sid, True)` cache with a transient failed DRC invocation
+        if not (run_drc and not drc_ran):
+            _store_cached_pcb_snapshot(
+                self,
+                sid,
+                bool(run_drc),
+                project_uuid=proj_uuid,
+                result=result,
+                snapshot_bytes=snap_bytes,
+            )
         return result
 
     def highlight_in_active_pcb(
@@ -1274,6 +1279,7 @@ class _LcedaLiveCanvasMixin:
         explicit_sid = bool(session_id is not None and str(session_id).strip())
         if explicit_sid:
             target_sid = str(session_id).strip()
+            expected_title = get_cached_session_title(target_sid)
         else:
             chosen = self._pick_alive_session(None, use_cache=True)
             if chosen is None:
@@ -1281,6 +1287,7 @@ class _LcedaLiveCanvasMixin:
                     "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA (V4.1.70+) 中打开目标工程窗口。"
                 )
             target_sid = str(chosen["sessionId"])
+            expected_title = str(chosen.get("title") or chosen.get("windowTitle") or "")
         pre_resolve_ms = (time.perf_counter() - t_res0) * 1000.0
 
         if not force_refresh:
@@ -1292,6 +1299,7 @@ class _LcedaLiveCanvasMixin:
                 ttl_sec=ttl_sec,
                 session_resolve_ms=pre_resolve_ms,
                 allow_pcb_snapshot_reuse=allow_pcb_snapshot_reuse,
+                expected_window_title=expected_title,
             )
             if cached is not None:
                 return cached
@@ -1493,7 +1501,7 @@ class _LcedaLiveCanvasMixin:
                 summary=(
                     f"totalErrors={total_leaf}, clearanceErrors={clearance_errs}, byCategory={by_cat}"
                     if drc_ran
-                    else "skipped (run_drc=False)"
+                    else ("native DRC invocation failed" if run_drc else "skipped (run_drc=False)")
                 ),
                 clearance_error_count=clearance_errs,
                 total_leaf_errors=total_leaf,
@@ -1521,13 +1529,15 @@ class _LcedaLiveCanvasMixin:
                 "total_ms": round(total_ms, 2),
             },
         )
-        _store_cached_project_snapshot(
-            self,
-            sid,
-            bool(run_drc),
-            project_uuid=proj_uuid,
-            result=result,
-            pcb_bytes=pcb_bytes if pcb_snapshot_path else None,
-            sch_files=sch_files_cache,
-        )
+        drc_failed_when_requested = bool(pcb_uuid and run_drc and (drc_res is None or not drc_res.ran))
+        if not drc_failed_when_requested:
+            _store_cached_project_snapshot(
+                self,
+                sid,
+                bool(run_drc),
+                project_uuid=proj_uuid,
+                result=result,
+                pcb_bytes=pcb_bytes if pcb_snapshot_path else None,
+                sch_files=sch_files_cache,
+            )
         return result

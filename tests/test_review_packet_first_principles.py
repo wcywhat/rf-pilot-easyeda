@@ -344,3 +344,37 @@ def test_review_packet_architectural_ceilings_and_zero_board_hardcoding() -> Non
     assert len(skill_src.splitlines()) <= 115
     for forbidden in ("Lab1", "2.5VOUT", "5VOUT", "C10", "LM321T5", "LM317MDT", "MCP4921"):
         assert forbidden not in rp_src, f"Board-specific literal '{forbidden}' leaked into review_packet.py!"
+
+
+def test_rt003_review_packet_ldo_buck_not_mislabeled_as_voltage_reference(tmp_path: Path) -> None:
+    """RT-003: LDO/Buck with '内置高精度电压基准' in Description must remain ldo_regulator / dcdc_regulator."""
+    recs = [
+        *_sym_block("sym_ldo", [("1", "GND", "Power"), ("2", "VOUT", "OUT"), ("3", "VIN", "Power")]),
+        *_sym_block("sym_buck", [("8", "VOUT", "OUT"), ("7", "VIN", "Power"), ("6", "GND", "Power")]),
+        '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"rt003-reg","client":"t"}|',
+        _rec("LAYER", '["LAYER",1]', 1, {"layerType": "TOP", "layerName": "Top", "use": True}),
+        _rec("COMPONENT", "u1", 2, {
+            "layerId": 1, "x": 200, "y": 200, "angle": 0, "attrs": {
+                "Designator": "U1", "DeviceTitle": "AMS1117-3.3", "Manufacturer Part": "AMS1117-3.3",
+                "Description": "1A LDO 线性稳压器 内置高精度电压基准", "Symbol": "sym_ldo",
+            },
+        }),
+        _rec("COMPONENT", "u2", 3, {
+            "layerId": 1, "x": 600, "y": 200, "angle": 0, "attrs": {
+                "Designator": "U2", "DeviceTitle": "TPS5430DDAR", "Manufacturer Part": "TPS5430DDAR",
+                "Description": "3A Buck DC-DC 降压稳压器 内置1.221V基准电压", "Symbol": "sym_buck",
+            },
+        }),
+        _rec("PAD", "u1_p1", 4, {"netName": "GND", "layerId": 1, "num": "1", "centerX": 180, "centerY": 200, "parentId": "u1"}),
+        _rec("PAD", "u1_p2", 5, {"netName": "3V3", "layerId": 1, "num": "2", "centerX": 200, "centerY": 200, "parentId": "u1"}),
+        _rec("PAD", "u1_p3", 6, {"netName": "5V", "layerId": 1, "num": "3", "centerX": 220, "centerY": 200, "parentId": "u1"}),
+        _rec("PAD", "u2_p8", 7, {"netName": "5V", "layerId": 1, "num": "8", "centerX": 580, "centerY": 200, "parentId": "u2"}),
+        _rec("PAD", "u2_p7", 8, {"netName": "12V", "layerId": 1, "num": "7", "centerX": 600, "centerY": 200, "parentId": "u2"}),
+        _rec("PAD", "u2_p6", 9, {"netName": "GND", "layerId": 1, "num": "6", "centerX": 620, "centerY": 200, "parentId": "u2"}),
+    ]
+    p = tmp_path / "rt003_reg_cat.epru"
+    p.write_text("\n".join(recs) + "\n", encoding="utf-8")
+    pkt = build_design_review_packet(parse_epcb2(p))
+    cats = {d["designator"]: d["device_category"] for d in pkt["active_device_topology"]}
+    assert cats["U1"] == "ldo_regulator"
+    assert cats["U2"] == "dcdc_regulator"

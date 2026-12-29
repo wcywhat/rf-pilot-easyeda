@@ -46,12 +46,14 @@ _CATALOG_BY_LCSC: dict[str, dict[str, Any]] = {
 }
 _DNP_ATTR_FALSY = frozenset({"NO", "FALSE", "0", "N", "DNP", "NC", "NF", "NM", "DO NOT POPULATE", "NOT MOUNTED"})
 _POT_TRIMMER_CJK_MARKERS = ("电位器", "可调电阻", "微调", "排阻", "可变电阻", "压敏电阻", "电阻排")
-_POT_TRIMMER_SERIES_RE = re.compile(r"(?<![0-9])(?:3296|3266|3362|3386|3006)(?![0-9])")
+_POT_TRIMMER_SERIES_RE = re.compile(r"(?<![0-9])(?:3296|3266|3362|3386|3006|3314|3299|3329|3352)(?![0-9])")
 _POT_TRIMMER_TOKEN_RE = re.compile(
-    r"(?<![A-Z])(?:TRIMPOT|TRIMMER|POTENTIOMETER|VARISTOR|RPACK|RES[_-]?ADJ|RES[_-]?ARRAY|R[_-]?ARRAY|RN[248])(?![A-Z0-9])"
+    r"(?<![A-Z])(?:TRIMPOT|TRIMMER|POTENTIOMETER|VARISTOR|VARIABLE|RPACK|RES[_-]?ADJ|RES[_-]?ARRAY|R[_-]?ARRAY|RES[_-]?NET(?:WORK)?|RN[248])(?![A-Z0-9])"
     r"|(?<![A-Z0-9])(?:POT|TRIM|VR|RV)(?![A-Z])"
+    r"|(?:0201|0402|0603|0805|1206)\s*[X×*]\s*[2-8](?![A-Z0-9])"
 )
 _POT_DESIGNATOR_RE = re.compile(r"^(?:VR|RV|POT|RP|RN)[0-9_]")
+_RESISTOR_ARRAY_PKG_RE = re.compile(r"(?:0201|0402|0603|0805|1206)\s*[X×*]\s*[2-8](?![A-Z0-9])")
 _NON_SMD_PACKAGE_RE = re.compile(
     r"(?:插件|直插|(?<![A-Z])(?:THT|TH|RADIAL|AXIAL|DIP|SIP|TO-?92|TO-?220|TO-?247|DO-?41|DO-?35|WIREWOUND)(?![A-Z]))"
 )
@@ -117,24 +119,38 @@ class CostDownReport:
         return asdict(self)
 
 
-def _extract_smd_package(comp: ComponentPrimitive) -> str:
+def _extract_primary_smd_package(comp: ComponentPrimitive) -> str:
     primary_blobs = [
         str(comp.attrs.get("Supplier Footprint") or ""),
         str(comp.attrs.get("Package") or ""),
         str(comp.attrs.get("FootprintName") or ""),
     ]
     primary_joined = " ".join(primary_blobs).upper()
-    if _NON_SMD_PACKAGE_RE.search(primary_joined):
+    if _NON_SMD_PACKAGE_RE.search(primary_joined) or _RESISTOR_ARRAY_PKG_RE.search(primary_joined):
         return ""
     for pkg in _PACKAGE_ORDER:
         if re.search(rf"(?<![0-9]){pkg}(?![0-9])", primary_joined):
             return pkg
+    return ""
+
+
+def _extract_smd_package(comp: ComponentPrimitive) -> str:
+    primary_pkg = _extract_primary_smd_package(comp)
+    if primary_pkg:
+        return primary_pkg
+    primary_joined = " ".join(
+        str(comp.attrs.get(k) or "") for k in ("Supplier Footprint", "Package", "FootprintName")
+    ).upper()
+    if _NON_SMD_PACKAGE_RE.search(primary_joined) or _RESISTOR_ARRAY_PKG_RE.search(primary_joined):
+        return ""
     secondary_blobs = [
         str(comp.attrs.get("Manufacturer Part") or ""),
         str(comp.attrs.get("LCSC Part Name") or ""),
         str(comp.attrs.get("Description") or ""),
     ]
     secondary_joined = " ".join(secondary_blobs).upper()
+    if _RESISTOR_ARRAY_PKG_RE.search(secondary_joined):
+        return ""
     for pkg in _PACKAGE_ORDER:
         if re.search(rf"(?<![0-9]){pkg}(?![0-9])", secondary_joined):
             return pkg
@@ -222,13 +238,23 @@ def _evaluate_passive_rigid_gates(
     if _is_potentiometer_or_variable_resistor(comp):
         reasons.append("variable_resistor_or_potentiometer_protected")
 
-    # Rigid Gate C: explicit standard 2-pin SMD chip package required (never guess SMD for blank/TH/radial/axial)
+    # Rigid Gate C: explicit standard 2-pin SMD chip package required (never guess SMD from blank footprint/package)
     has_th_pad = any(p.layer_id == 12 or bool(p.hole) for p in board_pads)
     primary_fp_blob = " ".join(
         str(comp.attrs.get(k) or "") for k in ("Supplier Footprint", "Package", "FootprintName")
     ).upper()
-    has_non_smd_fp = bool(_NON_SMD_PACKAGE_RE.search(primary_fp_blob))
-    if has_th_pad or has_non_smd_fp or not pkg or pkg.upper() not in _STANDARD_2PIN_SMD_PACKAGES:
+    primary_pkg = _extract_primary_smd_package(comp)
+    has_non_smd_fp = bool(
+        _NON_SMD_PACKAGE_RE.search(primary_fp_blob) or _RESISTOR_ARRAY_PKG_RE.search(primary_fp_blob)
+    )
+    if (
+        has_th_pad
+        or has_non_smd_fp
+        or not primary_pkg
+        or primary_pkg.upper() not in _STANDARD_2PIN_SMD_PACKAGES
+        or not pkg
+        or pkg.upper() not in _STANDARD_2PIN_SMD_PACKAGES
+    ):
         reasons.append("missing_or_non_smd_source_package")
 
     return reasons
@@ -760,6 +786,24 @@ def analyze_cost_down_basic_bom(
         for sp, swapped_cids in swapped_extended_species_to_cids.items()
         if swapped_cids and swapped_cids == all_extended_species_to_cids.get(sp)
     )
+    eliminated_keys_set = set(eliminated_keys)
+    # Keep per-entry `counts_toward_feeder_savings` 100% consistent with board-wide SKU elimination
+    # so downstream `lcsc_pricing` never reports feeder savings for a partially-eliminated Extended SKU.
+    for entry in entries:
+        if entry.action != "auto_swap_basic":
+            continue
+        if not entry.counts_toward_feeder_savings:
+            continue
+        entry_sp = (
+            entry.current_lcsc_id
+            if entry.current_lcsc_id
+            else (f"MPN:{entry.current_mpn.upper()}" if entry.current_mpn else "")
+        )
+        if entry_sp not in eliminated_keys_set:
+            entry.counts_toward_feeder_savings = False
+            if "整板未完全清零" not in entry.risk_note:
+                extra = "同料号在板上仍有受保护位号保留，整板未完全清零，因此本次替换暂不计入扩展库换料费节省。"
+                entry.risk_note = f"{entry.risk_note} {extra}".strip() if entry.risk_note else extra
     unique_ext_eliminated = len(eliminated_keys)
     est_feeder_savings_cny = round(unique_ext_eliminated * EXTENDED_PART_FEEDER_FEE_CNY, 2)
 

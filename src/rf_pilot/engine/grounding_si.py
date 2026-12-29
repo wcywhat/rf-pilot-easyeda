@@ -847,16 +847,38 @@ def _native_drc_connection_clean(native_drc: dict[str, Any] | Any | None) -> boo
     is_d = isinstance(native_drc, dict)
     if not (bool(native_drc.get("ran", False)) if is_d else bool(getattr(native_drc, "ran", False))):
         return False
-    by_cat = (native_drc.get("by_category") if is_d else getattr(native_drc, "by_category", None)) or {}
+    by_cat = native_drc.get("by_category") if is_d else getattr(native_drc, "by_category", None)
     if not isinstance(by_cat, dict):
-        return True
-    for k in ("Connection Error", "Unrouted Net", "Incomplete Net"):
+        return False
+    passed = bool(native_drc.get("passed", False)) if is_d else bool(getattr(native_drc, "passed", False))
+    total_leaf = int((native_drc.get("total_leaf_errors", 0) if is_d else getattr(native_drc, "total_leaf_errors", 0)) or 0)
+    categorized_total = sum(int(v or 0) for v in by_cat.values())
+    # Never treat an uncategorized failed DRC (e.g. boolean-only failure with by_category={}) as connection-clean
+    if not passed and (categorized_total <= 0 or (total_leaf > 0 and categorized_total < total_leaf)):
+        return False
+    for k in ("Connection Error", "Unrouted Net", "Incomplete Net", "Ratline Error", "Net Open"):
         if int(by_cat.get(k, 0) or 0) != 0:
             return False
     for k, v in by_cat.items():
         ku = str(k).strip().lower()
         if int(v or 0) != 0 and any(
-            t in ku for t in ("connection error", "unrouted", "incomplete net", "incomplete connection", "未连接", "飞线")
+            t in ku
+            for t in (
+                "connection error",
+                "unrouted",
+                "incomplete net",
+                "incomplete connection",
+                "incomplete",
+                "ratline",
+                "net open",
+                "open net",
+                "open error",
+                "未连接",
+                "飞线",
+                "连线",
+                "开路",
+                "断开",
+            )
         ):
             return False
     return True
@@ -1005,7 +1027,11 @@ def audit_ground_plane_integrity(doc: PcbDocument) -> list[GroundingSiIssue]:
                 except (GEOSException, ValueError):
                     continue
                 ratio = ov_area / max(min(area_i, area_j), 1.0)
-                if ratio >= 0.80:
+                union_area = max(area_i + area_j - ov_area, 1.0)
+                iou = ov_area / union_area
+                # Require mutual overlap (IoU >= 0.50) in addition to >= 80% containment so small intentional
+                # nested thermal/shield pours inside a full-board GND plane are not flagged as stacked duplicates.
+                if ratio >= 0.80 and iou >= 0.50:
                     ov_indices.add(i)
                     ov_indices.add(j)
                     if ratio > max_ov_ratio:

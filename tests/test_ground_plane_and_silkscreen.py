@@ -479,3 +479,55 @@ def test_reference_cases_zero_false_critical_from_ground_plane_rules() -> None:
         issues = audit_ground_plane_integrity(parse_epcb2(pcb))
         assert all(i.severity == "WARNING" for i in issues), f"Unexpected non-WARNING on {case_dir.name}: {issues}"
         assert not any(i.code == "DUPLICATE_OVERLAPPING_POUR" for i in issues), f"False duplicate pour on {case_dir.name}"
+
+
+def test_rt001_native_drc_failed_or_localized_open_never_downgrades_unrouted() -> None:
+    """RT-001: Uncategorized failed DRC, non-dict by_category, and localized/variant open-net errors must NOT downgrade CRITICAL."""
+    from rf_pilot.eda.lceda_bridge import NativeDrcResult
+    from rf_pilot.engine.grounding_si import reconcile_unrouted_findings_with_native_drc
+
+    bad_drcs = [
+        NativeDrcResult(ran=True, passed=False, summary="fail", total_leaf_errors=1, by_category={}),
+        {"ran": True, "passed": True, "total_leaf_errors": 0, "by_category": None},
+        {"ran": True, "passed": False, "total_leaf_errors": 1, "by_category": {"连线错误": 1}},
+        {"ran": True, "passed": False, "total_leaf_errors": 1, "by_category": {"开路错误": 1}},
+        {"ran": True, "passed": False, "total_leaf_errors": 1, "by_category": {"Ratline Error": 1}},
+        {"ran": True, "passed": False, "total_leaf_errors": 1, "by_category": {"Net Open": 1}},
+    ]
+    for drc in bad_drcs:
+        rep_dict = {
+            "findings": [
+                {
+                    "code": "UNROUTED_NET",
+                    "severity": "CRITICAL",
+                    "confidence": "CONFIRMED",
+                    "category": "connectivity",
+                    "designators": ["U1"],
+                    "message": "open net",
+                    "metrics": {},
+                }
+            ],
+            "confirmed_critical_count": 1,
+            "needs_manual_check_count": 0,
+            "unrouted_net_count": 1,
+            "bringup_ready": False,
+        }
+        reconcile_unrouted_findings_with_native_drc(rep_dict, drc)
+        assert rep_dict["findings"][0]["severity"] == "CRITICAL", f"Falsely downgraded for drc={drc}"
+        assert rep_dict["bringup_ready"] is False, f"Falsely marked bringup_ready=True for drc={drc}"
+
+
+def test_rt002_small_nested_thermal_pour_inside_gnd_plane_is_not_duplicate(tmp_path: Path) -> None:
+    """RT-002: Small intentional nested pour (IoU < 0.50) inside a full-board GND plane must NOT trigger DUPLICATE_OVERLAPPING_POUR."""
+    epcb = _write_2layer_epcb2(
+        tmp_path / "nested_ok.epcb2",
+        [
+            _rec("POUR", "p_full", 10, {"netName": "GND", "layerId": 1, "name": "GND_FULL", "path": [[20, 20, "L", 1980, 20, 1980, 1480, 20, 1480, 20, 20]]}),
+            # Small 200x200 mil local shield/heatsink pour inside 1960x1460 full GND plane -> IoU ~= 0.014
+            _rec("POUR", "p_local", 11, {"netName": "GND", "layerId": 1, "name": "GND_LOCAL", "path": [[300, 300, "L", 500, 300, 500, 500, 300, 500, 300, 300]]}),
+        ],
+        width_mil=2000.0,
+        height_mil=1500.0,
+    )
+    issues = audit_ground_plane_integrity(parse_epcb2(epcb))
+    assert not any(i.code == "DUPLICATE_OVERLAPPING_POUR" for i in issues)

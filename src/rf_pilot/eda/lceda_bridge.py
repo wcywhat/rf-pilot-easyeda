@@ -145,26 +145,31 @@ def _merge_epru_libs_with_live_pcb(epru_text: str, live_pcb_source: str) -> str:
     keep_block = True
     for raw_line in epru_text.splitlines():
         s = raw_line.strip()
-        if s.startswith('{"type":"DOCHEAD"}') or '"type":"DOCHEAD"' in s[:64]:
-            sep = s.find("||")
-            doc_type = ""
-            if sep != -1:
-                inner_s = s[sep + 2 :].rstrip("|").strip()
+        head, sep, tail = s.partition("||")
+        if sep and '"DOCHEAD"' in head:
+            is_dochead = False
+            try:
+                is_dochead = json.loads(head).get("type") == "DOCHEAD"
+            except json.JSONDecodeError:
+                is_dochead = False
+            if is_dochead:
+                inner_s = tail.rstrip("|").strip()
+                doc_type = ""
                 try:
                     doc_type = str(json.loads(inner_s).get("docType", ""))
                 except json.JSONDecodeError:
                     doc_type = ""
-            keep_block = doc_type in (
-                "SYMBOL",
-                "FOOTPRINT",
-                "DEVICE",
-                "SCH",
-                "SCH_PAGE",
-                "SCHEMATIC",
-                "BOARD",
-                "CONFIG",
-                "PROJECT_CONFIG",
-            )
+                keep_block = doc_type in (
+                    "SYMBOL",
+                    "FOOTPRINT",
+                    "DEVICE",
+                    "SCH",
+                    "SCH_PAGE",
+                    "SCHEMATIC",
+                    "BOARD",
+                    "CONFIG",
+                    "PROJECT_CONFIG",
+                )
         if keep_block:
             kept.append(raw_line)
     kept.append(live_pcb_source.rstrip("\n"))
@@ -279,13 +284,14 @@ def _format_fallback_pad_lines(fallback_pads: Any) -> list[str]:
             "defaultPad": default_pad,
         }
         if hole_dia > 0.0:
-            h_obj: dict[str, Any] = {
-                "holeType": hole_type if hole_type in ("ROUND", "SLOT") else ("SLOT" if hole_len > hole_dia else "ROUND"),
-                "diameter": round(hole_dia, 4),
+            norm_hole_type = hole_type if hole_type in ("ROUND", "SLOT") else ("SLOT" if hole_len > hole_dia else "ROUND")
+            h_width = round(hole_dia, 4)
+            h_height = round(hole_len if hole_len > hole_dia else hole_dia, 4)
+            inner_obj["hole"] = {
+                "holeType": norm_hole_type,
+                "width": h_width,
+                "height": h_height,
             }
-            if hole_len > hole_dia:
-                h_obj["length"] = round(hole_len, 4)
-            inner_obj["hole"] = h_obj
 
         outer = json.dumps({"type": "PAD", "ticket": base_t + idx_p, "id": pid}, separators=(",", ":"))
         inner = json.dumps(inner_obj, separators=(",", ":"))
@@ -487,6 +493,11 @@ def _normalize_viewport_region_mil(
                 )
                 if w_raw > 0.0 and abs(w_raw * 10.0 - exp_w) < abs(w_raw - exp_w):
                     mul = 10.0
+    else:
+        w_raw = abs(right - left)
+        h_raw = abs(top - bottom)
+        if 0.0 < w_raw < 15.0 and 0.0 < h_raw < 15.0:
+            mul = 10.0
     return {
         "left": round(left * mul, 2),
         "right": round(right * mul, 2),
@@ -748,10 +759,11 @@ def invoke_gui_session_fast(
         return "", "", None, err_msg
     sid, title = str(chosen["sessionId"]), str(chosen.get("title") or chosen.get("windowTitle") or "")
     try:
-        return sid, title, cli.invoke(sid, js, timeout=timeout), None
+        inv = cli.invoke(sid, js, timeout=timeout)
     except Exception as exc:
         if _is_session_dead_error(exc):
             invalidate_session_cache(sid)
+            invalidate_live_snapshot_cache(sid)
             chosen2, err2 = pick_alive_gui_session(cli, session_id=None, force_refresh=True)
             if chosen2 is not None and str(chosen2["sessionId"]) != sid:
                 sid2, title2 = str(chosen2["sessionId"]), str(chosen2.get("title") or chosen2.get("windowTitle") or "")
@@ -761,6 +773,17 @@ def invoke_gui_session_fast(
                     return sid2, title2, None, f"EasyEDA invoke failed: {exc2}"
             return sid, title, None, err2 or f"EasyEDA invoke failed: {exc}"
         return sid, title, None, f"EasyEDA invoke failed: {exc}"
+    if isinstance(inv, dict) and not inv.get("ok") and _is_session_dead_error(inv):
+        invalidate_session_cache(sid)
+        invalidate_live_snapshot_cache(sid)
+        chosen2, _ = pick_alive_gui_session(cli, session_id=None, force_refresh=True)
+        if chosen2 is not None and str(chosen2["sessionId"]) != sid:
+            sid2, title2 = str(chosen2["sessionId"]), str(chosen2.get("title") or chosen2.get("windowTitle") or "")
+            try:
+                return sid2, title2, cli.invoke(sid2, js, timeout=timeout), None
+            except Exception as exc2:
+                return sid2, title2, None, f"EasyEDA invoke failed: {exc2}"
+    return sid, title, inv, None
 
 
 def _get_cached_pcb_snapshot(
@@ -771,6 +794,7 @@ def _get_cached_pcb_snapshot(
     *,
     ttl_sec: float = _LIVE_SNAPSHOT_CACHE_TTL_SEC,
     session_resolve_ms: float = 0.0,
+    expected_window_title: str = "",
 ) -> ActiveSnapshotResult | None:
     """Return a materialized `ActiveSnapshotResult` on 60s cache hit, or None on miss."""
     if ttl_sec <= 0:
@@ -778,6 +802,7 @@ def _get_cached_pcb_snapshot(
     t0 = time.perf_counter()
     ckey = (str(session_id), bool(run_drc))
     exe_key = _cli_cache_key(cli)
+    exp_title = str(expected_window_title or "").strip()
     with _LIVE_SNAPSHOT_CACHE_LOCK:
         entry = _LIVE_SNAPSHOT_CACHE.get(ckey)
         if entry is None or entry.get("cli_key") != exe_key:
@@ -785,9 +810,14 @@ def _get_cached_pcb_snapshot(
         if (time.monotonic() - float(entry.get("timestamp") or 0.0)) > float(ttl_sec):
             _LIVE_SNAPSHOT_CACHE.pop(ckey, None)
             return None
+        base_res: ActiveSnapshotResult = entry["snapshot_result"]
+        if exp_title and base_res.window_title and exp_title != base_res.window_title:
+            for cache in (_LIVE_SNAPSHOT_CACHE, _LIVE_PROJECT_SNAPSHOT_CACHE):
+                for k in [key for key in cache if key[0] == str(session_id)]:
+                    cache.pop(k, None)
+            return None
         snap_bytes: bytes = entry["snapshot_bytes"]
         snap_filename: str = entry["snapshot_filename"]
-        base_res: ActiveSnapshotResult = entry["snapshot_result"]
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -850,6 +880,7 @@ def _get_cached_project_snapshot(
     ttl_sec: float = _LIVE_SNAPSHOT_CACHE_TTL_SEC,
     session_resolve_ms: float = 0.0,
     allow_pcb_snapshot_reuse: bool = False,
+    expected_window_title: str = "",
 ) -> ActiveProjectSnapshotResult | None:
     """Return a materialized `ActiveProjectSnapshotResult` on 60s cache hit, or None on miss."""
     if ttl_sec <= 0:
@@ -859,6 +890,7 @@ def _get_cached_project_snapshot(
     if not run_drc:
         candidate_keys.append((str(session_id), True))
     exe_key = _cli_cache_key(cli)
+    exp_title = str(expected_window_title or "").strip()
     entry: dict[str, Any] | None = None
     pcb_cross_entry: dict[str, Any] | None = None
     with _LIVE_SNAPSHOT_CACHE_LOCK:
@@ -869,6 +901,12 @@ def _get_cached_project_snapshot(
             if (time.monotonic() - float(cand.get("timestamp") or 0.0)) > float(ttl_sec):
                 _LIVE_PROJECT_SNAPSHOT_CACHE.pop(ckey, None)
                 continue
+            cand_res: ActiveProjectSnapshotResult = cand["snapshot_result"]
+            if exp_title and cand_res.window_title and exp_title != cand_res.window_title:
+                for cache in (_LIVE_SNAPSHOT_CACHE, _LIVE_PROJECT_SNAPSHOT_CACHE):
+                    for k in [key for key in cache if key[0] == str(session_id)]:
+                        cache.pop(k, None)
+                return None
             entry = cand
             break
         if entry is None and allow_pcb_snapshot_reuse:
@@ -880,7 +918,17 @@ def _get_cached_project_snapshot(
                     _LIVE_SNAPSHOT_CACHE.pop(ckey, None)
                     continue
                 pcb_res_cand: ActiveSnapshotResult = cand_pcb["snapshot_result"]
-                if pcb_res_cand.has_embedded_libraries and cand_pcb.get("snapshot_bytes"):
+                if exp_title and pcb_res_cand.window_title and exp_title != pcb_res_cand.window_title:
+                    for cache in (_LIVE_SNAPSHOT_CACHE, _LIVE_PROJECT_SNAPSHOT_CACHE):
+                        for k in [key for key in cache if key[0] == str(session_id)]:
+                            cache.pop(k, None)
+                    return None
+                cand_fname = str(cand_pcb.get("snapshot_filename") or "").lower()
+                cand_bytes = cand_pcb.get("snapshot_bytes") or b""
+                has_embedded_sch = cand_fname.endswith(".epru") and (
+                    b'"docType":"SCH_PAGE"' in cand_bytes or b'"docType":"SCH"' in cand_bytes
+                )
+                if pcb_res_cand.has_embedded_libraries and has_embedded_sch:
                     pcb_cross_entry = cand_pcb
                     break
         if entry is not None:

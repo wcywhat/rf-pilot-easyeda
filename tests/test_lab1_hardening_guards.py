@@ -643,3 +643,103 @@ def test_lcsc_pricing_dedup_and_missing_part_alignment_with_cost_down(tmp_path: 
     assert cd_rep.missing_part_fill_count == 1
     assert pricing_summary["extended_parts_saved_count"] == 1
     assert pricing_summary["extended_part_fee_delta_cny"] == pytest.approx(-20.0)
+
+
+def test_rt003_ldo_and_buck_with_bandgap_description_not_exempted_from_pdn(tmp_path: Path) -> None:
+    """RT-003: Real LDO/Buck regulators mentioning internal voltage reference in Description must NOT be exempted as voltage_reference."""
+    lines = [
+        _rec("DOCHEAD", "d1", 1, {"docType": "PCB"}),
+        _rec("OUTLINE", "o1", 2, {"path": [[0, 0, "L", 2000, 0, 2000, 1500, 0, 1500, 0, 0]]}),
+        _rec("LAYER", "l1", 3, {"layerId": 1, "layerType": "TOP", "use": True}),
+        _rec("LAYER", "l2", 4, {"layerId": 2, "layerType": "BOTTOM", "use": True}),
+        _rec("POUR", "p_gnd", 5, {"netName": "GND", "layerId": 2, "path": [[20, 20, "L", 1980, 20, 1980, 1480, 20, 1480, 20, 20]]}),
+        _rec("COMPONENT", "u1", 10, {
+            "x": 400, "y": 400, "layerId": 1, "attrs": {
+                "Designator": "U1", "DeviceName": "AMS1117-3.3", "Manufacturer Part": "AMS1117-3.3",
+                "Description": "1A LDO 线性稳压器 内置高精度电压基准",
+            },
+        }),
+        _rec("PAD", "u1_p1", 11, {"netName": "GND", "layerId": 1, "num": "1", "centerX": 350, "centerY": 400, "parentId": "u1"}),
+        _rec("PAD", "u1_p2", 12, {"netName": "3V3", "layerId": 1, "num": "2", "centerX": 400, "centerY": 400, "parentId": "u1"}),
+        _rec("PAD", "u1_p3", 13, {"netName": "5V", "layerId": 1, "num": "3", "centerX": 450, "centerY": 400, "parentId": "u1"}),
+        _rec("COMPONENT", "u2", 20, {
+            "x": 900, "y": 400, "layerId": 1, "attrs": {
+                "Designator": "U2", "DeviceName": "TPS5430DDAR", "Manufacturer Part": "TPS5430DDAR",
+                "Description": "3A Buck DC-DC 降压稳压器 内置1.221V基准电压",
+            },
+        }),
+        _rec("PAD", "u2_p1", 21, {"netName": "5V", "layerId": 1, "num": "8", "centerX": 850, "centerY": 400, "parentId": "u2"}),
+        _rec("PAD", "u2_p2", 22, {"netName": "12V", "layerId": 1, "num": "7", "centerX": 900, "centerY": 400, "parentId": "u2"}),
+        _rec("PAD", "u2_p3", 23, {"netName": "GND", "layerId": 1, "num": "6", "centerX": 950, "centerY": 400, "parentId": "u2"}),
+    ]
+    pcb_path = _write_pcb(tmp_path / "pcb" / "ldo_buck_vref_desc.epcb2", lines)
+    doc = parse_epcb2(pcb_path)
+    doc.component_pin_meta["u1"] = {"1": {"name": "GND", "type": "POWER"}, "2": {"name": "VOUT", "type": "OUT"}, "3": {"name": "VIN", "type": "POWER"}}
+    doc.component_pin_meta["u2"] = {"8": {"name": "VOUT", "type": "OUT"}, "7": {"name": "VIN", "type": "POWER"}, "6": {"name": "GND", "type": "POWER"}}
+
+    res_3v3 = analyze_pdn_impedance(doc, power_net="3V3")
+    res_5v = analyze_pdn_impedance(doc, power_net="5V")
+    assert res_3v3["driver_class"] != "voltage_reference"
+    assert res_3v3["pdn_digital_cap_exempt"] is False
+    assert res_5v["driver_class"] != "voltage_reference"
+    assert res_5v["pdn_digital_cap_exempt"] is False
+
+
+def test_rt005_partial_sku_elimination_and_array_blank_package_guards(tmp_path: Path) -> None:
+    """RT-005: Partial SKU elimination must report 0 feeder savings in BOTH cost_down and lcsc_pricing; 0603x4 / blank-pkg / 3314 blocked."""
+    from rf_pilot.engine.lcsc_pricing import enrich_reshape_items_with_lcsc_pricing
+
+    lines = [
+        _rec("DOCHEAD", "d1", 1, {"docType": "PCB"}),
+        _rec("OUTLINE", "o1", 2, {"path": [[0, 0, "L", 1200, 0, 1200, 1200, 0, 1200, 0, 0]]}),
+        # R10 (5%) & R11 (0.1% precision exempt) share Extended SKU C999999 -> partially eliminated -> 0 CNY feeder savings
+        _rec("COMPONENT", "r10", 3, {
+            "x": 200, "y": 200, "layerId": 1, "attrs": {
+                "Designator": "R10", "Value": "10k", "Supplier Part": "C999999",
+                "Manufacturer Part": "EXT_10K", "JLCPCB Part Class": "Extended Part", "Supplier Footprint": "0603",
+            },
+        }),
+        _rec("PAD", "r10_p1", 4, {"netName": "VCC", "layerId": 1, "num": "1", "centerX": 180, "centerY": 200, "parentId": "r10"}),
+        _rec("PAD", "r10_p2", 5, {"netName": "N1", "layerId": 1, "num": "2", "centerX": 220, "centerY": 200, "parentId": "r10"}),
+        _rec("COMPONENT", "r11", 6, {
+            "x": 400, "y": 200, "layerId": 1, "attrs": {
+                "Designator": "R11", "Value": "10k", "Tolerance": "±0.1%", "Supplier Part": "C999999",
+                "Manufacturer Part": "EXT_10K", "JLCPCB Part Class": "Extended Part", "Supplier Footprint": "0603",
+            },
+        }),
+        _rec("PAD", "r11_p1", 7, {"netName": "VCC", "layerId": 1, "num": "1", "centerX": 380, "centerY": 200, "parentId": "r11"}),
+        _rec("PAD", "r11_p2", 8, {"netName": "N2", "layerId": 1, "num": "2", "centerX": 420, "centerY": 200, "parentId": "r11"}),
+        # Guard bypass regressions on bare components without embedded pads:
+        _rec("COMPONENT", "r9d", 9, {
+            "x": 600, "y": 200, "layerId": 1, "attrs": {
+                "Designator": "R9D", "Value": "10k", "FootprintName": "0603x4",
+                "Description": "10k 4-element 0603x4", "Supplier Part": "C888001", "JLCPCB Part Class": "Extended Part",
+            },
+        }),
+        _rec("COMPONENT", "r8", 10, {
+            "x": 800, "y": 200, "layerId": 1, "attrs": {
+                "Designator": "R8", "Value": "10k", "Manufacturer Part": "FOO0603BAR103",
+                "Supplier Part": "C888002", "JLCPCB Part Class": "Extended Part",
+            },
+        }),
+        _rec("COMPONENT", "r7", 11, {
+            "x": 1000, "y": 200, "layerId": 1, "attrs": {
+                "Designator": "R7", "Value": "10k", "Manufacturer Part": "3314J-1-103E",
+                "Description": "Bourns 3314J 10k 4mm SMD Variable", "Package": "0603",
+                "Supplier Part": "C888003", "JLCPCB Part Class": "Extended Part",
+            },
+        }),
+    ]
+    doc = parse_epcb2(_write_pcb(tmp_path / "pcb" / "rt005_guards.epcb2", lines))
+    cd_items, cd_rep = build_cost_down_reshape_items(doc, allow_live_lookup=False)
+    by_des = {e.designator: e for e in cd_rep.entries}
+
+    assert by_des["R9D"].action == "manual_review_protected_passive"
+    assert by_des["R8"].action == "manual_review_protected_passive"
+    assert by_des["R7"].action == "manual_review_protected_passive"
+    assert cd_rep.unique_extended_parts_eliminated == 0
+    assert cd_rep.estimated_feeder_savings_cny == pytest.approx(0.0)
+
+    pricing_summary = enrich_reshape_items_with_lcsc_pricing(cd_items, board_qty=5, offline_only=True)
+    assert pricing_summary["extended_parts_saved_count"] == 0
+    assert pricing_summary["extended_part_fee_delta_cny"] == pytest.approx(0.0)

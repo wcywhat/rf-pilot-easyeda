@@ -10,7 +10,7 @@
    - Step outside fixed rule checklists and examine **5 universal engineering dimensions**:
      1. **Power flow & driver/load polarity**: verify true rail sources (LDO/Buck/op-amp/reference) vs passive headers/connectors.
      2. **Analog / op-amp / feedback loop stability**: check `power_and_analog_loops` for op-amp `OUT` / feedback pins driving large direct capacitive loads (`direct_capacitance_uf`) without a series isolation resistor (`has_series_isolation_resistor == False`), virtual-ground deadband, and DC bias paths.
-     3. **Decoupling / filter placement & spatial clustering**: inspect `passive_spatial_matrix` for same-value cap clusters far from their target IC power pins or downstream board-edge headers (`distant_headers_over_10mm`).
+     3. **Decoupling / filter placement & spatial clustering**: inspect `spatial_passive_placement_matrix` for same-value cap clusters far from their target IC power pins or downstream board-edge headers (`distant_headers_over_10mm`).
      4. **Active IC polarity, pin roles, pull-ups & enable/boot strapping**: verify each active device pin function (`+IN`/`-IN`/`OUT`/`VDD`/`VREF`/`EN`/`GATE`) against its attached net and passives.
      5. **Interface protection, silkscreen legibility & testability**: ESD/reverse-polarity, test points, board-edge labels, and ground-plane continuity / stitching vias.
 3. **Anti-Hallucination Cross-Verification Gate**:

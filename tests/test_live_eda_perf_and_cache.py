@@ -537,11 +537,14 @@ def test_fallback_pads_extract_real_shape_size_and_hole_dimensions(
     doc = parse_epcb2(pcb_file)
 
     assert doc.pads["th1"].default_pad == {"padType": "ELLIPSE", "width": 60.0, "height": 60.0}
-    assert doc.pads["th1"].hole == {"holeType": "ROUND", "diameter": 36.0}
+    assert doc.pads["th1"].hole == {"holeType": "ROUND", "width": 36.0, "height": 36.0}
     assert doc.pads["smd1"].default_pad == {"padType": "RECT", "width": 15.75, "height": 31.5, "radius": 2.0}
     assert doc.pads["smd1"].hole is None
     assert doc.pads["slot1"].default_pad == {"padType": "OVAL", "width": 55.0, "height": 32.0}
-    assert doc.pads["slot1"].hole == {"holeType": "SLOT", "diameter": 20.0, "length": 40.0}
+    assert doc.pads["slot1"].hole == {"holeType": "SLOT", "width": 20.0, "height": 40.0}
+    from rf_pilot.engine.thermal_mcad import _pad_drill_mil
+
+    assert _pad_drill_mil(doc.pads["th1"]) == pytest.approx(36.0)
     # Only the null-API pad falls back to default 20x20
     assert doc.pads["nullpad"].default_pad == {"padType": "RECT", "width": 20.0, "height": 20.0}
 
@@ -924,3 +927,162 @@ def test_cross_cache_inspect_to_reshape_plan_and_run_drc_false_reuse(
     s_post = cli.export_active_pcb_snapshot(tmp_path / "post_sch", session_id="sid-x1")
     assert s_post.cache_hit is False
     assert len(invoke_calls) == 3  # 1 initial + 1 live sch invoke + 1 fresh post-mutation snapshot
+
+
+def test_rt006_rt007_rt008_rt010_cache_guards_dochead_and_dead_dict_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify RT-006 (title switch eviction, .epcb2 cross-cache reject, failed DRC non-poison), RT-007, RT-008, RT-010a."""
+    from rf_pilot.eda.lceda_bridge import (
+        _merge_epru_libs_with_live_pcb,
+        invoke_gui_session_fast,
+    )
+
+    # RT-007: reordered DOCHEAD keys > 64 bytes before `type` still replace old PCB block cleanly
+    long_uuid = "u" * 64
+    epru_reordered = "\n".join([
+        _v3_line({"id": long_uuid, "ticket": 1, "type": "DOCHEAD"}, {"docType": "FOOTPRINT", "uuid": "fp1"}),
+        _v3_line({"type": "META", "ticket": 2, "id": "META"}, {"title": "R0402"}),
+        _v3_line({"id": long_uuid, "ticket": 3, "type": "DOCHEAD"}, {"docType": "PCB", "uuid": "pcb1"}),
+        _v3_line({"type": "LINE", "ticket": 4, "id": "old_line_to_drop"}, {"netName": "N1", "layerId": 1, "startX": 0, "startY": 0, "endX": 10, "endY": 0, "width": 6}),
+    ])
+    merged = _merge_epru_libs_with_live_pcb(epru_reordered, _make_live_pcb_source(line_id="new_live_line"))
+    assert "old_line_to_drop" not in merged
+    assert "new_live_line" in merged
+    assert "R0402" in merged
+
+    # RT-010a: zoomToSelectedPrimitives (focus_xy=None) with tiny <15 mil box scales by 10x
+    vp_scaled = _normalize_viewport_region_mil({"left": 1.0, "right": 10.0, "top": 8.0, "bottom": 2.0}, None)
+    assert vp_scaled == {"left": 10.0, "right": 100.0, "top": 80.0, "bottom": 20.0}
+
+    # RT-006a: switching project window title on same session_id evicts stale cache
+    cli = _make_fake_cli(tmp_path)
+    cur_title = {"t": "ProjectA | 嘉立创EDA"}
+    b64_a, _ = _make_saved_epro2_b64(title="ProjectA")
+    b64_b, _ = _make_saved_epro2_b64(title="ProjectB")
+    inv_cnt = {"n": 0}
+
+    monkeypatch.setattr(
+        cli,
+        "list_sessions",
+        lambda: [{"sessionId": "sid-sw", "status": "alive", "headless": False, "origin": "user", "title": cur_title["t"]}],
+    )
+
+    def _inv_sw(sid: str, code: str, timeout: int = 45) -> dict[str, Any]:
+        inv_cnt["n"] += 1
+        is_b = cur_title["t"].startswith("ProjectB")
+        return {
+            "ok": True,
+            "value": {
+                "ok": True,
+                "projectInfo": {"uuid": "pb" if is_b else "pa", "friendlyName": "ProjectB" if is_b else "ProjectA"},
+                "pcbInfo": {"uuid": "pcbb" if is_b else "pcba", "name": "PCB1"},
+                "livePcbSource": _make_live_pcb_source(),
+                "projectArchiveB64": b64_b if is_b else b64_a,
+                "fallbackPads": [],
+                "drcRan": True,
+                "drcOk": True,
+                "drcDetail": [],
+            },
+        }
+
+    monkeypatch.setattr(cli, "invoke", _inv_sw)
+    s_a = cli.export_active_pcb_snapshot(tmp_path / "sw_a")
+    assert s_a.project_name == "ProjectA"
+    cur_title["t"] = "ProjectB | 嘉立创EDA"
+    invalidate_session_cache()
+    s_b = cli.export_active_pcb_snapshot(tmp_path / "sw_b")
+    assert s_b.cache_hit is False
+    assert s_b.project_name == "ProjectB"
+    assert inv_cnt["n"] == 2
+
+    # RT-006b: .epcb2-only archive (no SCH_PAGE) must NOT be cross-reused by export_active_project_snapshot
+    invalidate_live_snapshot_cache()
+    epcb_buf = io.BytesIO()
+    with zipfile.ZipFile(epcb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pcb/PCB1.epcb2", _make_live_pcb_source())
+    epcb_only_b64 = base64.b64encode(epcb_buf.getvalue()).decode("ascii")
+    inv_epcb = {"n": 0}
+
+    def _inv_epcb(sid: str, code: str, timeout: int = 45) -> dict[str, Any]:
+        inv_epcb["n"] += 1
+        return {
+            "ok": True,
+            "value": {
+                "ok": True,
+                "projectInfo": {"uuid": "pe", "friendlyName": "NoSchProj"},
+                "pcbInfo": {"uuid": "pcbe", "name": "PCB1"},
+                "livePcbSource": _make_live_pcb_source(),
+                "projectArchiveB64": epcb_only_b64,
+                "fallbackPads": [],
+                "schPages": [{"uuid": "pg1", "name": "P1", "source": "sch_live", "componentCount": 1, "wireCount": 0}],
+                "boards": [],
+                "drcRan": True,
+                "drcOk": True,
+                "drcDetail": [],
+            },
+        }
+
+    monkeypatch.setattr(cli, "invoke", _inv_epcb)
+    s_epcb = cli.export_active_pcb_snapshot(tmp_path / "epcb_pcb", session_id="sid-epcb")
+    assert s_epcb.snapshot_path.endswith(".epcb2")
+    p_epcb = cli.export_active_project_snapshot(
+        tmp_path / "epcb_proj", session_id="sid-epcb", allow_pcb_snapshot_reuse=True
+    )
+    assert p_epcb.cache_hit is False
+    assert inv_epcb["n"] == 2
+
+    # RT-006c: failed run_drc=True (drcRan=False) labels failure honestly and does NOT poison cache
+    invalidate_live_snapshot_cache()
+    inv_drc_fail = {"n": 0}
+
+    def _inv_drc_fail(sid: str, code: str, timeout: int = 45) -> dict[str, Any]:
+        inv_drc_fail["n"] += 1
+        return {
+            "ok": True,
+            "value": {
+                "ok": True,
+                "projectInfo": {"uuid": "pf", "friendlyName": "DrcFailProj"},
+                "pcbInfo": {"uuid": "pcbf", "name": "PCB1"},
+                "livePcbSource": _make_live_pcb_source(),
+                "projectArchiveB64": b64_a,
+                "fallbackPads": [],
+                "drcRan": inv_drc_fail["n"] >= 2,
+                "drcOk": inv_drc_fail["n"] >= 2,
+                "drcDetail": [],
+            },
+        }
+
+    monkeypatch.setattr(cli, "invoke", _inv_drc_fail)
+    s_fail = cli.export_active_pcb_snapshot(tmp_path / "df1", session_id="sid-df", run_drc=True)
+    assert s_fail.native_drc.ran is False
+    assert "failed" in s_fail.native_drc.summary.lower()
+    s_recov = cli.export_active_pcb_snapshot(tmp_path / "df2", session_id="sid-df", run_drc=True)
+    assert s_recov.cache_hit is False
+    assert s_recov.native_drc.ran is True
+    assert inv_drc_fail["n"] == 2
+
+    # RT-008: invoke_gui_session_fast (session_id=None) retries when invoke returns dead-session dict
+    invalidate_session_cache()
+    sess_step = {"n": 0}
+    inv_dead_sids: list[str] = []
+
+    def _list_switch() -> list[dict[str, Any]]:
+        sess_step["n"] += 1
+        sid_now = "old-sid" if sess_step["n"] == 1 else "new-sid"
+        return [{"sessionId": sid_now, "status": "alive", "headless": False, "origin": "user", "title": sid_now}]
+
+    def _inv_dead_dict(sid: str, code: str, timeout: int = 45) -> dict[str, Any]:
+        inv_dead_sids.append(sid)
+        if sid == "old-sid":
+            return {"ok": False, "error": "Session old-sid not found"}
+        return {"ok": True, "value": {"recovered": True}}
+
+    monkeypatch.setattr(cli, "list_sessions", _list_switch)
+    monkeypatch.setattr(cli, "invoke", _inv_dead_dict)
+    got_sid, _, got_inv, got_err = invoke_gui_session_fast(cli, None, "return 1;")
+    assert got_err is None
+    assert got_sid == "new-sid"
+    assert got_inv == {"ok": True, "value": {"recovered": True}}
+    assert inv_dead_sids == ["old-sid", "new-sid"]

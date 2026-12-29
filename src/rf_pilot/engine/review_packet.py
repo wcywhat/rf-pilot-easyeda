@@ -152,21 +152,22 @@ def classify_device_category(
         return "diode"
 
     dev, mpn = _extract_device_name(comp), _clean_attr(comp, "Manufacturer Part")
-    meta_u = f"{' '.join(str(t) for t in (comp.attrs.get('DeviceTags') or []))} {_clean_attr(comp, 'LCSC Part Name')} {_clean_attr(comp, 'Description')}".upper()
+    tags_lcsc_u = f"{' '.join(str(t) for t in (comp.attrs.get('DeviceTags') or []))} {_clean_attr(comp, 'LCSC Part Name')}".upper()
+    meta_u = f"{tags_lcsc_u} {_clean_attr(comp, 'Description')}".upper()
     part_u = f"{dev} {mpn}".upper()
     fp_u = f"{_clean_attr(comp, 'FootprintName')} {_clean_attr(comp, 'Supplier Footprint')}".upper()
     pnames = {str(i.get("name") or "").strip().upper() for i in doc.component_pin_meta.get(cid, {}).values() if str(i.get("name") or "").strip()}
     pcnt = max(len(comp_pins.get(cid, {})), len(pnames))
 
-    if any(k in meta_u for k in ("电压基准", "基准电压", "VOLTAGE REF", "SHUNT REF", "BANDGAP")) or _VREF_RE.search(part_u) or (pcnt <= 8 and "CATHODE" in pnames and "ANODE" in pnames and bool(pnames & {"ADJ", "REF", "VREF"})):
-        return "voltage_reference"
-
+    # Check explicit DC-DC / LDO regulators BEFORE prose voltage-reference hints (LDO/Buck descriptions often mention "内置电压基准")
     has_sw, has_vin = any(_PIN_SW_RE.fullmatch(p) for p in pnames), any(p in ("VIN", "IN", "VI", "PVIN") for p in pnames)
     has_vout = any(_PIN_REG_OUT_RE.fullmatch(p) for p in pnames)
     if base_role == "dcdc" or any(k in meta_u for k in ("DC-DC", "开关稳压", "降压", "升压", "BUCK", "BOOST", "PMIC")) or any(k in part_u for k in DCDC_IC_KEYWORDS) or (has_sw and (has_vin or any(_PIN_FB_RE.fullmatch(p) for p in pnames))):
         return "dcdc_regulator"
     if base_role == "ldo" or any(k in meta_u for k in ("线性稳压", "LDO", "三端稳压")) or _LDO_RE.search(part_u):
         return "ldo_regulator"
+    if any(k in tags_lcsc_u for k in ("电压基准", "基准电压", "基准源", "VOLTAGE REF", "SHUNT REF")) or _VREF_RE.search(part_u) or (pcnt <= 8 and "CATHODE" in pnames and "ANODE" in pnames and bool(pnames & {"ADJ", "REF", "VREF"})):
+        return "voltage_reference"
     if any(k in meta_u for k in ("运算放大器", "OPAMP", "OP-AMP", "OP AMP", "OPERATIONAL AMPLIFIER", "比较器", "COMPARATOR", "仪表放大器")) or _OPAMP_RE.search(part_u) or (any(_PIN_INP_RE.fullmatch(p) for p in pnames) and any(_PIN_INM_RE.fullmatch(p) for p in pnames) and any(_PIN_OP_OUT_RE.fullmatch(p) for p in pnames)):
         return "opamp"
     if any(k in meta_u for k in ("数模转换", "模数转换", "数据转换", "DAC", "ADC", "CODEC")) or _DAC_ADC_RE.search(part_u) or ("VREF" in pnames and bool(pnames & {"SDI", "SDO", "MOSI", "MISO", "SCK", "SCLK"}) and has_vout):

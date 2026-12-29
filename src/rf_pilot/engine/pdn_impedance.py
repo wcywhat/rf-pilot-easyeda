@@ -70,10 +70,21 @@ _OPAMP_DRIVER_RE = re.compile(
 )
 _OPAMP_OUT_PIN_RE = re.compile(r"^(?:(?:[VA]?OUT|VO|O)[_ ]?[1-4A-D]?|[1-4A-D][_ ]?(?:[VA]?OUT|VO))$")
 _OPAMP_INM_PIN_RE = re.compile(r"^(?:(?:-IN|IN-|INN)[_ ]?[1-4A-D]?|[1-4A-D][_ ]?(?:-IN|IN-|INN))$")
-_VREF_DRIVER_RE = re.compile(
+_VREF_DRIVER_PART_RE = re.compile(
     r"(?<![A-Z])(?:LT1009|TL431|AZ431|TLV431|CJ431|LM4040|LM385|LM285|LM336|"
     r"REF30\d{2}|REF31\d{2}|REF33\d{2}|REF50\d{2}|REF19\d|REF0[123]|"
-    r"ADR\d{3,4}|MAX6\d{3}|ISL210\d{2}|LM4128|LM4132|MCP15\d{2})|电压基准|基准源|基准电压|基准芯片"
+    r"ADR\d{3,4}|MAX6\d{3}|ISL210\d{2}|LM4128|LM4132|MCP15\d{2})"
+)
+_VREF_DRIVER_TAG_RE = re.compile(r"电压基准|基准源|基准电压|基准芯片|VOLTAGE\s*REF|SHUNT\s*REF")
+_VREF_DRIVER_RE = re.compile(
+    _VREF_DRIVER_PART_RE.pattern + "|" + _VREF_DRIVER_TAG_RE.pattern
+)
+_POWER_REGULATOR_IDENTITY_RE = re.compile(
+    r"(?<![A-Z])(?:AMS1117|LM1117|TLV1117|LD1117|LM317|LM337|LM78\d{2}|78L\d{2}|LM79\d{2}|"
+    r"ME6211|XC6206|RT9013|RT9193|SPX3819|AP2112|MIC5205|TPS7[A-Z0-9]{2,4}|"
+    r"TPS54\d{2,3}|TPS56\d{2,3}|TPS62\d{2,3}|TPS63\d{2,3}|MP1584|MP2359|MP2451|"
+    r"SY80\d{2}|SY81\d{2}|SY82\d{2}|LM2596|XL4015|MT3608|ETA34\d{2}|RY84\d{2}|RY91\d{2}|"
+    r"RK80\d|AXP\d{3}|PMIC|LDO|BUCK|BOOST|DC-DC)|线性稳压|开关稳压|降压稳压|升压稳压|三端稳压"
 )
 _SHUNT_VREF_RE = re.compile(r"(?<![A-Z])(?:LT1009|TL431|AZ431|TLV431|CJ431|LM4040|LM385|LM285|LM336)")
 _VREF_OUT_PIN_RE = re.compile(r"^(?:V?OUT|VO|V?REF|REF_?OUT|CATHODE|K|KA|REG)$")
@@ -467,11 +478,29 @@ def _detect_rail_driver_source(
     opamp_hits: list[dict[str, Any]] = []
     vref_hits: list[dict[str, Any]] = []
 
+    reg_cids_on_rail = ctx.reg_source_cids_by_unet.get(unet, set())
     for cid in rail_cids:
         comp = doc.components[cid]
         blob = _comp_metadata_blob(comp)
-        is_opamp = bool(_OPAMP_DRIVER_RE.search(blob))
-        is_vref = bool(_VREF_DRIVER_RE.search(blob))
+        # Never misclassify real LDO/Buck/PMIC regulators whose descriptions mention an internal bandgap reference
+        primary_identity = " ".join(
+            [
+                _extract_device_name(comp),
+                str(comp.attrs.get("Manufacturer Part") or ""),
+                str(comp.attrs.get("Value") or ""),
+                str(comp.attrs.get("LCSC Part Name") or ""),
+                " ".join(str(t) for t in (comp.attrs.get("DeviceTags") or []) if t),
+            ]
+        ).upper()
+        if (
+            ctx.roles.get(cid) in ("ldo", "dcdc")
+            or cid in reg_cids_on_rail
+            or _POWER_REGULATOR_IDENTITY_RE.search(primary_identity)
+            or _POWER_REGULATOR_IDENTITY_RE.search(blob)
+        ):
+            continue
+        is_opamp = bool(_OPAMP_DRIVER_RE.search(primary_identity) or _OPAMP_DRIVER_RE.search(blob))
+        is_vref = bool(_VREF_DRIVER_PART_RE.search(blob) or _VREF_DRIVER_TAG_RE.search(primary_identity))
         if not is_opamp and not is_vref:
             continue
 
