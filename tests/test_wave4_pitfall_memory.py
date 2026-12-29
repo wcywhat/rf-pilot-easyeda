@@ -322,7 +322,8 @@ def test_package_pinout_mismatches_true_positives_and_zero_false_positives() -> 
         ("c1b", "U1B", {"Value": "LM317LD", "FootprintName": "SOIC-8"}, {"1": "12V", "2": "5V", "3": "5V", "4": "ADJ_N", "6": "5V", "7": "5V"}, {"1": {"name": "VIN"}, "2": {"name": "VOUT"}, "3": {"name": "VOUT"}, "4": {"name": "ADJ"}, "6": {"name": "VOUT"}, "7": {"name": "VOUT"}}),
         ("c9", "U9", {"Value": "CH340X", "FootprintName": "MSOP-10"}, {"3": "GND", "5": "CTS_N", "7": "5V", "10": "V3_CAP"}, {"3": {"name": "GND"}, "7": {"name": "VCC"}, "10": {"name": "V3"}}),
         ("c10", "U10", {"Value": "CH340E", "FootprintName": "MSOP-10"}, {"3": "GND", "7": "3V3", "10": "3V3"}, {"3": {"name": "GND"}, "7": {"name": "VCC"}, "10": {"name": "V3"}}),
-        ("c10k", "U10K", {"Value": "CH340K", "FootprintName": "ESSOP-10"}, {"3": "GND", "5": "5V", "9": "V3_CAP"}, {"3": {"name": "GND"}, "5": {"name": "VCC"}, "9": {"name": "V3"}}),
+        ("c10k", "U10K", {"Value": "CH340K", "FootprintName": "ESSOP-10"}, {"3": "GND", "7": "3V3", "8": "TXD", "9": "RXD", "10": "3V3"}, {"3": {"name": "GND"}, "7": {"name": "VCC"}, "8": {"name": "TXD"}, "9": {"name": "RXD"}, "10": {"name": "V3"}}),
+        ("c10n", "U10N", {"Value": "CH340N", "FootprintName": "SOP-8"}, {"3": "GND", "5": "5V", "8": "V3_CAP"}, {"3": {"name": "GND"}, "5": {"name": "VCC"}, "8": {"name": "V3"}}),
         # P-MOS reverse-polarity protection: Gate=GND, Source=5V_LOAD, Drain=5V_IN -> MUST NOT false positive!
         ("c11", "Q1", {"Value": "AO3401A", "FootprintName": "SOT-23"}, {"1": "GND", "2": "5V_LOAD", "3": "5V_IN"}, {"1": {"name": "G"}, "2": {"name": "S"}, "3": {"name": "D"}}),
         # DNP miswired part MUST be skipped!
@@ -340,8 +341,8 @@ def test_package_pinout_mismatches_true_positives_and_zero_false_positives() -> 
         ("b3", "U3", {"Value": "HT7333", "FootprintName": "SOT-89"}, {"1": "GND", "2": "3V3", "3": "5V"}, {"1": {"name": "GND"}, "2": {"name": "VOUT"}, "3": {"name": "VIN"}}),
         # 7905 negative regulator wired with 7805 pinout (1=-12V, 2=GND)
         ("b4", "U4", {"Value": "LM7905", "FootprintName": "TO-220"}, {"1": "-12V", "2": "GND", "3": "-5V"}, {}),
-        # CH340X MSOP-10 miswired with CH340K ESSOP-10 pinout (Pin 5=5V instead of Pin 7=5V)
-        ("b5", "U5", {"Value": "CH340X", "FootprintName": "MSOP-10"}, {"3": "GND", "5": "5V", "9": "V3_CAP", "7": "TXD_SIG"}, {}),
+        # CH340X MSOP-10 miswired with CH340N SOP-8 pinout (Pin 5=5V instead of Pin 7=5V)
+        ("b5", "U5", {"Value": "CH340X", "FootprintName": "MSOP-10"}, {"3": "GND", "5": "5V", "8": "V3_CAP", "7": "TXD_SIG"}, {}),
         # LM317LD SOIC-8 with VIN/VOUT reversed (Pin 1=VOUT=5V, Pin 2=VIN=12V)
         ("b5b", "U5B", {"Value": "LM317LD", "FootprintName": "SOIC-8"}, {"1": "5V", "2": "12V", "4": "ADJ_N"}, {"1": {"name": "VOUT"}, "2": {"name": "VIN"}, "4": {"name": "ADJ"}}),
         # SOT-23 MOSFET drawn with BJT/wrong G-S-D pin numbers

@@ -8,7 +8,7 @@ All 42 MCP tools are defined from a single source of truth in `src/rf_pilot/tool
 | :---: | :--- | :--- | :---: | :--- |
 | 1 | `inspect_project` | `rf-pilot inspect` | Read-only | Inspect nets, components, copper layers, stackup (`LAYER_PHYS`), and companion `.elib2`/`.esch2` libraries. |
 | 2 | `extract_circuit_digest` | `rf-pilot digest` | Read-only | Distill grounding architecture, power tree, IC pin wiring, distributed 2-port ABCD RF matching, and SI R/L/C + voltage ratings into compact JSON. |
-| 3 | `preflight_check` | `rf-pilot preflight` | Read-only | Run 103 deterministic bring-up, R/L/C, grounding, diff-pair, layout/silkscreen, 6–8L bus/PMIC, MLCC DC-bias, thermal/3D MCAD, cross-page semantic & `rfpilot.rules.yaml` team-rule checks + SVG `report.html`. |
+| 3 | `preflight_check` | `rf-pilot preflight` | Read-only | Run 113 deterministic bring-up, R/L/C, grounding, diff-pair, layout/silkscreen, 6–8L bus/PMIC, MLCC DC-bias, thermal/3D MCAD, cross-page semantic, Wave-4 pinout/pitfall/analog/RF-cascade/DFM & `rfpilot.rules.yaml` team-rule checks (with `engineer_profile` / `fast_scan`) + SVG `report.html`. |
 | 4 | `trace_rf_chain` | `rf-pilot trace-rf` | Read-only | Auto-discover RF signal chains (`SMA/IPEX/ANT` → matching passives → RF IC) and separate RF carriers from Bias-Tee/VCO DC branches. |
 | 5 | `list_stackups` | `rf-pilot list-stackups` | Read-only | List verified JLCPCB (2/4/6/8L, 1.0/1.2/1.6 mm) and Rogers (`RO4350B`/`RO4003C`/`RT5880`/`F4BM-220`) stackup presets. |
 
@@ -38,7 +38,7 @@ All 42 MCP tools are defined from a single source of truth in `src/rf_pilot/tool
 
 | # | MCP Tool | CLI Command | Mode | Purpose |
 | :---: | :--- | :--- | :---: | :--- |
-| 18 | `plan_board_reshape` | `rf-pilot reshape-plan` | Read-only | Audit all 103 preflight rules + Basic-Part cost-down + power upgrade + safe GPIO remap + Wave-2 actionable proposals + optional MCU swap into tiered `P0/P1/P2/MANUAL_REVIEW` HTML/JSON/MD plan with `plan_hash`. |
+| 18 | `plan_board_reshape` | `rf-pilot reshape-plan` | Read-only | Audit all 113 preflight rules + Basic-Part cost-down (with live/honest-offline LCSC stock & tiered pricing) + power upgrade + safe GPIO remap + Wave-2/Wave-4 actionable proposals + optional MCU swap into tiered `P0/P1/P2/MANUAL_REVIEW` HTML/JSON/MD plan with `plan_hash`. |
 | 19 | `execute_board_reshape` | `rf-pilot reshape-apply` | HITL (`confirmed=True`) | Confirmation-gated SCH+PCB+BOM+`board_pins.h`+`ECO.md` execution with `plan_hash`, `source_fingerprint`, `live_session_id` guards, auto-connected added decoupling caps (`Connection Error=0`), optional `firmware_path` (`--firmware`) non-destructive `git apply` `pinmux_diff.patch` sync, and `post_swap_verification`. |
 | 20 | `ingest_mcu_datasheet` (#19) | `rf-pilot ingest-datasheet` | Read-only | Parse local PDF/MD/JSON datasheet, built-in verified MCU catalog, OR live EasyEDA System Library symbol pinout + downloaded official LCSC PDF with page citations. |
 | 21 | `evaluate_mcu_swap` (#20) | `rf-pilot mcu-swap` | Read-only | Quantify critical length `L_crit` drop, dB loss, timing skew, 5V non-FT hazards, `VCAP` pin collisions, crystal `C_L` mismatch, and same-pkg vs cross-pkg boundaries. |
@@ -89,5 +89,5 @@ All 42 MCP tools are defined from a single source of truth in `src/rf_pilot/tool
 - `rf-pilot init`: Environment doctor & MCP host config generator (`antigravity` / `claude` / `cursor` / `trae`).
 - `rf-pilot verify-all`: Batch verification across built-in reference cases.
 - `rf-pilot bench`: Multi-vendor LLM compatibility benchmark runner & status check.
-- `rf-pilot showcase`: Single-command offline 7-tab HTML5 + SVG + JS interactive judge showcase (PCB copper Before/After SVG comparator, hoverable PDN explorer, Thermal/3D MCAD, HITL proposals & V1/V2 diff, Cross-Page Semantics & Team Rules YAML, and STM32 Pinmux/DMA `git apply` diff viewer).
+- `rf-pilot showcase`: Single-command offline 8-tab HTML5 + SVG + JS interactive judge showcase (PCB copper Before/After SVG comparator, hoverable PDN explorer, Thermal/3D MCAD, HITL proposals & V1/V2 diff, Cross-Page Semantics & Team Rules YAML, STM32 Pinmux/DMA `git apply` diff viewer, and Tab 8 Wave-4 MNA Bode / VNA attribution / BM25 pitfalls & thermal via `ΔT_J`).
 - `rf-pilot mcp`: Start stdio MCP server.

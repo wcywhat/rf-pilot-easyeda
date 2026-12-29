@@ -263,9 +263,12 @@ def build_board_outline_polygon(
             rec.data.get("startY"),
             rec.data.get("endX"),
             rec.data.get("endY"),
+            rec.data.get("angle"),
         )
         for (rtype, rid), rec in doc.compacted_records.items()
-        if rtype in ("POLY", "ARC", "LINE") and isinstance(rec.data, dict) and int(rec.data.get("layerId", 0) or 0) == 11
+        if rtype in ("POLY", "ARC", "LINE")
+        and isinstance(rec.data, dict)
+        and (int(rec.data.get("layerId", 0) or 0) == 11 or str(rec.data.get("polyType") or "").upper() == "BOARD_OUTLINE")
     )
     outline_sig = tuple(
         (ln.id, ln.ticket, ln.start_x, ln.start_y, ln.end_x, ln.end_y)

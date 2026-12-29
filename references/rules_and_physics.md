@@ -2,7 +2,7 @@
 
 ## 1. Deterministic Rule Coverage Overview
 
-RF-Pilot enforces **98+ preflight rules** wired into `preflight_check`, **6 standalone PDN & firmware pinmux rules**, and **5 team-charter rules** via `rfpilot.rules.yaml` (**109 deterministic checks total**).
+RF-Pilot enforces **113 preflight rules** wired into `preflight_check` (including 10 Wave-4 pinout, pitfall-memory, analog, RF-cascade & DFM rules and 5 team-charter rules via `rfpilot.rules.yaml`) plus **6 standalone PDN & firmware pinmux rules** (**119 deterministic checks total**).
 
 ### Core Bring-Up, Connectivity, R/L/C & Grounding (Rules #1–#79)
 - **Connectivity & Power Bring-Up**: `COMPONENT_OUTSIDE_BOARD_OUTLINE`, `UNROUTED_NET` (FILL thermal-copper aware), power rail shorts/opens, decoupling cap proximity, crystal trace length & under-crystal routing, `EN`/`NRST` RC lockup (`τ = R·C`), USB `D+/D-` polarity swap, Type-C shared `CC1/CC2` pulldown, UART `TX-TX` collision, wireless module onboard PCB antenna keepout intrusion.
@@ -39,6 +39,14 @@ Auto-discovered from the project directory or parent folders and injected into b
 - `TEAM_RULE_SILKSCREEN_TOO_SMALL`: Enforces minimum silkscreen designator height / stroke width.
 - `TEAM_RULE_THERMAL_LIMIT_EXCEEDED`: Applies team-specified maximum `T_J` / temperature-rise ceilings.
 
+### Wave-4 Analog, Pinout, RF Cascade, DFM & Pitfall-Memory Rules (10 Preflight Rules)
+- **`PACKAGE_PINOUT_MISMATCH`** (`pitfall_memory.py`): Cross-checks physical footprint (`TO-252/DPAK`, `TO-220`, `SOT-223`, `TO-92`, `SOIC-8`, `SOT-23`/`SOT-89`/`SOT-23-5`, `SOP-16`/`SOP-8`/`MSOP-10`/`ESSOP-10`) against datasheet-verified pinouts (`LM317`, `AMS1117`, `78xx`/`78Lxx`/`79xx`, `XC6206`/`HT7333`, `CH340G/C/N/E/X/K`, `SOT-23` NMOS/PMOS).
+- **`PITFALL_MEMORY_HIT`** (`pitfall_memory.py` + `default_pitfalls.yaml`): Layered deterministic YAML rules (builtin 16 industry pitfalls + user/project `rfpilot.pitfalls.yaml`) + Okapi BM25 search + zero-hardcoded custom multi-inheritance engineer profiles (`default_profiles.yaml`: `full`, `power`, `rf`, `highspeed`, `test_dfm` + arbitrary user profiles).
+- **`RESISTOR_POWER_DERATING_EXCEEDED`** (`analog_dfm_audit.py`): Steady-state SMD power `P = V²/R` audited against 50% derating ceiling (`0201`=25mW, `0402`=31.25mW, `0603`=50mW, `0805`=62.5mW, `1206`=125mW); requires explicit rail voltages when subtracting two non-ground rails.
+- **`AC_COUPLING_MISSING_DC_BIAS`**, **`OPAMP_CLASSB_VIRTUAL_GND_DEADBAND`**, **`UNUSED_OPAMP_PINS_FLOATING`** (`analog_dfm_audit.py`): High-Z AC-coupled inputs missing DC return resistor, single-supply Class-B (`LM321`/`LM358`/`LM324`) virtual-GND crossover deadband without dummy load, and floating unused op-amp channels.
+- **`RF_CASCADE_BUDGET_VIOLATION`** (`analog_dfm_audit.py`): Stage-by-stage RF cascade gain/loss (exact 50Ω Pi/T ABCD pads), amplifier `P1dB` compression margin, and mixer LO drive window (`ADE-3G+`/`ADE-1`/`ADE-25`, `ERA-3+`/`SPF5189Z`/`MAR-6+`, with `model_transparency`).
+- **`SMD_THERMAL_RELIEF_MISSING`**, **`FINE_PITCH_SOLDER_BRIDGE_RISK`**, **`INTERFACE_POLARITY_SILKSCREEN_MISSING`** (`analog_dfm_audit.py`): SMD pads directly tied to copper fills/pours (`connectMode == DIRECT`), fine-pitch solder-web `< 0.25 mm` bridging risk, and board-edge power/RF/header connectors missing polarity/direction silkscreen.
+
 ## 2. Core Physics Equations & Boundaries
 
 | Domain | Formula / Model | Known Scope Boundary |
@@ -48,3 +56,6 @@ Auto-discovered from the project directory or parent folders and injected into b
 | PDN Target Impedance | `Z_target = (V_dd · ripple_tol) / ΔI_step`, parallel `Y_PDN(f) = Y_VRM + Y_plane + Σ Y_cap_i(f)` | Lumped + cavity analytical model; discloses measured geometry vs assumed `ΔI_step` / VRM parameters. |
 | Steady-State Thermal | `T_J = T_amb + P_diss · R_θJA(A_cu, N_via)` | Natural convection analytical PCB estimate; does not model forced airflow / 3D heatsinks (CFD). |
 | DC IR-Drop | 1D copper trace + via + pour-bypass resistor network | Discloses assumed load currents unless overridden; not a 3D copper FEM. |
+| MNA Bode & SPICE | Exact complex Modified Nodal Analysis `A(jω)x = b` + single-pole finite-GBW op-amp VCVS | Small-signal linear AC; optional `ngspice`/LTspice `.cir` export when installed, transparent `python_mna_exact` fallback. |
+| RF Launch Antipad | Parallel-plate + fringe pad capacitance `C_pad(H_before → H_after)`, shunt `S11` & `Z_pad = √(L/C)` | Analytical quasi-static estimate on adjacent reference layer (`PROHIBIT` `COPPER`/`PLANE`); does not replace 3D EM port solver. |
+| Non-Rect Outlines | Exact Shapely `Polygon` from Layer-11 `POLY`/`ARC`/`LINE` + `buffer(-inset)` & perimeter sampling | Preserves circular, L-shaped, U-notched & concave outlines; falls back to bbox only on unclosed/degenerate drawings. |

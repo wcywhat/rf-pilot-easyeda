@@ -39,7 +39,20 @@
 2. Dry-run `tune_bus_group_delay(project_path, group_name=..., lock_core_zones=True, confirmed=False)`.
 3. After approval, execute with `confirmed=True` — core zones stay 100% byte/hash immutable while peripheral corridors receive collision-free 45° picosecond serpentine waves.
 
-## Playbook 6: Project Team Rules Charter (`rfpilot.rules.yaml`)
+## Playbook 6: Project Team Rules Charter (`rfpilot.rules.yaml`) & Custom Engineer Profiles
 
-1. Copy `rfpilot.rules.example.yaml` to `<project_dir>/rfpilot.rules.yaml` and customize `forbidden_packages`, `fab_process_limits`, `preferred_parts_whitelist`, `forbidden_parts_blacklist`, `silkscreen`, and `thermal`.
-2. `preflight_check` and `extract_board_constraints` auto-discover `rfpilot.rules.yaml` and enforce every team constraint without ever weakening underlying physical rules.
+1. Copy `rfpilot.rules.example.yaml` to `<project_dir>/rfpilot.rules.yaml` and customize `forbidden_packages`, `fab_process_limits`, `preferred_parts_whitelist`, `forbidden_parts_blacklist`, `silkscreen`, `thermal`, and `engineer_profile` (e.g. `["rf", "power"]` or any custom profile saved via `manage_pitfall_memory(action="save_profile")`).
+2. `preflight_check` and `extract_board_constraints` auto-discover `rfpilot.rules.yaml` and `rfpilot.pitfalls.yaml` and enforce every team/pitfall constraint without ever weakening underlying physical rules.
+
+## Playbook 7: Lab Waveform Attribution & Before/After Filter Bode Simulation
+
+1. **Diagnose Real Lab Measurements (`diagnose_lab_symptom`)**: Pass a VNA Touchstone file (`.s1p`/`.s2p`), oscilloscope CSV, or screenshot (`waveform_image_path`) alongside `project_path` and `symptom_text`.
+   - For uncalibrated screenshots on text-only models, `extraction_mode="pillow_pixel_heuristic"` and `needs_scale_confirmation=True` are returned honestly — ask for `volts_per_div` or `freq_start_ghz`/`freq_stop_ghz` before citing absolute units.
+   - Feed returned `eco_proposals` directly into `plan_board_reshape`.
+2. **Simulate Before vs After Bode Curves (`simulate_circuit_bode`)**: Auto-extract RC/LC/active op-amp stages from `.epcb2` or supply an explicit netlist + `value_overrides` to verify `-3 dB` cutoff, passband ripple, and stopband attenuation (`bode_plot.png`, `bode_plot.svg`, and SPICE `.cir`).
+
+## Playbook 8: HITL RF Antipads, Thermal Via Arrays, DFM Beautifier & Non-Rectangular Outlines
+
+1. **Preview (`confirmed=False`)**: Call `apply_dfm_and_thermal_fix(project_path, actions=["antipad", "thermal_vias", "thermal_relief", "polarity_silkscreen"], confirmed=False)` to preview antipad capacitance reduction, per-domain (`GND`/`PGND`/`AGND`) thermal via `ΔT_J`, SMD `DIVERGENCE` relief, and polarity silkscreen labels.
+2. **Execute (`confirmed=True`)**: Runs collision-safe V3 patching (respecting circular/L/U/concave outlines via `outline_geom.py`), unified `self_heal.py`, optional `lceda-pro` repour + native DRC, and dual-column Before/After SVG HTML report.
+3. **L1 Analog Quick-Patch Macros**: Use `plan_interface_expansion` / `execute_interface_expansion` with `virtual_gnd_dummy_load` or `power_input_protection`, or `apply_dfm_and_thermal_fix(actions=["unused_opamp_follower"])` (note: PCB-only mutation — always sync `.esch2` before Update-PCB-from-Schematic).

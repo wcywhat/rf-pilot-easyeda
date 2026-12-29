@@ -419,14 +419,57 @@
 # 4. 硬件↔固件引脚与 DMA 双向同步（支持 .ioc / .dts / pins.h，输出 board_pins.h 与可 git apply 的 pinmux_diff.patch）
 .venv\Scripts\python.exe -m rf_pilot.cli sync-fw path/to/project.ioc --migrations-json migrations.json --out output/wave2_fw
 
-# 5. 团队规范本 rfpilot.rules.yaml 与一键 7 标签页离线交互式聚合展示页（含板级铜皮 SVG、跨页语义、固件 Diff）
-Copy-Item rfpilot.rules.example.yaml <工程目录>\rfpilot.rules.yaml   # 按团队工艺/禁封/黑名单定制后自动生效
+# 5. 团队规范本 rfpilot.rules.yaml 与一键 8 标签页离线交互式聚合展示页（含板级铜皮 SVG、跨页语义、固件 Diff、Wave-4 Bode/VNA/热过孔）
+Copy-Item rfpilot.rules.example.yaml <工程目录>\rfpilot.rules.yaml   # 按团队工艺/禁封/黑名单/engineer_profile 定制后自动生效
 .venv\Scripts\python.exe -m rf_pilot.cli showcase --cases-dir cases --out output/showcase
+```
+
+### 📋 提示词模板 14：Wave-4 可进化踩坑记忆库、无限自定义工程师画像与原图封装脚序核查
+
+```text
+我是一名做电机驱动与手工焊创客板的工程师，平时特别怕 0201 封装、LM317/CH340 封装脚序画反和运放交越死区：
+1) 请调用 `manage_pitfall_memory(action="save_profile", ...)` 帮我创建一个继承自 `power` 和 `test_dfm` 的自定义画像 `motor_hand_solder`（禁用 `0201`，置顶 `package_pinout` / `analog_circuit` / `dfm_manufacturability`）；
+2) 用该画像对 `<工程路径>` 运行 `preflight_check(engineer_profile="motor_hand_solder", fast_scan=true)`，重点揪出封装脚序错位（`PACKAGE_PINOUT_MISMATCH`）、0402 电阻 50% 功率降额超标、手工焊缺发散焊盘与历史踩坑库命中项；
+3) 把我今天新踩的一个坑记录进项目 `rfpilot.pitfalls.yaml`（`manage_pitfall_memory(action="add", scope="project", ...)`），以后每次审板自动拦截。
+```
+
+### 📋 提示词模板 15：Wave-4 实测波形 / VNA `.s2p` 归因 + 纯 Python MNA Bode 改前改后复算
+
+```text
+我刚在实验室测完板子：
+1) 请调用 `diagnose_lab_symptom(project_path=..., touchstone_path="antenna_2g4.s2p", target_freq_ghz=2.45)`（或传入示波器导出的 CSV / 截图 `waveform_image_path`），结合工程网表与踩坑记忆库给我排序后的根因假设、嫌疑器件/网络以及可直接转入 `plan_board_reshape` 的定向 ECO 建议（若截图未提供刻度，请先向我确认每格电压或扫频范围，不要编造绝对读数）；
+2) 请调用 `simulate_circuit_bode(project_path=..., value_overrides={"C1": "220pF", "C2": "470pF"}, out_dir="output/bode_sim")` 用纯 Python MNA 复算改前 vs 改后的 `-3dB` 截止频率、通带纹波与阻带衰减，同时导出高清 Bode 图 PNG/SVG 和标准 SPICE `.cir` 网表。
+```
+
+### 📋 提示词模板 16：Wave-4 HITL 射频反焊盘挖空、发热芯片散热过孔阵列与 DFM 一键美化（支持圆形 / L / U 凹异形板框）
+
+```text
+请先对 `<工程路径>` 调用 `apply_dfm_and_thermal_fix(project_path=..., actions=["antipad", "thermal_vias", "thermal_relief", "polarity_silkscreen"], confirmed=false)` 做只读预演：
+- 告诉我每个大尺寸射频/SMA 焊盘下在参考层挖反焊盘后寄生电容降低多少 pF；
+- 告诉我发热 IC 按自身所属地网（GND/PGND/AGND，绝不跨地短路）补打热过孔阵列后 `Theta_JA` 与稳态结温 `T_J` 下降多少 °C；
+- 列出需要设为 `DIVERGENCE` 发散连接的贴片焊盘和板边待补极性/射频丝印。
+等我核对无误后，我再让你传 `confirmed=true` 落盘并通过 `self_heal.py` 与嘉立创EDA 原生 `format validate + DRC` 验签。
+```
+
+**对应 Wave-4 CLI 命令：**
+```powershell
+# 1. 踩坑记忆库 BM25 检索 / 自定义画像管理 / 专项审计
+.venv\Scripts\python.exe -m rf_pilot.cli pitfalls search --query "CH340 V3 5V"
+.venv\Scripts\python.exe -m rf_pilot.cli pitfalls list-profiles
+
+# 2. 实测 VNA Touchstone (.s1p/.s2p) / 示波器 CSV / 波形图归因
+.venv\Scripts\python.exe -m rf_pilot.cli diagnose-lab --project cases/esp32_2g4_4layer --touchstone demo.s2p --target-freq-ghz 2.45 --out output/lab_diag
+
+# 3. 纯 Python MNA 滤波器/运放改前 vs 改后 Bode 曲线复算 + 可选 ngspice/LTspice .cir 导出
+.venv\Scripts\python.exe -m rf_pilot.cli sim-bode --project <含滤波工程> --out output/bode_sim
+
+# 4. HITL 反焊盘挖空 + 散热过孔阵列 + DIVERGENCE 发散连接 + 极性丝印（不加 --confirm 仅只读预演）
+.venv\Scripts\python.exe -m rf_pilot.cli fix-dfm-thermal cases/full_board_reshape_4layer --actions antipad,thermal_vias,thermal_relief,polarity_silkscreen --confirm --out output/dfm_thermal_fix
 ```
 
 ---
 
-## 七、真实能力边界对照表 & 38 工具速查
+## 七、真实能力边界对照表 & 42 工具速查
 
 ### 1. 真实能力边界对照表（100% 对齐当前代码实测行为）
 
@@ -446,7 +489,7 @@ Copy-Item rfpilot.rules.example.yaml <工程目录>\rfpilot.rules.yaml   # 按�
 | **物理约束 PCB 挪位与 45° 多层 A\* 布线 (`relocate_and_route_pcb`)** | 指定坐标或贴近目标引脚自动挪位（带板框/禁布区/锁定件与 `auto_lock_core_zones` 保护、小阻容推挤）；自研 `STRtree` 加速 45° 任意 N 层（`routing_layers="auto"` + `roi_bbox`）Steiner A\* 与耦合差分 45° 蛇形等长重布；生成 `report_layout_route.html`、`ECO.md`、支持 `--live` 实时同步画布及 `lceda-pro` 原生 `DRC = 0` | 定位为 **2~4 层工程改版中小板全板布线与 6~8 层大板 ROI 锁区局部修正**，不是 500 器件 8 层 DDR4/BGA 全板自动布线器；默认未传 `confirmed=True` 绝不改动文件 |
 | **实机闭环与验签** | 连接 `lceda-pro v4.1.70+`；`.epru` 备份；单源真值 `importChanges` 同步；`format validate`；`rebuildAllCopperRegions()`；原生 `ERC + DRC` 验签 | 无桌面客户端纯服务器环境不运行原生 ERC/DRC（自动回退至离线 Shapely DRC）；实机同步途中遇错立即中止且不调用 `save()` |
 
-### 2. 38 个标准 MCP 工具速查
+### 2. 42 个标准 MCP 工具速查
 
 - **体检与摘要（5）**：`inspect_project`、`extract_circuit_digest`、`preflight_check`、`trace_rf_chain`、`list_stackups`
 - **射频/差分物理求解与防撞调优（5）**：`calculate_impedance`、`diagnose_rf_pcb`、`apply_rf_fix`、`diagnose_diff_pair`、`apply_diff_pair_fix`
@@ -455,6 +498,7 @@ Copy-Item rfpilot.rules.example.yaml <工程目录>\rfpilot.rules.yaml   # 按�
 - **双向电源拓扑替换、接口扩展/内联 ESD 与 2L→4L 升层（6）**：`plan_power_topology_swap`（#23）、`execute_power_topology_swap`（#24）、`plan_interface_expansion`（#25）、`execute_interface_expansion`（#26）、`plan_2layer_to_4layer_upgrade`（#27）、`execute_2layer_to_4layer_upgrade`（#28）
 - **生产包导出、6~8 层 Linux SoC 高速总线/PMIC 审计调优、多模态看图审板与 V1/V2 工程 Diff（5）**：`export_manufacturing_pack`（#29）、`audit_highspeed_bus_and_pmic`（#30）、`tune_bus_group_delay`（#31）、`visual_board_review`（#32）、`diff_project_versions`（#33）
 - **Wave-2 深度工程防线：供应链替代/MLCC 直流偏压、热阻/3D MCAD、硬件↔固件引脚 DMA 同步与频域 PDN 阻抗（4）**：`find_alternative_part`（#35）、`audit_thermal_and_mcad`（#36）、`sync_firmware_pinmux`（#37）、`analyze_pdn_impedance`（#38）
+- **Wave-4 高阶改版智能与执行：可进化踩坑记忆库/自定义画像、实测波形/VNA 归因、纯 Python MNA Bode/SPICE 仿真、反焊盘/热过孔/DFM 执行器（4）**：`manage_pitfall_memory`（#39）、`diagnose_lab_symptom`（#40）、`simulate_circuit_bode`（#41）、`apply_dfm_and_thermal_fix`（#42）
 
 ---
 

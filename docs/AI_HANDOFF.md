@@ -95,7 +95,7 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   7. 生产包门禁新增拦截：`Connection Error > 0`、器件本体重叠（第 81 项）；
   8. 接口扩展改为全有或全无：任一动作放不下就返回 `NOT_APPLIED` 且不写工程（以前会把已导入的器件留在板框外，仍标 `APPLIED`）；
   9. `insert_esd_tvs` 选点避开器件本体与禁布区，先选好点再拆线，没有空位就拒绝。
-- **全仓测试依赖未入库文件**：`output/user_labs/LAB5`、`output/user_labs/Lab1`、`output/official_eprj3_full`、`output/official_full_rf_in`。换机时要一起拷贝；缺 LAB5 会有 2 项失败，缺其余的会跳过。
+- **可选本地实机样本**：全仓测试中部分增强样本位于未入库的 `output/` 隔离目录（或通过 `RF_PILOT_PRIVATE_LABS_DIR` 环境变量指定），缺失时自动跳过或不阻塞核心公共用例。
 - **已知边界**：客户端冷启动数秒内元件库未就绪，`search_lcsc_devices` 会吞掉该错误并返回 0 条；第 81 项只判断带 48 层外形的封装，不判断高度；IR-Drop 的负载电流是按器件类型估算的，结论需人工核对。
 
 ---

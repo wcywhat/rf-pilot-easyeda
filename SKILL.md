@@ -1,17 +1,18 @@
 ---
 name: rf-pilot-easyeda
 description: >-
-  Deterministic RF, High-Speed, Power/PDN, Thermal/3D-MCAD, Cross-Page Schematic,
-  Supply-Chain & Firmware Pinmux engineering copilot for EasyEDA Pro (.eprj3/.epcb2/.epru)
-  and live lceda-pro (v4.1.70+) closed-loop ERC/DRC sign-off. Use whenever auditing,
-  debugging, redesigning, swapping MCUs/regulators, expanding sub-circuits, verifying
+  Deterministic RF, High-Speed, Power/PDN, Thermal/3D-MCAD, Analog/DFM, Lab-Waveform/Bode-Sim,
+  Pitfall-Memory, Cross-Page Schematic, Supply-Chain & Firmware Pinmux engineering copilot for
+  EasyEDA Pro (.eprj3/.epcb2/.epru) and live lceda-pro (v4.1.70+) closed-loop ERC/DRC sign-off.
+  Use whenever auditing, debugging, diagnosing lab waveforms, simulating Bode curves, redesigning,
+  swapping MCUs/regulators, expanding sub-circuits, fixing antipads/thermal vias/DFM, verifying
   PDN/thermal/MCAD/firmware pinmux, or exporting JLCPCB manufacturing packs on EasyEDA projects.
 license: MIT
 ---
 
 # RF-Pilot for EasyEDA — Agent Skill
 
-Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent) with **38 deterministic hardware engineering tools**, **103 preflight & circuit-semantic/team rules (109 total with PDN & firmware)**, and **EasyEDA Pro (`lceda-pro v4.1.70+`) native ERC/DRC closed-loop verification**.
+Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent) with **42 deterministic hardware engineering tools**, **113 preflight, analog/DFM, pitfall-memory & team rules (119 total with PDN & firmware)**, and **EasyEDA Pro (`lceda-pro v4.1.70+`) native ERC/DRC closed-loop verification**.
 
 > **Zero Hallucination Principle**: Never hand-calculate microstrip/differential impedance, DC-bias derating, thermal resistance, PDN anti-resonance, or PCB coordinates. Always delegate physics, geometry, and V3 file mutations to the deterministic MCP tools.
 
@@ -50,6 +51,10 @@ Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae
 | Thermal junction `T_J` / anchors / 3D overhang | `audit_thermal_and_mcad` | *(feeds layout & expansion guards)* |
 | 10 kHz–500 MHz PDN target impedance & spikes | `analyze_pdn_impedance` | `plan_board_reshape` / `execute_board_reshape` |
 | Firmware `.ioc`/`.dts`/`pins.h` AF & DMA sync | `sync_firmware_pinmux(apply_in_place=False)` | `git apply pinmux_diff.patch` or `apply_in_place=True` |
+| Evolvable pitfall memory & custom engineer profiles | `manage_pitfall_memory(action="search"/"list_profiles")` | `manage_pitfall_memory(action="add"/"save_profile")` |
+| Lab waveform / VNA `.s1p/.s2p` / scope CSV attribution | `diagnose_lab_symptom` | `plan_board_reshape` → `execute_board_reshape` |
+| Filter / op-amp Before vs After Bode & SPICE `.cir` | `simulate_circuit_bode` | *(read-only MNA + optional `ngspice`)* |
+| RF antipads, thermal via arrays, SMD thermal relief & silkscreen | `apply_dfm_and_thermal_fix(confirmed=False)` | `apply_dfm_and_thermal_fix(confirmed=True)` |
 | Export JLCPCB Gerber + BOM + CPL (+ 3D STEP) | `export_manufacturing_pack` | *(DRC-gated; never pass `force=True` unapproved)* |
 
 ## Core 5-Step Workflow
@@ -62,7 +67,8 @@ Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae
 
 ## Non-Negotiable Safety Iron Rules
 
-- **Strict Confirmation Gate**: NEVER pass `confirmed=True` without explicit user confirmation on HITL tools (`execute_board_reshape`, `relocate_and_route_pcb`, `upgrade_mcu_cross_package`, `execute_power_topology_swap`, `execute_interface_expansion`, `execute_2layer_to_4layer_upgrade`, `tune_bus_group_delay`, `visual_board_review`).
+- **Strict Confirmation Gate**: NEVER pass `confirmed=True` without explicit user confirmation on HITL tools (`execute_board_reshape`, `relocate_and_route_pcb`, `upgrade_mcu_cross_package`, `execute_power_topology_swap`, `execute_interface_expansion`, `execute_2layer_to_4layer_upgrade`, `tune_bus_group_delay`, `visual_board_review`, `apply_dfm_and_thermal_fix`).
+- **Waveform & Pricing Honesty**: When `diagnose_lab_symptom` analyzes an uncalibrated screenshot (`needs_scale_confirmation=True`), NEVER invent absolute mV/MHz numbers; when `lcsc_pricing` runs offline (`stock_status="unverified_offline"`), NEVER fabricate live inventory counts.
 - **Manufacturing Pack Gate**: NEVER pass `force=True` to `export_manufacturing_pack` on your own when `BLOCKED_BY_DRC` is returned, and never claim Gerbers exist when `gerber_exported` is false.
 - **Live Canvas Safety**: Always bind matching `live_session_id` on live writes; pre-edit `.epru` backups are automatic and partial failures abort without `save()`.
 - **All-or-Nothing Sub-Circuits**: If `execute_interface_expansion` returns `NOT_APPLIED`, report `error` honestly — never claim a partial board was written.
@@ -71,7 +77,7 @@ Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae
 ## Progressive Reference Docs (Load On Demand)
 
 Read only the specific reference file needed for the current task to minimize token usage:
-- **Complete 38-Tool & CLI Catalog**: [references/tools_catalog.md](references/tools_catalog.md)
-- **98+ Preflight, Wave-2, Team Rules & Physics Formulas**: [references/rules_and_physics.md](references/rules_and_physics.md)
-- **Step-by-Step Playbooks (RF, HITL Reshape, MCU Swap, Wave-2, 8L SoC)**: [references/workflows.md](references/workflows.md)
+- **Complete 42-Tool & CLI Catalog**: [references/tools_catalog.md](references/tools_catalog.md)
+- **113+ Preflight, Wave-2/4, Team Rules & Physics Formulas**: [references/rules_and_physics.md](references/rules_and_physics.md)
+- **Step-by-Step Playbooks (RF, HITL Reshape, MCU Swap, Wave-2/4, 8L SoC)**: [references/workflows.md](references/workflows.md)
 - **Plain-Chinese Engineer Prompt Templates**: [docs/ENGINEER_PROMPTS.md](docs/ENGINEER_PROMPTS.md)

@@ -694,9 +694,8 @@ PACKAGE_PINOUT_TRUTH_TABLE: tuple[PinoutSpec, ...] = (
     PinoutSpec("XC6206/HT7333", r"(?i)\b(?:XC6206|ME6206|HT73\d{2}|HT75\d{2})[A-Z0-9-]*\b", "SOT-89", r"(?i)SOT-?89", {"1": "GND", "2": "VIN", "3": "VOUT"}, "pos_reg", "XC6206/HT7333 SOT-89: 1=GND, 2=VIN, 3=VOUT (pins 2/3 swapped vs SOT-23)"),
     PinoutSpec("SOT23-5-LDO", r"(?i)\b(?:ME6211|AP2112|RT9013|RT9193|LP2985|SGM2019|XC6210)[A-Z0-9-]*\b", "SOT-23-5", r"(?i)SOT-?23-?5", {"1": "VIN", "2": "GND", "3": "EN", "5": "VOUT"}, "pos_reg", "SOT-23-5 LDO: 1=VIN, 2=GND, 3=EN, 4=NC/BP, 5=VOUT"),
     PinoutSpec("CH340G/C", r"(?i)\bCH340[GCB]\b", "SOP-16", r"(?i)(?:SOP-?16|SOIC-?16)", {"1": "GND", "4": "V3", "5": "UD+", "6": "UD-", "16": "VCC"}, "ch340", "CH340G/C SOP-16: 1=GND, 4=V3, 16=VCC"),
-    PinoutSpec("CH340N", r"(?i)\bCH340N\b", "SOP-8", r"(?i)(?:SOP-?8|SOIC-?8)", {"1": "UD+", "2": "UD-", "3": "GND", "5": "VCC", "8": "V3"}, "ch340", "CH340N SOP-8: 3=GND, 5=VCC, 8=V3"),
-    PinoutSpec("CH340E/X", r"(?i)\bCH340[EX]\b", "MSOP-10", r"(?i)(?:MSOP-?10|VSSOP-?10|SOP-?10)", {"1": "UD+", "2": "UD-", "3": "GND", "7": "VCC", "10": "V3"}, "ch340", "CH340E/X MSOP-10: 3=GND, 7=VCC, 10=V3 (differs from CH340K ESSOP-10: 5=VCC, 9=V3)"),
-    PinoutSpec("CH340K", r"(?i)\bCH340K\b", "ESSOP-10", r"(?i)(?:ESSOP-?10|MSOP-?10|SOP-?10|SSOP-?10)", {"1": "UD+", "2": "UD-", "3": "GND", "5": "VCC", "9": "V3"}, "ch340", "CH340K ESSOP-10: 3=GND, 5=VCC, 9=V3 (differs from CH340E/X MSOP-10: 7=VCC, 10=V3)"),
+    PinoutSpec("CH340N", r"(?i)\bCH340N\b", "SOP-8", r"(?i)(?:SOP-?8|SOIC-?8)", {"1": "UD+", "2": "UD-", "3": "GND", "5": "VCC", "8": "V3"}, "ch340", "CH340N SOP-8: 3=GND, 5=VCC, 8=V3 (differs from CH340E/X/K 10-pin: 7=VCC, 10=V3)"),
+    PinoutSpec("CH340E/X/K", r"(?i)\bCH340[EXK]\b", "MSOP-10/ESSOP-10", r"(?i)(?:MSOP-?10|VSSOP-?10|ESSOP-?10|ESOP-?10|SOP-?10|SSOP-?10)", {"1": "UD+", "2": "UD-", "3": "GND", "7": "VCC", "8": "TXD", "9": "RXD", "10": "V3"}, "ch340", "CH340E/X/K 10-pin (MSOP-10/ESSOP-10): 3=GND, 7=VCC, 8=TXD, 9=RXD, 10=V3 (differs from CH340N SOP-8: 5=VCC, 8=V3)"),
     PinoutSpec("SOT23-NMOS", r"(?i)\b(?:AO3400|AO3402|SI2302|2N7002|BSS138|IRLML2502)[A-Z0-9-]*\b", "SOT-23", r"(?i)SOT-?23(?:-?3)?(?![0-9-])", {"1": "GATE", "2": "SOURCE", "3": "DRAIN"}, "nmos", "SOT-23 N-MOSFET: 1=G, 2=S, 3=D"),
     PinoutSpec("SOT23-PMOS", r"(?i)\b(?:AO3401|AO3407|SI2301|SI2305|BSS84|IRLML6402)[A-Z0-9-]*\b", "SOT-23", r"(?i)SOT-?23(?:-?3)?(?![0-9-])", {"1": "GATE", "2": "SOURCE", "3": "DRAIN"}, "pmos", "SOT-23 P-MOSFET: 1=G, 2=S, 3=D"),
 )
@@ -802,10 +801,10 @@ def audit_package_pinout_mismatches(doc: PcbDocument) -> list[PitfallFinding]:
                 elif role in ("VCC", "V3") and is_ground_net_name(net):
                     reasons.append(f"Pin {pnum} (expected {role}) shorted to GND '{net}'")
             p5, p7 = (pin_nets.get("5") or "").strip(), (pin_nets.get("7") or "").strip()
-            if spec.family_name == "CH340E/X" and is_positive_power_rail(p5) and not is_positive_power_rail(p7):
-                reasons.append(f"CH340E/X MSOP-10 expects Pin 7=VCC, but Pin 5 is wired to power '{p5}' (CH340K ESSOP-10 pinout swap)")
-            elif spec.family_name == "CH340K" and is_positive_power_rail(p7) and not is_positive_power_rail(p5):
-                reasons.append(f"CH340K ESSOP-10 expects Pin 5=VCC, but Pin 7 is wired to power '{p7}' (CH340E/X MSOP-10 pinout swap)")
+            if spec.family_name == "CH340E/X/K" and is_positive_power_rail(p5) and not is_positive_power_rail(p7):
+                reasons.append(f"CH340E/X/K 10-pin expects Pin 7=VCC, but Pin 5 is wired to power '{p5}' (CH340N SOP-8 pinout swap)")
+            elif spec.family_name == "CH340N" and is_positive_power_rail(p7) and not is_positive_power_rail(p5):
+                reasons.append(f"CH340N SOP-8 expects Pin 5=VCC, but Pin 7 is wired to power '{p7}' (CH340E/X/K 10-pin pinout swap)")
         elif spec.kind in ("nmos", "pmos"):
             gn, sn, dn = (pin_nets.get("1") or "").strip(), (pin_nets.get("2") or "").strip(), (pin_nets.get("3") or "").strip()
             if spec.kind == "nmos" and (vg := infer_rail_nominal_voltage(gn) if gn else None) is not None and vg >= 4.5 and is_ground_net_name(dn) and sn and not is_ground_net_name(sn):

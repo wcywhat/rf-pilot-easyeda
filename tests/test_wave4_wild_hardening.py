@@ -213,6 +213,10 @@ def test_redteam_p0_and_p1_regressions(tmp_path: Path) -> None:
     doc_pin.components["c_chx"] = ComponentPrimitive("c_chx", 2, 1, 200.0, 100.0, 0.0, "U2", {"Value": "CH340X", "FootprintName": "MSOP-10"})
     doc_pin.component_pin_nets["c_chx"] = {"3": "GND", "5": "CTS_N", "7": "3V3", "10": "3V3"}
     doc_pin.component_pin_meta["c_chx"] = {"3": {"name": "GND"}, "5": {"name": "CTS#"}, "7": {"name": "VCC"}, "10": {"name": "V3"}}
+    # Official WCH C968586 CH340K ESSOP-10 also uses 3=GND, 7=VCC, 8=TXD, 9=RXD, 10=V3 (verified on real wild board)
+    doc_pin.components["c_chk"] = ComponentPrimitive("c_chk", 3, 1, 300.0, 100.0, 0.0, "U3", {"Value": "CH340K", "FootprintName": "ESSOP-10-150mil-1mm"})
+    doc_pin.component_pin_nets["c_chk"] = {"3": "GND", "7": "3.3v", "8": "TXD_N", "9": "RXD_N", "10": "3.3v"}
+    doc_pin.component_pin_meta["c_chk"] = {"3": {"name": "GND"}, "7": {"name": "VCC"}, "8": {"name": "TXD"}, "9": {"name": "RXD"}, "10": {"name": "V3"}}
     assert audit_package_pinout_mismatches(doc_pin) == []
 
     # P0-2: Thermal via arrays MUST inherit IC's own ground domain (PGND), NEVER shorting PGND to GND!

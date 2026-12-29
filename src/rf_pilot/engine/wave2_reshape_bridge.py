@@ -335,7 +335,7 @@ def build_wave2_reshape_items(
                     "tier": "MANUAL_REVIEW",
                     "domain": "connectivity",
                     "title": f"致命封装脚序错位核查 {des0} ({m.get('package') or m.get('detected_package') or '未知封装'})",
-                    "plain_summary": f"{f.message} 请立即核对封装脚位与原理图连线（如 TO-252/DPAK vs TO-220 / SOT-23 vs SOT-89 / CH340X vs CH340E），避免通电烧毁。",
+                    "plain_summary": f"{f.message} 请立即核对封装脚位与原理图连线（如 TO-252/DPAK vs TO-220 / SOT-23 vs SOT-89 / CH340E/X/K vs CH340N），避免通电烧毁。",
                     "finding_codes": [f.code],
                     "designators": list(f.designators),
                     "nets": [f.net_name] if f.net_name else [],
