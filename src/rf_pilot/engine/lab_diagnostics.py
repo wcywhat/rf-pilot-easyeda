@@ -490,15 +490,21 @@ def parse_scope_csv(path: str | Path, *, channel_index: int = 0) -> dict[str, An
                 if si is not None and si > 0:
                     rigol_incr = si
 
-    numeric_rows = [[v for v in (_try_float(c) for c in row) if v is not None] for row in rows[data_start_idx:]]
-    numeric_rows = [r for r in numeric_rows if len(r) >= 2]
-    if len(numeric_rows) < 4:
-        raise ValueError(f"Insufficient numeric waveform samples ({len(numeric_rows)}) in {p}")
+    parsed_rows = [[_try_float(c) for c in row] for row in rows[data_start_idx:]]
+    first_valid = next((r for r in parsed_rows if len(r) >= 2 and r[0] is not None and r[1] is not None), None)
+    if first_valid is None:
+        raise ValueError(f"Insufficient numeric waveform samples (0) in {p}")
+    n_cols = len(first_valid)
+    while n_cols > 2 and first_valid[n_cols - 1] is None:
+        n_cols -= 1
+    v_col = min(1 + max(0, channel_index), n_cols - 1)
+    valid_pairs = [(r[0], r[v_col]) for r in parsed_rows if len(r) > v_col and r[0] is not None and r[v_col] is not None]
+    if len(valid_pairs) < 4:
+        raise ValueError(f"Insufficient numeric waveform samples ({len(valid_pairs)}) in {p}")
 
-    min_cols = min(len(r) for r in numeric_rows)
-    arr = np.asarray([r[:min_cols] for r in numeric_rows], dtype=np.float64)
+    arr = np.asarray(valid_pairs, dtype=np.float64)
     col_t = arr[:, 0]
-    col_v = arr[:, min(1 + max(0, channel_index), min_cols - 1)] * volt_mult
+    col_v = arr[:, 1] * volt_mult
     if rigol_incr is not None and rigol_incr > 0 and np.allclose(np.diff(col_t[: min(10, len(col_t))]), 1.0):
         t_s = ((rigol_start or 0.0) + col_t * rigol_incr) * time_mult
     else:

@@ -281,7 +281,13 @@ def _fmt_yaml_scalar(val: Any) -> str:
             raise PitfallMemoryError(f"Cannot serialize non-finite float: {val}")
         return f"{val:g}"
     s = str(val)
-    if not s or s.lower() in ("true", "false", "null", "none", "~") or re.fullmatch(r"[+-]?\d+(?:\.\d+)?|0\d+", s) or s[0] in ("-", "?", ":", "#", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`", "[", "{") or not _PLAIN_SAFE_RE.fullmatch(s):
+    if (
+        not s
+        or s.lower() in ("true", "false", "null", "none", "~", "inf", "+inf", "-inf", ".inf", "+.inf", "-.inf", "nan", ".nan")
+        or re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0\d+", s)
+        or s[0] in ("-", "?", ":", "#", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`", "[", "{")
+        or not _PLAIN_SAFE_RE.fullmatch(s)
+    ):
         return json.dumps(s, ensure_ascii=False)
     return s
 
@@ -676,8 +682,8 @@ PACKAGE_PINOUT_TRUTH_TABLE: tuple[PinoutSpec, ...] = (
     PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "TO-220", r"(?i)TO-?220", {"1": "ADJ", "2": "VOUT", "3": "VIN", "4": "VOUT"}, "pos_reg", "LM317 TO-220: 1=ADJ, 2/TAB=VOUT, 3=VIN"),
     PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "TO-252/DPAK", r"(?i)(?:TO-?252|DPAK|TO-?263|D2PAK)", {"1": "ADJ", "2": "VOUT", "3": "VIN", "4": "VOUT"}, "pos_reg", "LM317 TO-252(DPAK): 1=ADJ, 2/TAB=VOUT, 3=VIN"),
     PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "SOT-223", r"(?i)SOT-?223", {"1": "ADJ", "2": "VOUT", "3": "VIN", "4": "VOUT"}, "pos_reg", "LM317 SOT-223: 1=ADJ, 2/4=VOUT, 3=VIN"),
-    PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "TO-92", r"(?i)TO-?92", {"1": "ADJ", "2": "VOUT", "3": "VIN"}, "pos_reg", "LM317 TO-92: 1=ADJ, 2=VOUT, 3=VIN"),
-    PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "SOIC-8", r"(?i)(?:SOIC-?8|SOP-?8)", {"1": "VOUT", "2": "VIN", "3": "VIN", "4": "ADJ", "6": "VIN", "7": "VIN"}, "pos_reg", "LM317L SOIC-8: 1=VOUT, 4=ADJ, 2/3/6/7=VIN"),
+    PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "TO-92", r"(?i)TO-?92", {"1": "ADJ", "2": "VOUT", "3": "VIN"}, "pos_reg", "LM317 TO-92 (onsemi/ST front-view: 1=ADJ, 2=VOUT, 3=VIN; verify vendor datasheet for TI LP)"),
+    PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "SOIC-8", r"(?i)(?:SOIC-?8|SOP-?8)", {"1": "VIN", "2": "VOUT", "3": "VOUT", "4": "ADJ", "6": "VOUT", "7": "VOUT"}, "pos_reg", "LM317L SOIC-8: 1=VIN, 2/3/6/7=VOUT, 4=ADJ (TI/ST/onsemi D-pkg)"),
     PinoutSpec("AMS1117", r"(?i)\b(?:AMS|LM|TLV|LD|NCP)1117[A-Z0-9.-]*\b", "SOT-223/TO-252/TO-220", r"(?i)(?:SOT-?223|TO-?252|DPAK|TO-?220|SOT-?89)", {"1": "GND_OR_ADJ", "2": "VOUT", "3": "VIN", "4": "VOUT"}, "pos_reg", "1117 family: 1=GND/ADJ, 2/4=VOUT, 3=VIN"),
     PinoutSpec("78Lxx", r"(?i)\b(?:LM|L|MC|UA|CJ)?78L(?:05|06|08|09|12|15|33)[A-Z0-9-]*\b", "TO-92", r"(?i)TO-?92", {"1": "VOUT", "2": "GND", "3": "VIN"}, "pos_reg", "78Lxx TO-92: 1=VOUT, 2=GND, 3=VIN (reversed vs 7805 TO-220)"),
     PinoutSpec("78Lxx", r"(?i)\b(?:LM|L|MC|UA|CJ)?78L(?:05|06|08|09|12|15|33)[A-Z0-9-]*\b", "SOT-89", r"(?i)SOT-?89", {"1": "VOUT", "2": "GND", "3": "VIN"}, "pos_reg", "78Lxx SOT-89: 1=VOUT, 2=GND, 3=VIN"),
@@ -689,8 +695,8 @@ PACKAGE_PINOUT_TRUTH_TABLE: tuple[PinoutSpec, ...] = (
     PinoutSpec("SOT23-5-LDO", r"(?i)\b(?:ME6211|AP2112|RT9013|RT9193|LP2985|SGM2019|XC6210)[A-Z0-9-]*\b", "SOT-23-5", r"(?i)SOT-?23-?5", {"1": "VIN", "2": "GND", "3": "EN", "5": "VOUT"}, "pos_reg", "SOT-23-5 LDO: 1=VIN, 2=GND, 3=EN, 4=NC/BP, 5=VOUT"),
     PinoutSpec("CH340G/C", r"(?i)\bCH340[GCB]\b", "SOP-16", r"(?i)(?:SOP-?16|SOIC-?16)", {"1": "GND", "4": "V3", "5": "UD+", "6": "UD-", "16": "VCC"}, "ch340", "CH340G/C SOP-16: 1=GND, 4=V3, 16=VCC"),
     PinoutSpec("CH340N", r"(?i)\bCH340N\b", "SOP-8", r"(?i)(?:SOP-?8|SOIC-?8)", {"1": "UD+", "2": "UD-", "3": "GND", "5": "VCC", "8": "V3"}, "ch340", "CH340N SOP-8: 3=GND, 5=VCC, 8=V3"),
-    PinoutSpec("CH340X", r"(?i)\bCH340X\b", "MSOP-10", r"(?i)(?:MSOP-?10|VSSOP-?10|SOP-?10)", {"1": "UD+", "2": "UD-", "3": "GND", "4": "V3", "5": "VCC"}, "ch340", "CH340X MSOP-10: 3=GND, 4=V3, 5=VCC (differs from CH340E 7=V3, 10=VCC)"),
-    PinoutSpec("CH340E", r"(?i)\bCH340E\b", "MSOP-10", r"(?i)(?:MSOP-?10|VSSOP-?10|SOP-?10)", {"1": "UD+", "2": "UD-", "3": "GND", "7": "V3", "10": "VCC"}, "ch340", "CH340E MSOP-10: 3=GND, 7=V3, 10=VCC (differs from CH340X 4=V3, 5=VCC)"),
+    PinoutSpec("CH340E/X", r"(?i)\bCH340[EX]\b", "MSOP-10", r"(?i)(?:MSOP-?10|VSSOP-?10|SOP-?10)", {"1": "UD+", "2": "UD-", "3": "GND", "7": "VCC", "10": "V3"}, "ch340", "CH340E/X MSOP-10: 3=GND, 7=VCC, 10=V3 (differs from CH340K ESSOP-10: 5=VCC, 9=V3)"),
+    PinoutSpec("CH340K", r"(?i)\bCH340K\b", "ESSOP-10", r"(?i)(?:ESSOP-?10|MSOP-?10|SOP-?10|SSOP-?10)", {"1": "UD+", "2": "UD-", "3": "GND", "5": "VCC", "9": "V3"}, "ch340", "CH340K ESSOP-10: 3=GND, 5=VCC, 9=V3 (differs from CH340E/X MSOP-10: 7=VCC, 10=V3)"),
     PinoutSpec("SOT23-NMOS", r"(?i)\b(?:AO3400|AO3402|SI2302|2N7002|BSS138|IRLML2502)[A-Z0-9-]*\b", "SOT-23", r"(?i)SOT-?23(?:-?3)?(?![0-9-])", {"1": "GATE", "2": "SOURCE", "3": "DRAIN"}, "nmos", "SOT-23 N-MOSFET: 1=G, 2=S, 3=D"),
     PinoutSpec("SOT23-PMOS", r"(?i)\b(?:AO3401|AO3407|SI2301|SI2305|BSS84|IRLML6402)[A-Z0-9-]*\b", "SOT-23", r"(?i)SOT-?23(?:-?3)?(?![0-9-])", {"1": "GATE", "2": "SOURCE", "3": "DRAIN"}, "pmos", "SOT-23 P-MOSFET: 1=G, 2=S, 3=D"),
 )
@@ -795,11 +801,11 @@ def audit_package_pinout_mismatches(doc: PcbDocument) -> list[PitfallFinding]:
                     reasons.append(f"Pin {pnum} (expected GND) wired to power rail '{net}'")
                 elif role in ("VCC", "V3") and is_ground_net_name(net):
                     reasons.append(f"Pin {pnum} (expected {role}) shorted to GND '{net}'")
-            p5, p10 = (pin_nets.get("5") or "").strip(), (pin_nets.get("10") or "").strip()
-            if spec.family_name == "CH340X" and is_positive_power_rail(p10) and not is_positive_power_rail(p5):
-                reasons.append(f"CH340X expects Pin 5=VCC, but Pin 10 is wired to power '{p10}' (CH340E pinout swap)")
-            elif spec.family_name == "CH340E" and is_positive_power_rail(p5) and not is_positive_power_rail(p10):
-                reasons.append(f"CH340E expects Pin 10=VCC, but Pin 5 is wired to power '{p5}' (CH340X pinout swap)")
+            p5, p7 = (pin_nets.get("5") or "").strip(), (pin_nets.get("7") or "").strip()
+            if spec.family_name == "CH340E/X" and is_positive_power_rail(p5) and not is_positive_power_rail(p7):
+                reasons.append(f"CH340E/X MSOP-10 expects Pin 7=VCC, but Pin 5 is wired to power '{p5}' (CH340K ESSOP-10 pinout swap)")
+            elif spec.family_name == "CH340K" and is_positive_power_rail(p7) and not is_positive_power_rail(p5):
+                reasons.append(f"CH340K ESSOP-10 expects Pin 5=VCC, but Pin 7 is wired to power '{p7}' (CH340E/X MSOP-10 pinout swap)")
         elif spec.kind in ("nmos", "pmos"):
             gn, sn, dn = (pin_nets.get("1") or "").strip(), (pin_nets.get("2") or "").strip(), (pin_nets.get("3") or "").strip()
             if spec.kind == "nmos" and (vg := infer_rail_nominal_voltage(gn) if gn else None) is not None and vg >= 4.5 and is_ground_net_name(dn) and sn and not is_ground_net_name(sn):
@@ -852,7 +858,7 @@ def _hit(e: PitfallEntry, msg: str, conf: str, *, des: list[str] | None = None, 
 
 def _eval_pitfall_entry(
     e: PitfallEntry, doc: PcbDocument, active: list[tuple[str, ComponentPrimitive, str, str, str, tuple[float, float]]],
-    cp: dict[str, dict[str, str]], n2c: dict[str, set[str]], pads_map: dict[str, list[PadPrimitive]], solid_by_l: dict[int, set[str]],
+    cp: dict[str, dict[str, str]], n2c: dict[str, set[str]], pads_map: dict[str, list[PadPrimitive]],
 ) -> list[PitfallFinding]:
     cond = (e.match_criteria.get("pin_condition") or "").strip().lower()
     out: list[PitfallFinding] = []
@@ -980,7 +986,7 @@ def _eval_pitfall_entry(
     elif cond == "floating_control_pin":
         ctrl = {"EN", "CE", "SHDN", "BOOT0", "NRST", "RESET", "RST", "NRESET"}
         for cid, comp, des, pblob, _, loc in active:
-            if _is_passive(comp, pblob, "C") or _is_passive(comp, pblob, "R"):
+            if _is_passive(comp, pblob, "C") or _is_passive(comp, pblob, "R") or re.match(r"^(?:J|P|H|CN|CON|TP|SW|KEY|BTN)\d", des.upper()):
                 continue
             pins = cp.get(cid, {})
             for pnum, info in doc.component_pin_meta.get(cid, {}).items():
@@ -1123,13 +1129,6 @@ def audit_board_pitfalls(
     entries, disabled_ids = [e for e in all_entries if e.enabled], {e.id for e in all_entries if not e.enabled}
     comp_pins, net_to_comps, comp_pads = _collect_comp_pin_nets(doc)
     active = [(cid, c, (c.designator or cid).strip(), _part_blob(c), _pkg_blob(c), (round(c.x, 2), round(c.y, 2))) for cid, c in doc.components.items() if not _is_dnp(c)]
-    solid_by_l: dict[int, set[str]] = {}
-    for fl in doc.fills.values():
-        if fl.fill_style == 0 and fl.net_name:
-            solid_by_l.setdefault(fl.layer_id, set()).add(fl.net_name.upper())
-    for pr in doc.pours.values():
-        if pr.net_name and pr.raw and any(k in json.dumps(pr.raw, ensure_ascii=False).upper() for k in ('"DIRECT"', '"SPOKE": FALSE', '"THERMAL": FALSE', "DIRECT_CONNECT")):
-            solid_by_l.setdefault(pr.layer_id, set()).add(pr.net_name.upper())
 
     findings: list[PitfallFinding] = []
     if include_pinout_audit and any(e.match_criteria.get("pin_condition") == "pinout_truth_table" for e in entries):
@@ -1140,7 +1139,7 @@ def audit_board_pitfalls(
             findings.append(pf)
     for entry in entries:
         if (entry.match_criteria.get("pin_condition") or "").strip().lower() != "pinout_truth_table":
-            findings.extend(_eval_pitfall_entry(entry, doc, active, comp_pins, net_to_comps, comp_pads, solid_by_l))
+            findings.extend(_eval_pitfall_entry(entry, doc, active, comp_pins, net_to_comps, comp_pads))
     if profile is not None:
         rprof = profile if isinstance(profile, ResolvedEngineerProfile) else resolve_engineer_profile(profile, project_path=proj, user_store_path=user_store_path)
         return apply_profile_to_findings(findings, rprof, fast_scan=fast_scan)

@@ -253,12 +253,30 @@ def build_board_outline_polygon(
     Preserves circular, rounded-rectangle, L-shaped, U-notched, and interior-cutout geometries faithfully.
     Falls back to a bounding `box(...)` ONLY when outline segments are completely unclosed/degenerate.
     """
+    l11_sig = tuple(
+        (
+            rtype,
+            rid,
+            rec.ticket,
+            repr(rec.data.get("path")),
+            rec.data.get("startX"),
+            rec.data.get("startY"),
+            rec.data.get("endX"),
+            rec.data.get("endY"),
+        )
+        for (rtype, rid), rec in doc.compacted_records.items()
+        if rtype in ("POLY", "ARC", "LINE") and isinstance(rec.data, dict) and int(rec.data.get("layerId", 0) or 0) == 11
+    )
+    outline_sig = tuple(
+        (ln.id, ln.ticket, ln.start_x, ln.start_y, ln.end_x, ln.end_y)
+        for ln in doc.board_outline
+    )
     cache_key = (
-        len(doc.board_outline),
+        doc.max_ticket,
         len(doc.compacted_records),
         round(float(snap_tol_mil), 4),
-        doc.board_outline[0].id if doc.board_outline else "",
-        doc.board_outline[-1].id if doc.board_outline else "",
+        outline_sig,
+        l11_sig,
     )
     cached = getattr(doc, "_rfp_outline_geom_cache", None)
     if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:

@@ -324,7 +324,11 @@ def check_resistor_power_derating(doc: PcbDocument) -> list[AnalogDfmFinding]:
         dv, topology, is_confirmed, extra = None, "", False, {}
 
         if v1 is not None and v2 is not None:
-            dv, topology, is_confirmed = abs(v1 - v2), "rail_to_rail", (exp1 and exp2)
+            # Never manufacture a differential voltage between two non-ground rails unless BOTH rail names encode explicit voltages.
+            if (v1 != 0.0 and v2 != 0.0) and not (exp1 and exp2):
+                dv = None
+            else:
+                dv, topology, is_confirmed = abs(v1 - v2), "rail_to_rail", (exp1 and exp2)
         elif (v1 is not None and n2 in divider_node_v) or (v2 is not None and n1 in divider_node_v):
             v_known, exp_k, vm, exp_m = (v1, exp1, *divider_node_v[n2]) if v1 is not None else (v2, exp2, *divider_node_v[n1])
             assert v_known is not None

@@ -334,7 +334,7 @@ def build_wave2_reshape_items(
                 {
                     "tier": "MANUAL_REVIEW",
                     "domain": "connectivity",
-                    "title": f"致命封装脚序错位核查 {des0} ({m.get('detected_package', '未知封装')})",
+                    "title": f"致命封装脚序错位核查 {des0} ({m.get('package') or m.get('detected_package') or '未知封装'})",
                     "plain_summary": f"{f.message} 请立即核对封装脚位与原理图连线（如 TO-252/DPAK vs TO-220 / SOT-23 vs SOT-89 / CH340X vs CH340E），避免通电烧毁。",
                     "finding_codes": [f.code],
                     "designators": list(f.designators),
@@ -353,7 +353,7 @@ def build_wave2_reshape_items(
         if f.code == "RESISTOR_POWER_DERATING_EXCEEDED":
             m = f.metrics or {}
             covered_keys.add(fkey)
-            rec_pkg = str(m.get("recommended_package") or "0805")
+            rec_pkg = str(m.get("recommended_min_package") or m.get("recommended_package") or "0805")
             items.append(
                 {
                     "tier": "MANUAL_REVIEW",

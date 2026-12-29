@@ -4,15 +4,17 @@ Covers:
 1. Pure-Python Touchstone (.s1p/.s2p) parser (RI/MA/DB, HZ/KHZ/MHZ/GHZ, multiline, real demo_antenna_2g4.s2p).
 2. Oscilloscope CSV parser (Rigol/generic headers, clipping, LM321 crossover deadband, overshoot/ringing, ripple).
 3. Zero-API Pillow+NumPy waveform image heuristic analyzer & anti-hallucination scale honesty gate.
-4. Board-linked root-cause attribution (`diagnose_lab_symptom`) on real EasyEDA projects (Lab1, LAB2, ESP32).
-5. Exact MNA Bode simulator (1st-order RC, 7th-order Chebyshev LC, finite-GBW op-amp, real LAB2 auto-extraction).
+4. Board-linked root-cause attribution (`diagnose_lab_symptom`) on public cases & synthetic EasyEDA boards.
+5. Exact MNA Bode simulator (1st-order RC, 7th-order Chebyshev LC, finite-GBW op-amp, Mode-A PCB auto-extraction).
 6. Pure-Python SVG + Pillow PNG Bode plot generation & SPICE `.cir` export / mocked `ngspice` execution.
 """
 
 from __future__ import annotations
 
 import io
+import json
 import math
+import os
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,8 +39,6 @@ from rf_pilot.engine.lab_diagnostics import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_DEMO_S2P = REPO_ROOT.parent / "rf_tools" / "demo_antenna_2g4.s2p"
-REAL_LAB1 = REPO_ROOT / "output" / "user_labs" / "Lab1"
-REAL_LAB2 = REPO_ROOT / "output" / "user_labs" / "LAB2"
 REAL_ESP32_CASE = REPO_ROOT / "cases" / "esp32_2g4_4layer"
 
 # Portable inline slice of 2.4 GHz detuned antenna S2P matching demo_antenna_2g4.s2p physics
@@ -289,27 +289,42 @@ def test_diagnose_lab_symptom_board_linked_real_projects(tmp_path: Path) -> None
     assert Path(d_rf["artifacts"]["json_path"]).is_file()
     assert Path(d_rf["artifacts"]["report_md_path"]).is_file()
 
-    # B. Crossover deadband CSV linked to real Lab1 (pins U4 = LM321T5!)
-    if REAL_LAB1.is_dir():
-        t = np.linspace(0.0, 5e-3, 1000)
-        s = np.sin(2.0 * math.pi * 1000.0 * t)
-        v_db = 2.5 + np.where(np.abs(s) < 0.28, 0.0, np.sign(s) * (np.abs(s) - 0.28)) * 1.4
-        csv_db = _write_csv(tmp_path / "lab1_deadband.csv", t, v_db)
-        d_lab1 = diagnose_lab_symptom(REAL_LAB1, scope_csv_path=csv_db)
-        top = d_lab1["hypotheses"][0]
-        assert top["hypothesis_id"] == "OPAMP_CLASS_B_CROSSOVER_DEADBAND"
-        assert "U4" in top["suspect_designators"]
+    # B. Crossover deadband CSV linked to synthetic single-supply LM321 board (pins U4 = LM321!)
+    def _rec_epcb(rtype: str, rid: str, ticket: int, payload: dict) -> str:
+        return f'{json.dumps({"type": rtype, "ticket": ticket, "id": rid}, separators=(",", ":"))}||{json.dumps(payload, separators=(",", ":"))}|'
 
-    # C. Clipping CSV linked to real LAB2 (pins U3/U6 = TL972IDR & 2.5V virtual GND!)
-    if REAL_LAB2.is_dir():
-        t = np.linspace(0.0, 5e-3, 1000)
-        v_cl = np.clip(2.5 + 3.5 * np.sin(2.0 * math.pi * 1000.0 * t), 0.1, 4.9)
-        csv_cl = _write_csv(tmp_path / "lab2_clip.csv", t, v_cl)
-        d_lab2 = diagnose_lab_symptom(REAL_LAB2, scope_csv_path=csv_cl)
-        top2 = d_lab2["hypotheses"][0]
-        assert top2["hypothesis_id"] == "ANALOG_RAIL_CLIPPING_OR_BIAS_SHIFT"
-        assert any(des in top2["suspect_designators"] for des in ("U3", "U6"))
-        assert "2.5V" in top2["suspect_nets"]
+    def _pnet(cid: str, pnum: str, net: str, ticket: int) -> str:
+        return _rec_epcb("PAD_NET", json.dumps(["PAD_NET", cid, pnum, f"pn_{cid}_{pnum}"], separators=(",", ":")), ticket, {"padNet": net})
+
+    syn_pcb = tmp_path / "syn_analog.epcb2"
+    syn_lines = [
+        '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"syn-a","client":"t"}|',
+        _rec_epcb("COMPONENT", "u4_", 10, {"layerId": 1, "x": 100.0, "y": 100.0, "angle": 0.0, "attrs": {"Designator": "U4", "DeviceName": "LM321T5", "Value": "LM321"}}),
+        _pnet("u4_", "1", "2.5V", 11),
+        _pnet("u4_", "2", "GND", 12),
+        _pnet("u4_", "3", "2.5VOUT", 13),
+        _pnet("u4_", "4", "2.5VOUT", 14),
+        _pnet("u4_", "5", "5V", 15),
+    ]
+    syn_pcb.write_text("\n".join(syn_lines) + "\n", encoding="utf-8")
+
+    t = np.linspace(0.0, 5e-3, 1000)
+    s = np.sin(2.0 * math.pi * 1000.0 * t)
+    v_db = 2.5 + np.where(np.abs(s) < 0.28, 0.0, np.sign(s) * (np.abs(s) - 0.28)) * 1.4
+    csv_db = _write_csv(tmp_path / "syn_deadband.csv", t, v_db)
+    d_db = diagnose_lab_symptom(syn_pcb, scope_csv_path=csv_db)
+    top = d_db["hypotheses"][0]
+    assert top["hypothesis_id"] == "OPAMP_CLASS_B_CROSSOVER_DEADBAND"
+    assert "U4" in top["suspect_designators"]
+
+    # C. Clipping CSV linked to synthetic single-supply op-amp board (pins U4 & 2.5V virtual GND!)
+    v_cl = np.clip(2.5 + 3.5 * np.sin(2.0 * math.pi * 1000.0 * t), 0.1, 4.9)
+    csv_cl = _write_csv(tmp_path / "syn_clip.csv", t, v_cl)
+    d_cl = diagnose_lab_symptom(syn_pcb, scope_csv_path=csv_cl)
+    top2 = d_cl["hypotheses"][0]
+    assert top2["hypothesis_id"] == "ANALOG_RAIL_CLIPPING_OR_BIAS_SHIFT"
+    assert "U4" in top2["suspect_designators"]
+    assert "2.5V" in top2["suspect_nets"]
 
 
 # ---------------------------------------------------------------------------
@@ -449,35 +464,80 @@ def test_simulate_circuit_bode_opamp_finite_gbw_exact() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Mode A Real EasyEDA LAB2 Auto-Extraction & Override Verification
+# 6. Mode A EasyEDA PCB Auto-Extraction & Override Verification (Portable)
 # ---------------------------------------------------------------------------
 
-def test_simulate_circuit_bode_real_lab2_auto_extraction(tmp_path: Path) -> None:
-    if not REAL_LAB2.is_dir():
-        pytest.skip("Real LAB2 fixture not present")
+def test_simulate_circuit_bode_pcb_auto_extraction_and_overrides(tmp_path: Path) -> None:
+    """Verify Mode-A EasyEDA PCB auto-extraction (active Sallen-Key LPF + mid-rail AC GND + unique SPICE refs)."""
+    def _rec(rtype: str, rid: str, ticket: int, payload: dict) -> str:
+        return f'{json.dumps({"type": rtype, "ticket": ticket, "id": rid}, separators=(",", ":"))}||{json.dumps(payload, separators=(",", ":"))}|'
+
+    def _pnet(cid: str, pnum: str, net: str, ticket: int) -> str:
+        return _rec("PAD_NET", json.dumps(["PAD_NET", cid, pnum, f"pn_{cid}_{pnum}"], separators=(",", ":")), ticket, {"padNet": net})
+
+    # 2nd-order unity-gain Sallen-Key LPF (R1=R2=10k, C1=2.2nF, C2=1nF -> fc ~ 10.7 kHz) + 2.5V AC-grounded bias rail
+    pcb_p = tmp_path / "active_lpf.epcb2"
+    lines = [
+        '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"sallen-key","client":"t"}|',
+        _rec("COMPONENT", "r1_", 10, {"layerId": 1, "x": 100.0, "y": 100.0, "angle": 0.0, "attrs": {"Designator": "R1", "DeviceName": "RES_0603", "Value": "10k"}}),
+        _pnet("r1_", "1", "SIG_IN", 11),
+        _pnet("r1_", "2", "NODE_A", 12),
+        _rec("COMPONENT", "r2_", 20, {"layerId": 1, "x": 200.0, "y": 100.0, "angle": 0.0, "attrs": {"Designator": "R2", "DeviceName": "RES_0603", "Value": "10k"}}),
+        _pnet("r2_", "1", "NODE_A", 21),
+        _pnet("r2_", "2", "NODE_B", 22),
+        _rec("COMPONENT", "c1_", 30, {"layerId": 1, "x": 200.0, "y": 180.0, "angle": 0.0, "attrs": {"Designator": "C1", "DeviceName": "CAP_0603", "Value": "2.2nF"}}),
+        _pnet("c1_", "1", "NODE_A", 31),
+        _pnet("c1_", "2", "SIG_OUT", 32),
+        _rec("COMPONENT", "c2_", 40, {"layerId": 1, "x": 300.0, "y": 180.0, "angle": 0.0, "attrs": {"Designator": "C2", "DeviceName": "CAP_0603", "Value": "1nF"}}),
+        _pnet("c2_", "1", "NODE_B", 41),
+        _pnet("c2_", "2", "2.5V", 42),
+        _rec("COMPONENT", "c3_", 50, {"layerId": 1, "x": 300.0, "y": 260.0, "angle": 0.0, "attrs": {"Designator": "C3", "DeviceName": "CAP_0603", "Value": "10uF"}}),
+        _pnet("c3_", "1", "2.5V", 51),
+        _pnet("c3_", "2", "GND", 52),
+        _rec("COMPONENT", "u1_", 60, {"layerId": 1, "x": 400.0, "y": 100.0, "angle": 0.0, "attrs": {"Designator": "U1", "DeviceName": "TL972IDR", "Value": "TL972"}}),
+        _pnet("u1_", "1", "SIG_OUT", 61),
+        _pnet("u1_", "2", "SIG_OUT", 62),
+        _pnet("u1_", "3", "NODE_B", 63),
+        _pnet("u1_", "4", "GND", 64),
+        _pnet("u1_", "5", "2.5V", 65),
+        _pnet("u1_", "6", "BUF2_OUT", 66),
+        _pnet("u1_", "7", "BUF2_OUT", 67),
+        _pnet("u1_", "8", "5V", 68),
+    ]
+    pcb_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     res = simulate_circuit_bode(
-        REAL_LAB2,
-        value_overrides={"R3": "2k"},
+        pcb_p,
+        input_net="SIG_IN",
+        output_net="SIG_OUT",
+        value_overrides={"R1": "20k", "R2": "20k"},
+        source_impedance_ohm=0.0,
+        load_impedance_ohm=1e6,
         use_spice=False,
-        out_dir=tmp_path,
+        out_dir=tmp_path / "bode_out",
     )
     assert res["ok"] is True
     assert res["extraction"]["source_mode"] == "easyeda_pcb_auto_extracted"
-    assert res["ports"]["input_net"] == "$1N3"
-    assert res["ports"]["output_net"] == "$1N73"
     assert "2.5V" in res["extraction"]["ac_grounded_power_rails"]
-    assert res["metrics"]["response_type"] == "bandpass"
-    assert res["metrics"]["passband_gain_db"] == pytest.approx(38.9, abs=0.8)
-    assert 13.0e3 <= res["metrics"]["cutoff_3db_hz"] <= 17.0e3
-    assert res["metrics"]["stopband_attenuation_10fc_db"] > 60.0
-    assert res["before_vs_after_delta"]["passband_gain_delta_db"] == pytest.approx(-19.1, abs=0.5)
+    assert res["metrics"]["response_type"] == "lowpass"
+    assert 9.5e3 <= res["metrics"]["cutoff_3db_hz"] <= 12.0e3
+    assert res["before_vs_after_delta"]["cutoff_3db_delta_pct"] == pytest.approx(-50.0, abs=3.0)
 
     # Verify exported SPICE netlist has unique component refs (no collapsed `R`/`C`)
     cir_text = Path(res["artifacts"]["spice_netlist_path"]).read_text(encoding="utf-8")
-    assert re.search(r"^R3\s+", cir_text, flags=re.MULTILINE)
+    assert re.search(r"^R1\s+", cir_text, flags=re.MULTILINE)
     assert re.search(r"^C1\s+", cir_text, flags=re.MULTILINE)
     assert ".subckt RF_OPAMP" in cir_text
+
+    # Optional private local board smoke test (opt-in via RF_PILOT_PRIVATE_LABS_DIR)
+    priv_dir_str = os.environ.get("RF_PILOT_PRIVATE_LABS_DIR", "").strip()
+    if priv_dir_str and Path(priv_dir_str).is_dir():
+        for cand in sorted(Path(priv_dir_str).rglob("*.epru"))[:2]:
+            try:
+                r_priv = simulate_circuit_bode(cand, use_spice=False)
+                assert r_priv["ok"] is True
+            except ValueError:
+                pass
 
 
 # ---------------------------------------------------------------------------

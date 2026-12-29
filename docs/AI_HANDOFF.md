@@ -8,7 +8,7 @@
 
 - **项目名称**：`RF-Pilot for EasyEDA`
 - **GitHub 仓库**：`https://github.com/wcywhat/rf-pilot-easyeda`
-- **本地工作目录**：`c:\Users\Lenovo\.gemini\antigravity\scratch\rf_hardware_journey\rf-pilot-easyeda`
+- **本地工作目录**：`<workspace>/rf-pilot-easyeda`
 - **目标赛事**：嘉立创EDA「AI驱动硬件开发—工具生态热身赛」（截止 `2027-02-12`，冲击特等奖）
   - **已报名赛道**：**AI Agent 赛道**（核心对标选题：**《AI 辅助工程改版》**，同时深耕射频/高速物理、电源防呆与嵌入式协同）
   - **官方必填话题**：`#嘉立创EDA AI生态热身赛`
@@ -197,7 +197,7 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   - 覆盖 72 页原理图 `x86_pc`、34 页 1,060 器件 `H610`（经 `pi_emc.py` + `sch_semantic_graph.py` 字节预筛与 `preflight.py` 4 线程 GIL 减争优化，全板预检耗时由 `28.34s` 降至 **`19.41s`**）与 8 层 497 器件 `RK3566`（耗时 **`2.88s`**）；
   - 实测 **15/15 零崩溃、0 误报 `CRITICAL`**，真实检出 **10 处 `MLCC_DC_BIAS_DERATING_CRITICAL`** 直流偏压降容隐患；`rfpilot.rules.example.yaml` 团队规则本回归验证通过。
 - **7 标签页 Showcase 2.0 发行包验签**：`rf-pilot showcase --out output/showcase_release` 生成 7 标签页离线交互式展示页验签通过（`ok=true`）。
-- **全局 Agent Skill 逐字节同步**：本机全局技能目录 `C:\Users\Lenovo\.gemini\config\skills\rf-pilot-easyeda\` 中的精简 `SKILL.md`（77 行）与 `references/` 已与仓库逐字节同步一致。
+- **全局 Agent Skill 逐字节同步**：本机全局技能目录 `<user_home>\.gemini\config\skills\rf-pilot-easyeda\` 中的精简 `SKILL.md`（77 行）与 `references/` 已与仓库逐字节同步一致。
 - **`benchmarks/LEADERBOARD.md` 真实实机刷新**：在最终代码提交 `707740b` 上通过 Google Antigravity MCP 宿主真实重跑 Cases 1–3 并完成归档刷新。
 
 ---
@@ -214,8 +214,8 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   - `tool_registry.py` 扩展至 **42 工具**（+#39 `manage_pitfall_memory` / +#40 `diagnose_lab_symptom` / +#41 `simulate_circuit_bode` / +#42 `apply_dfm_and_thermal_fix`），MCP / ReAct Orchestrator / 42/42 CLI 零漂移，`recovery_hints.py` 补齐 Wave-4 自救指引。
   - `preflight.py` + `team_rules.py` 接入 `analog_dfm_audit`、`pitfall_memory`（含 `PACKAGE_PINOUT_MISMATCH`）与 `engineer_profile` / `fast_scan`；`outline_geom.py` 接入 `fixer.py`、`pcb_patcher.py`、`pcb_patcher_footprints.py`、`router_silkscreen.py`、`self_heal.py`；`wave2_reshape_bridge.py` + `reshape_planner.py` 接入 Wave-4 提案与 `lcsc_pricing.py` 库存/阶梯价；`interface_expansion.py` 接入 `virtual_gnd_dummy_load` 与 `power_input_protection` 声明式宏。
   - Showcase 升级至 **8 标签页**（`showcase_wave4.py` 渲染真实 MNA Bode 改前/改后、VNA `.s2p` 归因、BM25 踩坑记忆/多继承画像及 `Case 5 U2` 热过孔结温降幅）。
-  - 隔离实机验签全绿：`LAB2`（MNA Bode 复算 + `.cir`）、`LAB3`（RF 反焊盘 + 极性丝印）、`Case 5`（散热过孔阵列 + `DIVERGENCE` 发散连接 + 极性丝印：`format=0`、`ERC=0`、`DRC=0`）、凹 L 型异形板框（精确内缩铺铜 + 沿轮廓 `SUTURE` 地孔：`format=0`、`DRC=0`）。
+  - 隔离实机验签全绿：多阶有源滤波示例（MNA Bode 复算 + `.cir`）、射频前端示例（RF 反焊盘 + 极性丝印）、`Case 5`（散热过孔阵列 + `DIVERGENCE` 发散连接 + 极性丝印：`format=0`、`ERC=0`、`DRC=0`）、凹 L 型异形板框（精确内缩铺铜 + 沿轮廓 `SUTURE` 地孔：`format=0`、`DRC=0`）。
 - **Phase 2b 野生开源板对抗压测与硬化 Checkpoint（15 块既有野板 + 5 块新拉取 GitHub `.epro2` 野生板全过）**：
-  - 通过 OSHWHub 自主筛选并克隆 3 块 0 星专业版工程至用户工作区（`dcdc5v3.3v可调降压电源_copy`、`触摸灯圆形_copy`、`L波段(1670-1730MHz)LNA_copy`），并配合 GitHub 公开 `.epro2` 拉取 5 块全新野生板（含 8 层凹异形可穿戴 `gh_loop0_wearable` `convexity=0.858`、`gh_feedback_sticky`、`gh_sensing_sticky`、`gh_tactile_mux_fpcb`、`gh_easyeda_viewer`）至隔离目录 `output/wave4_wild_boards/` 实跑全套 Wave-4 体检、异形轮廓、改版规划、DFM/热过孔执行与 `lceda-pro format validate`（全部 0 新增格式错、0 崩溃、0 误报 `CRITICAL`）。
+  - 通过 OSHWHub 自主筛选低星专业版工程并配合 GitHub 公开 `.epro2` 拉取 5 块全新野生板（含 8 层凹异形可穿戴 `gh_loop0_wearable` `convexity=0.858`、`gh_feedback_sticky`、`gh_sensing_sticky`、`gh_tactile_mux_fpcb`、`gh_easyeda_viewer`）至隔离目录 `output/wave4_wild_boards/` 实跑全套 Wave-4 体检、异形轮廓、改版规划、DFM/热过孔执行与 `lceda-pro format validate`（全部 0 新增格式错、0 崩溃、0 误报 `CRITICAL`）。
   - 实测撞出并当场根治 4 项硬伤 + 沉淀离线回归单测 `tests/test_wave4_wild_hardening.py`：① `outline_geom.py` 增加板框多边形缓存键；② `preflight.py` 200+ 器件大板将 `analog_dfm_audit` + `pitfall_memory` 与 GEOS 线程池并行重叠，使 1,060 器件 `H610` 全板预检稳压至 **`18.71s`**（低于 Wave-3 的 `19.41s` 与 `25s` 红线）；③ `pitfall_memory.py` 豁免 `FUSB303BTMX` 等主动 USB-PD 控制器（消灭 `gh_esp32s31` 2 处假 `CRITICAL`，保留 `watch_board` 真短接 `CC1==CC2` 拦截）；④ `decap_solid_pour_tombstoning` 升级为焊盘-铜皮精确几何包含判定 + 批量聚合防刷屏。
 - **Next**: Phase 3 独立首席红军对抗终审（`P0=0, P1=0`）→ 全量实机 `pytest` + 15+ 野板回归 + 全局 Skill / `LEADERBOARD.md` 同步 + 合入 `main` 推送 GitHub。

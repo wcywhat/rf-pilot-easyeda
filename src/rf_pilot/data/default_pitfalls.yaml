@@ -39,7 +39,7 @@ pitfalls:
       - "LM317 TO-220 tab VOUT"
       - "LM317 发烫 无输出 引脚顺序错"
       - "LM317 当成7805画封装"
-    root_cause: "LM317 in TO-220, TO-252 (DPAK), and SOT-223 uses 1=ADJ, 2/TAB=VOUT, 3=VIN, which differs from 7805 (1=VIN, 2=GND, 3=VOUT) and from LM317L SOIC-8 (1=VOUT, 4=ADJ, 2/3/6/7=VIN). Confusing pin numbering or tab assignment shorts or back-biases the regulator."
+    root_cause: "LM317 in TO-220, TO-252 (DPAK), and SOT-223 uses 1=ADJ, 2/TAB=VOUT, 3=VIN, which differs from 7805 (1=VIN, 2=GND, 3=VOUT) and from LM317L SOIC-8 (1=VIN, 2/3/6/7=VOUT, 4=ADJ). Confusing pin numbering or tab assignment shorts or back-biases the regulator."
     recommendation: "Verify schematic symbol pin numbers against the exact physical footprint datasheet for LM317 (TO-220/TO-252/SOT-223: 1=ADJ, 2/TAB=VOUT, 3=VIN) before PCB layout."
     source: builtin
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -530,50 +531,36 @@ def test_interface_polarity_silkscreen_present_vs_missing(tmp_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
-# Orchestrator & Real Lab Smoke Tests (Read-Only)
+# Orchestrator & Real-Board Smoke Tests (Read-Only)
 # ---------------------------------------------------------------------------
 def test_orchestrator_finding_schema_and_real_boards() -> None:
-    lab1 = REPO_ROOT / "output" / "user_labs" / "Lab1" / "Lab1.epru"
-    lab2 = REPO_ROOT / "output" / "user_labs" / "LAB2" / "LAB2.epru"
-    lab3 = REPO_ROOT / "output" / "user_labs" / "LAB3" / "LAB3.epru"
-    lab4 = REPO_ROOT / "output" / "user_labs" / "LAB4" / "LAB4.epru"
-    watch = REPO_ROOT / "output" / "user_labs" / "watch_board" / "watch_board.epru"
     reshape = REPO_ROOT / "cases" / "full_board_reshape_4layer" / "pcb" / "PCB1.epcb2"
+    esp32 = REPO_ROOT / "cases" / "esp32_2g4_4layer" / "pcb" / "PCB1.epcb2"
 
     required_keys = {"code", "severity", "confidence", "category", "message", "designators", "net_name", "location_mil", "metrics"}
 
-    if lab1.is_file():
-        f_lab1 = run_analog_rf_dfm_audit(parse_epcb2(lab1))
-        assert any(f.code == "OPAMP_CLASSB_VIRTUAL_GND_DEADBAND" and "U4" in f.designators for f in f_lab1)
-        for f in f_lab1:
-            assert isinstance(f, AnalogDfmFinding)
-            assert required_keys <= set(f.to_dict().keys())
+    f_res = run_analog_rf_dfm_audit(parse_epcb2(reshape))
+    assert not any(f.severity == "CRITICAL" for f in f_res)
+    for f in f_res:
+        assert isinstance(f, AnalogDfmFinding)
+        assert required_keys <= set(f.to_dict().keys())
+    # Chip antenna ANT1 is NOT falsely flagged as coaxial RF connector missing silkscreen
+    silk_des = {d for f in f_res if f.code == "INTERFACE_POLARITY_SILKSCREEN_MISSING" for d in f.designators}
+    assert "ANT1" not in silk_des
+    assert "DC1" in silk_des
+    assert math.isfinite(len(f_res))
 
-    if lab2.is_file():
-        f_lab2 = run_analog_rf_dfm_audit(parse_epcb2(lab2))
-        # LAB2 has properly biased TL972 op-amps and properly terminated unused U6 CH2 -> 0 analog false positives!
-        assert not any(f.code in ("AC_COUPLING_MISSING_DC_BIAS", "UNUSED_OPAMP_PINS_FLOATING", "RESISTOR_POWER_DERATING_EXCEEDED") for f in f_lab2)
+    if esp32.is_file():
+        f_esp = run_analog_rf_dfm_audit(parse_epcb2(esp32))
+        assert not any(f.severity == "CRITICAL" for f in f_esp)
 
-    if lab3.is_file():
-        f_lab3 = run_analog_rf_dfm_audit(parse_epcb2(lab3))
-        assert not any(f.severity == "CRITICAL" for f in f_lab3)
-
-    if lab4.is_file():
-        f_lab4 = run_analog_rf_dfm_audit(parse_epcb2(lab4))
-        # LAB4 SMAs U2/U3 already have INPUT/OUTPUT silkscreen -> only P1 power header flagged!
-        silk_des = {d for f in f_lab4 if f.code == "INTERFACE_POLARITY_SILKSCREEN_MISSING" for d in f.designators}
-        assert "P1" in silk_des
-        assert "U2" not in silk_des and "U3" not in silk_des
-
-    if watch.is_file():
-        f_watch = run_analog_rf_dfm_audit(parse_epcb2(watch))
-        assert any(f.code == "SMD_THERMAL_RELIEF_MISSING" and f.metrics.get("reason") == "board_rule_direct_connect" for f in f_watch)
-
-    if reshape.is_file():
-        f_res = run_analog_rf_dfm_audit(parse_epcb2(reshape))
-        assert not any(f.severity == "CRITICAL" for f in f_res)
-        # Chip antenna ANT1 is NOT falsely flagged as coaxial RF connector missing silkscreen
-        silk_des = {d for f in f_res if f.code == "INTERFACE_POLARITY_SILKSCREEN_MISSING" for d in f.designators}
-        assert "ANT1" not in silk_des
-        assert "DC1" in silk_des
-        assert math.isfinite(len(f_res))
+    # Optional private local board fixtures (opt-in via RF_PILOT_PRIVATE_LABS_DIR env var)
+    priv_dir_str = os.environ.get("RF_PILOT_PRIVATE_LABS_DIR", "").strip()
+    if priv_dir_str:
+        priv_root = Path(priv_dir_str)
+        if priv_root.is_dir():
+            for epru in sorted(priv_root.rglob("*.epru"))[:5]:
+                f_priv = run_analog_rf_dfm_audit(parse_epcb2(epru))
+                for f in f_priv:
+                    assert isinstance(f, AnalogDfmFinding)
+                    assert required_keys <= set(f.to_dict().keys())

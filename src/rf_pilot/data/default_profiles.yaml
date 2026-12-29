@@ -30,6 +30,9 @@ profiles:
       rlc_interface: 1.1
       rlc_bom: 1.0
       low_freq_analog: 1.1
+      analog_circuit: 1.2
+      rf_cascade: 1.2
+      dfm_manufacturability: 1.1
       layout_assembly: 1.0
       layout_silkscreen: 1.0
       team_rules: 1.2
@@ -54,6 +57,7 @@ profiles:
       emc_dcdc: 2.6
       thermal_mcad: 2.6
       low_freq_analog: 2.5
+      analog_circuit: 2.8
       pitfall_memory: 2.4
       connectivity: 2.2
     fast_scan_categories:
@@ -66,6 +70,7 @@ profiles:
       - emc_dcdc
       - thermal_mcad
       - low_freq_analog
+      - analog_circuit
       - pitfall_memory
     pitfall_tags: [power, ldo, pinout, esr, thermal, analog, opamp, bringup, "0402"]
     preferred_packages: ["0603", "0805", "1206", TO-252, SOT-223, SOIC-8]
@@ -80,6 +85,7 @@ profiles:
     extends: [full]
     priority_categories:
       rf_high_freq: 3.0
+      rf_cascade: 3.0
       rf_module_keepout: 3.0
       rlc_rf: 2.8
       emc_grounding: 2.6
@@ -91,6 +97,7 @@ profiles:
     fast_scan_categories:
       - connectivity
       - rf_high_freq
+      - rf_cascade
       - rf_module_keepout
       - rlc_rf
       - emc_grounding
@@ -143,6 +150,7 @@ profiles:
     description: "Focuses on SMT solderability, tombstoning prevention, silkscreen legibility, package pinout verification, BOM compliance, and safe lab bring-up."
     extends: [full]
     priority_categories:
+      dfm_manufacturability: 3.0
       layout_assembly: 3.0
       layout_silkscreen: 2.8
       team_rules: 2.8
@@ -155,6 +163,7 @@ profiles:
       thermal_mcad: 2.2
     fast_scan_categories:
       - connectivity
+      - dfm_manufacturability
       - layout_assembly
       - layout_silkscreen
       - team_rules

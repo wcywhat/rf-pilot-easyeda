@@ -1927,7 +1927,7 @@ def run_preflight_audit(
             raw_pitfalls = audit_board_pitfalls(
                 doc,
                 project_path=proj_dir_hint,
-                profile=resolved_profile.profile_name if resolved_profile is not None else None,
+                profile=None,
                 fast_scan=False,
                 include_pinout_audit=True,
             )
@@ -1994,7 +1994,7 @@ def run_preflight_audit(
         raw_pitfalls = audit_board_pitfalls(
             doc,
             project_path=proj_dir_hint,
-            profile=resolved_profile.profile_name if resolved_profile is not None else None,
+            profile=None,
             fast_scan=False,
             include_pinout_audit=True,
         )

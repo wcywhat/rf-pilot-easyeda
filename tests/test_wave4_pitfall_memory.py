@@ -319,8 +319,10 @@ def test_package_pinout_mismatches_true_positives_and_zero_false_positives() -> 
         ("c6", "U6", {"Value": "HT7333", "FootprintName": "SOT-23"}, {"1": "GND", "2": "3V3", "3": "5V"}, {"1": {"name": "GND"}, "2": {"name": "VOUT"}, "3": {"name": "VIN"}}),
         ("c7", "U7", {"Value": "HT7333-A", "FootprintName": "SOT-89"}, {"1": "GND", "2": "5V", "3": "3V3"}, {"1": {"name": "GND"}, "2": {"name": "VIN"}, "3": {"name": "VOUT"}}),
         ("c8", "U8", {"Value": "ME6211C33", "FootprintName": "SOT-23-5"}, {"1": "5V", "2": "GND", "3": "5V", "5": "3V3"}, {"1": {"name": "VIN"}, "2": {"name": "GND"}, "3": {"name": "EN"}, "5": {"name": "VOUT"}}),
-        ("c9", "U9", {"Value": "CH340X", "FootprintName": "MSOP-10"}, {"3": "GND", "4": "V3_CAP", "5": "5V"}, {"3": {"name": "GND"}, "4": {"name": "V3"}, "5": {"name": "VCC"}}),
-        ("c10", "U10", {"Value": "CH340E", "FootprintName": "MSOP-10"}, {"3": "GND", "7": "V3_CAP", "10": "5V"}, {"3": {"name": "GND"}, "7": {"name": "V3"}, "10": {"name": "VCC"}}),
+        ("c1b", "U1B", {"Value": "LM317LD", "FootprintName": "SOIC-8"}, {"1": "12V", "2": "5V", "3": "5V", "4": "ADJ_N", "6": "5V", "7": "5V"}, {"1": {"name": "VIN"}, "2": {"name": "VOUT"}, "3": {"name": "VOUT"}, "4": {"name": "ADJ"}, "6": {"name": "VOUT"}, "7": {"name": "VOUT"}}),
+        ("c9", "U9", {"Value": "CH340X", "FootprintName": "MSOP-10"}, {"3": "GND", "5": "CTS_N", "7": "5V", "10": "V3_CAP"}, {"3": {"name": "GND"}, "7": {"name": "VCC"}, "10": {"name": "V3"}}),
+        ("c10", "U10", {"Value": "CH340E", "FootprintName": "MSOP-10"}, {"3": "GND", "7": "3V3", "10": "3V3"}, {"3": {"name": "GND"}, "7": {"name": "VCC"}, "10": {"name": "V3"}}),
+        ("c10k", "U10K", {"Value": "CH340K", "FootprintName": "ESSOP-10"}, {"3": "GND", "5": "5V", "9": "V3_CAP"}, {"3": {"name": "GND"}, "5": {"name": "VCC"}, "9": {"name": "V3"}}),
         # P-MOS reverse-polarity protection: Gate=GND, Source=5V_LOAD, Drain=5V_IN -> MUST NOT false positive!
         ("c11", "Q1", {"Value": "AO3401A", "FootprintName": "SOT-23"}, {"1": "GND", "2": "5V_LOAD", "3": "5V_IN"}, {"1": {"name": "G"}, "2": {"name": "S"}, "3": {"name": "D"}}),
         # DNP miswired part MUST be skipped!
@@ -338,8 +340,10 @@ def test_package_pinout_mismatches_true_positives_and_zero_false_positives() -> 
         ("b3", "U3", {"Value": "HT7333", "FootprintName": "SOT-89"}, {"1": "GND", "2": "3V3", "3": "5V"}, {"1": {"name": "GND"}, "2": {"name": "VOUT"}, "3": {"name": "VIN"}}),
         # 7905 negative regulator wired with 7805 pinout (1=-12V, 2=GND)
         ("b4", "U4", {"Value": "LM7905", "FootprintName": "TO-220"}, {"1": "-12V", "2": "GND", "3": "-5V"}, {}),
-        # CH340X MSOP-10 wired using CH340E pinout (Pin 10=5V instead of Pin 5=5V)
-        ("b5", "U5", {"Value": "CH340X", "FootprintName": "MSOP-10"}, {"3": "GND", "7": "V3_CAP", "10": "5V"}, {}),
+        # CH340X MSOP-10 miswired with CH340K ESSOP-10 pinout (Pin 5=5V instead of Pin 7=5V)
+        ("b5", "U5", {"Value": "CH340X", "FootprintName": "MSOP-10"}, {"3": "GND", "5": "5V", "9": "V3_CAP", "7": "TXD_SIG"}, {}),
+        # LM317LD SOIC-8 with VIN/VOUT reversed (Pin 1=VOUT=5V, Pin 2=VIN=12V)
+        ("b5b", "U5B", {"Value": "LM317LD", "FootprintName": "SOIC-8"}, {"1": "5V", "2": "12V", "4": "ADJ_N"}, {"1": {"name": "VOUT"}, "2": {"name": "VIN"}, "4": {"name": "ADJ"}}),
         # SOT-23 MOSFET drawn with BJT/wrong G-S-D pin numbers
         ("b6", "Q1", {"Value": "AO3400", "FootprintName": "SOT-23"}, {"1": "CTRL", "2": "LOAD", "3": "GND"}, {"1": {"name": "D"}, "2": {"name": "G"}, "3": {"name": "S"}}),
         # P-MOS Source shorted to GND with Drain on +5V
@@ -347,7 +351,7 @@ def test_package_pinout_mismatches_true_positives_and_zero_false_positives() -> 
     ])
     hits = audit_package_pinout_mismatches(bad_doc)
     hit_des = {f.designators[0] for f in hits}
-    assert hit_des == {"U1", "U2", "U3", "U4", "U5", "Q1", "Q2"}
+    assert hit_des == {"U1", "U2", "U3", "U4", "U5", "U5B", "Q1", "Q2"}
     assert all(f.code == RULE_PACKAGE_PINOUT_MISMATCH and f.severity == "CRITICAL" and f.confidence == "CONFIRMED" for f in hits)
 
 

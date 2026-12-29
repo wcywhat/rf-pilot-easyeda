@@ -151,8 +151,8 @@ def _extract_opamp_units(doc: PcbDocument, cid: str, comp_pins: dict[str, dict[s
         if not net or not pname:
             continue
         for kind, pat in (
-            ("n_pos", r"(?:\+?IN([1-4A-D])?\+|IN\+([1-4A-D])?|IN([1-4A-D])P|NONINV([1-4A-D])?|VP([1-4A-D])?)"),
-            ("n_neg", r"(?:-?IN([1-4A-D])?-|IN-([1-4A-D])?|IN([1-4A-D])N|INV([1-4A-D])?|VN([1-4A-D])?)"),
+            ("n_pos", r"(?:\+?IN([1-4A-D])?\+|IN\+([1-4A-D])?|IN([1-4A-D])P|NONINV([1-4A-D])?)"),
+            ("n_neg", r"(?:-?IN([1-4A-D])?-|IN-([1-4A-D])?|IN([1-4A-D])N|INV([1-4A-D])?)"),
             ("n_out", r"(?:V?OUT([1-4A-D])?|VO([1-4A-D])?)"),
         ):
             m = re.fullmatch(pat, pname)
@@ -353,10 +353,13 @@ def _normalize_netlist(netlist: list[dict[str, Any]]) -> list[dict[str, Any]]:
         et = str(raw.get("type") or "").strip().upper()
         ref = str(raw.get("ref") or f"{et}{idx + 1}").strip()
         if et in ("R", "L", "C"):
+            val = float(parse_si_value(raw["value"], et))
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"Circuit element '{ref}' ({et}) must have a positive finite value, got {val!r}.")
             norm.append({
                 "type": et, "ref": ref,
                 "n1": g_map(str(raw["n1"]).strip()), "n2": g_map(str(raw["n2"]).strip()),
-                "value": float(parse_si_value(raw["value"], et)),
+                "value": val,
             })
         elif et == "OPAMP":
             norm.append({
@@ -380,6 +383,8 @@ def _apply_value_overrides(
         ec = dict(el)
         if el["ref"].upper() in ov_u and el["type"] in ("R", "L", "C"):
             nv = float(parse_si_value(ov_u[el["ref"].upper()], el["type"]))
+            if not math.isfinite(nv) or nv <= 0.0:
+                raise ValueError(f"Override for '{el['ref']}' ({el['type']}) must be a positive finite value, got {nv!r}.")
             applied.append({"ref": el["ref"], "type": el["type"], "old_value": el["value"], "new_value": nv})
             ec["value"] = nv
         updated.append(ec)
@@ -972,6 +977,8 @@ def simulate_circuit_bode(
     auto_f0, auto_f1 = _auto_frequency_bounds(base_netlist)
     f0 = float(f_start_hz) if f_start_hz is not None else auto_f0
     f1 = float(f_stop_hz) if f_stop_hz is not None else auto_f1
+    if not math.isfinite(f0) or not math.isfinite(f1) or f0 <= 0.0 or f1 <= 0.0:
+        raise ValueError(f"Frequency bounds must be positive finite values (got f_start_hz={f0}, f_stop_hz={f1}).")
     if f1 <= f0:
         raise ValueError(f"f_stop_hz ({f1}) must be greater than f_start_hz ({f0}).")
     n_pts = max(21, int(num_points))

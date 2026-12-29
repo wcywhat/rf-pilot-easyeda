@@ -44,6 +44,7 @@ def run_wave4_showcase_demo(cases_root: Path, out_root: Path, assets_dir: Path) 
     """Execute deterministic offline Wave-4 showcase demos and return compact JSON-safe payload."""
     w4_dir = out_root / "wave4_demos"
     w4_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Pure-Python MNA Bode simulation (Before vs After filter cutoff shift)
     bode_dir = w4_dir / "bode_demo"
@@ -104,8 +105,8 @@ def run_wave4_showcase_demo(cases_root: Path, out_root: Path, assets_dir: Path) 
             "applied": bool(dfm_res.get("status") == "APPLIED"),
             "vias_added": int(tv.get("total_vias_added") or 0),
             "target_ic": str(u2_delta.get("designator") or "U2"),
-            "before_theta_ja": u2_delta.get("before_theta_ja_c_per_w"),
-            "after_theta_ja": u2_delta.get("after_theta_ja_c_per_w"),
+            "before_theta_ja": u2_delta.get("before_theta_ja", u2_delta.get("before_theta_ja_c_per_w")),
+            "after_theta_ja": u2_delta.get("after_theta_ja", u2_delta.get("after_theta_ja_c_per_w")),
             "before_tj_c": u2_delta.get("before_tj_c", dfm_res.get("before_thermal_peak_tj_c")),
             "after_tj_c": u2_delta.get("after_tj_c", dfm_res.get("after_thermal_peak_tj_c")),
             "delta_tj_c": u2_delta.get("delta_tj_c", dfm_res.get("delta_peak_tj_c")),
@@ -134,7 +135,11 @@ def run_wave4_showcase_demo(cases_root: Path, out_root: Path, assets_dir: Path) 
         },
         "pitfall_and_profiles": {
             "top_bm25_hits": [
-                {"id": h.get("id"), "title": h.get("title"), "score": round(float(h.get("score") or 0.0), 2)}
+                {
+                    "id": (h.get("pitfall") or h).get("id"),
+                    "title": (h.get("pitfall") or h).get("title"),
+                    "score": round(float(h.get("score") or 0.0), 2),
+                }
                 for h in (pit_search.get("results") or [])[:3]
             ],
             "profile_count": len(prof_list.get("profiles") or []),

@@ -22,7 +22,7 @@ from shapely.geometry import LineString, Point, Polygon, box as shapely_box
 from shapely.ops import unary_union
 
 from ..eprj3.geometry import (
-    arc_to_geometry, build_layer_any_ground_geometry, component_body_box,
+    arc_to_geometry, build_layer_any_ground_geometry, build_layer_copper_geometry, component_body_box,
     is_ground_net_name, line_to_geometry, pad_to_geometry, parse_complex_polygon, via_to_geometry,
 )
 from ..eprj3.parser import (
@@ -209,9 +209,15 @@ def apply_unused_opamp_voltage_follower(
         patcher.update_pad_net(comp.id, str(pos_in_pin), new_net=bias_net)
 
     routed, added_line_ids, segs = _try_route_short_bridge(doc, patcher, fb_net, out_p, neg_p, dry_run=dry_run)
-    warnings_out = [] if routed else [f"Assigned `{fb_net}` on `{des}` pins {out_pin}/{neg_in_pin}, but direct bridge was blocked; route via A*."]
+    warnings_out = [
+        f"PCB-only netlist mutation on `{des}` (`{fb_net}`, `+IN -> {bias_net}`): schematic `.esch2` was NOT modified; update the schematic before running 'Update PCB from Schematic' to prevent reverting this termination.",
+        f"Assigned `+IN` (pin {pos_in_pin}) on `{des}` to `{bias_net}` without auto-routing `+IN` copper/via — connect `+IN` to `{bias_net}` before fabrication (for single-supply non-RRI op-amps such as TL072/NE5532, tie `+IN` to mid-rail VREF rather than GND).",
+    ]
+    if not routed:
+        warnings_out.append(f"Assigned `{fb_net}` on `{des}` pins {out_pin}/{neg_in_pin}, but direct bridge was blocked; route via A*.")
     return {
         "applied": not dry_run, "dry_run": dry_run, "designator": des, "component_id": comp.id,
+        "pcb_only_mutation": True, "schematic_synced": False,
         "feedback_net": fb_net, "bias_net": bias_net, "pin_updates": pin_updates,
         "feedback_trace_routed": routed, "added_line_ids": added_line_ids,
         "bridge_segments_mil": [[list(a), list(b)] for a, b in segs], "warnings": warnings_out,
@@ -450,11 +456,48 @@ def apply_thermal_via_arrays(
     eff_pitch = max(float(via_dia_mil) + clr + 2.0, float(via_pitch_mil))
     min_via_sep = max(eff_pitch * 0.85, float(via_dia_mil) + clr)
 
-    gnd_ign = {"GND", "AGND", "DGND", "PGND", "RF_GND", "VSS"}
-    non_gnd_obs = unary_union([fg for lid in copper_layers if not (fg := _build_foreign_obstacles(doc, gnd_ign, lid)).is_empty] or [Polygon()])
     prohibit_u = unary_union([g for rg in doc.regions.values() if (rg.prohibits_vias or rg.prohibits_copper_or_plane) and (g := parse_complex_polygon(rg.path)) is not None and not g.is_empty] or [Polygon()])
-    inner_gnd = [ig for lid in copper_layers if lid not in (1, 2) and not (ig := build_layer_any_ground_geometry(doc, lid)).is_empty] or [ig for lid in (2, 1) if not (ig := build_layer_any_ground_geometry(doc, lid)).is_empty]
-    gnd_sink = unary_union(inner_gnd) if inner_gnd else None
+    all_gnd_nets = sorted({
+        n.strip()
+        for n in (
+            [p.net_name for p in doc.pads.values()]
+            + [pr.net_name for pr in doc.pours.values()]
+            + [fl.net_name for fl in doc.fills.values()]
+        )
+        if n and is_ground_net_name(n)
+    })
+    non_gnd_obs_cache: dict[str, Any] = {}
+    gnd_sink_cache: dict[str, Any] = {}
+    other_gnd_pour_cache: dict[str, Any] = {}
+
+    def _foreign_obs_for_gnd(target_net: str) -> Any:
+        key = target_net.upper()
+        if key not in non_gnd_obs_cache:
+            same_nets = {n for n in all_gnd_nets if n.upper() == key} | {target_net}
+            non_gnd_obs_cache[key] = unary_union(
+                [fg for lid in copper_layers if not (fg := _build_foreign_obstacles(doc, same_nets, lid)).is_empty] or [Polygon()]
+            )
+        return non_gnd_obs_cache[key]
+
+    def _gnd_sink_for_net(target_net: str) -> Any:
+        key = target_net.upper()
+        if key not in gnd_sink_cache:
+            inner = [ig for lid in copper_layers if lid not in (1, 2) and not (ig := build_layer_copper_geometry(doc, lid, target_net)).is_empty]
+            outer = inner or [ig for lid in (2, 1) if not (ig := build_layer_copper_geometry(doc, lid, target_net)).is_empty]
+            gnd_sink_cache[key] = unary_union(outer) if outer else None
+        return gnd_sink_cache[key]
+
+    def _other_gnd_pours_for(target_net: str) -> Any:
+        key = target_net.upper()
+        if key not in other_gnd_pour_cache:
+            geoms = [
+                pg
+                for pr in doc.pours.values()
+                if pr.net_name and is_ground_net_name(pr.net_name) and pr.net_name.strip().upper() != key
+                and (pg := parse_complex_polygon(pr.path)) is not None and not pg.is_empty
+            ]
+            other_gnd_pour_cache[key] = unary_union(geoms) if geoms else Polygon()
+        return other_gnd_pour_cache[key]
 
     placed_vias_xy = [(float(v.center_x), float(v.center_y), max(float(v.via_diameter) / 2.0, 5.0)) for v in doc.vias.values()]
     all_bodies = {cid: shapely_box(*component_body_box(doc, c)) for cid, c in doc.components.items()}
@@ -463,22 +506,48 @@ def apply_thermal_via_arrays(
     for comp, prof_before in targets:
         des = comp.designator or comp.id
         body_poly = estimate_component_body_polygon(doc, comp)[0]
-        gnd_pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id) and is_ground_net_name(p.net_name)]
-        exposed_pads = [pg for gp in gnd_pads if min(_pad_dimensions_mil(gp)) >= 55.0 and isinstance((pg := pad_to_geometry(gp)), Polygon)]
-        small_own = [pad_to_geometry(gp) for gp in gnd_pads if min(_pad_dimensions_mil(gp)) < 55.0]
-        avoid_extra = unary_union(
-            [b for cid, b in all_bodies.items() if cid != comp.id and doc.components[cid].layer_id == comp.layer_id]
-            + [pad_to_geometry(p) for p in doc.pads.values() if not pad_belongs_to_comp_id(p.id, comp.id) and is_ground_net_name(p.net_name)]
-            + small_own
-            or [Polygon()]
-        )
-        anchor = unary_union([pad_to_geometry(p) for p in gnd_pads]).centroid if gnd_pads else body_poly.centroid
+        comp_gnd_pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id) and is_ground_net_name(p.net_name)]
         zone = body_poly.buffer(105.0)
         if safe_board is not None:
             zone = zone.intersection(safe_board)
         if zone.is_empty:
             warnings_out.append(f"Thermal via zone around `{des}` is empty after board outline inset.")
             continue
+
+        # Resolve this IC's exact ground domain (never blindly short PGND/AGND/DGND to GND!)
+        if comp_gnd_pads:
+            net_scores: dict[str, tuple[float, int, str]] = {}
+            for gp in comp_gnd_pads:
+                nm = gp.net_name.strip()
+                k = nm.upper()
+                pw, ph = _pad_dimensions_mil(gp)
+                prev_a, prev_c, prev_n = net_scores.get(k, (0.0, 0, nm))
+                net_scores[k] = (prev_a + pw * ph, prev_c + 1, prev_n)
+            target_gnd_net = max(net_scores.values(), key=lambda t: (t[0], t[1]))[2]
+        else:
+            best_area, target_gnd_net = 0.0, "GND"
+            for gn in all_gnd_nets:
+                sink_g = _gnd_sink_for_net(gn)
+                if sink_g is not None and not sink_g.is_empty:
+                    ov_area = float(sink_g.intersection(zone).area)
+                    if ov_area > best_area:
+                        best_area, target_gnd_net = ov_area, gn
+
+        gnd_pads = [p for p in comp_gnd_pads if p.net_name.strip().upper() == target_gnd_net.upper()]
+        non_gnd_obs = _foreign_obs_for_gnd(target_gnd_net)
+        gnd_sink = _gnd_sink_for_net(target_gnd_net)
+        other_gnd_pours = _other_gnd_pours_for(target_gnd_net)
+
+        exposed_pads = [pg for gp in gnd_pads if min(_pad_dimensions_mil(gp)) >= 55.0 and isinstance((pg := pad_to_geometry(gp)), Polygon)]
+        small_own = [pad_to_geometry(gp) for gp in gnd_pads if min(_pad_dimensions_mil(gp)) < 55.0]
+        avoid_extra = unary_union(
+            [b for cid, b in all_bodies.items() if cid != comp.id and doc.components[cid].layer_id == comp.layer_id]
+            + [pad_to_geometry(p) for p in doc.pads.values() if not pad_belongs_to_comp_id(p.id, comp.id) and p.net_name.strip().upper() == target_gnd_net.upper()]
+            + small_own
+            + ([other_gnd_pours] if not other_gnd_pours.is_empty else [])
+            or [Polygon()]
+        )
+        anchor = unary_union([pad_to_geometry(p) for p in gnd_pads]).centroid if gnd_pads else body_poly.centroid
 
         grid_cands: list[tuple[int, float, float, float]] = []
         for ep in exposed_pads:
@@ -513,13 +582,13 @@ def apply_thermal_via_arrays(
                 continue
             if any(math.hypot(cx - vx, cy - vy) < max(min_via_sep, vr + orad + clr) for vx, vy, orad in placed_vias_xy):
                 continue
-            via_id = "" if dry_run else patcher.add_via(cx, cy, net_name="GND", hole_diameter=via_drill_mil, via_diameter=via_dia_mil, via_type=via_type)
+            via_id = "" if dry_run else patcher.add_via(cx, cy, net_name=target_gnd_net, hole_diameter=via_drill_mil, via_diameter=via_dia_mil, via_type=via_type)
             placed_vias_xy.append((cx, cy, vr))
             all_added_coords.append((cx, cy))
-            added_here.append({"via_id": via_id, "x_mil": cx, "y_mil": cy, "tier": "via_in_pad" if tier == 0 else "adjacent_gnd_array"})
+            added_here.append({"via_id": via_id, "net_name": target_gnd_net, "x_mil": cx, "y_mil": cy, "tier": "via_in_pad" if tier == 0 else "adjacent_gnd_array"})
 
         entry: dict[str, Any] = {
-            "designator": des, "comp_id": comp.id, "vias_added": len(added_here), "via_pitch_mil": round(eff_pitch, 2),
+            "designator": des, "comp_id": comp.id, "net_name": target_gnd_net, "vias_added": len(added_here), "via_pitch_mil": round(eff_pitch, 2),
             "via_drill_mil": round(float(via_drill_mil), 3), "via_dia_mil": round(float(via_dia_mil), 2), "via_type": via_type, "placed_vias": added_here,
         }
         if prof_before is not None:
@@ -546,11 +615,19 @@ def apply_thermal_via_arrays(
                 if "before_tj_c" in entry:
                     entry["delta_tj_c"] = round(pa.tj_c - float(entry["before_tj_c"]), 1)
 
+    if after_report is not None:
+        after_peak_tj = after_report.peak_tj_c
+    elif before_report.profiles:
+        proj_by_des = {str(t["designator"]).upper(): float(t["after_tj_c"]) for t in target_results if "after_tj_c" in t}
+        after_peak_tj = max(proj_by_des.get(p.designator.upper(), p.tj_c) for p in before_report.profiles)
+    else:
+        after_peak_tj = before_report.peak_tj_c
+
     return {
         "applied": (not dry_run) and bool(all_added_coords), "dry_run": dry_run, "total_vias_added": len(all_added_coords),
         "added_via_coords": [[x, y] for x, y in all_added_coords], "targets": target_results,
         "before_peak_tj_c": before_report.peak_tj_c,
-        "after_peak_tj_c": after_report.peak_tj_c if after_report is not None else min((float(t["after_tj_c"]) for t in target_results if "after_tj_c" in t), default=before_report.peak_tj_c),
+        "after_peak_tj_c": after_peak_tj,
         "warnings": warnings_out,
     }
 
@@ -595,10 +672,21 @@ def apply_smd_thermal_relief(
     rule_payload.setdefault("ruleName", "copperRegion")
     rule_payload.setdefault("ruleState", True)
     ctx = dict(rule_payload.get("ruleContext") or {}) if isinstance(rule_payload.get("ruleContext"), dict) else {}
-    prev_sgl = (ctx.get("sglPad") or {}).get("content") if isinstance(ctx.get("sglPad"), dict) else None
-    rule_updated = not (isinstance(prev_sgl, list) and prev_sgl and isinstance(prev_sgl[0], dict) and str(prev_sgl[0].get("connType") or "").upper() == "DIVERGENCE")
-    ctx["sglPad"] = {"content": [{"layerId": 1, "connType": "DIVERGENCE", "spoSpac": ss, "spoWidth": sw, "spoAng": sa}, {"layerId": 2, "connType": "DIVERGENCE", "spoSpac": ss, "spoWidth": sw, "spoAng": sa}]}
-    ctx["mulPad"] = {"content": [{"layerId": 12, "connType": "DIVERGENCE", "spoSpac": ss, "spoWidth": sw, "spoAng": sa}]}
+    prev_sgl_obj = dict(ctx.get("sglPad")) if isinstance(ctx.get("sglPad"), dict) else {}
+    prev_mul_obj = dict(ctx.get("mulPad")) if isinstance(ctx.get("mulPad"), dict) else {}
+    prev_sgl = prev_sgl_obj.get("content") if isinstance(prev_sgl_obj.get("content"), list) else []
+    prev_mul = prev_mul_obj.get("content") if isinstance(prev_mul_obj.get("content"), list) else []
+    outer_ok = all(
+        any(isinstance(e, dict) and int(e.get("layerId", -1)) == lid and str(e.get("connType") or "").upper() == "DIVERGENCE" for e in prev_sgl)
+        for lid in (1, 2)
+    )
+    rule_updated = not outer_ok
+    sgl_kept = [dict(e) for e in prev_sgl if isinstance(e, dict) and int(e.get("layerId", -1)) not in (1, 2)]
+    sgl_new = [{"layerId": 1, "connType": "DIVERGENCE", "spoSpac": ss, "spoWidth": sw, "spoAng": sa}, {"layerId": 2, "connType": "DIVERGENCE", "spoSpac": ss, "spoWidth": sw, "spoAng": sa}, *sgl_kept]
+    mul_kept = [dict(e) for e in prev_mul if isinstance(e, dict) and int(e.get("layerId", -1)) != 12]
+    mul_new = [{"layerId": 12, "connType": "DIVERGENCE", "spoSpac": ss, "spoWidth": sw, "spoAng": sa}, *mul_kept]
+    ctx["sglPad"] = {**prev_sgl_obj, "content": sgl_new}
+    ctx["mulPad"] = {**prev_mul_obj, "content": mul_new}
     rule_payload["ruleContext"] = ctx
     if not dry_run and rule_updated:
         t_rule = patcher._alloc_ticket()

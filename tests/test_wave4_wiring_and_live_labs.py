@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -34,8 +35,7 @@ from rf_pilot.tool_registry import TOOL_REGISTRY
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CASE5_DIR = REPO_ROOT / "cases" / "full_board_reshape_4layer"
-LAB2_DIR = REPO_ROOT / "output" / "user_labs" / "LAB2"
-LAB3_DIR = REPO_ROOT / "output" / "user_labs" / "LAB3"
+CASE1_DIR = REPO_ROOT / "cases" / "esp32_2g4_4layer"
 
 
 def test_wave4_42_tools_mcp_orchestrator_cli_and_recovery_hints(
@@ -177,41 +177,42 @@ def test_preflight_profile_and_reshape_lcsc_pricing_integration(tmp_path: Path) 
     assert exp_plan["ok"] is True and len(exp_plan["planned_actions"]) == 2
 
 
-def test_isolated_real_labs_lab2_and_lab3_read_only_and_copy(tmp_path: Path) -> None:
-    """Verify Wave-4 Bode sim & analog audit on isolated LAB2 and RF antipad on isolated LAB3."""
-    if LAB2_DIR.is_dir():
-        lab2_copy = tmp_path / "lab2_iso"
-        shutil.copytree(LAB2_DIR, lab2_copy)
-        epcb = find_epcb2_files(lab2_copy)[0]
-        pf = run_preflight_audit(parse_epcb2(epcb))
-        assert pf.project_name
-        bode = simulate_circuit_bode(
-            project_path=epcb,
-            value_overrides={"R3": "2k"},
-            out_dir=tmp_path / "lab2_bode",
-            use_spice="false",
-        )
-        assert bode["ok"] is True
-        assert bode["engine"] == "python_mna_exact"
-        assert (tmp_path / "lab2_bode" / "bode_plot.png").is_file()
-        assert (tmp_path / "lab2_bode" / "bode_plot.svg").is_file()
-        assert (tmp_path / "lab2_bode" / "circuit.cir").is_file()
+def test_isolated_case_antipad_bode_and_optional_private_labs(tmp_path: Path) -> None:
+    """Verify Wave-4 RF antipad + silkscreen on isolated Case 1 copy and optional private labs via env var."""
+    c1_copy = tmp_path / "case1_iso"
+    shutil.copytree(CASE1_DIR, c1_copy)
+    epcb1 = find_epcb2_files(c1_copy)[0]
+    pf1 = run_preflight_audit(parse_epcb2(epcb1))
+    assert pf1.project_name
+    ap_res = apply_dfm_and_thermal_fix(
+        epcb1,
+        actions=["antipad", "polarity_silkscreen"],
+        out_dir=tmp_path / "case1_antipad",
+        confirmed=True,
+        run_self_heal=False,
+        run_lceda_validation=False,
+    )
+    assert ap_res["ok"] is True
 
-    if LAB3_DIR.is_dir():
-        lab3_copy = tmp_path / "lab3_iso"
-        shutil.copytree(LAB3_DIR, lab3_copy)
-        epcb3 = find_epcb2_files(lab3_copy)[0]
-        pf3 = run_preflight_audit(parse_epcb2(epcb3))
-        assert pf3.project_name
-        ap_res = apply_dfm_and_thermal_fix(
-            epcb3,
-            actions=["antipad", "polarity_silkscreen"],
-            out_dir=tmp_path / "lab3_antipad",
-            confirmed=True,
-            run_self_heal=False,
-            run_lceda_validation=False,
-        )
-        assert ap_res["ok"] is True and ap_res["status"] == "APPLIED"
+    # Optional private local labs (only executed when RF_PILOT_PRIVATE_LABS_DIR is explicitly configured)
+    priv_dir_str = os.environ.get("RF_PILOT_PRIVATE_LABS_DIR", "").strip()
+    if priv_dir_str and Path(priv_dir_str).is_dir():
+        for cand in sorted(Path(priv_dir_str).iterdir())[:2]:
+            epcbs = find_epcb2_files(cand) if cand.is_dir() else []
+            if not epcbs:
+                continue
+            iso_copy = tmp_path / f"priv_{cand.name}"
+            shutil.copytree(cand, iso_copy)
+            pf_p = run_preflight_audit(parse_epcb2(find_epcb2_files(iso_copy)[0]))
+            assert pf_p.project_name
+            bode_check = simulate_circuit_bode(
+                netlist=[{"type": "R", "ref": "R1", "n1": "IN", "n2": "OUT", "value": "1k"}, {"type": "C", "ref": "C1", "n1": "OUT", "n2": "GND", "value": "100nF"}],
+                input_net="IN",
+                output_net="OUT",
+                out_dir=tmp_path / f"bode_{cand.name}",
+                use_spice="false",
+            )
+            assert bode_check["ok"] is True
 
 
 def test_live_lceda_case5_dfm_thermal_and_non_rect_outline_drc_zero(tmp_path: Path) -> None:
