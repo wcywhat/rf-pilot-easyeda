@@ -329,6 +329,39 @@ def _classify_recovery_state(tool_name: str, payload: dict[str, Any]) -> tuple[s
             "for 3D Z-height or overhang collisions relocate conflicting tall components.",
         )
 
+    # 13b. Wave-4 specific recovery states (lab waveform calibration, pitfall/profile lookup, Bode extraction)
+    if effective_tool == "diagnose_lab_symptom":
+        wf_img = (payload.get("measurements") or {}).get("waveform_image") or payload.get("waveform_image_analysis") or {}
+        if payload.get("needs_scale_confirmation") is True or (
+            isinstance(wf_img, dict) and wf_img.get("needs_scale_confirmation") is True
+        ):
+            return (
+                "NEEDS_SCALE_CONFIRMATION",
+                "Waveform image was analyzed with relative Pillow pixel heuristics because oscilloscope/VNA scales "
+                "were not provided. Ask the engineer for `volts_per_div`/`time_per_div_s` or `freq_start_ghz`/`freq_stop_ghz` "
+                "(or export `.s1p`/`.s2p`/CSV from the instrument) and re-call `diagnose_lab_symptom` for calibrated absolute readings.",
+            )
+
+    if effective_tool == "manage_pitfall_memory" and payload.get("ok") is False:
+        if "PROFILE" in err_upper or "画像" in err_text:
+            return (
+                "PROFILE_NOT_FOUND",
+                "Requested engineer profile was not found or invalid. Call `manage_pitfall_memory(action='list_profiles')` "
+                "to inspect built-in/custom profiles, or create a new custom profile with `manage_pitfall_memory(action='save_profile', profile_data={...})`.",
+            )
+        return (
+            "PITFALL_MEMORY_ERROR",
+            "Pitfall memory operation failed. Call `manage_pitfall_memory(action='list')` to check valid pitfall IDs, "
+            "or pass valid `pitfall_data` (`id`, `title`, `severity`, `category`) when adding a new entry.",
+        )
+
+    if effective_tool == "simulate_circuit_bode" and payload.get("ok") is False:
+        return (
+            "BODE_SIMULATION_INCOMPLETE",
+            "Could not auto-extract a filter/op-amp path between ports. Call `extract_circuit_digest(project_path=...)` "
+            "to inspect net names and pass explicit `input_net` and `output_net` (or an explicit `netlist`) to `simulate_circuit_bode`.",
+        )
+
     # 14. Non-converged RF / DRC optimization loop
     if payload.get("converged") is False or payload.get("acceptance_passed") is False:
         return (

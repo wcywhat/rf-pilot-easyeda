@@ -210,4 +210,9 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   - Track C (`lab_diagnostics.py` 1,138L + `circuit_sim.py` 1,097L)：全模型兼容实测波形归因（`.s1p/.s2p`、示波器 CSV、Pillow+NumPy 兜底像素分析）与纯 Python MNA Bode 图 + 可选 SPICE `.cir` 桥（#1, #13）。
   - Track D (`outline_geom.py` 574L + `dfm_thermal_fixer.py` 1,025L)：复杂异形板框几何引擎（圆/弧/L/U 缺口）、L1 模拟快捷补丁、L2 反焊盘挖空、L2 散热过孔阵列与 DFM 发散连接/极性丝印执行器（#8, #9, #10, #11, #12）。
   - Track E (`lcsc_pricing.py` 882L)：实时立创库存与阶梯价回填（活跃 `lceda-pro` + 短 TTL 缓存 + 诚实离线回退）（#7）。
-- **Next**: Phase 2 统一接线（`preflight.py`, `tool_registry.py` 38→42, `mcp_server.py`, `cli.py`, `wave2_reshape_bridge.py`, `outline_geom` 接入、`showcase` 扩展）、隔离实机闭环验证与需求驱动自主寻板对抗压测。
+- **Phase 2 Checkpoint（统一薄接线、42 工具三端对称、8 标签页 Showcase 与隔离实机 `format=0 / ERC=0 / DRC=0` 闭环）**：
+  - `tool_registry.py` 扩展至 **42 工具**（+#39 `manage_pitfall_memory` / +#40 `diagnose_lab_symptom` / +#41 `simulate_circuit_bode` / +#42 `apply_dfm_and_thermal_fix`），MCP / ReAct Orchestrator / 42/42 CLI 零漂移，`recovery_hints.py` 补齐 Wave-4 自救指引。
+  - `preflight.py` + `team_rules.py` 接入 `analog_dfm_audit`、`pitfall_memory`（含 `PACKAGE_PINOUT_MISMATCH`）与 `engineer_profile` / `fast_scan`；`outline_geom.py` 接入 `fixer.py`、`pcb_patcher.py`、`pcb_patcher_footprints.py`、`router_silkscreen.py`、`self_heal.py`；`wave2_reshape_bridge.py` + `reshape_planner.py` 接入 Wave-4 提案与 `lcsc_pricing.py` 库存/阶梯价；`interface_expansion.py` 接入 `virtual_gnd_dummy_load` 与 `power_input_protection` 声明式宏。
+  - Showcase 升级至 **8 标签页**（`showcase_wave4.py` 渲染真实 MNA Bode 改前/改后、VNA `.s2p` 归因、BM25 踩坑记忆/多继承画像及 `Case 5 U2` 热过孔结温降幅）。
+  - 隔离实机验签全绿：`LAB2`（MNA Bode 复算 + `.cir`）、`LAB3`（RF 反焊盘 + 极性丝印）、`Case 5`（散热过孔阵列 + `DIVERGENCE` 发散连接 + 极性丝印：`format=0`、`ERC=0`、`DRC=0`）、凹 L 型异形板框（精确内缩铺铜 + 沿轮廓 `SUTURE` 地孔：`format=0`、`DRC=0`）。
+- **Next**: Phase 2b 需求驱动自主寻板对抗压测（OSHWHub 野生/差板拉取与硬化）→ Phase 3 独立首席红军对抗终审（`P0=0, P1=0`）→ 全量实机 `pytest` + 15+ 野板回归 + 全局 Skill / `LEADERBOARD.md` 同步 + 合入 `main` 推送 GitHub。

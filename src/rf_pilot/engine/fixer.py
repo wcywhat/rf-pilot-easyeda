@@ -77,15 +77,9 @@ def _build_foreign_obstacles(doc: PcbDocument, ignore_nets: set[str], layer_id: 
 
 
 def _board_bounds_polygon(doc: PcbDocument) -> Polygon | None:
-    if not doc.board_outline:
-        return None
-    xs = [ln.start_x for ln in doc.board_outline] + [ln.end_x for ln in doc.board_outline]
-    ys = [ln.start_y for ln in doc.board_outline] + [ln.end_y for ln in doc.board_outline]
-    if not xs or not ys:
-        return None
-    from shapely.geometry import box
+    from .outline_geom import build_board_outline_polygon
 
-    return box(min(xs), min(ys), max(xs), max(ys))
+    return build_board_outline_polygon(doc)
 
 
 def run_offline_geometric_drc(

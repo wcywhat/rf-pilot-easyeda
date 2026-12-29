@@ -294,12 +294,12 @@ def build_wave2_reshape_items(
                     covered_keys.add(fkey)
                     continue
 
-        # 3. Thermal Runaway -> Targeted Power Topology Swap / Copper Remedy Recommendation
+        # 3. Thermal Runaway -> Targeted Power Topology Swap / Thermal Via Array Recommendation
         if f.code == "THERMAL_RUNAWAY_RISK":
             m = f.metrics or {}
             covered_keys.add(fkey)
             reg_kind = str(m.get("regulator_kind") or "regulator")
-            rec_tool = "plan_power_topology_swap" if reg_kind == "ldo" else "audit_thermal_and_mcad"
+            rec_tool = "plan_power_topology_swap" if reg_kind == "ldo" else "apply_dfm_and_thermal_fix"
             items.append(
                 {
                     "tier": "MANUAL_REVIEW",
@@ -308,9 +308,9 @@ def build_wave2_reshape_items(
                     "plain_summary": (
                         f"{f.message}"
                         + (
-                            " 建议调用 `plan_power_topology_swap` 将高压差 LDO 升级为同步 Buck 开关电源，或扩大散热铜皮与热过孔阵列。"
+                            " 建议调用 `plan_power_topology_swap` 将高压差 LDO 升级为同步 Buck 开关电源，或调用 `apply_dfm_and_thermal_fix(actions=['thermal_vias'])` 补打散热过孔阵列。"
                             if reg_kind == "ldo"
-                            else " 建议扩大器件下方散热铜皮并补打 GND 热过孔阵列。"
+                            else " 建议调用 `apply_dfm_and_thermal_fix(actions=['thermal_vias'])` 补打 GND 散热过孔阵列并扩大散热铜皮。"
                         )
                     ),
                     "finding_codes": [f.code],
@@ -321,7 +321,92 @@ def build_wave2_reshape_items(
                     "execution_mode": "manual_only",
                     "params": {**dict(m), "recommended_tool": rec_tool},
                     "adjustable_fields": [],
-                    "risk_note": "涉及电源拓扑替换或散热铜皮重铺，请使用专用电源替换工具或人工扩铜后复检。",
+                    "risk_note": "涉及电源拓扑替换或散热过孔阵列补打，请使用专用工具并经人工确认后复检。",
+                }
+            )
+            continue
+
+        # 3b. Wave-4 Package Pinout Mismatch -> P0_CRITICAL Manual Schematic/Footprint Fix Alert
+        if f.code == "PACKAGE_PINOUT_MISMATCH":
+            m = f.metrics or {}
+            covered_keys.add(fkey)
+            items.append(
+                {
+                    "tier": "MANUAL_REVIEW",
+                    "domain": "connectivity",
+                    "title": f"致命封装脚序错位核查 {des0} ({m.get('detected_package', '未知封装')})",
+                    "plain_summary": f"{f.message} 请立即核对封装脚位与原理图连线（如 TO-252/DPAK vs TO-220 / SOT-23 vs SOT-89 / CH340X vs CH340E），避免通电烧毁。",
+                    "finding_codes": [f.code],
+                    "designators": list(f.designators),
+                    "nets": [f.net_name] if f.net_name else [],
+                    "automatable": False,
+                    "selected_by_default": False,
+                    "execution_mode": "manual_only",
+                    "params": {**dict(m), "recommended_tool": "highlight_in_easyeda"},
+                    "adjustable_fields": [],
+                    "risk_note": "封装脚序错位涉及原理图与封装绑定，严禁盲目自动调换铜皮，须人工核对原厂手册后修正。",
+                }
+            )
+            continue
+
+        # 3c. Wave-4 Resistor 50% Power Derating -> Package Upscale Proposal
+        if f.code == "RESISTOR_POWER_DERATING_EXCEEDED":
+            m = f.metrics or {}
+            covered_keys.add(fkey)
+            rec_pkg = str(m.get("recommended_package") or "0805")
+            items.append(
+                {
+                    "tier": "MANUAL_REVIEW",
+                    "domain": "power_upgrade",
+                    "title": f"贴片电阻功率降额超标 {des0} ({m.get('package', '')} → 建议 {rec_pkg})",
+                    "plain_summary": f"{f.message} 建议放大封装至 {rec_pkg}（满足 50% 功率降额红线）或增大阻值降低稳态耗散。",
+                    "finding_codes": [f.code],
+                    "designators": list(f.designators),
+                    "nets": [f.net_name] if f.net_name else [],
+                    "automatable": False,
+                    "selected_by_default": False,
+                    "execution_mode": "manual_only",
+                    "params": {**dict(m), "recommended_package": rec_pkg, "recommended_tool": "search_lcsc_part"},
+                    "adjustable_fields": [],
+                    "risk_note": "涉及封装焊盘变更，须人工替换封装后复查净距。",
+                }
+            )
+            continue
+
+        # 3d. Wave-4 Analog Hazards & DFM Beautifier Routing
+        if f.code in (
+            "OPAMP_CLASSB_VIRTUAL_GND_DEADBAND",
+            "UNUSED_OPAMP_PINS_FLOATING",
+            "AC_COUPLING_MISSING_DC_BIAS",
+            "SMD_THERMAL_RELIEF_MISSING",
+            "INTERFACE_POLARITY_SILKSCREEN_MISSING",
+            "RF_CASCADE_BUDGET_VIOLATION",
+        ):
+            m = f.metrics or {}
+            covered_keys.add(fkey)
+            rec_tool_map = {
+                "OPAMP_CLASSB_VIRTUAL_GND_DEADBAND": "execute_interface_expansion",
+                "UNUSED_OPAMP_PINS_FLOATING": "apply_dfm_and_thermal_fix",
+                "AC_COUPLING_MISSING_DC_BIAS": "execute_interface_expansion",
+                "SMD_THERMAL_RELIEF_MISSING": "apply_dfm_and_thermal_fix",
+                "INTERFACE_POLARITY_SILKSCREEN_MISSING": "apply_dfm_and_thermal_fix",
+                "RF_CASCADE_BUDGET_VIOLATION": "simulate_circuit_bode",
+            }
+            items.append(
+                {
+                    "tier": "MANUAL_REVIEW",
+                    "domain": "rf_si_emc" if "RF" in f.code else ("bom_rlc" if "OPAMP" in f.code or "AC_" in f.code else "power_upgrade"),
+                    "title": f"[{f.severity}] {f.code} ({', '.join(f.designators[:3]) or f.net_name or '全板'})",
+                    "plain_summary": f"{f.message}",
+                    "finding_codes": [f.code],
+                    "designators": list(f.designators),
+                    "nets": [f.net_name] if f.net_name else [],
+                    "automatable": False,
+                    "selected_by_default": False,
+                    "execution_mode": "manual_only",
+                    "params": {**dict(m), "recommended_tool": rec_tool_map.get(f.code, "apply_dfm_and_thermal_fix")},
+                    "adjustable_fields": [],
+                    "risk_note": f"可通过 `{rec_tool_map.get(f.code, 'apply_dfm_and_thermal_fix')}` 进行定向人工确认补丁处理。",
                 }
             )
             continue

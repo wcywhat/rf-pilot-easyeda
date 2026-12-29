@@ -1,6 +1,6 @@
-# RF-Pilot for EasyEDA — Complete 38-Tool & CLI Reference
+# RF-Pilot for EasyEDA — Complete 42-Tool & CLI Reference
 
-All 38 MCP tools are defined from a single source of truth in `src/rf_pilot/tool_registry.py` and stay 100% schema-aligned across `rf_pilot.mcp_server` and `rf_pilot.agent.orchestrator`.
+All 42 MCP tools are defined from a single source of truth in `src/rf_pilot/tool_registry.py` and stay 100% schema-aligned across `rf_pilot.mcp_server` and `rf_pilot.agent.orchestrator`.
 
 ## 1. Project Inspection & Circuit Digest (5)
 
@@ -75,7 +75,16 @@ All 38 MCP tools are defined from a single source of truth in `src/rf_pilot/tool
 | 37 | `sync_firmware_pinmux` (#37) | `rf-pilot sync-fw` | Read-only by default | Parse `.ioc`, `.dts`/`.dtsi`, `pins.h`; check datasheet-accurate AF & DMA Stream/Channel/GDMA/BDMA conflicts (with bipartite augmenting-path reallocation); emit `board_pins.h`, firmware lock constraints & `git apply`-verified `pinmux_diff.patch`. |
 | 38 | `analyze_pdn_impedance` (#38) | `rf-pilot pdn-analyze` | Read-only | 10 kHz–500 MHz frequency-domain `|Z_PDN(f)|` solver (DC-bias MLCC `C_eff`, ESR, 4L via loop `L_loop`, VRM RL, inter-plane `C_plane`), anti-resonance spike finder, verified JLCPCB Basic Part decoupling optimizer + SVG HTML & PNG renderer. |
 
-## 8. Utility CLI Commands
+## 8. Wave-4 Intelligence, Simulation & DFM/Thermal Execution (4)
+
+| # | MCP Tool | CLI Command | Mode | Purpose |
+| :---: | :--- | :--- | :---: | :--- |
+| 39 | `manage_pitfall_memory` (#39) | `rf-pilot pitfalls` | Read/Write YAML | Evolvable personal/team pitfall memory (YAML rules + Okapi BM25 search + board audit) & zero-hardcoded infinite custom engineer profiles (`full`/`power`/`rf`/`highspeed`/`test_dfm` + multi-inheritance custom profiles). |
+| 40 | `diagnose_lab_symptom` (#40) | `rf-pilot diagnose-lab` | Read-only | Multimodal & text-only compatible lab attribution: parses VNA `.s1p/.s2p`, oscilloscope CSV, and Pillow+NumPy waveform screenshots (honest `needs_scale_confirmation=True` when uncalibrated) → suspect PCB nets/parts + ECO proposals. |
+| 41 | `simulate_circuit_bode` (#41) | `rf-pilot sim-bode` | Read-only | Pure-Python MNA/ABCD filter & active op-amp Before/After Bode simulator (`-3 dB` cutoff, ripple, stopband attenuation, PNG + SVG) with optional `ngspice`/`LTspice` `.cir` bridge & transparent `python_mna_exact` fallback. |
+| 42 | `apply_dfm_and_thermal_fix` (#42) | `rf-pilot fix-dfm-thermal` | HITL (`confirmed=True`) | Confirmation-gated RF antipad cutout (parasitic C reduction), GND thermal via arrays (quantified `Theta_JA`/`T_J` drop), SMD thermal relief (`DIVERGENCE`), board-edge polarity `STRING` silkscreen & unused op-amp voltage-follower fix + `self_heal.py` & Before/After SVG report. |
+
+## 9. Utility CLI Commands
 
 - `rf-pilot init`: Environment doctor & MCP host config generator (`antigravity` / `claude` / `cursor` / `trae`).
 - `rf-pilot verify-all`: Batch verification across built-in reference cases.

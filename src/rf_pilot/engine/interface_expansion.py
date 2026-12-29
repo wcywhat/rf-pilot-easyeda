@@ -911,6 +911,12 @@ def execute_interface_expansion(
                 rxn = str(a_d.get("rx_net") or ("CAN_RX" if b_orig == "CAN" else "UART_RX")).strip()
                 a_d = _build_bus_subcircuit_spec(b_orig, txn, rxn)
                 at = "add_subcircuit"
+            elif at in ("virtual_gnd_dummy_load", "power_input_protection"):
+                from .dfm_thermal_fixer import build_analog_quick_patch_subcircuit
+
+                macro_kw = {k: v for k, v in a_d.items() if k not in ("type", "action")}
+                a_d = build_analog_quick_patch_subcircuit(at, **macro_kw)
+                at = "add_subcircuit"
             out_l.append((at, is_bs, b_orig, a_d))
         return out_l
 
@@ -1273,6 +1279,12 @@ def execute_interface_expansion(
             tx_net = str(act.get("tx_net") or ("CAN_TX" if bus_name_orig == "CAN" else "UART_TX")).strip()
             rx_net = str(act.get("rx_net") or ("CAN_RX" if bus_name_orig == "CAN" else "UART_RX")).strip()
             act = _build_bus_subcircuit_spec(bus_name_orig, tx_net, rx_net)
+            atype = "add_subcircuit"
+        elif atype in ("virtual_gnd_dummy_load", "power_input_protection"):
+            from .dfm_thermal_fixer import build_analog_quick_patch_subcircuit
+
+            macro_kw = {k: v for k, v in act.items() if k not in ("type", "action")}
+            act = build_analog_quick_patch_subcircuit(atype, **macro_kw)
             atype = "add_subcircuit"
 
         # ------------------------------------------------------------------

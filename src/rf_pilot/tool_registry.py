@@ -1,4 +1,4 @@
-"""Single Source of Truth Tool Registry for all 38 RF-Pilot MCP & Agent tools.
+"""Single Source of Truth Tool Registry for all 42 RF-Pilot MCP & Agent tools.
 
 Both `rf_pilot.mcp_server` (FastMCP / MCPServer tool registration) and
 `rf_pilot.agent.orchestrator` (OpenAI function-calling `TOOL_SCHEMAS` &
@@ -494,6 +494,54 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = (
         description='Strictly read-only 10 kHz – 500 MHz Frequency-Domain PDN Target Impedance & Anti-Resonance Solver (#38): extracts shunt decoupling capacitors with MLCC DC-bias derating C_eff(Vdd), ESR(f), mounting/via/spreading loop inductance L_loop, VRM RL branch, and inter-plane capacitance C_plane, locates parallel anti-resonance spikes (`PDN_ANTI_RESONANCE_SPIKE`, `PDN_TARGET_IMPEDANCE_EXCEEDED`), synthesizes LCSC Basic Part bridging decoupling plans, and optionally exports dark-mode SVG HTML + 1600x960 Pillow PNG impedance profiles. Note: `transient_current_a` is the dynamic step current `Delta_I_step` (A) used directly in `Z_target = Vdd * ripple_tolerance_pct% / Delta_I_step`.',
         agent_description='只读 10 kHz–500 MHz 频域 PDN 目标阻抗与并联反谐振分析器（#38）：综合 MLCC 直流偏压降容、ESR、安装/过孔/扩展环路电感 L_loop、VRM 与内层平面电容求解 |Z_PDN(f)| 曲线，定位并联反谐振尖峰并合成嘉立创基础库退耦优化方案，可选导出 SVG HTML 与 1600×960 PNG 图表（`transient_current_a` 为动态跃变电流 ΔI_step，直接代入 Z_target = Vdd × ripple% / ΔI_step）。',
         param_hints={},
+    ),
+    ToolSpec(
+        name='manage_pitfall_memory',
+        handler_attr='manage_pitfall_memory_json',
+        mcp_attr='mcp_manage_pitfall_memory',
+        cli_command='pitfalls',
+        category='wave4_intelligence',
+        read_only=False,
+        requires_confirmation=False,
+        description='Manage evolvable personal/team hardware pitfall memory (YAML rules + Okapi BM25 case retrieval + board audit) and zero-hardcoded infinite custom engineer profiles (`list`, `search`, `add`, `disable`, `enable`, `audit`, `list_profiles`, `resolve_profile`, `save_profile`, `delete_profile`) (#39).',
+        agent_description='管理可进化硬件踩坑记忆库（确定性 YAML 规则 + BM25 案例检索 + 板级核查）与零硬编码无限自定义工程师画像（支持 list/search/add/disable/enable/audit 与 list_profiles/resolve_profile/save_profile/delete_profile 多继承组合）（#39）。',
+        param_hints={'action': {'enum': ['list', 'search', 'add', 'disable', 'enable', 'audit', 'list_profiles', 'resolve_profile', 'save_profile', 'delete_profile']}},
+    ),
+    ToolSpec(
+        name='diagnose_lab_symptom',
+        handler_attr='diagnose_lab_symptom_json',
+        mcp_attr='mcp_diagnose_lab_symptom',
+        cli_command='diagnose-lab',
+        category='wave4_intelligence',
+        read_only=True,
+        requires_confirmation=False,
+        description='Multimodal & text-only compatible lab bench symptom & instrument file root-cause attribution engine (#40): parses VNA Touchstone `.s1p`/`.s2p` (RI/MA/DB, S11/S21/VSWR/resonance shift), oscilloscope CSVs (Vpp/DC/clipping/crossover deadband/ringing), and Pillow+NumPy waveform screenshots (honestly flagging `needs_scale_confirmation=True` when uncalibrated), mapping measured anomalies to exact PCB nets, suspect parts, pitfall memory matches, and ECO proposals.',
+        agent_description='全模型兼容实测现象与仪器波形归因引擎（#40）：零外网解析网分 Touchstone `.s1p/.s2p`、示波器 CSV 及 Pillow+NumPy 波形截图（未传刻度诚实标 `needs_scale_confirmation=True`），结合电路摘要与踩坑库输出排序根因假设、嫌疑位号及可转入 `plan_board_reshape` 的定向 ECO 建议。',
+        param_hints={},
+    ),
+    ToolSpec(
+        name='simulate_circuit_bode',
+        handler_attr='simulate_circuit_bode_json',
+        mcp_attr='mcp_simulate_circuit_bode',
+        cli_command='sim-bode',
+        category='wave4_intelligence',
+        read_only=True,
+        requires_confirmation=False,
+        description='Pure-Python MNA/ABCD general filter & active op-amp Bode plot simulator with optional ngspice/LTspice `.cir` bridge (#41): extracts RC/LC/RLC filters and active op-amp stages directly from EasyEDA projects or explicit netlists, computes Before vs After magnitude (dB), phase (deg), -3 dB cutoff, passband ripple & stopband attenuation, renders crisp PNG + SVG Bode charts, and exports standard `.cir` netlists with transparent `engine="python_mna_exact"` fallback when SPICE CLI is not installed.',
+        agent_description='纯 Python 通用滤波器与运放电路 Bode 图复算及可选 SPICE `.cir` 桥（#41）：自动从嘉立创EDA 工程或显式网表求解改前 vs 改后幅频(dB)/相频(°)、-3dB 截止频率与阻带抑制，输出高清 PNG + 交互 SVG 与 `.cir` 网表（未装 ngspice/LTspice 时透明回退 `python_mna_exact`）。',
+        param_hints={'netlist': {'items': {'type': 'object'}}, 'modified_netlist': {'items': {'type': 'object'}}},
+    ),
+    ToolSpec(
+        name='apply_dfm_and_thermal_fix',
+        handler_attr='apply_dfm_and_thermal_fix_json',
+        mcp_attr='mcp_apply_dfm_and_thermal_fix',
+        cli_command='fix-dfm-thermal',
+        category='wave4_execution',
+        read_only=False,
+        requires_confirmation=True,
+        description='HITL confirmation-gated L1/L2 DFM, RF Antipad, Thermal Via Array & Analog Quick-Patch executor (#42): collision-safely cuts reference-layer antipads under oversized SMA/RF pads (quantifying parasitic C reduction), grids GND thermal via arrays under hot power ICs (quantifying Theta_JA & T_J drop), sets SMD thermal relief (`connectMode="DIVERGENCE"` + `copperRegion` rule), adds board-edge polarity/function `STRING` silkscreen labels, and applies unused op-amp voltage-follower termination — closed by the unified `self_heal.py` gate & Before/After SVG report. Strictly requires `confirmed=True`.',
+        agent_description='人机确认门禁（`confirmed=True`）DFM/反焊盘/热过孔阵列与模拟补丁执行器（#42）：自动防撞挖空大 RF/SMA 焊盘下参考地反焊盘并量化寄生电容降幅、在发热芯片下生成 GND 散热过孔阵列并回算结温 `T_J` 降幅、批量设置贴片发散连接（`DIVERGENCE`）、补齐板边极性/功能丝印（`STRING`）及闲置运放改接电压跟随器，统一过 `self_heal.py` 自愈门并输出双栏前后 SVG 报告。',
+        param_hints={'actions': {'items': {'type': 'string'}}, 'target_designators': {'items': {'type': 'string'}}},
     ),
 )
 

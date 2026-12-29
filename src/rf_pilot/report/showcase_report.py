@@ -31,6 +31,7 @@ from rf_pilot.report.showcase_demos import (
     run_cross_page_and_team_rules_demo,
     run_firmware_pinmux_demo,
 )
+from rf_pilot.report.showcase_wave4 import run_wave4_showcase_demo
 from rf_pilot.tool_registry import TOOL_REGISTRY
 
 
@@ -333,6 +334,7 @@ def _render_showcase_html(manifest: dict[str, Any], payload: dict[str, Any]) -> 
     <button class="tab-btn" data-tab="hitl">5. HITL Reshape &amp; V1/V2 Diff</button>
     <button class="tab-btn" data-tab="semantics">6. Cross-Page Semantics &amp; Team Rules</button>
     <button class="tab-btn" data-tab="pinmux">7. Firmware Pinmux &amp; git-apply Diff</button>
+    <button class="tab-btn" data-tab="wave4">8. Wave-4 Bode, VNA, Pitfalls &amp; DFM</button>
   </nav>
 
   <!-- TAB 1: OVERVIEW -->
@@ -495,6 +497,24 @@ def _render_showcase_html(manifest: dict[str, Any], payload: dict[str, Any]) -> 
         <button id="btn-copy-patch" class="pill" style="margin-left:auto;">Copy Diff Patch</button>
       </div>
       <div id="pinmux-stage"></div>
+    </div>
+  </section>
+
+  <!-- TAB 8: WAVE-4 BODE, VNA, PITFALL MEMORY & DFM/THERMAL -->
+  <section id="tab-wave4" class="tab-panel">
+    <div class="card">
+      <h2>Wave-4 Lab Diagnostics, Pure-Python MNA Bode, Pitfall Memory &amp; Thermal Via Array</h2>
+      <p class="subtitle" style="margin-bottom:12px;">Live deterministic offline execution of <code>simulate_circuit_bode</code>, <code>diagnose_lab_symptom</code>, <code>manage_pitfall_memory</code>, and <code>apply_dfm_and_thermal_fix</code>.</p>
+      <div class="grid-2">
+        <div>
+          <h3>Pure-Python MNA Filter Bode Plot (Before vs After Retune)</h3>
+          <div id="w4-bode-host"></div>
+        </div>
+        <div>
+          <h3>VNA Touchstone Attribution, Pitfall BM25 &amp; Thermal Via Array</h3>
+          <div id="w4-cards-host"></div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -1144,6 +1164,54 @@ function renderPdnChart() {{
   }}
   renderView();
 }})();
+
+// Tab 8: Wave-4 Bode, VNA, Pitfall Memory & Thermal Via Array
+(function initWave4Tab() {{
+  const w4 = DATA.wave4 || {{}};
+  const bode = w4.bode || {{}};
+  const vna = w4.lab_vna || {{}};
+  const pit = w4.pitfall_and_profiles || {{}};
+  const dfm = w4.dfm_thermal || {{}};
+  const bodeHost = document.getElementById("w4-bode-host");
+  if (bodeHost) {{
+    bodeHost.innerHTML = (bode.bode_png_rel
+      ? `<img class="img-frame" src="${{esc(bode.bode_png_rel)}}" alt="Wave-4 MNA Bode Plot" />`
+      : `<p class="subtitle">Bode chart unavailable.</p>`) +
+      `<div class="badge-row" style="margin-top:10px;">
+        <span class="badge ok">Engine: ${{esc(bode.engine || 'python_mna_exact')}}</span>
+        <span class="badge">f_c: ${{fmtNum(bode.baseline_fc_mhz, 2)}} MHz → ${{fmtNum(bode.modified_fc_mhz, 2)}} MHz</span>
+        <span class="badge">Stopband: ${{fmtNum(bode.baseline_stopband_db, 1)}} dB</span>
+      </div>`;
+  }}
+  const cardsHost = document.getElementById("w4-cards-host");
+  if (cardsHost) {{
+    const pitRows = (pit.top_bm25_hits || []).map(h =>
+      `<li><span class="kv-k">${{esc(h.id)}}</span><span class="kv-v">${{esc(h.title)}} (BM25=${{fmtNum(h.score, 2)}})</span></li>`
+    ).join("");
+    cardsHost.innerHTML = `
+      <div class="trans-box measured" style="margin-bottom:12px;">
+        <h4>VNA .s2p Resonance Attribution</h4>
+        <ul class="kv-list">
+          <li><span class="kv-k">Measured f_res / min S11</span><span class="kv-v">${{fmtNum(vna.f_res_ghz, 2)}} GHz / ${{fmtNum(vna.min_s11_db, 1)}} dB</span></li>
+          <li><span class="kv-k">Shift vs 2.45 GHz Target</span><span class="kv-v">+${{fmtNum(vna.freq_shift_mhz, 0)}} MHz (S11=${{fmtNum(vna.s11_at_target_db, 1)}} dB)</span></li>
+          <li><span class="kv-k">Top Root-Cause Hypothesis</span><span class="kv-v">${{esc(vna.top_hypothesis)}}</span></li>
+        </ul>
+      </div>
+      <div class="trans-box hints" style="margin-bottom:12px;">
+        <h4>Pitfall Memory BM25 &amp; Multi-Inheritance Profile (${{esc(pit.composed_profile || 'rf+power')}})</h4>
+        <ul class="kv-list">${{pitRows}}</ul>
+      </div>
+      <div class="trans-box assumed">
+        <h4>Case 5 Thermal Via Array &amp; DFM Beautifier (${{esc(dfm.target_ic || 'U2')}})</h4>
+        <ul class="kv-list">
+          <li><span class="kv-k">GND Thermal Vias Added</span><span class="kv-v">+${{esc(dfm.vias_added ?? 0)}} vias @ 45 mil pitch</span></li>
+          <li><span class="kv-k">Theta_JA (Before → After)</span><span class="kv-v">${{fmtNum(dfm.before_theta_ja, 1)}} → ${{fmtNum(dfm.after_theta_ja, 1)}} °C/W</span></li>
+          <li><span class="kv-k">Steady-State T_J Drop</span><span class="kv-v">${{fmtNum(dfm.before_tj_c, 1)}}°C → ${{fmtNum(dfm.after_tj_c, 1)}}°C (${{fmtNum(dfm.delta_tj_c, 1)}}°C)</span></li>
+          <li><span class="kv-k">SMD Relief &amp; Silkscreen</span><span class="kv-v">DIVERGENCE=${{esc(dfm.relief_updated)}} · +${{esc(dfm.silkscreen_added ?? 0)}} STRING labels</span></li>
+        </ul>
+      </div>`;
+  }}
+}})();
 </script>
 </body>
 </html>
@@ -1324,17 +1392,21 @@ def generate_offline_showcase(
 
     semantics_and_team_demo = run_cross_page_and_team_rules_demo(out_root)
     firmware_pinmux_demo = run_firmware_pinmux_demo(out_root)
+    wave4_demo = run_wave4_showcase_demo(cases_root, out_root, assets_dir)
+    if (wave4_demo.get("bode") or {}).get("bode_png_rel"):
+        generated_pngs.append(str(assets_dir / "wave4_bode_demo.png"))
 
     manifest = {
         "ok": True,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tool_count": len(TOOL_REGISTRY),
-        "tabs_count": 7,
+        "tabs_count": 8,
         "cases_evaluated": len(rf_diff_cases) + (1 if c5_dir.is_dir() else 0),
         "rf_diff_all_passed": all(c.get("acceptance_passed") for c in rf_diff_cases) if rf_diff_cases else False,
         "semantic_rules_triggered": len((semantics_and_team_demo.get("schematic_semantics") or {}).get("issues") or []),
         "team_rules_triggered": len((semantics_and_team_demo.get("team_rules") or {}).get("issues") or []),
         "pinmux_post_sync_valid": bool(firmware_pinmux_demo.get("post_valid")),
+        "wave4_demo_ok": bool((wave4_demo.get("dfm_thermal") or {}).get("applied", True)),
         "showcase_html": str(out_root / "showcase_index.html"),
         "manifest_json": str(out_root / "showcase_manifest.json"),
         "generated_pngs": generated_pngs,
@@ -1367,6 +1439,7 @@ def generate_offline_showcase(
         "project_diff": diff_summary,
         "semantics_and_team_rules": semantics_and_team_demo,
         "firmware_pinmux": firmware_pinmux_demo,
+        "wave4": wave4_demo,
     }
     html_text = _render_showcase_html(manifest, payload)
     (out_root / "showcase_index.html").write_text(html_text, encoding="utf-8", newline="\n")

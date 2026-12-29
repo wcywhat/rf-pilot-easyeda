@@ -42,8 +42,10 @@ def auto_place_clean_silkscreen(
     from .preflight import designator_text_polygon
 
     eff_label_gap = max(8.5, float(label_gap_mil))
+    from .outline_geom import safe_inset_board_polygon
+
     bpoly = _board_bounds_polygon(doc)
-    safe_board = bpoly.buffer(-board_margin_mil) if (bpoly is not None and not bpoly.is_empty) else None
+    safe_board = safe_inset_board_polygon(bpoly, board_margin_mil) if (bpoly is not None and not bpoly.is_empty) else None
     if safe_board is not None and safe_board.is_empty:
         safe_board = bpoly
 

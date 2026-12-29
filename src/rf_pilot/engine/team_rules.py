@@ -85,6 +85,7 @@ class TeamRulesConfig:
     schema_version: int = 1
     team_name: str = ""
     source_path: str | None = None
+    engineer_profile: tuple[str, ...] = ()
     forbidden_packages: tuple[str, ...] = ()
     fab_process_limits: FabProcessLimits = field(default_factory=FabProcessLimits)
     preferred_parts_whitelist: tuple[str, ...] = ()
@@ -97,6 +98,7 @@ class TeamRulesConfig:
             "schema_version": self.schema_version,
             "team_name": self.team_name,
             "source_path": self.source_path,
+            "engineer_profile": list(self.engineer_profile),
             "forbidden_packages": list(self.forbidden_packages),
             "fab_process_limits": asdict(self.fab_process_limits),
             "preferred_parts_whitelist": list(self.preferred_parts_whitelist),
@@ -468,6 +470,7 @@ def parse_yaml_text(text: str) -> dict[str, Any]:
 _ALLOWED_TOP_KEYS = {
     "schema_version",
     "team_name",
+    "engineer_profile",
     "forbidden_packages",
     "fab_process_limits",
     "preferred_parts_whitelist",
@@ -546,6 +549,13 @@ def validate_team_rules_dict(data: dict[str, Any], *, source_path: str | None = 
         raise TeamRulesValidationError(f"Unsupported schema_version={schema_ver!r} (expected integer 1).")
 
     team_name = _as_optional_str(data.get("team_name"), "team_name", default="", allow_empty=True)
+    raw_ep = data.get("engineer_profile")
+    if raw_ep is None:
+        engineer_profile: tuple[str, ...] = ()
+    elif isinstance(raw_ep, str):
+        engineer_profile = tuple(tok.strip() for tok in raw_ep.split(",") if tok.strip())
+    else:
+        engineer_profile = _as_str_tuple(raw_ep, "engineer_profile")
     forbidden_packages = _as_str_tuple(data.get("forbidden_packages"), "forbidden_packages")
     preferred_parts = _as_str_tuple(data.get("preferred_parts_whitelist"), "preferred_parts_whitelist")
     forbidden_parts = _as_str_tuple(data.get("forbidden_parts_blacklist"), "forbidden_parts_blacklist")
@@ -613,6 +623,7 @@ def validate_team_rules_dict(data: dict[str, Any], *, source_path: str | None = 
         schema_version=schema_ver,
         team_name=team_name,
         source_path=source_path,
+        engineer_profile=engineer_profile,
         forbidden_packages=forbidden_packages,
         fab_process_limits=fab,
         preferred_parts_whitelist=preferred_parts,

@@ -281,9 +281,13 @@ def test_mcp_server_exposes_21_tools_and_enforces_confirmation_gate(tmp_path: Pa
         "audit_thermal_and_mcad",
         "sync_firmware_pinmux",
         "analyze_pdn_impedance",
+        "manage_pitfall_memory",
+        "diagnose_lab_symptom",
+        "simulate_circuit_bode",
+        "apply_dfm_and_thermal_fix",
     }
     assert tool_names == expected_31
-    assert len(tool_names) == 38
+    assert len(tool_names) == 42
 
     trace_file = tmp_path / "mcp_m4_trace.jsonl"
     monkeypatch.setenv("RF_PILOT_MCP_TRACE_FILE", str(trace_file))
@@ -556,10 +560,10 @@ def test_agent_orchestrator_hitl_gate_and_tool_schemas(tmp_path: Path) -> None:
     assert "evaluate_mcu_swap" in schema_names
     assert "relocate_and_route_pcb" in schema_names
     assert "upgrade_mcu_cross_package" in schema_names
-    assert len(TOOL_SCHEMAS) == 38
+    assert len(TOOL_SCHEMAS) == 42
     dispatch = _default_tool_dispatch()
     assert set(dispatch.keys()) == schema_names
-    assert len(dispatch) == 38
+    assert len(dispatch) == 42
     plan_schema = next(t["function"] for t in TOOL_SCHEMAS if t["function"]["name"] == "plan_board_reshape")
     plan_props = plan_schema["parameters"]["properties"]
     assert {"target_mcu_datasheet", "current_mcu_datasheet", "mcu_designator"}.issubset(plan_props.keys())

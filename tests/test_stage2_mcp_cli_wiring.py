@@ -40,9 +40,9 @@ def test_stage2_34_tools_registered_across_mcp_agent_and_prompt() -> None:
     schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
     dispatch = _default_tool_dispatch()
 
-    assert len(mcp_names) == 38
-    assert len(TOOL_SCHEMAS) == 38
-    assert len(dispatch) == 38
+    assert len(mcp_names) == 42
+    assert len(TOOL_SCHEMAS) == 42
+    assert len(dispatch) == 42
     assert mcp_names == schema_names == set(dispatch.keys())
 
     for new_tool in (
@@ -170,8 +170,8 @@ def test_mcp_and_orchestrator_tool_schemas_100pct_parity() -> None:
     mcp_tools = {t.name: t for t in mcp._tool_manager.list_tools()}
     orch_tools = {s["function"]["name"]: s["function"] for s in TOOL_SCHEMAS}
 
-    assert len(mcp_tools) == 38
-    assert len(orch_tools) == 38
+    assert len(mcp_tools) == 42
+    assert len(orch_tools) == 42
     assert set(mcp_tools.keys()) == set(orch_tools.keys())
 
     # Explicit Red-Team drift regression checks

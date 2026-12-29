@@ -845,28 +845,37 @@ def verify_and_self_heal_pcb(
             if s_fix["relocated_count"] > 0:
                 repairs.append(f"relocated {s_fix['relocated_count']} silkscreen label(s)")
 
-        # 2. Pour coverage anomaly -> expand declared pour contour to board inset minus PROHIBIT
+        # 2. Pour coverage anomaly -> expand declared pour contour to exact (possibly non-rectangular) board inset minus PROHIBIT
         if "POUR_COVERAGE_ANOMALY" in fixable_codes:
+            from .outline_geom import safe_inset_board_polygon
+
             bpoly = _board_bounds_polygon(doc)
             if bpoly is not None and not bpoly.is_empty:
-                bx0, by0, bx1, by1 = bpoly.bounds
-                full_rect = [(bx0 + 18.0, by0 + 18.0), (bx1 - 18.0, by0 + 18.0), (bx1 - 18.0, by1 - 18.0), (bx0 + 18.0, by1 - 18.0), (bx0 + 18.0, by0 + 18.0)]
+                inset_poly = safe_inset_board_polygon(bpoly, 18.0)
+                if inset_poly is None or inset_poly.is_empty:
+                    inset_poly = bpoly
+                full_ring = [(round(float(x), 4), round(float(y), 4)) for x, y in inset_poly.exterior.coords]
                 bad_layers = {int((f.get("metrics") or {}).get("layer_id", 0)) for f in pf_findings if f.get("code") == "POUR_COVERAGE_ANOMALY"}
                 for pr in list(doc.pours.values()):
                     if pr.layer_id in bad_layers:
                         try:
-                            heal_patcher.reshape_pour(pr, full_rect, outline_inset_mil=18.0)
+                            heal_patcher.reshape_pour(pr, full_ring, outline_inset_mil=18.0)
                             repairs.append(f"expanded L{pr.layer_id} pour {pr.name or pr.id} to full board minus PROHIBIT")
                         except Exception as exc:
                             _record_warn(f"reshape_pour({pr.id}): {type(exc).__name__}: {exc}")
 
-        # 3. Board-edge HS radiation -> collision-safe outer perimeter SUTURE GND shielding fence vias
+        # 3. Board-edge HS radiation -> collision-safe outer perimeter SUTURE GND shielding fence vias (supports non-rectangular outlines)
         has_any_gnd_plane = eff_gnd_l is not None or any(is_ground_net_name(pr.net_name) for pr in doc.pours.values())
         if (fixable_codes & {"BOARD_EDGE_RADIATION_NO_FENCE", "BOARD_EDGE_RADIATION"}) and has_any_gnd_plane:
+            from .outline_geom import describe_outline_geometry, sample_perimeter_fence_via_points
+
             bpoly = _board_bounds_polygon(doc)
             if bpoly is not None and not bpoly.is_empty:
                 bx0, by0, bx1, by1 = bpoly.bounds
                 edge_cands: list[tuple[float, float]] = []
+                shape_info = describe_outline_geometry(bpoly)
+                if shape_info.get("shape_class") not in ("rectangle", "rounded_rectangle"):
+                    edge_cands.extend(sample_perimeter_fence_via_points(bpoly, inset_mil=22.0, pitch_mil=90.0))
                 for f in pf_findings:
                     if f.get("code") not in ("BOARD_EDGE_RADIATION_NO_FENCE", "BOARD_EDGE_RADIATION"):
                         continue
@@ -890,10 +899,12 @@ def verify_and_self_heal_pcb(
                         for inset in (19.0, 23.0, 38.0):
                             if min(abs(lx - bx0), abs(lx - bx1)) <= min(abs(ly - by0), abs(ly - by1)):
                                 ex = bx0 + inset if abs(lx - bx0) <= abs(lx - bx1) else bx1 - inset
-                                edge_cands.append((round(ex, 1), round(max(by0 + 25.0, min(by1 - 25.0, ly)), 1)))
+                                cand_xy = (round(ex, 1), round(max(by0 + 25.0, min(by1 - 25.0, ly)), 1))
                             else:
                                 ey = by0 + inset if abs(ly - by0) <= abs(ly - by1) else by1 - inset
-                                edge_cands.append((round(max(bx0 + 25.0, min(bx1 - 25.0, lx)), 1), round(ey, 1)))
+                                cand_xy = (round(max(bx0 + 25.0, min(bx1 - 25.0, lx)), 1), round(ey, 1))
+                            if bpoly.contains(Point(cand_xy[0], cand_xy[1])):
+                                edge_cands.append(cand_xy)
                 check_lids = [lid for lid in (1, 2, eff_gnd_l, eff_pwr_l) if lid is not None]
                 f_obs_e = [_build_foreign_obstacles(doc, {"GND"}, lid) for lid in check_lids]
                 added_edge = 0

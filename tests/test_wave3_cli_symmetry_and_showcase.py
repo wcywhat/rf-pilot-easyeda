@@ -18,7 +18,7 @@ CASES_DIR = REPO_ROOT / "cases"
 
 def test_all_five_new_cli_subcommands_run_offline_and_match_registry(tmp_path: Path, capsys, monkeypatch) -> None:
     """Verify all 5 newly wired CLI subcommands execute cleanly, respect read-only safety & return structured JSON."""
-    assert len(TOOL_REGISTRY) == 38
+    assert len(TOOL_REGISTRY) == 42
     assert all(spec.cli_command for spec in TOOL_REGISTRY)
 
     # 1. inspect
@@ -83,14 +83,14 @@ def test_offline_interactive_showcase_cli_end_to_end(tmp_path: Path, capsys) -> 
     assert rc == 0
     manifest = json.loads(capsys.readouterr().out)
     assert manifest["ok"] is True
-    assert manifest["tool_count"] == 38
+    assert manifest["tool_count"] == 42
     assert manifest["cases_evaluated"] == 4
     assert manifest["rf_diff_all_passed"] is True
 
     html_path = out_dir / "showcase_index.html"
     assert html_path.is_file()
     html_text = html_path.read_text(encoding="utf-8")
-    assert manifest["tabs_count"] == 7
+    assert manifest["tabs_count"] == 8
     assert manifest["semantic_rules_triggered"] >= 4
     assert manifest["team_rules_triggered"] >= 4
     assert manifest["pinmux_post_sync_valid"] is True

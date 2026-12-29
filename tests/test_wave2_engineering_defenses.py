@@ -1038,11 +1038,11 @@ def test_wave2_4_new_mcp_cli_orchestrator_and_recovery_hints(
 ) -> None:
     monkeypatch.setenv("RF_PILOT_MCP_TRACE_FILE", str(tmp_path / "mcp_wave2_trace.jsonl"))
 
-    # 1. Verify 38 tools across MCP, TOOL_SCHEMAS, _default_tool_dispatch, and SYSTEM_PROMPT
+    # 1. Verify 42 tools across MCP, TOOL_SCHEMAS, _default_tool_dispatch, and SYSTEM_PROMPT
     mcp_names = {t.name for t in mcp._tool_manager.list_tools()}
     schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
     dispatch = _default_tool_dispatch()
-    assert len(mcp_names) == 38
+    assert len(mcp_names) == 42
     assert mcp_names == schema_names == set(dispatch.keys())
     for tool_n in ("find_alternative_part", "audit_thermal_and_mcad", "sync_firmware_pinmux", "analyze_pdn_impedance"):
         assert tool_n in mcp_names

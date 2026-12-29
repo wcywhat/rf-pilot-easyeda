@@ -52,6 +52,16 @@ _REFACTORED_SUBMODULES = (
     "engine/reshape_executor.py",
 )
 
+_WAVE4_MODULAR_ENGINES = (
+    "engine/pitfall_memory.py",
+    "engine/analog_dfm_audit.py",
+    "engine/lab_diagnostics.py",
+    "engine/circuit_sim.py",
+    "engine/outline_geom.py",
+    "engine/dfm_thermal_fixer.py",
+    "engine/lcsc_pricing.py",
+)
+
 
 def _is_silent_body(body: list[ast.stmt]) -> bool:
     if len(body) != 1:
@@ -111,6 +121,12 @@ def test_anti_bloat_line_count_ceilings() -> None:
         assert p.is_file(), f"Missing submodule: {rel}"
         n_lines = len(p.read_text(encoding="utf-8").splitlines())
         assert n_lines <= 1700, f"Refactored submodule {rel} bloated to {n_lines} lines (limit <= 1700)"
+
+    for rel in _WAVE4_MODULAR_ENGINES:
+        p = SRC_ROOT / rel
+        assert p.is_file(), f"Missing Wave-4 module: {rel}"
+        n_lines = len(p.read_text(encoding="utf-8").splitlines())
+        assert n_lines <= 1200, f"Wave-4 module {rel} bloated to {n_lines} lines (limit <= 1200)"
 
     oversized: list[str] = []
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
@@ -248,15 +264,15 @@ def test_split_facades_preserve_backward_compat_and_monkeypatch_contracts(
 def test_single_source_of_truth_tool_registry_zero_drift(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Ensure `tool_registry.py` is the single source of truth for all 38 MCP + Orchestrator tools."""
+    """Ensure `tool_registry.py` is the single source of truth for all 42 MCP + Orchestrator tools."""
     import inspect
     import json
     import rf_pilot.mcp_server as mcp_mod
     from rf_pilot.agent.orchestrator import TOOL_SCHEMAS, _default_tool_dispatch
     from rf_pilot.tool_registry import TOOL_REGISTRY, verify_registry_parity
 
-    assert len(TOOL_REGISTRY) == 38
-    assert len({s.name for s in TOOL_REGISTRY}) == 38
+    assert len(TOOL_REGISTRY) == 42
+    assert len({s.name for s in TOOL_REGISTRY}) == 42
     issues = verify_registry_parity(mcp_mod.mcp, TOOL_SCHEMAS, _default_tool_dispatch())
     assert issues == [], "Tool registry parity issues:\n" + "\n".join(issues)
 

@@ -84,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
         default="output/preflight",
         help="Output directory (or .html path) for single-file SVG report.html (pass '' to skip HTML)",
     )
+    p_pre.add_argument("--profile", default=None, help="Optional engineer profile name or comma-separated list (e.g. rf,power)")
+    p_pre.add_argument("--fast-scan", action="store_true", help="Restrict findings to the active engineer profile's fast-scan categories")
 
     p_live = sub.add_parser(
         "inspect-live",
@@ -485,10 +487,79 @@ def main(argv: list[str] | None = None) -> int:
 
     p_show = sub.add_parser(
         "showcase",
-        help="Generate an offline zero-build 7-tab interactive HTML5+SVG+CSS+JS judge showcase across bundled benchmark cases",
+        help="Generate an offline zero-build interactive HTML5+SVG+CSS+JS judge showcase across bundled benchmark cases",
     )
     p_show.add_argument("--cases-dir", default="cases", help="Path to benchmark cases directory (default: cases)")
     p_show.add_argument("--out", default="output/showcase", help="Output directory for showcase_index.html and visual assets")
+
+    p_pit = sub.add_parser(
+        "pitfalls",
+        help="Manage evolvable hardware pitfall memory (YAML + BM25 search + audit) and infinite custom engineer profiles",
+    )
+    p_pit.add_argument(
+        "action",
+        choices=[
+            "list", "search", "add", "disable", "enable", "audit",
+            "list_profiles", "resolve_profile", "save_profile", "delete_profile",
+        ],
+        help="Pitfall memory / profile action",
+    )
+    p_pit.add_argument("--query", default="", help="Search query for BM25 pitfall retrieval")
+    p_pit.add_argument("--id", dest="pitfall_id", default="", help="Pitfall ID for disable/enable")
+    p_pit.add_argument("--project", default="", help="Optional project path for local YAML store or board audit")
+    p_pit.add_argument("--profile", default=None, help="Engineer profile name or comma-separated list")
+    p_pit.add_argument("--profile-name", default="", help="Target profile name for delete_profile/resolve_profile")
+    p_pit.add_argument("--data-json", default="", help="JSON payload for add (pitfall_data) or save_profile (profile_data)")
+    p_pit.add_argument("--scope", default="project", choices=["project", "user"], help="Storage scope (project or user)")
+    p_pit.add_argument("--category", default="", help="Optional category filter")
+    p_pit.add_argument("--tag", default="", help="Optional tag filter")
+    p_pit.add_argument("--top-k", type=int, default=5, help="Max BM25 search hits (default: 5)")
+    p_pit.add_argument("--fast-scan", action="store_true", help="Restrict audit to profile fast-scan categories")
+
+    p_dlab = sub.add_parser(
+        "diagnose-lab",
+        help="Attribute lab symptoms, VNA .s1p/.s2p, oscilloscope CSV, or waveform PNG to PCB nets & ECO proposals",
+    )
+    p_dlab.add_argument("--project", default="", help="Optional EasyEDA .eprj3/.epcb2/.epru project path")
+    p_dlab.add_argument("--symptom", default="", help="Natural-language bench symptom description")
+    p_dlab.add_argument("--touchstone", default="", help="Path to VNA Touchstone .s1p / .s2p file")
+    p_dlab.add_argument("--scope-csv", default="", help="Path to oscilloscope CSV waveform export")
+    p_dlab.add_argument("--waveform-image", default="", help="Path to oscilloscope/VNA screenshot PNG/JPG")
+    p_dlab.add_argument("--target-freq-ghz", type=float, default=None, help="Target RF center frequency in GHz")
+    p_dlab.add_argument("--volts-per-div", type=float, default=None, help="Optional oscilloscope vertical scale (V/div)")
+    p_dlab.add_argument("--time-per-div", type=float, default=None, help="Optional oscilloscope horizontal scale (s/div)")
+    p_dlab.add_argument("--freq-start-ghz", type=float, default=None, help="Optional VNA plot start frequency (GHz)")
+    p_dlab.add_argument("--freq-stop-ghz", type=float, default=None, help="Optional VNA plot stop frequency (GHz)")
+    p_dlab.add_argument("--out", default="", help="Optional output directory for lab_diagnostics_report.json")
+
+    p_bode = sub.add_parser(
+        "sim-bode",
+        help="Simulate RC/LC/RLC filter & active op-amp Bode magnitude/phase curves (Before vs After) + optional SPICE .cir",
+    )
+    p_bode.add_argument("--project", default="", help="Optional EasyEDA .eprj3/.epcb2/.epru project path")
+    p_bode.add_argument("--netlist-json", default="", help="Optional JSON list of explicit circuit elements")
+    p_bode.add_argument("--input-net", default="", help="Optional explicit input net name")
+    p_bode.add_argument("--output-net", default="", help="Optional explicit output net name")
+    p_bode.add_argument("--override", action="append", default=[], help="Value override 'REF=VALUE' e.g. 'R3=2k' (repeatable)")
+    p_bode.add_argument("--f-start-hz", type=float, default=None, help="Sweep start frequency in Hz")
+    p_bode.add_argument("--f-stop-hz", type=float, default=None, help="Sweep stop frequency in Hz")
+    p_bode.add_argument("--points", type=int, default=301, help="Number of log-spaced points (default: 301)")
+    p_bode.add_argument("--use-spice", default="auto", choices=["auto", "true", "false"], help="SPICE bridge mode (default: auto)")
+    p_bode.add_argument("--out", default="", help="Optional output directory for bode_plot.png/.svg/.html & circuit.cir")
+
+    p_dfm = sub.add_parser(
+        "fix-dfm-thermal",
+        help="HITL confirmation-gated RF antipad cutout, thermal via array, SMD thermal relief & polarity silkscreen fixer",
+    )
+    p_dfm.add_argument("project", help="Path to EasyEDA .eprj3/.epcb2/.epru project")
+    p_dfm.add_argument("--actions", default="", help="Comma-separated actions (antipad,thermal_vias,thermal_relief,polarity_silkscreen,unused_opamp_follower)")
+    p_dfm.add_argument("--targets", default="", help="Comma-separated target designators (e.g. U2,RF1)")
+    p_dfm.add_argument("--via-pitch", type=float, default=45.0, help="Thermal via grid pitch in mil (default: 45.0)")
+    p_dfm.add_argument("--antipad-clearance", type=float, default=12.0, help="Antipad cutout clearance in mil (default: 12.0)")
+    p_dfm.add_argument("--out", default="", help="Output directory for patched project & report_dfm_thermal_fix.html")
+    p_dfm.add_argument("--confirm", action="store_true", help="Confirm execution (omit for read-only HITL preview)")
+    p_dfm.add_argument("--no-self-heal", action="store_true", help="Skip post-edit unified self-heal gate")
+    p_dfm.add_argument("--erc-drc", action="store_true", help="Run official lceda-pro format validate + native DRC")
 
     args = parser.parse_args(argv)
 
@@ -646,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
         from rf_pilot.engine.preflight import run_preflight_audit
 
         doc = _load_primary_pcb(args.project)
-        rep = run_preflight_audit(doc)
+        rep = run_preflight_audit(doc, engineer_profile=args.profile, fast_scan=bool(args.fast_scan))
         payload = rep.to_dict()
         if args.out:
             out_p = Path(args.out)
@@ -1597,6 +1668,102 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(res_sh, indent=2, ensure_ascii=False))
         return 0 if res_sh.get("ok") else 1
+
+    if args.cmd == "pitfalls":
+        from rf_pilot.mcp_server import manage_pitfall_memory_json
+
+        parsed_data: dict[str, Any] | None = None
+        if args.data_json:
+            try:
+                parsed_data = json.loads(args.data_json)
+            except json.JSONDecodeError as exc:
+                print(json.dumps({"ok": False, "error": f"Invalid --data-json: {exc}"}, indent=2, ensure_ascii=False))
+                return 2
+        res_pit = manage_pitfall_memory_json(
+            action=args.action,
+            query=args.query,
+            pitfall_id=args.pitfall_id,
+            pitfall_data=parsed_data if args.action == "add" else None,
+            profile=args.profile,
+            profile_data=parsed_data if args.action == "save_profile" else None,
+            profile_name=args.profile_name,
+            project_path=args.project,
+            scope=args.scope,
+            category=args.category,
+            tag=args.tag,
+            top_k=args.top_k,
+            fast_scan=bool(args.fast_scan),
+        )
+        print(json.dumps(res_pit, indent=2, ensure_ascii=False))
+        return 0 if res_pit.get("ok") else 1
+
+    if args.cmd == "diagnose-lab":
+        from rf_pilot.mcp_server import diagnose_lab_symptom_json
+
+        res_dl = diagnose_lab_symptom_json(
+            project_path=args.project,
+            symptom_text=args.symptom,
+            touchstone_path=args.touchstone,
+            scope_csv_path=args.scope_csv,
+            waveform_image_path=args.waveform_image,
+            target_freq_ghz=args.target_freq_ghz,
+            volts_per_div=args.volts_per_div,
+            time_per_div_s=args.time_per_div,
+            freq_start_ghz=args.freq_start_ghz,
+            freq_stop_ghz=args.freq_stop_ghz,
+            output_dir=args.out,
+        )
+        print(json.dumps(res_dl, indent=2, ensure_ascii=False))
+        return 0 if res_dl.get("ok") else 1
+
+    if args.cmd == "sim-bode":
+        from rf_pilot.mcp_server import simulate_circuit_bode_json
+
+        parsed_nl: list[dict[str, Any]] | None = None
+        if args.netlist_json:
+            try:
+                parsed_nl = json.loads(args.netlist_json)
+            except json.JSONDecodeError as exc:
+                print(json.dumps({"ok": False, "error": f"Invalid --netlist-json: {exc}"}, indent=2, ensure_ascii=False))
+                return 2
+        overrides: dict[str, Any] = {}
+        for ov in args.override or []:
+            if "=" in ov:
+                k, v = ov.split("=", 1)
+                overrides[k.strip()] = v.strip()
+        res_bd = simulate_circuit_bode_json(
+            project_path=args.project,
+            netlist=parsed_nl,
+            input_net=args.input_net,
+            output_net=args.output_net,
+            value_overrides=overrides or None,
+            f_start_hz=args.f_start_hz,
+            f_stop_hz=args.f_stop_hz,
+            num_points=args.points,
+            use_spice=args.use_spice,
+            output_dir=args.out,
+        )
+        print(json.dumps(res_bd, indent=2, ensure_ascii=False))
+        return 0 if res_bd.get("ok") else 1
+
+    if args.cmd == "fix-dfm-thermal":
+        from rf_pilot.mcp_server import apply_dfm_and_thermal_fix_json
+
+        act_list = [a.strip() for a in str(args.actions or "").split(",") if a.strip()] or None
+        tgt_list = [t.strip() for t in str(args.targets or "").split(",") if t.strip()] or None
+        res_dfm = apply_dfm_and_thermal_fix_json(
+            project_path=args.project,
+            actions=act_list,
+            target_designators=tgt_list,
+            via_pitch_mil=args.via_pitch,
+            antipad_clearance_mil=args.antipad_clearance,
+            output_dir=args.out,
+            confirmed=bool(args.confirm),
+            run_self_heal=not args.no_self_heal,
+            run_lceda_validation=bool(args.erc_drc),
+        )
+        print(json.dumps(res_dfm, indent=2, ensure_ascii=False))
+        return 0 if res_dfm.get("ok") else 1
 
     return 0
 

@@ -505,7 +505,13 @@ class SafeEpcb2Patcher(_PassiveAndIcPatcherMixin):
 
         board_poly = self._board_outline_polygon()
         if board_poly is not None and not board_poly.is_empty:
-            inset_board = board_poly.buffer(-max(outline_inset_mil, 0.0)) if outline_inset_mil > 0 else board_poly
+            from ..engine.outline_geom import safe_inset_board_polygon
+
+            inset_board = (
+                safe_inset_board_polygon(board_poly, max(outline_inset_mil, 0.0))
+                if outline_inset_mil > 0
+                else board_poly
+            )
             if inset_board.is_empty:
                 inset_board = board_poly
             poly = poly.intersection(inset_board)

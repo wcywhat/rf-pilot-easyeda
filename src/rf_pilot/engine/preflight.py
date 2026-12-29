@@ -128,7 +128,11 @@ class PreflightReport:
     sch_semantic_issue_count: int = 0
     thermal_mcad_issue_count: int = 0
     team_rule_issue_count: int = 0
+    analog_dfm_issue_count: int = 0
+    pitfall_issue_count: int = 0
     team_rules_applied: str | None = None
+    engineer_profile_applied: str | None = None
+    profile_focus: dict[str, Any] = field(default_factory=dict)
     confirmed_critical_count: int = 0
     needs_manual_check_count: int = 0
     bringup_ready: bool = True
@@ -1832,6 +1836,8 @@ def run_preflight_audit(
     *,
     team_rules: Any | None = None,
     team_rules_path: str | Any | None = None,
+    engineer_profile: str | list[str] | None = None,
+    fast_scan: bool = False,
 ) -> PreflightReport:
     """Execute full deterministic Pre-Flight Board Bring-Up, Semantic, Thermal/MCAD & Team Rules Audit."""
     pad_to_comp = _match_pad_to_comp(doc)
@@ -2014,6 +2020,13 @@ def run_preflight_audit(
     thermal_mcad_findings = _convert_issues(raw_thm)
 
     from .team_rules import audit_team_rules_for_preflight, resolve_team_rules_for_doc
+    from .analog_dfm_audit import run_analog_rf_dfm_audit
+    from .pitfall_memory import (
+        apply_profile_to_findings,
+        audit_board_pitfalls,
+        build_profile_focus_metadata,
+        resolve_engineer_profile,
+    )
 
     active_team_rules = resolve_team_rules_for_doc(doc, team_rules=team_rules, team_rules_path=team_rules_path)
     raw_team = (
@@ -2028,6 +2041,27 @@ def run_preflight_audit(
     )
     team_rule_findings = _convert_issues(raw_team)
 
+    effective_profile_spec: str | list[str] | None = engineer_profile
+    if not effective_profile_spec and active_team_rules is not None and active_team_rules.engineer_profile:
+        effective_profile_spec = list(active_team_rules.engineer_profile)
+    proj_dir_hint = getattr(doc, "source_path", None)
+    resolved_profile = (
+        resolve_engineer_profile(effective_profile_spec, project_path=proj_dir_hint)
+        if effective_profile_spec
+        else None
+    )
+
+    raw_analog_dfm = run_analog_rf_dfm_audit(doc)
+    analog_dfm_findings = _convert_issues(raw_analog_dfm)
+    raw_pitfalls = audit_board_pitfalls(
+        doc,
+        project_path=proj_dir_hint,
+        profile=resolved_profile.profile_name if resolved_profile is not None else None,
+        fast_scan=False,
+        include_pinout_audit=True,
+    )
+    pitfall_findings = _convert_issues(raw_pitfalls)
+
     all_findings = (
         conn_findings
         + pwr_findings
@@ -2041,7 +2075,20 @@ def run_preflight_audit(
         + sch_semantic_findings
         + thermal_mcad_findings
         + team_rule_findings
+        + analog_dfm_findings
+        + pitfall_findings
     )
+    total_before_profile = len(all_findings)
+    profile_focus: dict[str, Any] = {}
+    if resolved_profile is not None:
+        all_findings = apply_profile_to_findings(all_findings, resolved_profile, fast_scan=bool(fast_scan))
+        profile_focus = build_profile_focus_metadata(
+            resolved_profile,
+            fast_scan=bool(fast_scan),
+            total_findings=total_before_profile,
+            kept_findings=len(all_findings),
+        )
+
     confirmed_crit = sum(1 for f in all_findings if f.severity == "CRITICAL" and f.confidence == "CONFIRMED")
     manual_cnt = sum(1 for f in all_findings if f.confidence == "NEEDS_MANUAL_CHECK")
 
@@ -2064,11 +2111,15 @@ def run_preflight_audit(
         sch_semantic_issue_count=len(sch_semantic_findings),
         thermal_mcad_issue_count=len(thermal_mcad_findings),
         team_rule_issue_count=len(team_rule_findings),
+        analog_dfm_issue_count=len(analog_dfm_findings),
+        pitfall_issue_count=len(pitfall_findings),
         team_rules_applied=(
             active_team_rules.source_path or active_team_rules.team_name or "inline_team_rules"
             if active_team_rules is not None
             else None
         ),
+        engineer_profile_applied=(resolved_profile.profile_name if resolved_profile is not None else None),
+        profile_focus=profile_focus,
         confirmed_critical_count=confirmed_crit,
         needs_manual_check_count=manual_cnt,
         bringup_ready=(confirmed_crit == 0),

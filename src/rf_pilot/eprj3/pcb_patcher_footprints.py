@@ -197,22 +197,9 @@ class _PassiveAndIcPatcherMixin:
         }
 
     def _board_outline_polygon(self) -> Any:
-        from shapely.geometry import LineString, box
-        from shapely.ops import polygonize, unary_union
+        from ..engine.outline_geom import build_board_outline_polygon
 
-        if not self.doc.board_outline:
-            return None
-        segs = [LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)]) for ln in self.doc.board_outline]
-        polys = list(polygonize(segs))
-        if polys:
-            u = unary_union(polys)
-            if not u.is_empty:
-                return u
-        xs = [ln.start_x for ln in self.doc.board_outline] + [ln.end_x for ln in self.doc.board_outline]
-        ys = [ln.start_y for ln in self.doc.board_outline] + [ln.end_y for ln in self.doc.board_outline]
-        if xs and ys and (max(xs) > min(xs)) and (max(ys) > min(ys)):
-            return box(min(xs), min(ys), max(xs), max(ys))
-        return None
+        return build_board_outline_polygon(self.doc)
 
     def find_free_placement(
         self,

@@ -30,11 +30,14 @@ from rf_pilot.eprj3.sch_parser import find_esch2_files, parse_esch2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
 from rf_pilot.engine.bus_timing import audit_highspeed_bus_timing
 from rf_pilot.engine.circuit_digest import extract_circuit_digest
+from rf_pilot.engine.circuit_sim import simulate_circuit_bode as engine_simulate_circuit_bode
 from rf_pilot.engine.cross_pkg_upgrade import upgrade_mcu_cross_package as engine_upgrade_mcu_cross_package
 from rf_pilot.engine.datasheet_ingest import ingest_mcu_datasheet, list_builtin_mcu_profiles
+from rf_pilot.engine.dfm_thermal_fixer import apply_dfm_and_thermal_fix as engine_apply_dfm_and_thermal_fix
 from rf_pilot.engine.diff_pair import analyze_diff_pair, apply_diff_pair_optimization
 from rf_pilot.engine.fixer import apply_rf_optimization
 from rf_pilot.engine.fw_pinmux_sync import sync_firmware_pinmux as engine_sync_firmware_pinmux
+from rf_pilot.engine.lab_diagnostics import diagnose_lab_symptom as engine_diagnose_lab_symptom
 from rf_pilot.engine.layout_router import (
     _resolve_epcb2_path,
     relocate_and_route_pcb as engine_relocate_and_route_pcb,
@@ -51,6 +54,7 @@ from rf_pilot.engine.interface_expansion import (
 from rf_pilot.engine.manufacturing import export_manufacturing_pack as engine_export_manufacturing_pack
 from rf_pilot.engine.mcu_swap import evaluate_mcu_swap as engine_evaluate_mcu_swap
 from rf_pilot.engine.pdn_impedance import analyze_pdn_impedance as engine_analyze_pdn_impedance
+from rf_pilot.engine.pitfall_memory import manage_pitfall_memory as engine_manage_pitfall_memory
 from rf_pilot.engine.pmic_audit import audit_pmic_and_bga_power
 from rf_pilot.engine.power_topology import (
     execute_power_topology_swap as engine_execute_power_topology_swap,
@@ -482,11 +486,16 @@ def extract_circuit_digest_json(project_path: str) -> dict[str, Any]:
     return extract_circuit_digest(doc)
 
 
-def preflight_check_json(project_path: str, output_dir: str | None = None) -> dict[str, Any]:
+def preflight_check_json(
+    project_path: str,
+    output_dir: str | None = None,
+    engineer_profile: str | None = None,
+    fast_scan: bool = False,
+) -> dict[str, Any]:
     """Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit and optionally write SVG report.html."""
     files = find_epcb2_files(project_path)
     doc = parse_epcb2(files[0])
-    rep = run_preflight_audit(doc)
+    rep = run_preflight_audit(doc, engineer_profile=engineer_profile, fast_scan=fast_scan)
     data = rep.to_dict()
     if output_dir:
         out_p = Path(output_dir)
@@ -1432,7 +1441,161 @@ def analyze_pdn_impedance_json(
         return enrich_tool_response_with_recovery("analyze_pdn_impedance", {"ok": False, "error": str(exc)})
 
 
-# Register all 38 MCP tools from the Single Source of Truth (`rf_pilot.tool_registry`)
+def manage_pitfall_memory_json(
+    action: str = "list",
+    query: str = "",
+    pitfall_id: str = "",
+    pitfall_data: dict[str, Any] | None = None,
+    profile: str | None = None,
+    profile_data: dict[str, Any] | None = None,
+    profile_name: str = "",
+    project_path: str = "",
+    scope: str = "project",
+    category: str = "",
+    tag: str = "",
+    severity: str = "",
+    top_k: int = 5,
+    fast_scan: bool = False,
+    include_disabled: bool = False,
+) -> dict[str, Any]:
+    """Manage evolvable hardware pitfall memory (YAML rules + BM25 search + board audit) and data-driven custom engineer profiles (#39)."""
+    try:
+        res = engine_manage_pitfall_memory(
+            action=action,
+            query=query,
+            pitfall_id=pitfall_id,
+            pitfall_data=pitfall_data,
+            profile=profile,
+            profile_data=profile_data,
+            profile_name=profile_name,
+            project_path=(project_path or None),
+            scope=scope,
+            category=category,
+            tag=tag,
+            severity=severity,
+            top_k=top_k,
+            fast_scan=fast_scan,
+            include_disabled=include_disabled,
+        )
+        return enrich_tool_response_with_recovery("manage_pitfall_memory", res)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return enrich_tool_response_with_recovery("manage_pitfall_memory", {"ok": False, "error": str(exc)})
+
+
+def diagnose_lab_symptom_json(
+    project_path: str = "",
+    symptom_text: str = "",
+    touchstone_path: str = "",
+    scope_csv_path: str = "",
+    waveform_image_path: str = "",
+    target_freq_ghz: float | None = None,
+    volts_per_div: float | None = None,
+    time_per_div_s: float | None = None,
+    freq_start_ghz: float | None = None,
+    freq_stop_ghz: float | None = None,
+    observed_metrics: dict[str, Any] | None = None,
+    output_dir: str = "",
+) -> dict[str, Any]:
+    """Attribute lab bench symptoms, VNA .s1p/.s2p, oscilloscope CSVs, or waveform images to PCB nets, suspect parts, and ECO proposals (#40)."""
+    try:
+        res = engine_diagnose_lab_symptom(
+            project_path=(project_path or None),
+            symptom_text=symptom_text,
+            touchstone_path=(touchstone_path or None),
+            scope_csv_path=(scope_csv_path or None),
+            waveform_image_path=(waveform_image_path or None),
+            target_freq_ghz=target_freq_ghz,
+            volts_per_div=volts_per_div,
+            time_per_div_s=time_per_div_s,
+            freq_start_ghz=freq_start_ghz,
+            freq_stop_ghz=freq_stop_ghz,
+            observed_metrics=observed_metrics,
+            out_dir=(output_dir or None),
+        )
+        return enrich_tool_response_with_recovery("diagnose_lab_symptom", res)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return enrich_tool_response_with_recovery("diagnose_lab_symptom", {"ok": False, "error": str(exc)})
+
+
+def simulate_circuit_bode_json(
+    project_path: str = "",
+    netlist: list[dict[str, Any]] | None = None,
+    modified_netlist: list[dict[str, Any]] | None = None,
+    input_net: str = "",
+    output_net: str = "",
+    value_overrides: dict[str, Any] | None = None,
+    f_start_hz: float | None = None,
+    f_stop_hz: float | None = None,
+    num_points: int = 301,
+    source_impedance_ohm: float | None = None,
+    load_impedance_ohm: float | None = None,
+    inductor_q: float | None = None,
+    capacitor_esr_ohm: float | None = None,
+    use_spice: str = "auto",
+    output_dir: str = "",
+    title: str = "",
+) -> dict[str, Any]:
+    """Run pure-Python MNA/ABCD filter & op-amp Bode magnitude/phase simulation (Before vs After) with optional ngspice/LTspice .cir bridge (#41)."""
+    try:
+        res = engine_simulate_circuit_bode(
+            project_path=(project_path or None),
+            netlist=netlist,
+            modified_netlist=modified_netlist,
+            input_net=(input_net or None),
+            output_net=(output_net or None),
+            value_overrides=value_overrides,
+            f_start_hz=f_start_hz,
+            f_stop_hz=f_stop_hz,
+            num_points=num_points,
+            source_impedance_ohm=source_impedance_ohm,
+            load_impedance_ohm=load_impedance_ohm,
+            inductor_q=inductor_q,
+            capacitor_esr_ohm=capacitor_esr_ohm,
+            use_spice=use_spice,
+            out_dir=(output_dir or None),
+            title=(title or None),
+        )
+        return enrich_tool_response_with_recovery("simulate_circuit_bode", res)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return enrich_tool_response_with_recovery("simulate_circuit_bode", {"ok": False, "error": str(exc)})
+
+
+def apply_dfm_and_thermal_fix_json(
+    project_path: str,
+    actions: list[str] | None = None,
+    target_designators: list[str] | None = None,
+    via_pitch_mil: float = 45.0,
+    via_drill_mil: float = 11.811,
+    via_dia_mil: float = 20.0,
+    antipad_clearance_mil: float = 12.0,
+    opamp_follower_spec: dict[str, Any] | None = None,
+    output_dir: str = "",
+    confirmed: bool = False,
+    run_self_heal: bool = True,
+    run_lceda_validation: bool = False,
+) -> dict[str, Any]:
+    """HITL confirmation-gated DFM, Antipad, Thermal Via Array & L1 Analog Patch executor with unified self-heal gate and Before/After SVG report (#42)."""
+    try:
+        res = engine_apply_dfm_and_thermal_fix(
+            project_path=project_path,
+            actions=actions,
+            target_designators=target_designators,
+            via_pitch_mil=via_pitch_mil,
+            via_drill_mil=via_drill_mil,
+            via_dia_mil=via_dia_mil,
+            antipad_clearance_mil=antipad_clearance_mil,
+            opamp_follower_spec=opamp_follower_spec,
+            out_dir=(output_dir or None),
+            confirmed=confirmed,
+            run_self_heal=run_self_heal,
+            run_lceda_validation=run_lceda_validation,
+        )
+        return enrich_tool_response_with_recovery("apply_dfm_and_thermal_fix", res)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return enrich_tool_response_with_recovery("apply_dfm_and_thermal_fix", {"ok": False, "error": str(exc)})
+
+
+# Register all 42 MCP tools from the Single Source of Truth (`rf_pilot.tool_registry`)
 # and bind backward-compatible module-level `mcp_<tool_name>` callables.
 from rf_pilot.tool_registry import register_mcp_tools as _register_mcp_tools
 

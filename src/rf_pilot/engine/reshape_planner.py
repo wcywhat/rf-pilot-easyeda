@@ -838,13 +838,31 @@ def plan_board_reshape(
     )
 
     plan_dict = plan.to_dict()
+    try:
+        from .lcsc_pricing import enrich_reshape_items_with_lcsc_pricing, format_eco_pricing_markdown
+
+        pricing_summary = enrich_reshape_items_with_lcsc_pricing(
+            plan_dict["items"],
+            board_qty=5,
+            allow_live=bool(allow_live_lcsc_lookup),
+            session_id=resolved_sid,
+        )
+        plan_dict["lcsc_pricing_summary"] = pricing_summary
+        pricing_md = format_eco_pricing_markdown(plan_dict["items"], pricing_summary)
+    except (ValueError, TypeError, OSError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("LCSC pricing enrichment skipped: %s", exc)
+        pricing_md = ""
+
     if output_dir is not None:
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
         plan_json_path = out_root / "reshape_plan.json"
         plan_md_path = out_root / "reshape_plan.md"
         plan_json_path.write_text(json.dumps(plan_dict, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
-        plan_md_path.write_text(_render_plan_markdown(plan), encoding="utf-8", newline="\n")
+        md_body = _render_plan_markdown(plan)
+        if pricing_md:
+            md_body = md_body.rstrip() + "\n\n" + pricing_md.strip() + "\n"
+        plan_md_path.write_text(md_body, encoding="utf-8", newline="\n")
         plan_dict["plan_json_path"] = str(plan_json_path)
         plan_dict["plan_markdown_path"] = str(plan_md_path)
         # Optional rich HTML hook (implemented in Milestone M4)
