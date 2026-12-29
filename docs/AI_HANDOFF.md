@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（356 项测试；38 个 MCP/Agent/CLI 100% 对称工具；103 条前置体检 + 6 条 PDN/固件协同规则 = 109 条；全仓 `pyflakes = 0`）
+## 二、当前已完成的核心架构与功能（357 项测试实机全绿；38 个 MCP/Agent/CLI 100% 对称工具；103 条前置体检 + 6 条 PDN/固件协同规则 = 109 条；全仓 `pyflakes = 0`）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -61,7 +61,7 @@
 ## 三、新 AI 接手后的标准验证命令
 
 ```powershell
-# 1. 跑全套 356 项自动化与实机测试（无 lceda-pro 时实机项自动 skip；离线 329 passed, 27 skipped, 0 failed）
+# 1. 跑全套 357 项自动化与实机测试（主力机 lceda-pro 实机 357 passed, 0 skipped, 0 failed；无 lceda-pro 时离线 330 passed, 27 skipped, 0 failed）
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q
 
 # 1b. 一键生成零构建 7 标签页离线交互式 HTML5+SVG+JS 评委展示页（不改动 cases/）
@@ -84,7 +84,7 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   - **全仓 `pytest`（231 项）**：230 通过、1 跳过（需打开客户端窗口）、0 失败（含 2 项无头 `lceda-pro` 瞬时加载超时单跑复测通过）。
 - **2026-12-24 实机结果**：在备份 `STM32_to_ESP32-S3-WROOM-1-N16R8.eprj3` 上同时加 OLED（`C42391438`）与蓝光 LED（`C72041`），`real_lcsc_sync=True`、`format=0`、`ERC=0`、原生 `DRC total=0`；随后真实导出 Gerber ZIP（17 个文件）与 STEP。
 - **全仓 `pytest`（含实机，约 14～17 分钟）**：219 项中 218 通过、1 跳过（需打开客户端窗口）、0 失败（2026-12-25 单独运行）。实机测试期间不要并行其他重任务：曾因同时跑别的测试导致跨封装实机项超时失败，单独重跑即通过。
-- **`LEADERBOARD.md` 未刷新**：现有成绩是 Antigravity 宿主在 `47a0a60` 上跑的，代码已变，需在该宿主重新跑 Cases 1–3 后归档，不能沿用或代跑。
+- **~~`LEADERBOARD.md` 未刷新~~（已于第十节实机刷新）**：旧 `47a0a60` 成绩已由 Google Antigravity MCP 宿主在最终代码提交 `707740b` 上实机重跑 Cases 1–3 并完成归档。
 - **修掉的真实缺陷**：
   1. 摆件只避焊盘、不避器件本体，曾把 LED 放到 ESP32 模组底下而 DRC 仍为 0。现在用封装 48 层外形（`footprint_shape_bboxes` / `component_body_box`）避障，电源岛选址同步处理；
   2. 生产包门禁在 DRC 没跑成时照样放行，已改为拦截；
@@ -118,7 +118,7 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 
 ## 五、后续待推进的高价值事项（供下一棒 AI 接力）
 
-1. **点亮多厂商大模型兼容性排行榜（`benchmarks/LEADERBOARD.md`）**：当前代码底座已锁定，配置 DeepSeek / 豆包（Volcengine Ark）/ 通义千问 / Kimi / GLM 的 `.env` API Key 或本地 Ollama 后，运行 `rf-pilot bench --vendors configured --out benchmarks`（或在 Trae / Claude Code / Cursor 宿主跑完后运行 `rf-pilot archive-host-bench`）将通过厂商数从 `1 / 12` 提升至 `4~6 / 12`。
+1. **点亮多厂商大模型兼容性排行榜（`benchmarks/LEADERBOARD.md`）**：当前代码底座已锁定（Google Antigravity MCP 宿主已于 `707740b` 完成真实实机刷新），配置 DeepSeek / 豆包（Volcengine Ark）/ 通义千问 / Kimi / GLM 的 `.env` API Key 或本地 Ollama 后，运行 `rf-pilot bench --vendors configured --out benchmarks`（或在 Trae / Claude Code / Cursor 宿主跑完后运行 `rf-pilot archive-host-bench`）将通过厂商数从 `1 / 12` 提升至 `4~6 / 12`。
 2. **补充视觉截图与实机演示视频**：将 `report_reshape_plan.html`、改版前后 SVG 对比图及嘉立创客户端飞镜头高亮/实时重塑录屏放入文档与赛事提交页。
 3. **实物 PCB 打样回板测试（2027-01）**：嘉立创打样改版前后对比板，补充上电与 VNA $S_{11}/S_{21}$ 实测数据。
 
@@ -144,7 +144,7 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 
 ## 八、Wave-2 收尾开发与双独立红军对抗验签记录（`wip/wave2-handoff`，纯 Python 离线开发完成）
 
-- **交付状态**：全部 5 大 Wave-2 深度工程防线模块落地完毕，MCP / CLI / `agent/orchestrator.py` / `agent/recovery_hints.py` 扩展至 **38 个工具（100% Schema 对齐）**，全仓 **334 项测试**在离线无 `lceda-pro` 环境实测 **`307 passed, 27 skipped, 0 failed`**（`cases/` 零修改；6 大 Wave-2 新模块 `pyflakes` `0` 警告、`0` 静默 `except Exception: pass`）。待主力机拉回后跑 15 块野生板 + `lceda-pro` 实机终审，再合入 `main`。
+- **交付状态**：全部 5 大 Wave-2 深度工程防线模块落地完毕，MCP / CLI / `agent/orchestrator.py` / `agent/recovery_hints.py` 扩展至 **38 个工具（100% Schema 对齐）**，Wave-2 离线阶段全仓 **334 项测试**实测 **`307 passed, 27 skipped, 0 failed`**（`cases/` 零修改；6 大 Wave-2 新模块 `pyflakes` `0` 警告、`0` 静默 `except Exception: pass`）。（后续 15 块野生板回归与 `lceda-pro` 实机终审已于第十节在主力机全部签收通过。）
 - **Wave-2 五大核心模块与新增工具（#35–#38）**：
   1. `src/rf_pilot/engine/supply_chain_alt.py` + MCP `#35 find_alternative_part`（CLI `rf-pilot find-alt`）：Class-II/III MLCC 直流偏压有效容值降额物理模型（`MLCC_DC_BIAS_DERATING_CRITICAL`）与已验证嘉立创基础库/精确脚位芯片替料检索；
   2. `src/rf_pilot/engine/pdn_impedance.py` + MCP `#38 analyze_pdn_impedance`（CLI `rf-pilot pdn-analyze`）：10 kHz–500 MHz 频域 PDN 目标阻抗求解、反谐振尖峰定位（`PDN_ANTI_RESONANCE_SPIKE` / `PDN_TARGET_IMPEDANCE_EXCEEDED`）、真实嘉立创基础库退耦方案合成及纯 Python SVG/PNG 渲染（`render_pdn_png`）；
@@ -163,7 +163,7 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
 
 ## 九、Wave-3 离线架构瘦身、工程闭环补齐与双线独立红军 `P0=0 / P1=0` 终审签收记录（`wip/wave3-done`）
 
-- **交付状态**：基于 `checkpoint/wave2-done` (`6f25336`) 在 `wip/wave3-done` 分支纯 Python 离线完成全部 Wave-3 & Wave-3.5 架构重构、高 ROI 工程闭环补齐、7 标签页 Showcase 2.0 升级与双线独立红军多轮对抗复审；全仓 **355 项测试**在离线无 `lceda-pro` 环境实测 **`328 passed, 27 skipped, 0 failed`**（`cases/`、`benchmarks/LEADERBOARD.md`、`pyproject.toml` 零改动；**全仓 `pyflakes src tests = 0`**、`0` 业务静默 `except: pass`、`0` `SyntaxWarning`）。
+- **交付状态**：基于 `checkpoint/wave2-done` (`6f25336`) 完成全部 Wave-3 & Wave-3.5 架构重构、高 ROI 工程闭环补齐、7 标签页 Showcase 2.0 升级与双线独立红军多轮对抗复审；离线无 `lceda-pro` 环境 **`330 passed, 27 skipped, 0 failed`**，主力机 `lceda-pro` 实机终审已达成全量 **`357 passed, 0 skipped, 0 failed`**（详见第十节；**全仓 `pyflakes src tests = 0`**、`0` 业务静默 `except: pass`、`0` `SyntaxWarning`）。
 - **核心落地清单**：
   1. **4 个超胖老文件拆瘦为薄门面（100% 向后兼容与 monkeypatch 路径保留）**：
      - `src/rf_pilot/eda/lceda_cli.py`：`4,104 → 78` 行（拆出 `lceda_bridge` / `lceda_drc` / `lceda_lcsc` / `lceda_live_canvas` / `lceda_live_sch` / `lceda_live_sch_js`）
@@ -183,8 +183,19 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
      - 拆分 `src/rf_pilot/engine/reshape_planner.py`（`2,400 → 879` 行）+ `reshape_executor.py`（`1,682` 行，动态经 `reshape_planner` 保留全部 `monkeypatch` 钩子）并将 `verify_post_mcu_swap_convergence` 归位 `mcu_swap.py`；
      - 打通 `execute_board_reshape(..., firmware_path=...)` / MCP / `rf-pilot reshape-apply --firmware`：GPIO 重映射后自动非破坏式调用 `sync_firmware_pinmux` 输出 `git apply` 兼容 `pinmux_diff.patch` 与 `board_pins.h`；
      - 清零 `team_rules.py` / `preflight.py` 遗留 P2：`FILL` 铜皮（含 `fill.width > 0` 扩边、空白网名过滤与畸形几何容错）纳入异网间距审计、超 4000 图元密集层输出 `WARNING` 日志并附带结构化 `INFO` `min_space_mil_skipped_dense` 发现、`preflight.py` 串/并行双路径单次计算并复用 `ThermalAuditReport` 消除重复热阻求解。
-- **主力机接回后的实机收尾清单**：
-  1. 从 `wip/wave3-done`（或 `wave2-3-done.bundle`）恢复分支并跑全仓实机 `pytest -q`（激活全部 27 项 `lceda-pro` 测试）；
-  2. 跑 15 块野生开源真板回归与 `scripts/verify_live_reshape.py` 实机闭环；
-  3. 同步本机全局技能目录 `C:\Users\Lenovo\...` 的精简 `SKILL.md` + `references/`；
-  4. 实机刷新 `benchmarks/LEADERBOARD.md` 后再合并 `wip/wave3-done` 至 `main`。
+- **主力机实机收尾状态**：原 4 项收尾清单已于下方第十节在主力机全部实机签收完成。
+
+---
+
+## 十、主力机实机终审签收记录（Wave-2 / Wave-3 / Wave-3.5 全量闭环，commit `707740b`）
+
+- **全仓实机 `pytest` 与 `verify_live_reshape.py` 签收**：
+  - 主力机 `lceda-pro` 实机全量测试通过：**`357 passed, 0 skipped, 0 failed`**（全部 27 项嘉立创EDA 实机测试 100% 激活并通过；无客户端离线环境 `330 passed, 27 skipped, 0 failed`）。
+  - `scripts/verify_live_reshape.py` 100% PASS（`format=0`、`ERC=0`、`DRC=0`、`Connection Error=0`）。
+  - `Gemini Neon (XHigh)` 首席红军对主力机实机加固与性能优化 Diff 二次复核签收：`P0=0, P1=0, P2=0`（`VERDICT: APPROVED`）。
+- **15 块野生开源真板 Wave-2 / Wave-3 全量回归**：
+  - 覆盖 72 页原理图 `x86_pc`、34 页 1,060 器件 `H610`（经 `pi_emc.py` + `sch_semantic_graph.py` 字节预筛与 `preflight.py` 4 线程 GIL 减争优化，全板预检耗时由 `28.34s` 降至 **`19.41s`**）与 8 层 497 器件 `RK3566`（耗时 **`2.88s`**）；
+  - 实测 **15/15 零崩溃、0 误报 `CRITICAL`**，真实检出 **10 处 `MLCC_DC_BIAS_DERATING_CRITICAL`** 直流偏压降容隐患；`rfpilot.rules.example.yaml` 团队规则本回归验证通过。
+- **7 标签页 Showcase 2.0 发行包验签**：`rf-pilot showcase --out output/showcase_release` 生成 7 标签页离线交互式展示页验签通过（`ok=true`）。
+- **全局 Agent Skill 逐字节同步**：本机全局技能目录 `C:\Users\Lenovo\.gemini\config\skills\rf-pilot-easyeda\` 中的精简 `SKILL.md`（77 行）与 `references/` 已与仓库逐字节同步一致。
+- **`benchmarks/LEADERBOARD.md` 真实实机刷新**：在最终代码提交 `707740b` 上通过 Google Antigravity MCP 宿主真实重跑 Cases 1–3 并完成归档刷新。
