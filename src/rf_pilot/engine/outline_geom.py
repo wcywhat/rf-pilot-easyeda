@@ -253,6 +253,24 @@ def build_board_outline_polygon(
     Preserves circular, rounded-rectangle, L-shaped, U-notched, and interior-cutout geometries faithfully.
     Falls back to a bounding `box(...)` ONLY when outline segments are completely unclosed/degenerate.
     """
+    cache_key = (
+        len(doc.board_outline),
+        len(doc.compacted_records),
+        round(float(snap_tol_mil), 4),
+        doc.board_outline[0].id if doc.board_outline else "",
+        doc.board_outline[-1].id if doc.board_outline else "",
+    )
+    cached = getattr(doc, "_rfp_outline_geom_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+        return cached[1]
+
+    def _store_and_return(res: Polygon | None) -> Polygon | None:
+        try:
+            setattr(doc, "_rfp_outline_geom_cache", (cache_key, res))
+        except AttributeError:
+            pass
+        return res
+
     closed_polys: list[Polygon] = []
     open_seg_coords: list[list[tuple[float, float]]] = []
     all_xs: list[float] = []
@@ -279,7 +297,7 @@ def build_board_outline_polygon(
             closed_polys.extend(_extract_polygons(g, min_area=1.0))
         combined = _combine_outline_polygons(closed_polys)
         if combined is not None:
-            return combined
+            return _store_and_return(combined)
 
     # 1. Inspect compacted Layer-11 / BOARD_OUTLINE `POLY` and `ARC` records.
     poly_rec_ids: set[str] = set()
@@ -362,15 +380,15 @@ def build_board_outline_polygon(
 
     combined = _combine_outline_polygons(closed_polys)
     if combined is not None:
-        return combined
+        return _store_and_return(combined)
 
     # 4. Last-resort fallback ONLY when segments are completely unclosed / degenerate
     if all_xs and all_ys:
         min_x, max_x = min(all_xs), max(all_xs)
         min_y, max_y = min(all_ys), max(all_ys)
         if (max_x - min_x) > 1.0 and (max_y - min_y) > 1.0:
-            return box(min_x, min_y, max_x, max_y)
-    return None
+            return _store_and_return(box(min_x, min_y, max_x, max_y))
+    return _store_and_return(None)
 
 
 def safe_inset_board_polygon(board_poly: Polygon, inset_mil: float) -> Polygon:

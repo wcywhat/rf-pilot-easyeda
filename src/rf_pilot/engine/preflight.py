@@ -1868,6 +1868,25 @@ def run_preflight_audit(
     ]
 
     from .board_surgery import audit_mcu_pinmux_traps
+    from .team_rules import audit_team_rules_for_preflight, resolve_team_rules_for_doc
+    from .analog_dfm_audit import run_analog_rf_dfm_audit
+    from .pitfall_memory import (
+        apply_profile_to_findings,
+        audit_board_pitfalls,
+        build_profile_focus_metadata,
+        resolve_engineer_profile,
+    )
+
+    active_team_rules = resolve_team_rules_for_doc(doc, team_rules=team_rules, team_rules_path=team_rules_path)
+    effective_profile_spec: str | list[str] | None = engineer_profile
+    if not effective_profile_spec and active_team_rules is not None and active_team_rules.engineer_profile:
+        effective_profile_spec = list(active_team_rules.engineer_profile)
+    proj_dir_hint = getattr(doc, "source_path", None)
+    resolved_profile = (
+        resolve_engineer_profile(effective_profile_spec, project_path=proj_dir_hint)
+        if effective_profile_spec
+        else None
+    )
 
     # On large multi-hundred-component boards (>= 200 components), pre-build pour geometries in parallel
     # and overlap _check_copper_connectivity + IR-drop + grounding/SI + bus timing across GEOS C++ worker threads.
@@ -1904,6 +1923,14 @@ def run_preflight_audit(
             diff_findings = _check_differential_pairs(doc)
             layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
             overlap_findings = _check_component_body_overlap(doc)
+            raw_analog_dfm = run_analog_rf_dfm_audit(doc)
+            raw_pitfalls = audit_board_pitfalls(
+                doc,
+                project_path=proj_dir_hint,
+                profile=resolved_profile.profile_name if resolved_profile is not None else None,
+                fast_scan=False,
+                include_pinout_audit=True,
+            )
 
             nets_checked, inner_conn_findings = fut_conn.result()
             ir_issues = fut_ir.result()
@@ -1963,6 +1990,14 @@ def run_preflight_audit(
         raw_pmic = check_pmic_and_bga_power(doc, pad_to_comp)
         raw_sch_sem = check_schematic_semantics_for_preflight(doc)
         raw_thm, base_thermal_rep = check_thermal_mcad_for_preflight_with_report(doc)
+        raw_analog_dfm = run_analog_rf_dfm_audit(doc)
+        raw_pitfalls = audit_board_pitfalls(
+            doc,
+            project_path=proj_dir_hint,
+            profile=resolved_profile.profile_name if resolved_profile is not None else None,
+            fast_scan=False,
+            include_pinout_audit=True,
+        )
 
     pi_emc_findings = [
         PreflightFinding(
@@ -2019,16 +2054,6 @@ def run_preflight_audit(
     sch_semantic_findings = _convert_issues(raw_sch_sem)
     thermal_mcad_findings = _convert_issues(raw_thm)
 
-    from .team_rules import audit_team_rules_for_preflight, resolve_team_rules_for_doc
-    from .analog_dfm_audit import run_analog_rf_dfm_audit
-    from .pitfall_memory import (
-        apply_profile_to_findings,
-        audit_board_pitfalls,
-        build_profile_focus_metadata,
-        resolve_engineer_profile,
-    )
-
-    active_team_rules = resolve_team_rules_for_doc(doc, team_rules=team_rules, team_rules_path=team_rules_path)
     raw_team = (
         audit_team_rules_for_preflight(
             doc,
@@ -2040,26 +2065,7 @@ def run_preflight_audit(
         else []
     )
     team_rule_findings = _convert_issues(raw_team)
-
-    effective_profile_spec: str | list[str] | None = engineer_profile
-    if not effective_profile_spec and active_team_rules is not None and active_team_rules.engineer_profile:
-        effective_profile_spec = list(active_team_rules.engineer_profile)
-    proj_dir_hint = getattr(doc, "source_path", None)
-    resolved_profile = (
-        resolve_engineer_profile(effective_profile_spec, project_path=proj_dir_hint)
-        if effective_profile_spec
-        else None
-    )
-
-    raw_analog_dfm = run_analog_rf_dfm_audit(doc)
     analog_dfm_findings = _convert_issues(raw_analog_dfm)
-    raw_pitfalls = audit_board_pitfalls(
-        doc,
-        project_path=proj_dir_hint,
-        profile=resolved_profile.profile_name if resolved_profile is not None else None,
-        fast_scan=False,
-        include_pinout_audit=True,
-    )
     pitfall_findings = _convert_issues(raw_pitfalls)
 
     all_findings = (

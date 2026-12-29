@@ -879,8 +879,16 @@ def _eval_pitfall_entry(
                 out.append(_hit(e, f"CH340 3.3V供电V3未短接：{des} 由 {vcc_net} 供电但 V3 为 '{v3_net or '悬空'}'，3.3V 模式 V3 必须直连 3.3V。", "CONFIRMED", des=[des], net=v3_net or vcc_net, loc=loc, extra={"vcc_v": vcc_v, "v3_net": v3_net}))
 
     elif cond == "usb_typec_cc_pulldown":
-        pd_re = re.compile(r"(?i)(?:FUSB302|CH224|TPS6598|CYPD|TUSB320|STUSB4500|HUSB238|LDR602)")
-        for cid, _, des, _, _, loc in active:
+        pd_re = re.compile(
+            r"(?i)(?:FUSB30[23]|CH224|TPS659|TPS257|CYPD|TUSB32|STUSB|HUSB|LDR6|PTN5150|IP2721|WUSB3801|CC1608|TCPC|SC200|PD.?CTRL)"
+        )
+        conn_re = re.compile(r"(?i)(?:TYPE.?C|USB.?C|USBC|RECEPT|CONN|JACK|PORT)")
+        for cid, comp, des, pblob, _, loc in active:
+            if pd_re.search(pblob):
+                continue
+            des_u = des.upper()
+            if des_u.startswith("U") and not conn_re.search(pblob):
+                continue
             pins = cp.get(cid, {})
             c1p, c1n = _find_pin(cid, doc, pins, ("CC1",))
             c2p, c2n = _find_pin(cid, doc, pins, ("CC2",))
@@ -889,7 +897,19 @@ def _eval_pitfall_entry(
             if c1n and c2n and c1n.upper() == c2n.upper():
                 out.append(_hit(e, f"USB Type-C CC1/CC2 短接违规：{des} 的 CC1 与 CC2 共用网络 '{c1n}'，双头 C-to-C 线将无 5V 输出，必须各自独立接 5.1kΩ 下拉。", "CONFIRMED", des=[des], net=c1n, loc=loc, extra={"cc1_net": c1n, "cc2_net": c2n}))
                 continue
-            if any(pd_re.search(_part_blob(doc.components[o])) for n in (c1n, c2n) if n for o in n2c.get(n, ()) if o in doc.components and o != cid):
+            if any(
+                pd_re.search(_part_blob(doc.components[o]))
+                or (
+                    not _is_passive(doc.components[o], _part_blob(doc.components[o]), "R")
+                    and not _is_passive(doc.components[o], _part_blob(doc.components[o]), "C")
+                    and len(cp.get(o, {})) >= 8
+                    and any(str(pi.get("name") or "").strip().upper() in ("CC1", "CC2") for pi in doc.component_pin_meta.get(o, {}).values())
+                )
+                for n in (c1n, c2n)
+                if n
+                for o in n2c.get(n, ())
+                if o in doc.components and o != cid and not _is_dnp(doc.components[o])
+            ):
                 continue
             missing = [f"{lbl}(悬空)" if not net else f"{lbl}('{net}' 无 5.1kΩ 下拉)" for lbl, net in (("CC1", c1n), ("CC2", c2n)) if not net or not any((r := parse_resistance_ohm(rc)) is not None and 4500.0 <= r <= 5700.0 for rc in _net_passives_to_gnd(net, doc, cp, n2c, "R"))]
             if missing:
@@ -980,6 +1000,46 @@ def _eval_pitfall_entry(
                 out.append(_hit(e, f"分割地磁珠桥接陷阱：{des} 用磁珠连接不同地平面 {' / '.join(gnds)}，高频易引发地弹与 EMI 超标，建议统一地平面或单点 0Ω 桥接。", "CONFIRMED", des=[des], net="/".join(gnds), loc=loc, extra={"ground_domains": gnds}))
 
     elif cond == "decap_asymmetric_thermal":
+        from shapely.geometry import Point, box as shapely_box
+        from rf_pilot.eprj3.geometry import fill_to_geometry, parse_complex_polygon
+
+        lines_by_ln: dict[tuple[int, str], list[tuple[float, float, float, float, float]]] = {}
+        for ln in doc.lines.values():
+            if ln.net_name:
+                lines_by_ln.setdefault((ln.layer_id, ln.net_name.upper()), []).append(
+                    (ln.start_x, ln.start_y, ln.end_x, ln.end_y, float(ln.width))
+                )
+        solid_geoms_by_ln: dict[tuple[int, str], list[tuple[tuple[float, float, float, float], Any]]] = {}
+        for fl in doc.fills.values():
+            if fl.fill_style == 0 and fl.net_name:
+                fg = fill_to_geometry(fl)
+                if (fg is None or fg.is_empty) and len(fl.path) == 4 and all(isinstance(v, (int, float)) for v in fl.path):
+                    x0, y0, x1, y1 = (float(v) for v in fl.path)
+                    fg = shapely_box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                if fg is not None and not fg.is_empty:
+                    solid_geoms_by_ln.setdefault((fl.layer_id, fl.net_name.upper()), []).append((fg.bounds, fg))
+        for pr in doc.pours.values():
+            if pr.net_name and pr.raw and any(k in json.dumps(pr.raw, ensure_ascii=False).upper() for k in ('"DIRECT"', '"SPOKE": FALSE', '"THERMAL": FALSE', "DIRECT_CONNECT")):
+                pg = parse_complex_polygon(pr.path)
+                if pg is not None and not pg.is_empty:
+                    solid_geoms_by_ln.setdefault((pr.layer_id, pr.net_name.upper()), []).append((pg.bounds, pg))
+
+        def _pad_is_direct_solid(p: PadPrimitive) -> bool:
+            if str((p.raw or {}).get("connectMode") or "").upper() == "DIRECT":
+                return True
+            nu = (p.net_name or "").upper()
+            if not nu:
+                return False
+            cands = solid_geoms_by_ln.get((p.layer_id, nu))
+            if not cands:
+                return False
+            pt = Point(p.center_x, p.center_y)
+            for (bx0, by0, bx1, by1), geom in cands:
+                if bx0 <= p.center_x <= bx1 and by0 <= p.center_y <= by1 and geom.contains(pt):
+                    return True
+            return False
+
+        tombstone_hits: list[tuple[str, str, tuple[float, float], list[float], list[bool]]] = []
         for cid, comp, des, pblob, kblob, loc in active:
             if not (_is_passive(comp, pblob, "C") or _is_passive(comp, pblob, "R")) or not re.search(r"(?i)(?<![0-9])(?:0402|0603)(?![0-9])", kblob):
                 continue
@@ -988,14 +1048,27 @@ def _eval_pitfall_entry(
                 continue
             stats = [
                 (
-                    max((ln.width for ln in doc.lines.values() if ln.layer_id == p.layer_id and ln.net_name.upper() == (p.net_name or "").upper() and min(math.hypot(ln.start_x - p.center_x, ln.start_y - p.center_y), math.hypot(ln.end_x - p.center_x, ln.end_y - p.center_y)) <= 20.0), default=0.0),
-                    (p.net_name or "").upper() in solid_by_l.get(p.layer_id, set()),
+                    max(
+                        (
+                            w
+                            for sx, sy, ex, ey, w in lines_by_ln.get((p.layer_id, (p.net_name or "").upper()), ())
+                            if min(math.hypot(sx - p.center_x, sy - p.center_y), math.hypot(ex - p.center_x, ey - p.center_y)) <= 20.0
+                        ),
+                        default=0.0,
+                    ),
+                    _pad_is_direct_solid(p),
                 )
                 for p in pads
             ]
             (w1, s1), (w2, s2) = stats
             if ((s1 != s2) and min(w1 if not s1 else 999.0, w2 if not s2 else 999.0) <= 10.0) or (w1 > 0 and w2 > 0 and max(w1, w2) >= 28.0 and min(w1, w2) <= 8.0 and max(w1, w2) / min(w1, w2) >= 3.5):
-                out.append(_hit(e, f"贴片器件散热不均立碑风险：{des} 两端焊盘铜箔热容严重不对称，回流焊易发生立碑或虚焊，请启用十字花热焊盘。", "CONFIRMED", des=[des], net=pads[0].net_name or pads[1].net_name, loc=loc, extra={"pad_widths_mil": [round(w1, 2), round(w2, 2)], "pad_direct_solid": [s1, s2]}))
+                tombstone_hits.append((des, pads[0].net_name or pads[1].net_name, loc, [round(w1, 2), round(w2, 2)], [s1, s2]))
+        if len(tombstone_hits) <= 3:
+            for des, tnet, loc, pws, pds in tombstone_hits:
+                out.append(_hit(e, f"贴片器件散热不均立碑风险：{des} 两端焊盘铜箔热容严重不对称，回流焊易发生立碑或虚焊，请启用十字花热焊盘。", "CONFIRMED", des=[des], net=tnet, loc=loc, extra={"pad_widths_mil": pws, "pad_direct_solid": pds}))
+        else:
+            all_des = [h[0] for h in tombstone_hits]
+            out.append(_hit(e, f"贴片器件散热不均立碑风险：共 {len(tombstone_hits)} 颗贴片器件（{', '.join(all_des[:6])} 等）两端焊盘铜箔热容严重不对称，建议统一启用十字花热焊盘（DIVERGENCE）。", "CONFIRMED", des=all_des[:10], net=tombstone_hits[0][1], loc=tombstone_hits[0][2], extra={"affected_count": len(tombstone_hits), "affected_designators": all_des[:25]}))
 
     elif cond == "legacy_ldo_mlcc_esr":
         pat, cer_re, dmp_re = e.match_criteria.get("part_regex") or r"(?i)\b(?:AMS1117|LM1117|LD1117|NCP1117)[A-Z0-9-]*\b", re.compile(r"(?i)(?:MLCC|X5R|X7R|X6S|C0G|NP0|CERAMIC)"), re.compile(r"(?i)(?:TANT|ELEC|ALUM|POLYMER|ESR)")
