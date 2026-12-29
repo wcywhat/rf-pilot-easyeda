@@ -1,6 +1,6 @@
 {
-  "git_commit": "d7e3baa",
-  "generated_at_utc": "2026-12-29 12:49:39 UTC",
+  "git_commit": "0c63451",
+  "generated_at_utc": "2026-12-29 13:47:42 UTC",
   "unique_passing_vendors": 1,
   "total_registered_vendors": 12,
   "executed_vendors": [
@@ -19,36 +19,36 @@
       "default_model": "gemini-2.5-flash",
       "ready": false,
       "executed_cases": 3,
-      "model_version": "gemini-antigravity-host",
+      "model_version": "Gemini 3.1 Pro (Antigravity MCP)",
       "access_channel": "宿主:Google Antigravity",
       "commits": [
-        "d7e3baa"
+        "0c63451"
       ],
       "same_current_commit": true,
       "all_3_passed": true,
       "counted_for_leaderboard": true,
-      "total_elapsed_sec": 0.25,
+      "total_elapsed_sec": 79.36,
       "total_tool_calls": 6,
       "cases": {
         "case1_esp32_2g4": {
           "vendor_id": "google",
           "access_mode": "agent_host_mcp",
           "agent_host": "Google Antigravity",
-          "model_name": "gemini-antigravity-host",
-          "model_version": "gemini-antigravity-host",
-          "git_commit": "d7e3baa",
+          "model_name": "Gemini 3.1 Pro (Antigravity MCP)",
+          "model_version": "Gemini 3.1 Pro (Antigravity MCP)",
+          "git_commit": "0c63451",
           "case_id": "case1_esp32_2g4",
           "expected_criteria": "Z0=50Ω±5%, 90°拐角=0, 缝合孔覆盖率>=90%, 写入天线净空 REGION, DRC=0",
           "command": "[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run esp32_2g4_4layer",
-          "turns": 4,
-          "tool_calls_executed": 4,
-          "elapsed_sec": 0.149,
+          "turns": 2,
+          "tool_calls_executed": 2,
+          "elapsed_sec": 26.242,
           "acceptance_passed": true,
           "last_fix_result": {
             "acceptance_passed": true,
-            "patched_project_dir": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case1\\patched_project",
-            "patched_epcb2": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case1\\patched_project\\pcb\\PCB1.epcb2",
-            "report_html": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case1\\report.html",
+            "patched_project_dir": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case1_esp32_2g4\\patched_project",
+            "patched_epcb2": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case1_esp32_2g4\\patched_project\\pcb\\PCB1.epcb2",
+            "report_html": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case1_esp32_2g4\\report.html",
             "before_score": 41,
             "after_score": 100,
             "before_avg_z0": 69.16,
@@ -147,27 +147,44 @@
               }
             ]
           },
-          "last_lceda_validation": null
+          "last_lceda_validation": {
+            "available": true,
+            "format_validate": {
+              "ok": true,
+              "error_count": 0,
+              "warning_count": 0,
+              "by_code": {
+                "REF_UNVERIFIABLE": 1
+              }
+            },
+            "native_drc": {
+              "ran": true,
+              "passed": true,
+              "clearance_error_count": 0,
+              "by_category": {},
+              "summary": "repour=[{'async': True, 'primitiveType': 'Poured', 'pourPrimitiveId': 'pour_l2_gnd', 'pourFills': [{'path': {'complexPolygon': [[109.6, 2.4000000000000057, 'L', 2.40000000000002, 2.4, 2.4, 87.6, 109.59999999999998, 87.6, 109.6, 2.4000000000000057]]}, 'lineWidth': 0, 'fill': True, 'id': 'c1dd8396c118e3f2'}], 'primitiveId': 'pour_l2_gnd', 'layer': 15, 'net': 'GND'}], saved=None, rfLines=5, gndVias=27, clearanceErrors=0, byCategory={}"
+            }
+          }
         },
         "case2_lora_split_gnd": {
           "vendor_id": "google",
           "access_mode": "agent_host_mcp",
           "agent_host": "Google Antigravity",
-          "model_name": "gemini-antigravity-host",
-          "model_version": "gemini-antigravity-host",
-          "git_commit": "d7e3baa",
+          "model_name": "Gemini 3.1 Pro (Antigravity MCP)",
+          "model_version": "Gemini 3.1 Pro (Antigravity MCP)",
+          "git_commit": "0c63451",
           "case_id": "case2_lora_split_gnd",
           "expected_criteria": "检出缺叠层/跨分割/串扰/Stub/并联电感；按 JLC04161H-7628 修至 50Ω±5%, Stub=0, 拐角=0, 覆盖>=90%, DRC=0",
           "command": "[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run lora_subg_split_gnd",
-          "turns": 1,
-          "tool_calls_executed": 1,
-          "elapsed_sec": 0.051,
+          "turns": 2,
+          "tool_calls_executed": 2,
+          "elapsed_sec": 26.242,
           "acceptance_passed": true,
           "last_fix_result": {
             "acceptance_passed": true,
-            "patched_project_dir": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case2\\patched_project",
-            "patched_epcb2": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case2\\patched_project\\pcb\\PCB1.epcb2",
-            "report_html": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case2\\report.html",
+            "patched_project_dir": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case2_lora_split_gnd\\patched_project",
+            "patched_epcb2": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case2_lora_split_gnd\\patched_project\\pcb\\PCB1.epcb2",
+            "report_html": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case2_lora_split_gnd\\report.html",
             "before_score": 14,
             "after_score": 90,
             "before_avg_z0": 73.96,
@@ -299,27 +316,44 @@
               }
             ]
           },
-          "last_lceda_validation": null
+          "last_lceda_validation": {
+            "available": true,
+            "format_validate": {
+              "ok": true,
+              "error_count": 0,
+              "warning_count": 0,
+              "by_code": {
+                "REF_UNVERIFIABLE": 1
+              }
+            },
+            "native_drc": {
+              "ran": true,
+              "passed": true,
+              "clearance_error_count": 0,
+              "by_category": {},
+              "summary": "repour=[{'async': True, 'primitiveType': 'Poured', 'pourPrimitiveId': 'pour_l2_gnd_split', 'pourFills': [{'path': {'complexPolygon': [[117.59999999999998, 87.6, 'L', 117.6, 2.4000000000000057, 2.40000000000002, 2.4, 2.4, 87.60000000000001, 117.59999999999998, 87.6], [53, 52.41, 'L', 46, 52.41, 'ARC', 90, 45.59, 52, 'L', 45.59, 38, 'ARC', 90, 46, 37.59, 'L', 53, 37.59, 'ARC', 90, 53.41, 38, 'L', 53.41, 52, 'ARC', 90, 53, 52.41]]}, 'lineWidth': 0, 'fill': True, 'id': '97b46a91dfc51e17'}], 'primitiveId': 'pour_l2_gnd_split', 'layer': 15, 'net': 'GND'}], saved=None, rfLines=5, gndVias=24, clearanceErrors=0, byCategory={}"
+            }
+          }
         },
         "case3_usb_diff_90r": {
           "vendor_id": "google",
           "access_mode": "agent_host_mcp",
           "agent_host": "Google Antigravity",
-          "model_name": "gemini-antigravity-host",
-          "model_version": "gemini-antigravity-host",
-          "git_commit": "d7e3baa",
+          "model_name": "Gemini 3.1 Pro (Antigravity MCP)",
+          "model_version": "Gemini 3.1 Pro (Antigravity MCP)",
+          "git_commit": "0c63451",
           "case_id": "case3_usb_diff_90r",
           "expected_criteria": "差分阻抗 Zdiff=90Ω±5%, 换层过孔漏伴随回流地孔=0, DRC=0",
           "command": "[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run usb_hs_diff_4layer",
-          "turns": 1,
-          "tool_calls_executed": 1,
-          "elapsed_sec": 0.048,
+          "turns": 2,
+          "tool_calls_executed": 2,
+          "elapsed_sec": 26.871,
           "acceptance_passed": true,
           "last_fix_result": {
             "acceptance_passed": true,
-            "patched_project_dir": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case3\\patched_project",
-            "patched_epcb2": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case3\\patched_project\\pcb\\PCB1.epcb2",
-            "report_html": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\antigravity_bench_d7e3baa\\case3\\report.html",
+            "patched_project_dir": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case3_usb_diff_90r\\patched_project",
+            "patched_epcb2": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case3_usb_diff_90r\\patched_project\\pcb\\PCB1.epcb2",
+            "report_html": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case3_usb_diff_90r\\report.html",
             "before_zdiff_ohm": 151.9,
             "after_zdiff_ohm": 89.99,
             "after_zdiff_error_pct": 0.01,
@@ -337,7 +371,24 @@
             "before_score": 45,
             "after_score": 100
           },
-          "last_lceda_validation": null
+          "last_lceda_validation": {
+            "available": true,
+            "format_validate": {
+              "ok": true,
+              "error_count": 0,
+              "warning_count": 0,
+              "by_code": {
+                "REF_UNVERIFIABLE": 1
+              }
+            },
+            "native_drc": {
+              "ran": true,
+              "passed": true,
+              "clearance_error_count": 0,
+              "by_category": {},
+              "summary": "repour=[{'async': True, 'primitiveType': 'Poured', 'pourPrimitiveId': 'pour_l2_gnd', 'pourFills': [{'path': {'complexPolygon': [[137.59999999999997, 77.6, 'L', 137.6, 2.4000000000000057, 2.400000000000034, 2.4, 2.4, 77.60000000000001, 137.59999999999997, 77.6], [80.86959514700897, 37.30432388239281, 'ARC', 143.35152350542847, 78.39277491495925, 41.11596864369905, 'ARC', 143.35152350542842, 74.13040485299102, 42.695676117607185, 'ARC', 143.35152350542862, 76.60722508504075, 38.88403135630095, 'ARC', 143.35152350542805, 80.86959514700897, 37.30432388239281]]}, 'lineWidth': 0, 'fill': True, 'id': 'ed1339d7ffd9da31'}], 'primitiveId': 'pour_l2_gnd', 'layer': 15, 'net': 'GND'}, {'async': True, 'primitiveType': 'Poured', 'pourPrimitiveId': 'pour_l3_gnd', 'pourFills': [{'path': {'complexPolygon': [[137.59999999999997, 77.6, 'L', 137.6, 2.4000000000000057, 2.400000000000034, 2.4, 2.4, 77.60000000000001, 137.59999999999997, 77.6], [80.86959514700897, 37.30432388239281, 'ARC', 143.35152350542847, 78.39277491495925, 41.11596864369905, 'ARC', 143.35152350542842, 74.13040485299102, 42.695676117607185, 'ARC', 143.35152350542862, 76.60722508504075, 38.88403135630095, 'ARC', 143.35152350542805, 80.86959514700897, 37.30432388239281]]}, 'lineWidth': 0, 'fill': True, 'id': '82e97337e04589de'}], 'primitiveId': 'pour_l3_gnd', 'layer': 17, 'net': 'GND'}], saved=None, rfLines=6, gndVias=2, clearanceErrors=0, byCategory={}"
+            }
+          }
         }
       }
     },
