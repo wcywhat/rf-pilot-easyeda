@@ -4,19 +4,19 @@
   "agent_host": "Google Antigravity",
   "model_name": "Gemini 3.1 Pro (Antigravity MCP)",
   "model_version": "Gemini 3.1 Pro (Antigravity MCP)",
-  "git_commit": "0c63451",
+  "git_commit": "d538935",
   "case_id": "case1_esp32_2g4",
   "expected_criteria": "Z0=50Ω±5%, 90°拐角=0, 缝合孔覆盖率>=90%, 写入天线净空 REGION, DRC=0",
   "command": "[Google Antigravity MCP Host -> rf-pilot-easyeda stdio] Run esp32_2g4_4layer",
   "turns": 2,
   "tool_calls_executed": 2,
-  "elapsed_sec": 26.242,
+  "elapsed_sec": 28.004,
   "acceptance_passed": true,
   "last_fix_result": {
     "acceptance_passed": true,
-    "patched_project_dir": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case1_esp32_2g4\\patched_project",
-    "patched_epcb2": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case1_esp32_2g4\\patched_project\\pcb\\PCB1.epcb2",
-    "report_html": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\bench_antigravity_0c63451\\case1_esp32_2g4\\report.html",
+    "patched_project_dir": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\mcp_bench_v42\\case1\\patched_project",
+    "patched_epcb2": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\mcp_bench_v42\\case1\\patched_project\\pcb\\PCB1.epcb2",
+    "report_html": "c:\\Users\\Lenovo\\.gemini\\antigravity\\scratch\\rf_hardware_journey\\rf-pilot-easyeda\\output\\mcp_bench_v42\\case1\\report.html",
     "before_score": 41,
     "after_score": 100,
     "before_avg_z0": 69.16,
@@ -130,7 +130,7 @@
       "passed": true,
       "clearance_error_count": 0,
       "by_category": {},
-      "summary": "repour=[{'async': True, 'primitiveType': 'Poured', 'pourPrimitiveId': 'pour_l2_gnd', 'pourFills': [{'path': {'complexPolygon': [[109.6, 2.4000000000000057, 'L', 2.40000000000002, 2.4, 2.4, 87.6, 109.59999999999998, 87.6, 109.6, 2.4000000000000057]]}, 'lineWidth': 0, 'fill': True, 'id': 'c1dd8396c118e3f2'}], 'primitiveId': 'pour_l2_gnd', 'layer': 15, 'net': 'GND'}], saved=None, rfLines=5, gndVias=27, clearanceErrors=0, byCategory={}"
+      "summary": "repour=[{'async': True, 'primitiveType': 'Poured', 'pourPrimitiveId': 'pour_l2_gnd', 'pourFills': [{'path': {'complexPolygon': [[109.6, 2.4000000000000057, 'L', 2.40000000000002, 2.4, 2.4, 87.6, 109.59999999999998, 87.6, 109.6, 2.4000000000000057]]}, 'lineWidth': 0, 'fill': True, 'id': '346f3a1edb0b115b'}], 'primitiveId': 'pour_l2_gnd', 'layer': 15, 'net': 'GND'}], saved=None, rfLines=5, gndVias=27, clearanceErrors=0, byCategory={}"
     }
   }
 }
