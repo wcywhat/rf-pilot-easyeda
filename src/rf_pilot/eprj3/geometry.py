@@ -305,20 +305,49 @@ def component_body_box(doc: PcbDocument, comp: ComponentPrimitive) -> tuple[floa
 def pad_to_geometry(pad: PadPrimitive) -> BaseGeometry:
     dp = pad.default_pad
     if isinstance(dp, dict):
-        w = float(dp.get("width", 20.0))
-        h = float(dp.get("height", 20.0))
+        w = max(float(dp.get("width", 20.0) or 20.0), 0.1)
+        h = max(float(dp.get("height", 20.0) or 20.0), 0.1)
+        cx, cy = pad.center_x, pad.center_y
         ptype = str(dp.get("padType", "RECT")).upper()
-        if ptype == "ELLIPSE" or (ptype == "ROUND" and abs(w - h) < 1e-6):
-            geom = Point(pad.center_x, pad.center_y).buffer(max(w, h) / 2.0, quad_segs=6)
-        else:
-            geom = box(
-                pad.center_x - w / 2.0,
-                pad.center_y - h / 2.0,
-                pad.center_x + w / 2.0,
-                pad.center_y + h / 2.0,
-            )
+        if ptype == "OVAL" or (ptype == "ROUND" and abs(w - h) > 1e-6):
+            r = min(w, h) / 2.0
+            span = abs(w - h)
+            if span <= 1e-6:
+                geom: BaseGeometry = Point(cx, cy).buffer(r, quad_segs=8)
+            elif w >= h:
+                hs = span / 2.0
+                geom = LineString([(cx - hs, cy), (cx + hs, cy)]).buffer(r, cap_style="round", quad_segs=8)
+            else:
+                hs = span / 2.0
+                geom = LineString([(cx, cy - hs), (cx, cy + hs)]).buffer(r, cap_style="round", quad_segs=8)
+            if abs(pad.pad_angle) > 1e-6 and span > 1e-6:
+                geom = affinity.rotate(geom, pad.pad_angle, origin=(cx, cy))
+            return geom
+        if ptype in ("ELLIPSE", "ROUND"):
+            if abs(w - h) <= 1e-6:
+                return Point(cx, cy).buffer(w / 2.0, quad_segs=8)
+            unit = Point(cx, cy).buffer(1.0, quad_segs=8)
+            geom = affinity.scale(unit, xfact=w / 2.0, yfact=h / 2.0, origin=(cx, cy))
             if abs(pad.pad_angle) > 1e-6:
-                geom = affinity.rotate(geom, pad.pad_angle, origin=(pad.center_x, pad.center_y))
+                geom = affinity.rotate(geom, pad.pad_angle, origin=(cx, cy))
+            return geom
+        raw_r = float(dp.get("radius") or 0.0)
+        if raw_r > 1e-6:
+            r = min(raw_r, min(w, h) / 2.0)
+            ihw = max(w / 2.0 - r, 0.0)
+            ihh = max(h / 2.0 - r, 0.0)
+            if ihw <= 1e-6 and ihh <= 1e-6:
+                geom = Point(cx, cy).buffer(r, quad_segs=8)
+            elif ihw <= 1e-6:
+                geom = LineString([(cx, cy - ihh), (cx, cy + ihh)]).buffer(r, cap_style="round", quad_segs=8)
+            elif ihh <= 1e-6:
+                geom = LineString([(cx - ihw, cy), (cx + ihw, cy)]).buffer(r, cap_style="round", quad_segs=8)
+            else:
+                geom = box(cx - ihw, cy - ihh, cx + ihw, cy + ihh).buffer(r, join_style="round", quad_segs=8)
+        else:
+            geom = box(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+        if abs(pad.pad_angle) > 1e-6:
+            geom = affinity.rotate(geom, pad.pad_angle, origin=(cx, cy))
         return geom
     return Point(pad.center_x, pad.center_y).buffer(12.0)
 

@@ -616,8 +616,8 @@ def test_rt007abc_ldo_bead_sw_filter_vbus_divider_via_and_silkscreen_warning(tmp
         ["LINE", "vb_3", 73, {"layerId": 2, "netName": "USB_VBUS", "startX": 400, "startY": 400, "endX": 490, "endY": 500, "width": 8}],
         ["VIA", "vb_v2", 74, {"netName": "USB_VBUS", "centerX": 490, "centerY": 500, "holeDiameter": 6, "viaDiameter": 14, "viaType": "NORMAL"}],
         ["LINE", "vb_4", 75, {"layerId": 1, "netName": "USB_VBUS", "startX": 320, "startY": 300, "endX": 200, "endY": 500, "width": 8}],
-        # Route 3V3 and GND cleanly
-        ["LINE", "p33", 80, {"layerId": 1, "netName": "3V3", "startX": 435, "startY": 460, "endX": 450, "endY": 500, "width": 20}],
+        # Route 3V3 and GND cleanly (width=10 fits inside 18-mil U1e1 pad and keeps >=6 mil clearance to U1e2 GND)
+        ["LINE", "p33", 80, {"layerId": 1, "netName": "3V3", "startX": 435, "startY": 460, "endX": 450, "endY": 500, "width": 10}],
         ["POUR", "gnd_p", 81, {"layerId": 1, "netName": "GND", "name": "GND", "order": 0, "path": ["R", 0, 1000, 1200, 1000, 0, 0]}],
         # Silkscreen dragged far outside board outline (x=1350 > 1200) -> must be WARNING, not CRITICAL!
         ["ATTR", "a_r2_out", 90, {"parentId": "R2", "key": "Designator", "value": "R2", "x": 1350, "y": 500, "layerId": 3, "fontSize": 45, "origin": "LEFT_BOTTOM", "valueVisible": True}],

@@ -15,7 +15,12 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from rf_pilot.eprj3.parser import ComponentPrimitive, PcbDocument
+from rf_pilot.eprj3.parser import (
+    ArcPrimitive,
+    ComponentPrimitive,
+    LinePrimitive,
+    PcbDocument,
+)
 
 
 RF_CONNECTOR_KEYWORDS = (
@@ -132,7 +137,7 @@ class RfChainComponent:
     comp_id: str
     designator: str
     device_name: str
-    role: str  # "connector" | "transceiver" | "series_passive" | "shunt_passive"
+    role: str  # "connector" | "transceiver" | "series_passive" | "shunt_passive" | "bias_feed_passive"
     x: float
     y: float
     value: str = ""
@@ -158,6 +163,7 @@ class RfChain:
     nets: list[RfChainNetInfo] = field(default_factory=list)
     series_components: list[RfChainComponent] = field(default_factory=list)
     shunt_components: list[RfChainComponent] = field(default_factory=list)
+    bias_feed_components: list[RfChainComponent] = field(default_factory=list)
     summary: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -225,9 +231,196 @@ def _is_two_pin_passive(comp: ComponentPrimitive, dev_name: str, pin_nets: dict[
     return distinct_pins == 2
 
 
+def _parse_poly_subpath_segments(
+    tokens: list[Any],
+    *,
+    rec_id: str,
+    ticket: int,
+    net_name: str,
+    layer_id: int,
+    width: float,
+    locked: bool,
+    raw: dict[str, Any],
+    seg_offset: int,
+) -> tuple[list[LinePrimitive], list[ArcPrimitive], int]:
+    """Extract straight LINE and ARC centerline primitives from a single EasyEDA V3 POLY path stream."""
+    lines_out: list[LinePrimitive] = []
+    arcs_out: list[ArcPrimitive] = []
+    if not tokens:
+        return lines_out, arcs_out, seg_offset
+    head = tokens[0]
+    if head in ("R", "CIRCLE"):
+        return lines_out, arcs_out, seg_offset
+
+    eff_w = width if width > 0.0 else 6.0
+    cur_pt: tuple[float, float] | None = None
+    i = 0
+    n = len(tokens)
+    seg_idx = seg_offset
+    while i < n:
+        tok = tokens[i]
+        if isinstance(tok, str):
+            mode = tok.upper()
+            i += 1
+            if mode in ("ARC", "CARC") and i + 2 < n and cur_pt is not None:
+                try:
+                    angle = float(tokens[i])
+                    ex, ey = float(tokens[i + 1]), float(tokens[i + 2])
+                except (TypeError, ValueError):
+                    i += 3
+                    continue
+                if math.hypot(ex - cur_pt[0], ey - cur_pt[1]) > 1e-4:
+                    arcs_out.append(
+                        ArcPrimitive(
+                            id=f"poly:{rec_id}:{seg_idx}",
+                            ticket=ticket,
+                            net_name=net_name,
+                            layer_id=layer_id,
+                            start_x=cur_pt[0],
+                            start_y=cur_pt[1],
+                            end_x=ex,
+                            end_y=ey,
+                            angle=angle,
+                            width=eff_w,
+                            locked=locked,
+                            raw=raw,
+                        )
+                    )
+                    seg_idx += 1
+                cur_pt = (ex, ey)
+                i += 3
+            continue
+        if i + 1 < n and not isinstance(tokens[i + 1], str):
+            try:
+                nx, ny = float(tok), float(tokens[i + 1])
+            except (TypeError, ValueError):
+                i += 2
+                continue
+            if cur_pt is not None and math.hypot(nx - cur_pt[0], ny - cur_pt[1]) > 1e-4:
+                lines_out.append(
+                    LinePrimitive(
+                        id=f"poly:{rec_id}:{seg_idx}",
+                        ticket=ticket,
+                        net_name=net_name,
+                        layer_id=layer_id,
+                        start_x=cur_pt[0],
+                        start_y=cur_pt[1],
+                        end_x=nx,
+                        end_y=ny,
+                        width=eff_w,
+                        locked=locked,
+                        raw=raw,
+                    )
+                )
+                seg_idx += 1
+            cur_pt = (nx, ny)
+            i += 2
+        else:
+            i += 1
+    return lines_out, arcs_out, seg_idx
+
+
+def extract_copper_poly_segments(
+    doc: PcbDocument,
+    net_name: str,
+) -> tuple[list[LinePrimitive], list[ArcPrimitive], list[dict[str, Any]]]:
+    """Extract stroked centerline LINE/ARC segments and metadata from copper-layer POLY primitives on `net_name`."""
+    copper_layers = set(doc.copper_layer_ids() or [1, 2])
+    poly_lines: list[LinePrimitive] = []
+    poly_arcs: list[ArcPrimitive] = []
+    poly_meta: list[dict[str, Any]] = []
+
+    net_pads = [p for p in doc.pads.values() if p.net_name == net_name]
+
+    for (rt, rec_id), rec in sorted(doc.compacted_records.items(), key=lambda kv: kv[0][1]):
+        if rt != "POLY" or not isinstance(rec.data, dict):
+            continue
+        pnet = str(rec.data.get("netName") or "").strip()
+        if pnet != net_name:
+            continue
+        plid = int(rec.data.get("layerId", 0) or 0)
+        ptype = str(rec.data.get("polyType") or "").upper()
+        if plid not in copper_layers or ptype == "BOARD_OUTLINE":
+            continue
+        raw_path = list(rec.data.get("path") or [])
+        if not raw_path:
+            continue
+        width = float(rec.data.get("width", 0.0) or 0.0)
+        locked = bool(rec.data.get("locked", False))
+        subpaths = raw_path if isinstance(raw_path[0], list) else [raw_path]
+
+        rec_lines: list[LinePrimitive] = []
+        rec_arcs: list[ArcPrimitive] = []
+        seg_idx = 0
+        for sp in subpaths:
+            if not isinstance(sp, list):
+                continue
+            ls, arcs, seg_idx = _parse_poly_subpath_segments(
+                sp,
+                rec_id=rec_id,
+                ticket=rec.ticket,
+                net_name=pnet,
+                layer_id=plid,
+                width=width,
+                locked=locked,
+                raw=rec.data,
+                seg_offset=seg_idx,
+            )
+            rec_lines.extend(ls)
+            rec_arcs.extend(arcs)
+
+        if not rec_lines and not rec_arcs:
+            continue
+
+        poly_lines.extend(rec_lines)
+        poly_arcs.extend(rec_arcs)
+        tot_len = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in rec_lines) + sum(
+            a.length_mil for a in rec_arcs
+        )
+        all_prims: list[LinePrimitive | ArcPrimitive] = list(rec_lines) + list(rec_arcs)
+        endpoints: list[tuple[float, float]] = [
+            (all_prims[0].start_x, all_prims[0].start_y),
+            (all_prims[-1].end_x, all_prims[-1].end_y),
+        ]
+        eff_w = width if width > 0.0 else 6.0
+        off_center_pads: list[dict[str, Any]] = []
+        for pad in net_pads:
+            dp = pad.default_pad if isinstance(pad.default_pad, dict) else {}
+            pad_r = max(float(dp.get("width", 0.0) or 0.0), float(dp.get("height", 0.0) or 0.0)) / 2.0
+            nearest_ep = min(endpoints, key=lambda ep: math.hypot(ep[0] - pad.center_x, ep[1] - pad.center_y))
+            ep_dist = math.hypot(nearest_ep[0] - pad.center_x, nearest_ep[1] - pad.center_y)
+            # Check pads near the POLY endpoint whose center is missed by > 10 mil
+            if 10.0 < ep_dist <= pad_r + eff_w / 2.0 + 30.0:
+                off_center_pads.append(
+                    {
+                        "pad_id": pad.id,
+                        "pad_num": pad.num,
+                        "pad_center_mil": [round(pad.center_x, 2), round(pad.center_y, 2)],
+                        "poly_endpoint_mil": [round(nearest_ep[0], 2), round(nearest_ep[1], 2)],
+                        "center_offset_mil": round(ep_dist, 2),
+                    }
+                )
+        poly_meta.append(
+            {
+                "poly_id": rec_id,
+                "layer_id": plid,
+                "width_mil": round(eff_w, 2),
+                "segment_count": len(all_prims),
+                "total_length_mil": round(tot_len, 2),
+                "start_mil": [round(endpoints[0][0], 2), round(endpoints[0][1], 2)],
+                "end_mil": [round(endpoints[1][0], 2), round(endpoints[1][1], 2)],
+                "off_center_pad_landings": off_center_pads,
+            }
+        )
+    return poly_lines, poly_arcs, poly_meta
+
+
 def _summarize_net(doc: PcbDocument, net_name: str) -> RfChainNetInfo:
-    lines = doc.net_lines(net_name)
-    arcs = doc.net_arcs(net_name)
+    lines = list(doc.net_lines(net_name))
+    arcs = list(doc.net_arcs(net_name))
+    poly_lines, poly_arcs, _ = extract_copper_poly_segments(doc, net_name)
+    lines.extend(poly_lines)
+    arcs.extend(poly_arcs)
     total_len = sum(math.hypot(l.end_x - l.start_x, l.end_y - l.start_y) for l in lines) + sum(
         a.length_mil for a in arcs
     )
@@ -242,6 +435,202 @@ def _summarize_net(doc: PcbDocument, net_name: str) -> RfChainNetInfo:
         avg_width_mil=round(avg_w, 2),
         layers=layers,
     )
+
+
+_DC_BIAS_PIN_NAMES = frozenset(
+    {
+        "VCC",
+        "VCC1",
+        "VCC2",
+        "VDD",
+        "VDD1",
+        "VDD2",
+        "AVDD",
+        "DVDD",
+        "PVDD",
+        "PA_VDD",
+        "RF_VDD",
+        "VBIAS",
+        "BIAS",
+        "PWR",
+        "VIN",
+        "VBAT",
+        "VBUS",
+        "5V",
+        "3V3",
+        "3.3V",
+    }
+)
+
+
+def is_bias_feed_passive_branch(
+    doc: PcbDocument,
+    cid: str,
+    rf_side_net: str,
+    far_side_net: str,
+    *,
+    comp_pins: dict[str, dict[str, str]],
+    net_to_comps: dict[str, set[str]],
+    connector_ids: set[str],
+    transceiver_ids: set[str],
+    roles: dict[str, str],
+    seen_rf_nets: set[str] | None = None,
+    max_depth: int = 5,
+) -> tuple[bool, set[str]]:
+    """Return `(True, dc_branch_nets)` if 2-pin passive `cid` feeds a DC bias-tee branch rather than RF signal path.
+
+    Universal physical criteria (zero board-specific hardcoding):
+    - `cid` must be a 2-pin choke inductor (`L >= 15 nH`), bias resistor (`R >= 15 Ω`), or ferrite bead.
+    - Walking the far-side branch (`far_side_net`) reaches a power rail, regulator (`LDO`/`DC-DC`),
+      non-RF DC header/connector, or `>= 10 nF` bypass/decoupling capacitor to `GND`.
+    - Walking the far-side branch across any 2-pin passives does NOT reach any RF connector or RF IC signal pin.
+    """
+    from .pi_emc import _is_gnd_net, _is_power_net
+    from .rlc_audit import (
+        is_component_dnp,
+        parse_capacitance_farad,
+        parse_inductance_henry,
+        parse_resistance_ohm,
+    )
+
+    comp = doc.components.get(cid)
+    if comp is None or is_component_dnp(comp):
+        return False, set()
+
+    role = roles.get(cid, "")
+    is_choke_or_bias = False
+    if role == "ferrite_bead":
+        is_choke_or_bias = True
+    elif role == "inductor":
+        lv = parse_inductance_henry(comp)
+        if lv is not None and lv >= 15e-9:
+            is_choke_or_bias = True
+    elif role == "resistor":
+        rv = parse_resistance_ohm(comp)
+        if rv is not None and rv >= 15.0:
+            is_choke_or_bias = True
+    if not is_choke_or_bias:
+        return False, set()
+
+    if not far_side_net or _is_gnd_net(far_side_net):
+        return False, set()
+    if _is_power_net(far_side_net):
+        return True, {far_side_net}
+    far_u = far_side_net.upper()
+    if any(kw in far_u for kw in RF_NET_KEYWORDS):
+        return False, set()
+
+    rf_side_u = rf_side_net.upper()
+    seen_rf_u = {n.upper() for n in (seen_rf_nets or set())} | {rf_side_u}
+
+    def _is_rf_ic_signal_contact(ic_cid: str, target_net_u: str) -> bool:
+        pmeta = doc.component_pin_meta.get(ic_cid, {})
+        pmap = comp_pins.get(ic_cid, {})
+        matched_pins = [pnum for pnum, nv in pmap.items() if nv and nv.upper() == target_net_u]
+        if not matched_pins:
+            return False
+        if not pmeta:
+            return True
+        all_power_bias = True
+        for pnum in matched_pins:
+            info = pmeta.get(pnum, {})
+            pname = str(info.get("name") or "").strip().upper()
+            ptype = str(info.get("type") or "").strip().upper()
+            if ptype == "POWER" or pname in _DC_BIAS_PIN_NAMES:
+                continue
+            all_power_bias = False
+            break
+        return not all_power_bias
+
+    # Pass A: DC-conductive traversal from far_side_net
+    dc_visited: set[str] = {far_side_net}
+    dc_visited_u: set[str] = {far_side_net.upper()}
+    dc_queue: deque[tuple[str, int]] = deque([(far_side_net, 0)])
+    has_dc_termination = False
+
+    while dc_queue:
+        cur_net, depth = dc_queue.popleft()
+        cur_u = cur_net.upper()
+        if _is_power_net(cur_net):
+            has_dc_termination = True
+            continue
+
+        for oc in sorted(net_to_comps.get(cur_net, set())):
+            if oc == cid or oc not in doc.components:
+                continue
+            ocomp = doc.components[oc]
+            if is_component_dnp(ocomp):
+                continue
+            orole = roles.get(oc, "")
+            opmap = comp_pins.get(oc, {})
+
+            if oc in connector_ids:
+                return False, set()
+            if oc in transceiver_ids or orole == "ic":
+                if _is_rf_ic_signal_contact(oc, cur_u):
+                    return False, set()
+                has_dc_termination = True
+                continue
+            if orole in ("ldo", "dcdc"):
+                has_dc_termination = True
+                continue
+            if orole == "connector" and oc not in connector_ids:
+                has_dc_termination = True
+                continue
+            if orole == "capacitor":
+                onets = sorted({n for n in opmap.values() if n})
+                if len(onets) == 2 and any(_is_gnd_net(n) for n in onets):
+                    cv = parse_capacitance_farad(ocomp)
+                    if cv is not None and cv >= 10e-9:
+                        has_dc_termination = True
+                continue
+            if orole in ("resistor", "inductor", "ferrite_bead", "diode", "switch") and depth < max_depth:
+                for nxt in sorted({n for n in opmap.values() if n}):
+                    nxt_u = nxt.upper()
+                    if _is_gnd_net(nxt) or nxt_u == cur_u or nxt_u in seen_rf_u:
+                        continue
+                    if _is_power_net(nxt):
+                        has_dc_termination = True
+                        dc_visited.add(nxt)
+                        dc_visited_u.add(nxt_u)
+                    elif nxt_u not in dc_visited_u:
+                        dc_visited.add(nxt)
+                        dc_visited_u.add(nxt_u)
+                        dc_queue.append((nxt, depth + 1))
+
+    if not has_dc_termination:
+        return False, set()
+
+    # Pass B: verify no RF connector or RF transceiver signal pin is reachable from far_side_net via any 2-pin passive
+    rf_chk_visited_u: set[str] = {far_side_net.upper()}
+    rf_chk_queue: deque[tuple[str, int]] = deque([(far_side_net, 0)])
+    while rf_chk_queue:
+        cur_net, depth = rf_chk_queue.popleft()
+        cur_u = cur_net.upper()
+        if _is_power_net(cur_net) or _is_gnd_net(cur_net):
+            continue
+        for oc in sorted(net_to_comps.get(cur_net, set())):
+            if oc == cid or oc not in doc.components:
+                continue
+            ocomp = doc.components[oc]
+            if is_component_dnp(ocomp):
+                continue
+            if oc in connector_ids:
+                return False, set()
+            orole = roles.get(oc, "")
+            if (oc in transceiver_ids or orole == "ic") and _is_rf_ic_signal_contact(oc, cur_u):
+                return False, set()
+            if orole in ("resistor", "capacitor", "inductor", "ferrite_bead") and depth < max_depth:
+                opmap = comp_pins.get(oc, {})
+                for nxt in sorted({n for n in opmap.values() if n}):
+                    nxt_u = nxt.upper()
+                    if _is_gnd_net(nxt) or _is_power_net(nxt) or nxt_u == cur_u or nxt_u in seen_rf_u:
+                        continue
+                    if nxt_u not in rf_chk_visited_u:
+                        rf_chk_visited_u.add(nxt_u)
+                        rf_chk_queue.append((nxt, depth + 1))
+
+    return True, dc_visited
 
 
 def _build_comp_net_maps(doc: PcbDocument) -> tuple[dict[str, dict[str, str]], dict[str, set[str]]]:
@@ -274,12 +663,17 @@ def _build_comp_net_maps(doc: PcbDocument) -> tuple[dict[str, dict[str, str]], d
 
 def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
     """Automatically discover RF signal chains (including anonymous nets) in a PcbDocument."""
+    from .pi_emc import _is_power_net
+    from .rlc_audit import classify_component_role
+
     comp_pins, net_to_comps = _build_comp_net_maps(doc)
     dev_names = {cid: _extract_device_name(c) for cid, c in doc.components.items()}
+    roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
 
     connector_ids = [
         cid for cid, c in doc.components.items() if _is_rf_connector(c, dev_names[cid])
     ]
+    connector_id_set = set(connector_ids)
     transceiver_ids = {
         cid for cid, c in doc.components.items() if _is_rf_transceiver(c, dev_names[cid])
     }
@@ -313,6 +707,7 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
         seen_nets: set[str] = set()
         series_comps: dict[str, RfChainComponent] = {}
         shunt_comps: dict[str, RfChainComponent] = {}
+        bias_feed_comps: dict[str, RfChainComponent] = {}
         endpoint_comps: dict[str, RfChainComponent] = {}
 
         while queue:
@@ -330,6 +725,7 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
                 all_nets = set(pmap.values())
                 sig_nets = {n for n in all_nets if not _is_ground_or_power(n)}
                 has_gnd = any(n.strip().upper() in GROUND_NET_EXACT and n.strip() != "" for n in all_nets)
+                other_pwr = sorted(n for n in all_nets if n and n != net and _is_power_net(n))
 
                 if cid in transceiver_ids:
                     endpoint_comps[cid] = _make_comp_info(cid, "transceiver")
@@ -338,10 +734,42 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
                 if _is_two_pin_passive(doc.components[cid], dev_names[cid], pmap):
                     other_sig = sorted(sig_nets - {net})
                     if other_sig:
+                        # UPG-003: isolate RF bias-tee / DC-feed branches (L >= 15 nH, R >= 15 Ω, FB)
+                        if len(other_sig) == 1:
+                            is_bias, _ = is_bias_feed_passive_branch(
+                                doc,
+                                cid,
+                                net,
+                                other_sig[0],
+                                comp_pins=comp_pins,
+                                net_to_comps=net_to_comps,
+                                connector_ids=connector_id_set,
+                                transceiver_ids=transceiver_ids,
+                                roles=roles,
+                                seen_rf_nets=seen_nets,
+                            )
+                            if is_bias:
+                                bias_feed_comps[cid] = _make_comp_info(cid, "bias_feed_passive")
+                                continue
                         series_comps[cid] = _make_comp_info(cid, "series_passive")
                         for nxt_net in other_sig:
                             if nxt_net not in seen_nets:
                                 queue.append((nxt_net, depth + 1))
+                    elif other_pwr:
+                        is_bias, _ = is_bias_feed_passive_branch(
+                            doc,
+                            cid,
+                            net,
+                            other_pwr[0],
+                            comp_pins=comp_pins,
+                            net_to_comps=net_to_comps,
+                            connector_ids=connector_id_set,
+                            transceiver_ids=transceiver_ids,
+                            roles=roles,
+                            seen_rf_nets=seen_nets,
+                        )
+                        if is_bias:
+                            bias_feed_comps[cid] = _make_comp_info(cid, "bias_feed_passive")
                     elif has_gnd:
                         shunt_comps[cid] = _make_comp_info(cid, "shunt_passive")
                 else:
@@ -380,10 +808,11 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
         else:
             category = "rf_high_freq"
             cat_tag = "[高频射频链路] "
+        bias_note = f", 直流偏置馈电 {len(bias_feed_comps)} 颗" if bias_feed_comps else ""
         summary = (
             f"{cat_tag}{anchor_info.device_name}({anchor_info.designator}) <-> "
             f"{' -> '.join(chain_nets_order)} <-> {', '.join(ep_names)} "
-            f"(串联匹配 {len(series_comps)} 颗, 并联匹配 {len(shunt_comps)} 颗)"
+            f"(串联匹配 {len(series_comps)} 颗, 并联匹配 {len(shunt_comps)} 颗{bias_note})"
         )
         chains.append(
             RfChain(
@@ -394,14 +823,27 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
                 nets=net_infos,
                 series_components=list(series_comps.values()),
                 shunt_components=list(shunt_comps.values()),
+                bias_feed_components=list(bias_feed_comps.values()),
                 summary=summary,
             )
         )
 
     # Fallback: surface named RF nets that were not already discovered via connector traversal
-    all_routed_nets = {l.net_name for l in doc.lines.values() if l.net_name} | {
-        a.net_name for a in doc.arcs.values() if a.net_name
+    copper_layers = set(doc.copper_layer_ids() or [1, 2])
+    poly_routed_nets = {
+        str(rec.data.get("netName") or "").strip()
+        for (rt, _), rec in doc.compacted_records.items()
+        if rt == "POLY"
+        and isinstance(rec.data, dict)
+        and str(rec.data.get("netName") or "").strip()
+        and int(rec.data.get("layerId", 0) or 0) in copper_layers
+        and str(rec.data.get("polyType") or "").upper() != "BOARD_OUTLINE"
     }
+    all_routed_nets = (
+        {l.net_name for l in doc.lines.values() if l.net_name}
+        | {a.net_name for a in doc.arcs.values() if a.net_name}
+        | poly_routed_nets
+    )
     named_rf_nets = [
         _summarize_net(doc, n)
         for n in sorted(all_routed_nets)

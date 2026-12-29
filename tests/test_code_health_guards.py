@@ -62,6 +62,8 @@ _WAVE4_MODULAR_ENGINES = (
     "engine/lcsc_pricing.py",
     "engine/mutation_guard.py",
     "engine/review_packet.py",
+    "engine/package_pinout_geom.py",
+    "engine/cad_dfm_rules.py",
     "compact_tools.py",
     "agent/tool_router.py",
 )

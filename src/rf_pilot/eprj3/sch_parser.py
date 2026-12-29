@@ -4,8 +4,12 @@ Grounded in real EasyEDA Pro v2.3 / v4.1.128 `.esch2` and `.epru` projects:
 - Each line is `outer_json||inner_json|` where inner_json may be empty (`|||`) for deletions.
 - Eventual consistency keeps the highest `ticket` for each `(type, id)` within a document.
 - Schematic coordinates are in 0.01 inch (10 mil) units.
-- SYMBOL PIN world transform order (per EasyEDA Pro docs):
-  rotate CCW around (0, 0) by component rotation -> horizontal mirror (x -> -x if isMirror) -> translate by (comp.x, comp.y).
+- SYMBOL PIN world transform order (verified empirically across EasyEDA Pro V3 projects):
+  standard EasyEDA Pro V3 SCH_PAGE uses Y-down coordinates (`yAxisDirection` omitted), so visual CCW `rotation`
+  is `-rotation` (CW) in `(x, y)` coordinates -> horizontal mirror (`x -> -x` if `isMirror`) -> translate by `(comp.x, comp.y)`.
+  When `yAxisDirection == "up"` (Y-up Cartesian mode), visual CCW `rotation` is `+rotation` -> mirror -> translate.
+- Multi-unit symbols (e.g. dual op-amps `TL972IDR.1` / `TL972IDR.2`) tag each `PIN` with `partId`, which must be
+  filtered against `COMPONENT.partId` so sibling units' pins are never superimposed.
 - Schematic wires are `WIRE` + child `LINE`s with `lineGroup == wire.id` + `ATTR(parentId=wire.id, key="NET")`.
   Wires attached to a Power/Ground/NetFlag `COMPONENT` often carry `ATTR(NET)=""`, inheriting the net from the NetFlag's
   `Global Net Name` / `Name` attribute.
@@ -37,6 +41,7 @@ class SchSymbolPin:
     pin_name: str
     pin_type: str = "Undefined"
     raw: dict[str, Any] = field(default_factory=dict)
+    part_id: str = ""
 
 
 @dataclass
@@ -64,6 +69,7 @@ class SchComponent:
     global_net_name: str = ""
     page_uuid: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    y_axis_up: bool = False
 
 
 @dataclass
@@ -103,15 +109,49 @@ class SchPageInfo:
     compacted_records: dict[tuple[str, str], RawRecord] = field(default_factory=dict)
 
 
+def get_symbol_pin_part_id(pin: SchSymbolPin) -> str:
+    """Return normalized EasyEDA multi-unit `partId` for a symbol pin."""
+    return (pin.part_id or str(pin.raw.get("partId") or "")).strip()
+
+
+def filter_symbol_pins_for_component(
+    sym_pins: dict[str, SchSymbolPin],
+    comp: SchComponent,
+) -> dict[str, SchSymbolPin]:
+    """Filter symbol pins to the unit matching `comp.part_id` on multi-unit EasyEDA symbols.
+
+    When both `comp.part_id` and at least one pin's `part_id` are non-empty and match,
+    returns only pins belonging to `comp.part_id` (preventing multi-unit pin superimposition
+    on dual/quad op-amps or multi-part MCUs). Falls back to all `sym_pins` otherwise.
+    """
+    if not sym_pins:
+        return {}
+    comp_pid = (comp.part_id or "").strip()
+    if not comp_pid:
+        return sym_pins
+    pin_pids = {pid: get_symbol_pin_part_id(pin) for pid, pin in sym_pins.items()}
+    if not any(pin_pids.values()):
+        return sym_pins
+    exact = {pid: pin for pid, pin in sym_pins.items() if pin_pids[pid] == comp_pid}
+    if exact:
+        return exact
+    comp_pid_u = comp_pid.upper()
+    ci = {pid: pin for pid, pin in sym_pins.items() if pin_pids[pid].upper() == comp_pid_u}
+    if ci:
+        return ci
+    return sym_pins
+
+
 def transform_symbol_pin(
     pin: SchSymbolPin,
     comp_x: float,
     comp_y: float,
     rotation: float = 0.0,
     is_mirror: bool = False,
+    y_axis_up: bool = False,
 ) -> tuple[float, float]:
-    """Compute world schematic pin tip coordinates: rotate CCW -> horizontal mirror -> translate."""
-    rad = math.radians(rotation)
+    """Compute world schematic pin tip coordinates: rotate (-rot CW in Y-down, +rot in Y-up) -> mirror X -> translate."""
+    rad = math.radians(rotation if y_axis_up else -rotation)
     cos_a = math.cos(rad)
     sin_a = math.sin(rad)
     rx = pin.x * cos_a - pin.y * sin_a
@@ -125,14 +165,17 @@ def transform_pin_outward_dir(
     pin: SchSymbolPin,
     rotation: float = 0.0,
     is_mirror: bool = False,
+    y_axis_up: bool = False,
 ) -> tuple[float, float]:
     """Return unit vector pointing outward from a pin tip away from the symbol body."""
     # In EasyEDA SYMBOL, pin.rotation is the direction from tip INTO the symbol body.
-    # Outward direction is opposite (pin.rotation + 180 deg).
-    out_rad = math.radians(pin.rotation + 180.0)
+    # Outward direction is opposite (pin.rotation + 180 deg) in the same Y-axis convention.
+    pin_y_up = y_axis_up or (str(pin.raw.get("yAxisDirection") or "").strip().lower() == "up")
+    out_angle = (pin.rotation + 180.0) if pin_y_up else -(pin.rotation + 180.0)
+    out_rad = math.radians(out_angle)
     dx_local = math.cos(out_rad)
     dy_local = math.sin(out_rad)
-    rad = math.radians(rotation)
+    rad = math.radians(rotation if y_axis_up else -rotation)
     cos_a = math.cos(rad)
     sin_a = math.sin(rad)
     rx = dx_local * cos_a - dy_local * sin_a
@@ -200,39 +243,58 @@ class SchematicDocument:
                 return comp
         return None
 
+    def get_components_by_id_or_des(self, comp_id_or_des: str) -> list[SchComponent]:
+        """Return exact component by ID, or all schematic units sharing a designator."""
+        if comp_id_or_des in self.components:
+            return [self.components[comp_id_or_des]]
+        target_u = comp_id_or_des.strip().upper()
+        return [
+            comp
+            for comp in self.components.values()
+            if comp.designator and comp.designator.strip().upper() == target_u
+        ]
+
+    def get_symbol_pins_for_component(self, comp: SchComponent) -> dict[str, SchSymbolPin]:
+        """Return symbol pins filtered by `comp.part_id` for multi-unit EasyEDA symbols."""
+        return filter_symbol_pins_for_component(self.symbol_pins.get(comp.symbol_uuid, {}), comp)
+
     def get_component_pin_tips(self, comp_id_or_des: str) -> dict[str, tuple[float, float]]:
-        comp = self.get_component(comp_id_or_des)
-        if comp is None:
+        comps = self.get_components_by_id_or_des(comp_id_or_des)
+        if not comps:
             return {}
-        sym_pins = self.symbol_pins.get(comp.symbol_uuid, {})
         tips: dict[str, tuple[float, float]] = {}
-        for pin in sym_pins.values():
-            pnum = pin.pin_number or pin.pin_id
-            tips[pnum] = transform_symbol_pin(pin, comp.x, comp.y, comp.rotation, comp.is_mirror)
+        for comp in comps:
+            sym_pins = self.get_symbol_pins_for_component(comp)
+            for pin in sym_pins.values():
+                pnum = pin.pin_number or pin.pin_id
+                tips[pnum] = transform_symbol_pin(
+                    pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                )
         return tips
 
     def get_component_pin_info(
         self, comp_id_or_des: str, pin_number: str
     ) -> tuple[SchSymbolPin | None, tuple[float, float] | None]:
-        comp = self.get_component(comp_id_or_des)
-        if comp is None:
+        comps = self.get_components_by_id_or_des(comp_id_or_des)
+        if not comps:
             return None, None
-        sym_pins = self.symbol_pins.get(comp.symbol_uuid, {})
         want = str(pin_number).strip()
         want_u = want.upper()
-        matched: SchSymbolPin | None = None
-        for pin in sym_pins.values():
-            if pin.pin_number.strip() == want or pin.pin_id == want:
-                matched = pin
-                break
-        if matched is None:
+        for comp in comps:
+            sym_pins = self.get_symbol_pins_for_component(comp)
+            for pin in sym_pins.values():
+                if pin.pin_number.strip() == want or pin.pin_id == want:
+                    return pin, transform_symbol_pin(
+                        pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                    )
+        for comp in comps:
+            sym_pins = self.get_symbol_pins_for_component(comp)
             for pin in sym_pins.values():
                 if pin.pin_name.strip().upper() == want_u:
-                    matched = pin
-                    break
-        if matched is None:
-            return None, None
-        return matched, transform_symbol_pin(matched, comp.x, comp.y, comp.rotation, comp.is_mirror)
+                    return pin, transform_symbol_pin(
+                        pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                    )
+        return None, None
 
     def resolve_net_at_point(self, x: float, y: float, page_uuid: str | None = None, tol: float = 0.5) -> str:
         """Resolve schematic net name touching point (x, y) via WIRE/LINE or NetFlag."""
@@ -258,22 +320,25 @@ class SchematicDocument:
 
     def get_component_pin_nets(self, comp_id_or_des: str) -> dict[str, str]:
         """Resolve net name for every pin of a component (override ATTR -> WIRE -> NetFlag)."""
-        comp = self.get_component(comp_id_or_des)
-        if comp is None:
+        comps = self.get_components_by_id_or_des(comp_id_or_des)
+        if not comps:
             return {}
-        sym_pins = self.symbol_pins.get(comp.symbol_uuid, {})
         result: dict[str, str] = {}
-        for pin in sym_pins.values():
-            pnum = pin.pin_number or pin.pin_id
-            # 1) Explicit pin NET attribute override
-            p_override = comp.pin_attrs.get(pin.pin_id, {}).get("NET")
-            if p_override and p_override[1] is not None and str(p_override[1]).strip():
-                result[pnum] = str(p_override[1]).strip()
-                continue
-            # 2) Connected wire or NetFlag at world pin tip
-            px, py = transform_symbol_pin(pin, comp.x, comp.y, comp.rotation, comp.is_mirror)
-            net = self.resolve_net_at_point(px, py, page_uuid=comp.page_uuid)
-            result[pnum] = net
+        for comp in comps:
+            sym_pins = self.get_symbol_pins_for_component(comp)
+            for pin in sym_pins.values():
+                pnum = pin.pin_number or pin.pin_id
+                # 1) Explicit pin NET attribute override
+                p_override = comp.pin_attrs.get(pin.pin_id, {}).get("NET")
+                if p_override and p_override[1] is not None and str(p_override[1]).strip():
+                    result[pnum] = str(p_override[1]).strip()
+                    continue
+                # 2) Connected wire or NetFlag at world pin tip
+                px, py = transform_symbol_pin(
+                    pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                )
+                net = self.resolve_net_at_point(px, py, page_uuid=comp.page_uuid)
+                result[pnum] = net
         return result
 
     def all_designators(self) -> set[str]:
@@ -530,6 +595,7 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
                     pin_name=pname,
                     pin_type=ptype,
                     raw=dict(rec.data),
+                    part_id=str(rec.data.get("partId") or ""),
                 )
         if pins_map:
             symbol_pins[sym_uuid] = pins_map
@@ -580,6 +646,12 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
         doc.compacted_records.update(live)
 
         # Pass 1: COMPONENT and WIRE
+        canvas_rec = live.get(("CANVAS", "CANVAS"))
+        page_canvas_y_up = bool(
+            canvas_rec
+            and canvas_rec.data
+            and str(canvas_rec.data.get("yAxisDirection") or "").strip().lower() == "up"
+        )
         page_comps: dict[str, SchComponent] = {}
         page_wires: dict[str, SchWireGroup] = {}
         pending_lines: list[RawRecord] = []
@@ -591,6 +663,8 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
             t = rec.rec_type
             if t == "COMPONENT":
                 raw_attrs = dict(d.get("attrs") or {})
+                comp_ydir = str(d.get("yAxisDirection") or "").strip().lower()
+                comp_y_up = (comp_ydir == "up") or (not comp_ydir and page_canvas_y_up)
                 comp = SchComponent(
                     id=rec.rec_id,
                     ticket=rec.ticket,
@@ -602,6 +676,7 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
                     attrs=raw_attrs,
                     page_uuid=p_uuid,
                     raw=dict(d),
+                    y_axis_up=comp_y_up,
                 )
                 page_comps[comp.id] = comp
             elif t == "WIRE":
@@ -1086,8 +1161,8 @@ class SafeEschPatcher:
 
         self.doc.symbol_meta[sym_uuid] = {"title": title, "tags": tags, "docType": 2}
         self.doc.symbol_pins[sym_uuid] = {
-            "e1": SchSymbolPin("e1", -20.0, 0.0, 10.0, 0.0, "1", "1", "Undefined"),
-            "e5": SchSymbolPin("e5", 20.0, 0.0, 10.0, 180.0, "2", "2", "Undefined"),
+            "e1": SchSymbolPin("e1", -20.0, 0.0, 10.0, 0.0, "1", "1", "Undefined", part_id=part_id),
+            "e5": SchSymbolPin("e5", 20.0, 0.0, 10.0, 180.0, "2", "2", "Undefined", part_id=part_id),
         }
         return sym_uuid
 
@@ -1438,11 +1513,7 @@ class SafeEschPatcher:
             return {"deleted": False, "target": comp_id_or_des}
         pid = comp.page_uuid or self._default_page_uuid
         # Collect pin endpoints of this component before deleting
-        pin_tips: list[tuple[float, float]] = []
-        for pnum in self.doc.symbol_pins.get(comp.symbol_uuid, {}):
-            _, tip = self.doc.get_component_pin_info(comp.id, self.doc.symbol_pins[comp.symbol_uuid][pnum].pin_number)
-            if tip is not None:
-                pin_tips.append(tip)
+        pin_tips: list[tuple[float, float]] = list(self.doc.get_component_pin_tips(comp.id).values())
         # Tombstone child ATTRs
         for _, (aid, _, _) in list(comp.child_attrs.items()):
             self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), None), pid)
@@ -1589,7 +1660,7 @@ class SafeEschPatcher:
             tk += 1
             sym_lines.append(_sym_attr(f"{peid}_type", tk, peid, "Pin Type", "Undefined", "LEFT_BOTTOM"))
             tk += 1
-            pins_map[peid] = SchSymbolPin(pin_id=peid, x=px_loc, y=py_loc, length=15.0, rotation=rot, pin_number=pnum, pin_name=pname, pin_type="Undefined", raw=p_raw)
+            pins_map[peid] = SchSymbolPin(pin_id=peid, x=px_loc, y=py_loc, length=15.0, rotation=rot, pin_number=pnum, pin_name=pname, pin_type="Undefined", raw=p_raw, part_id=part_id)
 
         idx_p = 1
         for i, pd in enumerate(left_pins):
@@ -1810,12 +1881,14 @@ class SafeEschPatcher:
                 continue
             if page_uuid and comp.page_uuid and comp.page_uuid != page_uuid:
                 continue
-            sym_pins = self.doc.symbol_pins.get(comp.symbol_uuid, {})
+            sym_pins = self.doc.get_symbol_pins_for_component(comp)
             if sym_pins:
                 for pin in sym_pins.values():
                     if comp.id == exclude_comp_id and pin.pin_id == exclude_pin_id:
                         continue
-                    px, py = transform_symbol_pin(pin, comp.x, comp.y, comp.rotation, comp.is_mirror)
+                    px, py = transform_symbol_pin(
+                        pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                    )
                     if math.hypot(px - x, py - y) <= tol:
                         hits.append((comp, pin, (px, py)))
             elif comp.is_net_flag and comp.id != exclude_comp_id:
@@ -1832,12 +1905,14 @@ class SafeEschPatcher:
                 continue
             if page_uuid and comp.page_uuid and comp.page_uuid != page_uuid:
                 continue
-            sym_pins = self.doc.symbol_pins.get(comp.symbol_uuid, {})
+            sym_pins = self.doc.get_symbol_pins_for_component(comp)
             if sym_pins:
                 for pin in sym_pins.values():
                     if comp.id == exclude_comp_id and pin.pin_id == exclude_pin_id:
                         continue
-                    px, py = transform_symbol_pin(pin, comp.x, comp.y, comp.rotation, comp.is_mirror)
+                    px, py = transform_symbol_pin(
+                        pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                    )
                     if _point_on_segment(px, py, seg.start_x, seg.start_y, seg.end_x, seg.end_y, tol=tol):
                         hits.append((comp, pin, (px, py)))
             elif comp.is_net_flag and comp.id != exclude_comp_id:
@@ -1853,16 +1928,23 @@ class SafeEschPatcher:
         new_net: str,
     ) -> dict[str, Any]:
         """Reassign a schematic component pin from old_net to new_net across all 3 V3 topologies."""
-        comp = self.doc.get_component(comp_designator)
-        if comp is None:
+        comps = self.doc.get_components_by_id_or_des(comp_designator)
+        if not comps:
             raise KeyError(f"Schematic component not found: {comp_designator}")
+        comp = comps[0]
+        pin_obj: SchSymbolPin | None = None
+        tip: tuple[float, float] | None = None
+        for cand_comp in comps:
+            pin_obj, tip = self.doc.get_component_pin_info(cand_comp.id, pin_number)
+            if pin_obj is not None and tip is not None:
+                comp = cand_comp
+                break
         pid = comp.page_uuid or self._default_page_uuid
-        pin_obj, tip = self.doc.get_component_pin_info(comp.id, pin_number)
         if pin_obj is None or tip is None:
             raise KeyError(f"Pin {pin_number!r} not found on component {comp.designator or comp.id}")
 
         px, py = tip
-        out_dx, out_dy = transform_pin_outward_dir(pin_obj, comp.rotation, comp.is_mirror)
+        out_dx, out_dy = transform_pin_outward_dir(pin_obj, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up)
         stub_end = (round(px + out_dx * 20.0, 4), round(py + out_dy * 20.0, 4))
 
         # Collect all WIRE segments touching (px, py)
@@ -1938,7 +2020,9 @@ class SafeEschPatcher:
                         for sib_comp, sib_pin, (sx, sy) in other_elec_pins:
                             if not self.doc.resolve_net_at_point(sx, sy, page_uuid=pid):
                                 if sib_pin is not None:
-                                    sdx, sdy = transform_pin_outward_dir(sib_pin, sib_comp.rotation, sib_comp.is_mirror)
+                                    sdx, sdy = transform_pin_outward_dir(
+                                        sib_pin, sib_comp.rotation, sib_comp.is_mirror, y_axis_up=sib_comp.y_axis_up
+                                    )
                                 else:
                                     sdx, sdy = -out_dx, -out_dy
                                 dist_to_target = math.hypot(sx - px, sy - py)

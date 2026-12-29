@@ -19,7 +19,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from rf_pilot.eprj3.parser import ComponentPrimitive, PcbDocument
+from rf_pilot.eprj3.parser import ComponentPrimitive, PcbDocument, pad_belongs_to_comp_id
 from rf_pilot.physics.impedance import (
     C0_M_PER_S,
     _conductor_loss_db_per_m,
@@ -28,7 +28,15 @@ from rf_pilot.physics.impedance import (
 )
 from rf_pilot.physics.stackups import resolve_stackup_with_source
 from .pi_emc import DCDC_IC_KEYWORDS, TVS_KEYWORDS, _is_gnd_net, _is_power_net
-from .rf_chain import _build_comp_net_maps, _extract_device_name, _is_rf_connector, discover_rf_chains
+from .rf_chain import (
+    _build_comp_net_maps,
+    _extract_device_name,
+    _is_rf_connector,
+    _is_rf_transceiver,
+    discover_rf_chains,
+    extract_copper_poly_segments,
+    is_bias_feed_passive_branch,
+)
 
 
 _RES_UNIT_MULT = {
@@ -46,6 +54,7 @@ _CAP_UNIT_MULT = {
     "n": 1e-9,
     "u": 1e-6,
     "μ": 1e-6,
+    "µ": 1e-6,
     "m": 1e-3,
     "": 1.0,
 }
@@ -55,9 +64,27 @@ _IND_UNIT_MULT = {
     "n": 1e-9,
     "u": 1e-6,
     "μ": 1e-6,
+    "µ": 1e-6,
     "m": 1e-3,
     "": 1.0,
 }
+
+_TOLERANCE_TOKEN_RE = re.compile(
+    r"(?:±|\+/-|\+-)\s*\d+(?:\.\d+)?\s*(?:%|(?:[pPnNuUµμmMkKG])?(?:[fFhH]|Ω|ohm|ohms))(?![A-Za-z0-9])",
+    flags=re.IGNORECASE,
+)
+
+_UNIROYAL_SUB_OHM_MULT = {
+    "J": 1e-1,
+    "K": 1e-2,
+    "L": 1e-3,
+    "M": 1e-4,
+}
+
+
+def _strip_tolerance_tokens(raw: str) -> str:
+    """Strip tolerance clauses (e.g. '±0.05pF', '±10%', '+/-0.1pF') before nominal SI parsing."""
+    return _TOLERANCE_TOKEN_RE.sub(" ", raw or "")
 
 
 @dataclass
@@ -175,8 +202,21 @@ def _decode_resistor_mpn_ohm(mpn: str) -> float | None:
     s = _strip_lcsc_suffix(mpn)
     if not s:
         return None
-    # 1) Uni-Royal / Royalohm: 0402WGF4701TCE (4.7k), 0402WGF220JTCE (22R), 0805W8F0000T5E (0R), 0603WAF4R70T5E
-    m = re.match(r"^(?:0201|0402|0603|0805|1206|1210|2010|2512)W[A-Z0-9]{2}(0000|\d+R\d+|\d{4}|\d{3})(?:[JFGKMT]|$)", s)
+    # 1) Uni-Royal / Royalohm:
+    #    4-char sub-ohm/decimal multiplier codes (J=x0.1, K=x0.01, L=x0.001, M=x0.0001):
+    #    0402WGF499JTCE (49.9R), 0402WGF220JTCE (22R), 0201WMF220KTEE (2.2R),
+    #    0603WAF200KT5E (2R), 0603WAF100KT5E (1R), 0603WAF470KT5E (4.7R), 0805W8F100LT5E (0.1R)
+    m_uni_dec = re.match(
+        r"^(?:0201|0402|0603|0805|1206|1210|2010|2512)W[A-Z0-9]{2}(\d{3})([JKLM])(?:[TBA]|$)",
+        s,
+    )
+    if m_uni_dec:
+        return float(m_uni_dec.group(1)) * _UNIROYAL_SUB_OHM_MULT[m_uni_dec.group(2)]
+    #    4-digit / 3-digit / R-decimal / 0000 codes: 0402WGF4701TCE (4.7k), 0805W8F0000T5E (0R), 0603WAF4R70T5E (4.7R)
+    m = re.match(
+        r"^(?:0201|0402|0603|0805|1206|1210|2010|2512)W[A-Z0-9]{2}(0000|\d+R\d+|\d{4}|\d{3})(?:[JFGKMTBA]|$)",
+        s,
+    )
     if m:
         return _decode_eia_digit_code(m.group(1), 1.0)
     # 2) Yageo RC/RT/RL series: RC0402FR-07240RL (240R), RC0402FR-0710KL (10k), RC0603JR-070RL (0R), RC0402FR-074K7L (4.7k)
@@ -210,11 +250,11 @@ def _decode_resistor_mpn_ohm(mpn: str) -> float | None:
         num, sep = float(m.group(1)), m.group(2)
         return num * (1e6 if sep == "M" else (1e3 if sep == "K" else 1.0))
     # 5b) FOJAN / Fenghua thick-film SMD resistors: FRC0603F3601TS (3.6k), FRC0402J103TS (10k), FRC0603F4R70TS (4.7R), FRC0603J000TS (0R)
-    m = re.match(r"^FRC(?:0201|0402|0603|0805|1206|1210|2010|2512)[BDFGJK](0000|000|R\d+|\d+R\d+|\d{4}|\d{3})(?:[A-Z]{1,4}|$)", s)
+    m = re.match(r"^FRC(?:0201|0402|0603|0805|1206|1210|2010|2512)[BDFGJK](0000|000|R\d+|\d+R\d+|\d{4}|\d{3})(?:\s*[A-Z]{1,4}|$)", s)
     if m:
         return _decode_eia_digit_code(m.group(1), 1.0)
-    # 6) Bourns / precision cermet trimmer potentiometers: JT3296X-1-502LF (5k), 3296W-1-103LF (10k)
-    m = re.search(r"(?:3296|3266|3362|3386)[A-Z0-9-]*-([1-9]\d[0-6])(?:[A-Z]|$)", s)
+    # 6) Bourns / precision cermet trimmer potentiometers: JT3296X-1-502LF (5k), 3296W-1-103LF (10k), 3362P-1-203LF (20k)
+    m = re.search(r"(?:3296|3266|3362|3386|3006|3314|3299|3329|3352)[A-Z0-9-]*-([1-9]\d[0-6])(?:[A-Z]|$)", s)
     if m:
         return _decode_eia_digit_code(m.group(1), 1.0)
     return None
@@ -281,16 +321,17 @@ def _decode_inductor_mpn_henry(mpn: str) -> float | None:
 def parse_resistance_ohm(comp: ComponentPrimitive) -> float | None:
     """Parse exact resistance in Ohms from a resistor component's attributes."""
     for idx, raw in enumerate(_candidate_value_strings(comp, "Resistance")):
+        clean = _strip_tolerance_tokens(raw)
         # 1) Explicit unit token: e.g. 5.1kΩ, 100mΩ, 4.7K, 100R, 0Ω, 0R, 1MΩ
-        m_zero = re.search(r"(?<![A-Za-z0-9.])0(?:\.0+)?\s*(?:Ω|ohm|ohms|R)\b", raw, flags=re.IGNORECASE)
+        m_zero = re.search(r"(?<![A-Za-z0-9.])0(?:\.0+)?\s*(?:Ω|ohm|ohms|R)\b", clean, flags=re.IGNORECASE)
         if m_zero:
             return 0.0
-        if idx == 0 and raw.strip() in ("0", "0.0", "000", "0000"):
+        if idx == 0 and clean.strip() in ("0", "0.0", "000", "0000"):
             return 0.0
 
         # Euro notation: 4K7, 4R7, 5K1, 0R05, 2M2 (only on clean Value tokens, not part numbers like CR0201)
         if idx <= 1:
-            m_euro = re.fullmatch(r"(\d+)([RrKkMm])(\d+)", raw.strip())
+            m_euro = re.fullmatch(r"(\d+)([RrKkMm])(\d+)", clean.strip())
             if m_euro:
                 whole, sep, frac = m_euro.groups()
                 num = float(f"{whole}.{frac}")
@@ -300,14 +341,14 @@ def parse_resistance_ohm(comp: ComponentPrimitive) -> float | None:
         # Explicit Ω / ohm / R / kΩ / MΩ / mΩ
         for m in re.finditer(
             r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(meg|m|k|K|M|G|R|r)?\s*(Ω|ohm|ohms)?(?![A-Za-z0-9])",
-            raw,
+            clean,
         ):
             num_s, prefix_s, ohm_sym = m.groups()
             prefix_s = prefix_s or ""
             ohm_sym = ohm_sym or ""
             # Require either explicit Ω/ohm/R or explicit k/M suffix on primary Value field
             if not ohm_sym and not prefix_s:
-                if idx == 0 and re.fullmatch(r"\d+(?:\.\d+)?", raw.strip()):
+                if idx == 0 and re.fullmatch(r"\d+(?:\.\d+)?", clean.strip()):
                     return float(num_s)
                 continue
             if not ohm_sym and idx >= 2:
@@ -456,22 +497,24 @@ def parse_capacitor_voltage_rating(comp: ComponentPrimitive) -> float | None:
 def parse_capacitance_farad(comp: ComponentPrimitive) -> float | None:
     """Parse exact capacitance in Farads from a capacitor component's attributes."""
     for idx, raw in enumerate(_candidate_value_strings(comp, "Capacitance")):
+        clean = _strip_tolerance_tokens(raw)
         # Euro notation: 2p2, 4u7, 1n5, 3P3
         if idx <= 1:
-            m_euro = re.fullmatch(r"(\d+)([pPnNuUμ])(\d+)[fF]?", raw.strip())
+            m_euro = re.fullmatch(r"(\d+)([pPnNuUµμ])(\d+)[fF]?", clean.strip())
             if m_euro:
                 whole, sep, frac = m_euro.groups()
                 num = float(f"{whole}.{frac}")
-                return num * _CAP_UNIT_MULT[sep.lower()]
+                key = "u" if sep in ("U", "u", "μ", "µ") else sep.lower()
+                return num * _CAP_UNIT_MULT[key]
 
-        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUμm])\s*[fF](?![A-Za-z0-9])", raw):
+        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUµμm])\s*[fF](?![A-Za-z0-9])", clean):
             num_s, u_s = m.groups()
-            key = "u" if u_s in ("U", "u", "μ") else u_s.lower()
+            key = "u" if u_s in ("U", "u", "μ", "µ") else u_s.lower()
             return float(num_s) * _CAP_UNIT_MULT[key]
 
         # Pure 3-digit EIA code on explicit Value field (e.g., "104" = 100nF, "220" = 22pF)
-        if idx == 0 and re.fullmatch(r"[1-9]\d[0-7]", raw.strip()):
-            s = raw.strip()
+        if idx == 0 and re.fullmatch(r"[1-9]\d[0-7]", clean.strip()):
+            s = clean.strip()
             pf = float(s[:2]) * (10 ** int(s[2]))
             return pf * 1e-12
 
@@ -484,17 +527,18 @@ def parse_capacitance_farad(comp: ComponentPrimitive) -> float | None:
 def parse_inductance_henry(comp: ComponentPrimitive) -> float | None:
     """Parse exact inductance in Henries from an inductor component's attributes (excludes ferrite bead Ω)."""
     for idx, raw in enumerate(_candidate_value_strings(comp, "Inductance")):
+        clean = _strip_tolerance_tokens(raw)
         if idx <= 1:
-            m_euro = re.fullmatch(r"(\d+)([nNuUμm])(\d+)[hH]?", raw.strip())
+            m_euro = re.fullmatch(r"(\d+)([nNuUµμm])(\d+)[hH]?", clean.strip())
             if m_euro:
                 whole, sep, frac = m_euro.groups()
                 num = float(f"{whole}.{frac}")
-                key = "u" if sep in ("U", "u", "μ") else sep.lower()
+                key = "u" if sep in ("U", "u", "μ", "µ") else sep.lower()
                 return num * _IND_UNIT_MULT[key]
 
-        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUμm])\s*[hH](?![A-Za-z0-9])", raw):
+        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUµμm])\s*[hH](?![A-Za-z0-9])", clean):
             num_s, u_s = m.groups()
-            key = "u" if u_s in ("U", "u", "μ") else u_s.lower()
+            key = "u" if u_s in ("U", "u", "μ", "µ") else u_s.lower()
             return float(num_s) * _IND_UNIT_MULT[key]
 
         mpn_l = _decode_inductor_mpn_henry(raw)
@@ -750,6 +794,205 @@ def evaluate_rf_matching_abcd(
     )
 
 
+_SMD_PKG_RE = re.compile(r"(?<![0-9])(0201|0402|0603|0805|1206|1210|2010|2512)(?![0-9])")
+
+_IND_PARASITIC_CP_F = {
+    "0201": 0.04e-12,
+    "0402": 0.06e-12,
+    "0603": 0.09e-12,
+    "0805": 0.14e-12,
+    "1206": 0.25e-12,
+    "1210": 0.30e-12,
+}
+
+_MLCC_PACKAGE_ESL_H = {
+    "0201": 0.35e-9,
+    "0402": 0.55e-9,
+    "0603": 0.85e-9,
+    "0805": 1.15e-9,
+    "1206": 1.50e-9,
+    "1210": 1.80e-9,
+}
+
+_POT_TRIMMER_CJK = ("电位器", "可调电阻", "微调", "可变电阻")
+_POT_TRIMMER_SERIES_RE = re.compile(r"(?<![0-9])(?:3296|3266|3362|3386|3006|3314|3299|3329|3352)(?![0-9])")
+_POT_TRIMMER_TOKEN_RE = re.compile(
+    r"(?<![A-Z])(?:TRIMPOT|TRIMMER|POTENTIOMETER|VARIABLE|RES[_-]?ADJ)(?![A-Z0-9])"
+    r"|(?<![A-Z0-9])(?:POT|TRIM|VR|RV)(?![A-Z])"
+)
+_POT_DESIGNATOR_RE = re.compile(r"^(?:VR|RV|POT|RP)[0-9_]")
+
+_DEDICATED_GHZ_RF_IC_KEYWORDS = (
+    "MAX275",
+    "ERA-",
+    "ADF4",
+    "LMX25",
+    "HMC",
+    "BGA2",
+    "SPF5",
+    "PGA-",
+    "ADRF",
+    "TRF3",
+    "QPL",
+    "QPA",
+    "SKY6",
+    "VCO",
+    "LNA",
+    "压控振荡器",
+    "射频放大器",
+    "低噪声放大器",
+    "功率放大器",
+)
+_SHIELDED_RF_MODULE_KEYWORDS = ("WROOM", "WROVER", "ESP-12", "ESP-07", "MINI-1", "MODULE", "模组")
+
+
+def _extract_passive_smd_package(comp: ComponentPrimitive) -> str:
+    for key in ("Supplier Footprint", "Package", "FootprintName", "Manufacturer Part", "DeviceName"):
+        raw = comp.attrs.get(key)
+        if raw is None:
+            continue
+        s = str(raw).strip().upper()
+        if not s or s.startswith("={"):
+            continue
+        m = _SMD_PKG_RE.search(s)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _estimate_inductor_srf_ghz(l_henry: float, pkg: str) -> float:
+    cp_f = _IND_PARASITIC_CP_F.get(pkg, 0.09e-12)
+    return (1.0 / (2.0 * math.pi * math.sqrt(max(l_henry, 1e-15) * cp_f))) / 1e9
+
+
+def _estimate_mlcc_srf_ghz(c_farad: float, pkg: str) -> float:
+    esl_h = _MLCC_PACKAGE_ESL_H.get(pkg, 0.85e-9)
+    return (1.0 / (2.0 * math.pi * math.sqrt(max(c_farad, 1e-15) * esl_h))) / 1e9
+
+
+def _is_potentiometer_or_trimmer(comp: ComponentPrimitive) -> bool:
+    des_u = (comp.designator or "").strip().upper()
+    if _POT_DESIGNATOR_RE.match(des_u):
+        return True
+    parts: list[str] = [des_u]
+    for key in (
+        "DeviceName",
+        "Manufacturer Part",
+        "Value",
+        "LCSC Part Name",
+        "Description",
+        "FootprintName",
+        "Supplier Footprint",
+        "Package",
+    ):
+        raw = comp.attrs.get(key)
+        if raw is not None:
+            s = str(raw).strip()
+            if s and not s.startswith("={"):
+                parts.append(s)
+    tags = comp.attrs.get("DeviceTags")
+    if isinstance(tags, (list, tuple)):
+        parts.extend(str(t) for t in tags if t is not None)
+    elif isinstance(tags, str) and tags.strip():
+        parts.append(tags.strip())
+    joined = " ".join(parts)
+    if any(mk in joined for mk in _POT_TRIMMER_CJK):
+        return True
+    joined_u = joined.upper()
+    return bool(_POT_TRIMMER_SERIES_RE.search(joined_u) or _POT_TRIMMER_TOKEN_RE.search(joined_u))
+
+
+def _parse_single_text_si(role: str, raw: str, *, explicit_value_field: bool = False) -> float | None:
+    """Parse SI value from a single attribute string without falling through to other attributes."""
+    s = (raw or "").strip()
+    if not s or s.startswith("={"):
+        return None
+    s_clean = _strip_tolerance_tokens(s)
+    s_clean_stripped = s_clean.strip()
+    if role == "resistor":
+        if explicit_value_field:
+            if s_clean_stripped in ("0", "0.0", "000", "0000"):
+                return 0.0
+            m_euro = re.fullmatch(r"(\d+)([RrKkMm])(\d+)", s_clean_stripped)
+            if m_euro:
+                whole, sep, frac = m_euro.groups()
+                num = float(f"{whole}.{frac}")
+                mult = 1.0 if sep in "Rr" else (1e3 if sep in "Kk" else 1e6)
+                return num * mult
+        m_zero = re.search(r"(?<![A-Za-z0-9.])0(?:\.0+)?\s*(?:Ω|ohm|ohms|R)\b", s_clean, flags=re.IGNORECASE)
+        if m_zero:
+            return 0.0
+        for m in re.finditer(
+            r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(meg|m|k|K|M|G|R|r)?\s*(Ω|ohm|ohms)?(?![A-Za-z0-9])",
+            s_clean,
+        ):
+            num_s, prefix_s, ohm_sym = m.groups()
+            prefix_s = prefix_s or ""
+            ohm_sym = ohm_sym or ""
+            if not ohm_sym and not prefix_s:
+                if explicit_value_field and re.fullmatch(r"\d+(?:\.\d+)?", s_clean_stripped):
+                    return float(num_s)
+                continue
+            if not ohm_sym and not explicit_value_field:
+                continue
+            val = float(num_s)
+            if prefix_s == "M" or prefix_s.lower() == "meg":
+                mult = 1e6
+            elif prefix_s == "m":
+                mult = 1e-3 if ohm_sym else 1e6
+            elif prefix_s in ("k", "K"):
+                mult = 1e3
+            elif prefix_s == "G":
+                mult = 1e9
+            else:
+                mult = 1.0
+            return val * mult
+        return _decode_resistor_mpn_ohm(s)
+    if role == "capacitor":
+        if explicit_value_field:
+            m_euro = re.fullmatch(r"(\d+)([pPnNuUµμ])(\d+)[fF]?", s_clean_stripped)
+            if m_euro:
+                whole, sep, frac = m_euro.groups()
+                key = "u" if sep in ("U", "u", "μ", "µ") else sep.lower()
+                return float(f"{whole}.{frac}") * _CAP_UNIT_MULT[key]
+        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUµμm])\s*[fF](?![A-Za-z0-9])", s_clean):
+            num_s, u_s = m.groups()
+            key = "u" if u_s in ("U", "u", "μ", "µ") else u_s.lower()
+            return float(num_s) * _CAP_UNIT_MULT[key]
+        if explicit_value_field and re.fullmatch(r"[1-9]\d[0-7]", s_clean_stripped):
+            return float(s_clean_stripped[:2]) * (10 ** int(s_clean_stripped[2])) * 1e-12
+        return _decode_capacitor_mpn_farad(s)
+    if role == "inductor":
+        if explicit_value_field:
+            m_euro = re.fullmatch(r"(\d+)([nNuUµμm])(\d+)[hH]?", s_clean_stripped)
+            if m_euro:
+                whole, sep, frac = m_euro.groups()
+                key = "u" if sep in ("U", "u", "μ", "µ") else sep.lower()
+                return float(f"{whole}.{frac}") * _IND_UNIT_MULT[key]
+        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUµμm])\s*[hH](?![A-Za-z0-9])", s_clean):
+            num_s, u_s = m.groups()
+            key = "u" if u_s in ("U", "u", "μ", "µ") else u_s.lower()
+            return float(num_s) * _IND_UNIT_MULT[key]
+        return _decode_inductor_mpn_henry(s)
+    return None
+
+
+def _format_si_for_role(role: str, val_si: float) -> str:
+    if role == "resistor":
+        return format_resistance(val_si)
+    if role == "capacitor":
+        return format_capacitance(val_si)
+    return format_inductance(val_si)
+
+
+def _si_values_diverge(v1: float, v2: float, rel_tol: float = 0.05) -> tuple[bool, float]:
+    if v1 == 0.0 and v2 == 0.0:
+        return False, 0.0
+    denom = max(abs(v1), abs(v2), 1e-30)
+    rel = abs(v1 - v2) / denom
+    return rel > rel_tol, rel
+
+
 def audit_rf_net_rlc(
     doc: PcbDocument,
     rf_nets: set[str],
@@ -757,7 +1000,7 @@ def audit_rf_net_rlc(
 ) -> tuple[list[RlcFinding], dict[str, Any]]:
     """Audit R/L/C values along an RF signal chain/net and solve cascaded ABCD matching response."""
     findings: list[RlcFinding] = []
-    comp_pins, _ = _build_comp_net_maps(doc)
+    comp_pins, net_to_comps = _build_comp_net_maps(doc)
     rf_unets = {n.upper() for n in rf_nets if n and not _is_gnd_net(n) and not _is_power_net(n)}
     if not rf_unets:
         return findings, {}
@@ -765,44 +1008,128 @@ def audit_rf_net_rlc(
     omega = 2.0 * math.pi * max(freq_ghz, 1e-3) * 1e9
     raw_elements: list[tuple[MatchingElement, str, str | None, tuple[float, float]]] = []
     series_adj: dict[str, set[str]] = defaultdict(set)
+    board_series_adj: dict[str, set[str]] = defaultdict(set)
     source_nets: set[str] = set()
     load_nets: set[str] = set()
     rf_load_nets: set[str] = set()
+    board_source_nets: set[str] = set()
+    board_load_nets: set[str] = set()
+    board_rf_load_nets: set[str] = set()
     source_pts: list[tuple[float, float]] = []
     load_pts: list[tuple[float, float]] = []
     has_series_resistor = False
 
-    # Pre-scan series 2-pin passives & endpoints so we can isolate true RF transmission paths from Bias-Tee DC feed branches
-    # (e.g., ERA-3SM+ RF_OUT -> L_choke(47nH) -> $1N11 -> R_bias(51.1Ω) -> $1N5 -> C_bypass(100nF||GND) + 2.54mm DC header!)
+    # Pre-scan board-wide passives, bias-tee DC-feed branches, and RF endpoints so single-net calls
+    # (e.g. `audit_rf_net_rlc(doc, {"$1N4"})`) still resolve multi-hop RF signal paths across series
+    # DC-block caps and isolate Bias-Tee DC branches (`L >= 15 nH`, `R >= 15 Ω`, `FB`)!
     from .rf_chain import LOW_FREQ_ANALOG_KEYWORDS, RF_TRANSCEIVER_KEYWORDS
 
-    passive_candidates: list[tuple[str, ComponentPrimitive, str, str, str]] = []
-    endpoint_ic_names: list[str] = []
+    roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
+    dev_names = {cid: _extract_device_name(c) for cid, c in doc.components.items()}
+    connector_id_set = {cid for cid, c in doc.components.items() if _is_rf_connector(c, dev_names[cid])}
+    transceiver_ids = {cid for cid, c in doc.components.items() if _is_rf_transceiver(c, dev_names[cid])}
+
+    # Map net_upper -> list[(cid, c_farad, net_disp)] for board-wide DC-side bypass verification
+    board_shunt_caps_by_unet: dict[str, list[tuple[str, float, str]]] = defaultdict(list)
+    all_two_pin_passives: list[tuple[str, ComponentPrimitive, str, str, str]] = []
+    ic_by_unet: dict[str, list[tuple[str, str, tuple[float, float]]]] = defaultdict(list)
+    conn_by_unet: dict[str, list[tuple[str, bool, tuple[float, float]]]] = defaultdict(list)
+
     for cid, comp in doc.components.items():
-        role = classify_component_role(doc, cid, comp_pins)
-        pmap = comp_pins.get(cid, {})
-        comp_rf_unets = {n.upper() for n in pmap.values() if n and n.upper() in rf_unets}
-        if role == "ic" and comp_rf_unets:
-            source_nets |= comp_rf_unets
-            source_pts.append((comp.x, comp.y))
-            endpoint_ic_names.append(_extract_device_name(comp).upper())
-            continue
-        if role == "connector" and comp_rf_unets:
-            load_nets |= comp_rf_unets
-            load_pts.append((comp.x, comp.y))
-            if _is_rf_connector(comp, _extract_device_name(comp)):
-                rf_load_nets |= comp_rf_unets
-            continue
-        if role not in ("capacitor", "inductor", "resistor"):
-            continue
         if is_component_dnp(comp):
+            continue
+        role = roles[cid]
+        pmap = comp_pins.get(cid, {})
+        non_gnd_pwr_unets = {n.upper() for n in pmap.values() if n and not _is_gnd_net(n) and not _is_power_net(n)}
+        if role == "ic" and non_gnd_pwr_unets:
+            board_source_nets |= non_gnd_pwr_unets
+            ic_name_u = dev_names[cid].upper()
+            for u in non_gnd_pwr_unets:
+                ic_by_unet[u].append((cid, ic_name_u, (comp.x, comp.y)))
+            continue
+        if role == "connector" and non_gnd_pwr_unets:
+            is_rf_c = cid in connector_id_set
+            board_load_nets |= non_gnd_pwr_unets
+            if is_rf_c:
+                board_rf_load_nets |= non_gnd_pwr_unets
+            for u in non_gnd_pwr_unets:
+                conn_by_unet[u].append((cid, is_rf_c, (comp.x, comp.y)))
+            continue
+        if role not in ("capacitor", "inductor", "resistor", "ferrite_bead"):
             continue
         nets = [n for n in pmap.values() if n]
         if len(nets) != 2:
             continue
         n0, n1 = nets[0], nets[1]
+        if role == "capacitor":
+            cv = parse_capacitance_farad(comp)
+            if cv is not None and cv > 0:
+                if _is_gnd_net(n0) and not _is_gnd_net(n1):
+                    board_shunt_caps_by_unet[n1.upper()].append((cid, cv, n1))
+                elif _is_gnd_net(n1) and not _is_gnd_net(n0):
+                    board_shunt_caps_by_unet[n0.upper()].append((cid, cv, n0))
+        all_two_pin_passives.append((cid, comp, role, n0, n1))
+
+    # Identify all bias-feed chokes/resistors and all DC-side nets isolated behind them
+    # bias_feed_map[cid] = (rf_side_net, dc_side_net, dc_branch_nets)
+    bias_feed_map: dict[str, tuple[str, str, set[str]]] = {}
+    bias_dc_side_unets: set[str] = set()
+    for cid, comp, role, n0, n1 in all_two_pin_passives:
+        if role not in ("inductor", "resistor", "ferrite_bead"):
+            continue
+        if _is_gnd_net(n0) or _is_gnd_net(n1) or n0.upper() == n1.upper():
+            continue
         u0, u1 = n0.upper(), n1.upper()
+        # Never reverse-probe from an outside net BACK INTO a net explicitly being audited as RF!
+        probe_pairs: list[tuple[str, str]] = []
+        if u0 in rf_unets and u1 not in rf_unets:
+            probe_pairs = [(n0, n1)]
+        elif u1 in rf_unets and u0 not in rf_unets:
+            probe_pairs = [(n1, n0)]
+        else:
+            probe_pairs = [(n0, n1), (n1, n0)]
+        for rf_cand, far_cand in probe_pairs:
+            ok_b, dc_b = is_bias_feed_passive_branch(
+                doc,
+                cid,
+                rf_cand,
+                far_cand,
+                comp_pins=comp_pins,
+                net_to_comps=net_to_comps,
+                connector_ids=connector_id_set,
+                transceiver_ids=transceiver_ids,
+                roles=roles,
+            )
+            if ok_b:
+                bias_feed_map[cid] = (rf_cand, far_cand, dc_b)
+                bias_dc_side_unets.update(dn.upper() for dn in dc_b)
+                break
+
+    # Build board-wide series RF passive graph EXCLUDING bias-feed branches
+    passive_candidates: list[tuple[str, ComponentPrimitive, str, str, str]] = []
+    for cid, comp, role, n0, n1 in all_two_pin_passives:
+        u0, u1 = n0.upper(), n1.upper()
+        is_bias = cid in bias_feed_map
+        if (
+            not is_bias
+            and role in ("capacitor", "inductor", "resistor")
+            and not _is_gnd_net(n0)
+            and not _is_gnd_net(n1)
+            and not _is_power_net(n0)
+            and not _is_power_net(n1)
+            and u0 != u1
+            and u0 not in bias_dc_side_unets
+            and u1 not in bias_dc_side_unets
+        ):
+            board_series_adj[u0].add(u1)
+            board_series_adj[u1].add(u0)
+
         if not ((u0 in rf_unets) or (u1 in rf_unets)):
+            continue
+        if role not in ("capacitor", "inductor", "resistor"):
+            continue
+        if is_bias:
+            passive_candidates.append((cid, comp, role, n0, n1))
             continue
         if _is_power_net(n0) or _is_power_net(n1):
             continue
@@ -811,23 +1138,17 @@ def audit_rf_net_rlc(
             series_adj[u0].add(u1)
             series_adj[u1].add(u0)
 
-    # Skip GHz 2.45 GHz nH->uH / SRF checks when the chain strictly terminates on sub-100 MHz DDS/DAC/Op-Amp ICs (e.g. AD9833 LC LPF -> SMA)
-    if endpoint_ic_names and all(any(lk in nm for lk in LOW_FREQ_ANALOG_KEYWORDS) for nm in endpoint_ic_names) and not any(
-        any(rk in nm for rk in RF_TRANSCEIVER_KEYWORDS) for nm in endpoint_ic_names
-    ):
-        return findings, {}
-
-    target_load_nets = rf_load_nets or load_nets
+    # Resolve multi-hop board-wide RF signal_path_nets across series DC-block caps / matching passives
+    board_target_load_nets = board_rf_load_nets or board_load_nets
     signal_path_nets: set[str] | None = None
-    if source_nets and target_load_nets:
-        # Collect every net lying on any simple path over series passives between RF IC(s) and RF antenna/coax port(s)
+    if board_source_nets and board_target_load_nets:
         on_simple_path: set[str] = set()
         max_hops = 8
 
         def _dfs_paths(cur: str, visited: set[str]) -> bool:
-            reached = cur in target_load_nets
+            reached = cur in board_target_load_nets
             if len(visited) <= max_hops:
-                for nxt in series_adj.get(cur, ()):
+                for nxt in board_series_adj.get(cur, ()):
                     if nxt not in visited:
                         if _dfs_paths(nxt, visited | {nxt}):
                             reached = True
@@ -835,20 +1156,136 @@ def audit_rf_net_rlc(
                 on_simple_path.add(cur)
             return reached
 
-        for sn in source_nets:
+        for sn in board_source_nets:
             _dfs_paths(sn, {sn})
-        if on_simple_path:
+        if on_simple_path and (on_simple_path & rf_unets):
             signal_path_nets = on_simple_path
 
+    # Gather endpoints touching either rf_unets directly OR the connected component of signal_path_nets containing rf_unets
+    chain_scope_unets = set(rf_unets)
+    if signal_path_nets is not None:
+        q_sc = list(rf_unets & signal_path_nets)
+        seen_sc = set(q_sc)
+        idx_sc = 0
+        while idx_sc < len(q_sc):
+            cur = q_sc[idx_sc]
+            idx_sc += 1
+            for nxt in board_series_adj.get(cur, ()):
+                if nxt in signal_path_nets and nxt not in seen_sc:
+                    seen_sc.add(nxt)
+                    q_sc.append(nxt)
+        chain_scope_unets |= seen_sc
+
+    endpoint_ic_names: list[str] = []
+    seen_ic_cids: set[str] = set()
+    seen_conn_cids: set[str] = set()
+    for u in chain_scope_unets:
+        for ic_cid, ic_nm, pt in ic_by_unet.get(u, ()):
+            source_nets.add(u)
+            if ic_cid not in seen_ic_cids:
+                seen_ic_cids.add(ic_cid)
+                source_pts.append(pt)
+                endpoint_ic_names.append(ic_nm)
+        for c_cid, is_rf_c, pt in conn_by_unet.get(u, ()):
+            load_nets.add(u)
+            if is_rf_c:
+                rf_load_nets.add(u)
+            if c_cid not in seen_conn_cids:
+                seen_conn_cids.add(c_cid)
+                load_pts.append(pt)
+
+    # Skip GHz 2.45 GHz nH->uH / SRF checks when the chain strictly terminates on sub-100 MHz DDS/DAC/Op-Amp ICs (e.g. AD9833 LC LPF -> SMA)
+    if endpoint_ic_names and all(any(lk in nm for lk in LOW_FREQ_ANALOG_KEYWORDS) for nm in endpoint_ic_names) and not any(
+        any(rk in nm for rk in RF_TRANSCEIVER_KEYWORDS) for nm in endpoint_ic_names
+    ):
+        return findings, {}
+
+    audited_bias_chokes: set[str] = set()
     for cid, comp, role, n0, n1 in passive_candidates:
         u0, u1 = n0.upper(), n1.upper()
-        is_shunt_gnd = _is_gnd_net(n0) or _is_gnd_net(n1)
-        topo = "shunt" if is_shunt_gnd else "series"
         des = comp.designator or cid
         loc = (round(comp.x, 1), round(comp.y, 1))
+
+        # UPG-003: Handle RF bias-tee choke / bias-feed resistor as SHUNT-to-AC-GND (NEVER chained in series!)
+        if cid in bias_feed_map:
+            rf_side, dc_side, dc_branch_nets = bias_feed_map[cid]
+            rf_side_u = rf_side.upper()
+            if rf_side_u not in rf_unets:
+                continue
+            if signal_path_nets is not None and rf_side_u not in signal_path_nets:
+                continue
+            if role == "inductor":
+                l_val = parse_inductance_henry(comp)
+                if l_val is not None and l_val > 0:
+                    raw_elements.append(
+                        (MatchingElement(topology="shunt", kind="L", value_si=l_val, designator=des), rf_side_u, None, (comp.x, comp.y))
+                    )
+                    if freq_ghz >= 0.8 and l_val >= 15e-9 and cid not in audited_bias_chokes:
+                        audited_bias_chokes.add(cid)
+                        pkg = _extract_passive_smd_package(comp)
+                        est_srf_ghz = _estimate_inductor_srf_ghz(l_val, pkg)
+                        srf_risk = est_srf_ghz <= 1.25 * freq_ghz
+                        dc_shunt_caps: list[tuple[str, float, str]] = []
+                        for dn in sorted(dc_branch_nets):
+                            dc_shunt_caps.extend(board_shunt_caps_by_unet.get(dn.upper(), []))
+                        has_hf_bypass = any(cv <= 1.0e-9 for _, cv, _ in dc_shunt_caps)
+                        missing_hf_bypass = not has_hf_bypass
+                        if srf_risk or missing_hf_bypass:
+                            reasons: list[str] = []
+                            if missing_hf_bypass:
+                                cap_summary = (
+                                    ", ".join(f"{doc.components[cc].designator or cc}({format_capacitance(cv)})" for cc, cv, _ in dc_shunt_caps[:4])
+                                    if dc_shunt_caps
+                                    else "无对地电容"
+                                )
+                                reasons.append(f"直流侧 ({dc_side}) 缺少 ≤1nF 高频射频旁路电容（当前仅见: {cap_summary}）")
+                            if srf_risk:
+                                reasons.append(
+                                    f"电感 {format_inductance(l_val)} ({pkg or 'SMD'}) 估算自谐振频率 SRF ≈ {est_srf_ghz:.2f} GHz "
+                                    f"低于或逼近工作频段 {freq_ghz:.2f} GHz"
+                                )
+                            findings.append(
+                                RlcFinding(
+                                    code="RF_BIAS_TEE_BYPASS_OR_SRF_RISK",
+                                    severity="WARNING",
+                                    confidence="CONFIRMED",
+                                    category="rlc_rf",
+                                    message=(
+                                        f"射频偏置馈电扼流圈 {des} ({format_inductance(l_val)}, 接入 '{rf_side}' -> 直流侧 '{dc_side}') "
+                                        f"存在 Bias-Tee 高频旁路/SRF 风险：{'；'.join(reasons)}。建议在扼流圈冷端就近并联 10pF~100pF C0G 高频旁路电容并核实电感 SRF 裕量。"
+                                    ),
+                                    designators=[des] + [doc.components[cc].designator or cc for cc, _, _ in dc_shunt_caps[:3]],
+                                    net_name=rf_side,
+                                    location_mil=loc,
+                                    metrics={
+                                        "inductance_h": l_val,
+                                        "package": pkg,
+                                        "estimated_srf_ghz": round(est_srf_ghz, 2),
+                                        "freq_ghz": freq_ghz,
+                                        "srf_risk": srf_risk,
+                                        "missing_hf_bypass_cap": missing_hf_bypass,
+                                        "dc_side_net": dc_side,
+                                        "dc_branch_nets": sorted(dc_branch_nets),
+                                    },
+                                )
+                            )
+            elif role == "resistor":
+                r_val = parse_resistance_ohm(comp)
+                if r_val is not None and r_val > 0:
+                    raw_elements.append(
+                        (MatchingElement(topology="shunt", kind="R", value_si=r_val, designator=des), rf_side_u, None, (comp.x, comp.y))
+                    )
+            continue
+
+        is_shunt_gnd = _is_gnd_net(n0) or _is_gnd_net(n1)
+        topo = "shunt" if is_shunt_gnd else "series"
         active_net = n0 if u0 in rf_unets else n1
         u_active = active_net.upper()
         u_other = (u1 if u_active == u0 else u0) if topo == "series" else None
+
+        # Never treat passives on the DC side of a bias-tee choke as RF signal-path shorts or series matching elements!
+        if u_active in bias_dc_side_unets or (u_other and u_other in bias_dc_side_unets):
+            continue
 
         # Skip Bias-Tee DC feed side-branches that leave the RF signal path and never reach an RF connector/antenna!
         if signal_path_nets is not None:
@@ -1067,8 +1504,11 @@ def audit_rf_net_rlc(
     active_path_unets = (signal_path_nets & set(unet_to_name)) if signal_path_nets else set(unet_to_name)
     for unet in active_path_unets:
         rname = unet_to_name[unet]
-        nlines = doc.net_lines(rname)
-        narcs = doc.net_arcs(rname)
+        nlines = list(doc.net_lines(rname))
+        narcs = list(doc.net_arcs(rname))
+        plines, parcs, _ = extract_copper_poly_segments(doc, rname)
+        nlines.extend(plines)
+        narcs.extend(parcs)
         w_len_sum = 0.0
         tot_len = 0.0
         for ln in nlines:
@@ -1240,10 +1680,19 @@ def run_rlc_parameter_audit(
     shunt_caps_by_unet: dict[str, list[tuple[str, float]]] = {}
     # Map net_upper -> list of (cid, r_ohm, other_net) for 2-pin resistors
     resistors_by_unet: dict[str, list[tuple[str, float, str]]] = {}
+    # Map net_upper -> list of (cid, r_ohm, other_net, is_pot) including 3-pin rheostat-wired potentiometers
+    fb_resistors_by_unet: dict[str, list[tuple[str, float, str, bool]]] = {}
 
     for cid, comp in doc.components.items():
         pmap = comp_pins.get(cid, {})
         nets = [n for n in pmap.values() if n]
+        distinct_nets = sorted({n for n in nets if n})
+        is_pot = _is_potentiometer_or_trimmer(comp)
+        if cid in r_values and len(distinct_nets) == 2:
+            rv = r_values[cid]
+            d0, d1 = distinct_nets[0], distinct_nets[1]
+            fb_resistors_by_unet.setdefault(d0.upper(), []).append((cid, rv, d1, is_pot))
+            fb_resistors_by_unet.setdefault(d1.upper(), []).append((cid, rv, d0, is_pot))
         if len(nets) != 2:
             continue
         n0, n1 = nets[0], nets[1]
@@ -1406,7 +1855,7 @@ def run_rlc_parameter_audit(
                             )
                         )
 
-        # FB / ADJ Voltage Divider Check
+        # FB / ADJ Voltage Divider Check (fixed dividers + trimmer overvoltage sweep audit)
         if role in ("ldo", "dcdc", "ic"):
             for pnum, fb_net in pmap.items():
                 if not fb_net or _is_gnd_net(fb_net) or _is_power_net(fb_net):
@@ -1417,6 +1866,123 @@ def run_rlc_parameter_audit(
                 )
                 if not is_fb:
                     continue
+
+                # 2c-i. UPG-009: Regulator Trimmer Overvoltage Hazard Audit (LM317/LM337/1117-ADJ & FB Bucks)
+                def _collect_fb_branch(target_is_gnd: bool) -> tuple[float, float, list[str], list[str], str]:
+                    """Return (r_min, r_max, pot_cids, all_cids, rail_name) for direct or 2-hop series leg from fb_net."""
+                    direct_entries = [
+                        (rc, rv, onet, ip)
+                        for rc, rv, onet, ip in fb_resistors_by_unet.get(fb_net.upper(), [])
+                        if rv > 0 and (_is_gnd_net(onet) if target_is_gnd else _is_power_net(onet))
+                    ]
+                    if direct_entries:
+                        # Direct leg (if single element, or series with intermediate leg below)
+                        rc, rv, onet, ip = direct_entries[0]
+                        return (0.0 if ip else rv, rv, [rc] if ip else [], [rc], onet)
+                    # Check 2-hop series chain: fb_net -> r_a -> mid_net -> r_b -> target (e.g. trimmer + clamp resistor)
+                    for rc_a, rv_a, mid_net, ip_a in fb_resistors_by_unet.get(fb_net.upper(), []):
+                        if rv_a <= 0 or _is_gnd_net(mid_net) or _is_power_net(mid_net):
+                            continue
+                        for rc_b, rv_b, end_net, ip_b in fb_resistors_by_unet.get(mid_net.upper(), []):
+                            if rc_b == rc_a or rv_b <= 0:
+                                continue
+                            if _is_gnd_net(end_net) if target_is_gnd else _is_power_net(end_net):
+                                r_min = (0.0 if ip_a else rv_a) + (0.0 if ip_b else rv_b)
+                                r_max = rv_a + rv_b
+                                pots = ([rc_a] if ip_a else []) + ([rc_b] if ip_b else [])
+                                return (r_min, r_max, pots, [rc_a, rc_b], end_net)
+                    return (0.0, 0.0, [], [], "")
+
+                r_top_min, r_top_max, top_pots, top_cids, out_rail_tr = _collect_fb_branch(target_is_gnd=False)
+                r_bot_min, r_bot_max, bot_pots, bot_cids, _ = _collect_fb_branch(target_is_gnd=True)
+                if (top_pots or bot_pots) and top_cids and bot_cids and out_rail_tr:
+                    u_dev_reg = dev_name.upper()
+                    is_floating_vref = (
+                        any(tok in u_dev_reg for tok in ("317", "337", "350", "338", "1083", "1084", "1085"))
+                        or ("1117" in u_dev_reg and ("ADJ" in u_dev_reg or pname in ("ADJ", "ADJUST")))
+                        or (role == "ldo" and pname in ("ADJ", "ADJUST"))
+                    )
+                    if is_floating_vref:
+                        vref_v = 1.25
+                        vout_max_v = (
+                            vref_v * (1.0 + r_bot_max / r_top_min)
+                            if r_top_min > 0.0
+                            else 99.0
+                        )
+                    else:
+                        if any(tok in u_dev_reg for tok in ("2596", "4015", "2576")):
+                            vref_v = 1.23
+                        elif any(tok in u_dev_reg for tok in ("TPS54", "MP15", "MP23", "MP14")):
+                            vref_v = 0.80
+                        else:
+                            vref_v = 0.60
+                        vout_max_v = (
+                            vref_v * (1.0 + r_top_max / r_bot_min)
+                            if r_bot_min > 0.0
+                            else 99.0
+                        )
+                    nominal_rail_v = _infer_nominal_rail_voltage(out_rail_tr)
+                    # Inspect downstream active ICs on out_rail_tr to determine abs_max_v
+                    downstream_ic_des: list[str] = []
+                    downstream_abs_max_candidates: list[float] = []
+                    for oc in sorted(net_to_comps.get(out_rail_tr, set())):
+                        if oc == cid or roles.get(oc) != "ic":
+                            continue
+                        ocomp = doc.components[oc]
+                        downstream_ic_des.append(ocomp.designator or oc)
+                        for vkey in ("Voltage-Supply(Max)", "Voltage - Supply"):
+                            vraw = ocomp.attrs.get(vkey)
+                            if vraw is not None:
+                                ms = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*V", str(vraw), flags=re.IGNORECASE)]
+                                if ms:
+                                    downstream_abs_max_candidates.append(max(ms))
+                    if downstream_ic_des and not downstream_abs_max_candidates and nominal_rail_v is not None:
+                        if nominal_rail_v <= 3.6:
+                            downstream_abs_max_candidates.append(3.6)
+                        elif nominal_rail_v <= 5.5:
+                            downstream_abs_max_candidates.append(5.5)
+                    downstream_abs_max_v = min(downstream_abs_max_candidates) if downstream_abs_max_candidates else None
+                    exceeds_nom = nominal_rail_v is not None and vout_max_v > 1.25 * nominal_rail_v
+                    exceeds_ic = downstream_abs_max_v is not None and vout_max_v > downstream_abs_max_v
+                    if exceeds_nom or exceeds_ic:
+                        pot_des = [doc.components[pc].designator or pc for pc in (top_pots + bot_pots)]
+                        fixed_des = [doc.components[fc].designator or fc for fc in (top_cids + bot_cids) if fc not in top_pots and fc not in bot_pots]
+                        ic_note = (
+                            f"，远超下游芯片 {downstream_ic_des[:4]} 供电上限 (~{downstream_abs_max_v:g}V)"
+                            if downstream_abs_max_v is not None and downstream_ic_des
+                            else ""
+                        )
+                        nom_note = f"目标轨 '{out_rail_tr}' ({nominal_rail_v:g}V)" if nominal_rail_v is not None else f"输出轨 '{out_rail_tr}'"
+                        findings.append(
+                            RlcFinding(
+                                code="REGULATOR_TRIMMER_OVERVOLTAGE_HAZARD",
+                                severity="CRITICAL",
+                                confidence="CONFIRMED",
+                                category="rlc_power",
+                                message=(
+                                    f"可调稳压器 {des} ({dev_name}) 反馈分压电位器 {pot_des} 存在严重过压烧毁风险："
+                                    f"R_top={format_resistance(r_top_min)} / R_bot_max={format_resistance(r_bot_max)} (Vref={vref_v:g}V) "
+                                    f"可调最高输出电压 Vout_max = {vout_max_v:.2f}V，严重超出{nom_note}{ic_note}！"
+                                    f"建议将电位器替换为固定分压电阻，或串联固定限幅电阻并改用小阻值微调电位器将 Vout_max 钳位在安全电压内。"
+                                ),
+                                designators=[des] + pot_des + fixed_des,
+                                net_name=out_rail_tr,
+                                location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                                metrics={
+                                    "vref_v": vref_v,
+                                    "r_top_ohm": r_top_min,
+                                    "r_bot_max_ohm": r_bot_max,
+                                    "vout_max_v": round(vout_max_v, 2),
+                                    "nominal_rail_v": nominal_rail_v,
+                                    "downstream_abs_max_v": downstream_abs_max_v,
+                                    "downstream_ics": downstream_ic_des,
+                                    "trimmer_designators": pot_des,
+                                    "fb_net": fb_net,
+                                },
+                            )
+                        )
+                    continue
+
                 r_connected = resistors_by_unet.get(fb_net.upper(), [])
                 r_bot_list = [(rc, rv) for rc, rv, onet in r_connected if _is_gnd_net(onet) and rv > 0]
                 r_top_list = [(rc, rv, onet) for rc, rv, onet in r_connected if _is_power_net(onet) and rv > 0]
@@ -1426,8 +1992,8 @@ def run_rlc_parameter_audit(
                     v_target = _infer_nominal_rail_voltage(out_rail)
                     if v_target is None:
                         continue
-                    gain = 1.0 + (r_top / r_bot)
                     is_lm317 = "317" in dev_name.upper() or ("1117" in dev_name.upper() and "ADJ" in dev_name.upper())
+                    gain = (1.0 + (r_bot / r_top)) if is_lm317 else (1.0 + (r_top / r_bot))
                     v_min = 1.20 * gain if is_lm317 else 0.56 * gain
                     v_max = 1.32 * gain if is_lm317 else 1.30 * gain
                     if v_target < v_min * 0.80 or v_target > v_max * 1.25:
@@ -1442,7 +2008,7 @@ def run_rlc_parameter_audit(
                                 category="rlc_power",
                                 message=(
                                     f"稳压器 {des} ({dev_name}) 反馈脚 ({pname}) 分压比异常：上拉 {rt_des}={format_resistance(r_top)} (接 '{out_rail}') / "
-                                    f"下拉 {rb_des}={format_resistance(r_bot)} (接 GND)，分压增益 1+Rtop/Rbot = {gain:.2f} "
+                                    f"下拉 {rb_des}={format_resistance(r_bot)} (接 GND)，分压增益 = {gain:.2f} "
                                     f"(按典型基准推算输出约 {v_typ:.2f}V)，与目标电源轨 '{out_rail}' ({v_target}V) 严重不符（疑似上下分压电阻贴反或错值）！"
                                 ),
                                 designators=[des, rt_des, rb_des],
@@ -1888,5 +2454,263 @@ def run_rlc_parameter_audit(
                 metrics={"missing_count": len(missing_passives), "sample_designators": sample_des},
             )
         )
+
+    # -----------------------------------------------------------------------
+    # 9. UPG-011b: Above-SRF RF Decoupling Cap Check on Dedicated GHz RF ICs
+    # -----------------------------------------------------------------------
+    rf_decap_checked_pairs: set[tuple[str, str]] = set()
+    for cid, comp in sorted(doc.components.items(), key=lambda kv: kv[1].designator or kv[0]):
+        if roles.get(cid) != "ic" or is_component_dnp(comp):
+            continue
+        dev_name = _extract_device_name(comp)
+        lpart = str(comp.attrs.get("LCSC Part Name") or "")
+        desc = str(comp.attrs.get("Description") or "")
+        val_s = str(comp.attrs.get("Value") or "")
+        blob_u = f"{dev_name} {lpart} {desc} {val_s}".upper()
+        if any(sh in blob_u for sh in _SHIELDED_RF_MODULE_KEYWORDS):
+            continue
+        if not any(kw in blob_u for kw in _DEDICATED_GHZ_RF_IC_KEYWORDS):
+            continue
+        # Infer RF operating frequency in GHz (default 2.45 GHz for dedicated GHz RF ICs)
+        f_rf_ghz = 2.45
+        m_ghz = re.search(r"(\d+(?:\.\d+)?)\s*GHZ", blob_u)
+        if m_ghz:
+            f_parsed = float(m_ghz.group(1))
+            if 0.3 <= f_parsed <= 40.0:
+                f_rf_ghz = f_parsed
+        if f_rf_ghz < 1.5:
+            continue
+
+        des = comp.designator or cid
+        pmap = comp_pins.get(cid, {})
+        pmeta = doc.component_pin_meta.get(cid, {})
+        for pnum, net_v in pmap.items():
+            if not net_v or not _is_power_net(net_v):
+                continue
+            pname = str(pmeta.get(pnum, {}).get("name") or "").strip().upper()
+            ptype = str(pmeta.get(pnum, {}).get("type") or "").strip().upper()
+            if pmeta and pname and not (
+                pname.startswith(("VCC", "VDD", "AVDD", "DVDD", "PVDD", "PA_V", "RF_V", "V+", "5V", "3V3"))
+                or ptype == "POWER"
+            ):
+                continue
+            pair_k = (cid, net_v.upper())
+            if pair_k in rf_decap_checked_pairs:
+                continue
+            rf_decap_checked_pairs.add(pair_k)
+
+            rail_caps = shunt_caps_by_unet.get(net_v.upper(), [])
+            if not rail_caps:
+                continue
+            has_hf_rf_bypass = False
+            above_srf_caps: list[tuple[str, float, str, float]] = []
+            for c_cid, cv in rail_caps:
+                c_comp = doc.components[c_cid]
+                cpkg = _extract_passive_smd_package(c_comp)
+                est_srf = _estimate_mlcc_srf_ghz(cv, cpkg)
+                if (
+                    (cv <= 47e-12 and cpkg in ("0201", "0402"))
+                    or (cv <= 22e-12 and cpkg in ("0201", "0402", "0603", ""))
+                    or est_srf >= 0.7 * f_rf_ghz
+                ):
+                    has_hf_rf_bypass = True
+                    break
+                if est_srf < 0.7 * f_rf_ghz and (cpkg in ("0603", "0805", "1206", "1210") or cv >= 100e-12):
+                    above_srf_caps.append((c_comp.designator or c_cid, cv, cpkg or "0603+", est_srf))
+
+            if not has_hf_rf_bypass and above_srf_caps:
+                cap_des = [it[0] for it in above_srf_caps]
+                max_srf_cap = max(above_srf_caps, key=lambda it: it[3])
+                findings.append(
+                    RlcFinding(
+                        code="RF_DECAP_EXCEEDS_SRF",
+                        severity="WARNING",
+                        confidence="CONFIRMED",
+                        category="rlc_rf",
+                        message=(
+                            f"高频射频芯片 {des} ({dev_name}, ~{f_rf_ghz:g} GHz) 电源轨 '{net_v}' 的退耦电容 "
+                            f"{cap_des} 均为大封装/大容值（最高估算自谐振频率 SRF ≈ {max_srf_cap[3]:.2f} GHz < 0.7×{f_rf_ghz:g} GHz），"
+                            f"在工作频段已超过 SRF 呈感性且缺少并联 ≤22pF (0402/0201) 高频 RF 旁路电容！"
+                            f"建议紧贴芯片电源引脚并联 15pF~22pF 0402 C0G 射频旁路电容。"
+                        ),
+                        designators=[des] + cap_des[:4],
+                        net_name=net_v,
+                        location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                        metrics={
+                            "rf_ic": des,
+                            "rf_freq_ghz": f_rf_ghz,
+                            "highest_cap_srf_ghz": round(max_srf_cap[3], 3),
+                            "caps": [
+                                {"designator": d, "capacitance_f": c, "package": pk, "est_srf_ghz": round(srf, 3)}
+                                for d, c, pk, srf in above_srf_caps
+                            ],
+                        },
+                    )
+                )
+
+    # -----------------------------------------------------------------------
+    # 10. UPG-009: BOM Explicit `Value` vs MPN / LCSC Part Name / Catalog Mismatch
+    # -----------------------------------------------------------------------
+    from rf_pilot.data.verified_parts import lookup_verified_part
+
+    role_spec_attr = {"resistor": "Resistance", "capacitor": "Capacitance", "inductor": "Inductance"}
+    for cid, comp in sorted(doc.components.items(), key=lambda kv: kv[1].designator or kv[0]):
+        role = roles.get(cid, "")
+        if role not in role_spec_attr or is_component_dnp(comp):
+            continue
+        des = comp.designator or cid
+        loc = (round(comp.x, 1), round(comp.y, 1))
+
+        val_raw = str(comp.attrs.get("Value") or "").strip()
+        if not val_raw or val_raw.startswith("={"):
+            val_raw = str(comp.attrs.get(role_spec_attr[role]) or "").strip()
+        val_explicit = _parse_single_text_si(role, val_raw, explicit_value_field=True) if val_raw else None
+
+        identity_sources: list[tuple[str, str, float]] = []
+        mpn_raw = str(comp.attrs.get("Manufacturer Part") or "").strip()
+        if mpn_raw and not mpn_raw.startswith("={"):
+            v_mpn = _parse_single_text_si(role, mpn_raw, explicit_value_field=False)
+            if v_mpn is not None:
+                identity_sources.append(("Manufacturer Part", mpn_raw, v_mpn))
+
+        lpn_raw = str(comp.attrs.get("LCSC Part Name") or "").strip()
+        if lpn_raw and not lpn_raw.startswith("={"):
+            v_lpn = _parse_single_text_si(role, lpn_raw, explicit_value_field=False)
+            if v_lpn is not None:
+                identity_sources.append(("LCSC Part Name", lpn_raw, v_lpn))
+
+        dev_raw = _extract_device_name(comp)
+        if dev_raw and dev_raw != mpn_raw and dev_raw != lpn_raw:
+            v_dev = _parse_single_text_si(role, dev_raw, explicit_value_field=False)
+            if v_dev is not None:
+                identity_sources.append(("DeviceName", dev_raw, v_dev))
+
+        lcsc_id = str(comp.attrs.get("Supplier Part") or comp.attrs.get("LCSC Part") or "").strip().upper()
+        if re.match(r"^C[1-9]\d{1,8}$", lcsc_id):
+            cat_hit = lookup_verified_part(lcsc_id)
+            if isinstance(cat_hit, dict):
+                cat_val_s = str(cat_hit.get("value") or "").strip()
+                cat_mpn_s = str(cat_hit.get("mpn") or "").strip()
+                cat_val_u = cat_val_s.upper()
+                role_ok = (
+                    (role == "capacitor" and "F" in cat_val_u)
+                    or (role == "inductor" and "H" in cat_val_u)
+                    or (role == "resistor" and ("Ω" in cat_val_s or "OHM" in cat_val_u or "R" in cat_val_u or "K" in cat_val_u or "M" in cat_val_u) and "F" not in cat_val_u and "H" not in cat_val_u)
+                )
+                v_cat = _parse_single_text_si(role, cat_val_s, explicit_value_field=True) if role_ok else None
+                if v_cat is None and cat_mpn_s:
+                    v_cat = _parse_single_text_si(role, cat_mpn_s, explicit_value_field=False)
+                if v_cat is not None:
+                    identity_sources.append((f"LCSC Catalog ({lcsc_id})", f"{cat_mpn_s or lcsc_id} ({cat_val_s})", v_cat))
+
+        mismatch_hit: tuple[str, float, str, str, float, float] | None = None
+        if val_explicit is not None:
+            for src_lbl, src_txt, src_val in identity_sources:
+                diverged, rel = _si_values_diverge(val_explicit, src_val, rel_tol=0.05)
+                if diverged:
+                    mismatch_hit = (f"Value='{val_raw}'", val_explicit, src_lbl, src_txt, src_val, rel)
+                    break
+        elif len(identity_sources) >= 2:
+            ref_lbl, ref_txt, ref_val = identity_sources[0]
+            for src_lbl, src_txt, src_val in identity_sources[1:]:
+                diverged, rel = _si_values_diverge(ref_val, src_val, rel_tol=0.05)
+                if diverged:
+                    mismatch_hit = (f"{ref_lbl}='{ref_txt}'", ref_val, src_lbl, src_txt, src_val, rel)
+                    break
+
+        if mismatch_hit is not None:
+            ref_desc, v_ref, src_lbl, src_txt, v_src, rel = mismatch_hit
+            cnets = [n for n in comp_pins.get(cid, {}).values() if n]
+            non_gnd = next((n for n in cnets if not _is_gnd_net(n)), cnets[0] if cnets else "")
+            findings.append(
+                RlcFinding(
+                    code="BOM_VALUE_MPN_MISMATCH",
+                    severity="CRITICAL",
+                    confidence="CONFIRMED",
+                    category="rlc_bom",
+                    message=(
+                        f"BOM 标称值与实际下单料号严重冲突：{des} 原理图 {ref_desc} ({_format_si_for_role(role, v_ref)})，"
+                        f"但 {src_lbl}='{src_txt}' 对应实值为 {_format_si_for_role(role, v_src)} "
+                        f"(偏差 {rel * 100:.1f}% > 5%{f', 立创料号 {lcsc_id}' if lcsc_id else ''})！"
+                        f"直接投产 SMT 将按错料号贴片导致电路增益/分压/滤波失效，请立即统一 Value 与立创料号！"
+                    ),
+                    designators=[des],
+                    net_name=non_gnd,
+                    location_mil=loc,
+                    metrics={
+                        "role": role,
+                        "declared_value_si": v_ref,
+                        "part_value_si": v_src,
+                        "divergence_pct": round(rel * 100.0, 2),
+                        "conflict_source": src_lbl,
+                        "conflict_text": src_txt,
+                        "lcsc_id": lcsc_id,
+                    },
+                )
+            )
+
+    # -----------------------------------------------------------------------
+    # 11. UPG-009: 3-Pin Potentiometer / Trimmer Floating End-Terminal Check
+    # -----------------------------------------------------------------------
+    comp_pads_lookup: dict[str, list[Any]] = defaultdict(list)
+    for pid, pad in doc.pads.items():
+        owner = pad_to_comp.get(pid)
+        if owner is not None:
+            comp_pads_lookup[owner].append(pad)
+
+    for cid, comp in sorted(doc.components.items(), key=lambda kv: kv[1].designator or kv[0]):
+        if is_component_dnp(comp) or roles.get(cid) not in ("resistor", "other"):
+            continue
+        if not _is_potentiometer_or_trimmer(comp):
+            continue
+        pin_to_net: dict[str, str] = {}
+        pads_for_c = comp_pads_lookup.get(cid) or [
+            p for pid, p in doc.pads.items() if pad_belongs_to_comp_id(pid, cid)
+        ]
+        for pad in pads_for_c:
+            pnum = str(pad.num or pad.id).strip()
+            if pnum:
+                pin_to_net[pnum] = str(pad.net_name or "").strip()
+        for pnum, info in (doc.component_pin_meta.get(cid) or {}).items():
+            pnum_s = str(pnum).strip()
+            if pnum_s:
+                net_s = str(info.get("net") or "").strip()
+                if pnum_s not in pin_to_net or (not pin_to_net[pnum_s] and net_s):
+                    pin_to_net[pnum_s] = net_s
+        for pnum, net_v in (comp_pins.get(cid) or {}).items():
+            pnum_s = str(pnum).strip()
+            if pnum_s:
+                net_s = str(net_v or "").strip()
+                if pnum_s not in pin_to_net or (not pin_to_net[pnum_s] and net_s):
+                    pin_to_net[pnum_s] = net_s
+
+        if len(pin_to_net) == 3:
+            connected_pins = [(pn, nv) for pn, nv in sorted(pin_to_net.items()) if nv]
+            floating_pins = [pn for pn, nv in sorted(pin_to_net.items()) if not nv]
+            distinct_conn_nets = sorted({nv for _, nv in connected_pins})
+            if len(connected_pins) == 2 and len(floating_pins) == 1 and len(distinct_conn_nets) == 2:
+                des = comp.designator or cid
+                findings.append(
+                    RlcFinding(
+                        code="POTENTIOMETER_FLOATING_TERMINAL",
+                        severity="WARNING",
+                        confidence="CONFIRMED",
+                        category="rlc_bom",
+                        message=(
+                            f"3 脚可调电位器 {des} ({_extract_device_name(comp)}) 仅接入 2 脚 "
+                            f"({connected_pins[0][0]}='{connected_pins[0][1]}', {connected_pins[1][0]}='{connected_pins[1][1]}')，"
+                            f"第 3 脚 (Pin {floating_pins[0]}) 完全悬空 (net='')！"
+                            f"当电刷跳动或老化瞬间接触不良时回路将直接开路（导致运放饱和或稳压器输出失控），"
+                            f"强烈建议将悬空端脚 Pin {floating_pins[0]} 与中间抽头 (Wiper) 短接构成安全变阻器。"
+                        ),
+                        designators=[des],
+                        net_name=distinct_conn_nets[0],
+                        location_mil=(round(comp.x, 1), round(comp.y, 1)),
+                        metrics={
+                            "floating_pin": floating_pins[0],
+                            "connected_pins": {pn: nv for pn, nv in connected_pins},
+                        },
+                    )
+                )
 
     return findings

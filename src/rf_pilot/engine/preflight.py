@@ -43,6 +43,7 @@ from rf_pilot.eprj3.geometry import (
 )
 from rf_pilot.eprj3.parser import MIL_TO_MM, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
 from .analyzer import audit_module_antenna_keepouts
+from .cad_dfm_rules import run_cad_dfm_and_analog_interface_audit
 from .grounding_si import (
     audit_ground_plane_integrity,
     audit_high_speed_return_paths,
@@ -1934,7 +1935,7 @@ def run_preflight_audit(
             diff_findings = _check_differential_pairs(doc)
             layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
             overlap_findings = _check_component_body_overlap(doc)
-            raw_analog_dfm = run_analog_rf_dfm_audit(doc)
+            raw_analog_dfm = run_analog_rf_dfm_audit(doc) + run_cad_dfm_and_analog_interface_audit(doc)
             raw_pitfalls = audit_board_pitfalls(
                 doc,
                 project_path=proj_dir_hint,
@@ -2001,7 +2002,7 @@ def run_preflight_audit(
         raw_pmic = check_pmic_and_bga_power(doc, pad_to_comp)
         raw_sch_sem = check_schematic_semantics_for_preflight(doc)
         raw_thm, base_thermal_rep = check_thermal_mcad_for_preflight_with_report(doc)
-        raw_analog_dfm = run_analog_rf_dfm_audit(doc)
+        raw_analog_dfm = run_analog_rf_dfm_audit(doc) + run_cad_dfm_and_analog_interface_audit(doc)
         raw_pitfalls = audit_board_pitfalls(
             doc,
             project_path=proj_dir_hint,

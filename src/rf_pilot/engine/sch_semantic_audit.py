@@ -1,10 +1,11 @@
-"""Deterministic Cross-Page Schematic Electrical Semantics Auditor (Rules 1..4).
+"""Deterministic Cross-Page Schematic Electrical Semantics Auditor (Rules 1..5).
 
-Enforces 4 deep hardware logic sign-off rules over `CrossPageSemanticGraph` (`sch_semantic_graph.py`):
+Enforces 5 deep hardware logic & schematic integrity rules over `CrossPageSemanticGraph` (`sch_semantic_graph.py`):
 1. `CROSS_DOMAIN_LEVEL_OR_BACKPOWER_CONFLICT` (3.3V<->1.8V I/O mismatch, 5V->non-FT 3.3V, ALWAYS_ON->SWITCHED back-powering)
 2. `I2C_SLAVE_ADDRESS_COLLISION` (7-bit slave address table + resistor strap tracing + TCA9548A mux isolation)
 3. `PMIC_POWER_SEQUENCING_VIOLATION` (PG->EN cycles, V_EN > V_IN + 0.5V LV CMOS hazard, core-before-IO order)
 4. `ANALOG_ADC_FRONTEND_LOGIC_ERROR` (ADC divider over-range + E24 fix, over-rail op-amp/ADC input, unfiltered external VREF+)
+5. `SCH_ORPHAN_WIRE_GRAPHIC_LINE` (orphaned `LINE` records referencing deleted `WIRE`s that create deceptive visual schematic shorts)
 """
 
 from __future__ import annotations
@@ -16,7 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from rf_pilot.eprj3.parser import PcbDocument
-from rf_pilot.eprj3.sch_parser import SchematicDocument
+from rf_pilot.eprj3.sch_parser import (
+    SchematicDocument,
+    _point_on_segment,
+    filter_symbol_pins_for_component,
+    transform_symbol_pin,
+)
 from .datasheet_ingest import McuDatasheetProfile, ingest_mcu_datasheet
 from .rlc_audit import format_resistance
 from .sch_semantic_graph import (
@@ -37,16 +43,23 @@ from .sch_semantic_graph import (
     _LEVEL_SHIFTER_OR_IOFF_RE,
     _STRICT_NON_FT_FAMILIES_RE,
     _WIDE_VIN_REG_RE,
+    _UnionFind,
     _device_capacitance_farad,
+    _extract_net_connector_label,
     _extract_resistor_pairs,
     _find_regulator_pins,
+    _normalize_base_designator,
+    _resolve_inputs,
     build_cross_page_schematic_graph,
 )
+
+RULE_ORPHAN_WIRE_GRAPHIC_LINE = "SCH_ORPHAN_WIRE_GRAPHIC_LINE"
 
 __all__ = [
     "RULE_ANALOG_FRONTEND",
     "RULE_CROSS_DOMAIN",
     "RULE_I2C_COLLISION",
+    "RULE_ORPHAN_WIRE_GRAPHIC_LINE",
     "RULE_PMIC_SEQUENCE",
     "CrossPageNet",
     "CrossPageSemanticGraph",
@@ -1650,6 +1663,360 @@ def _audit_rule4_analog_and_adc_frontend(graph: CrossPageSemanticGraph) -> list[
 
 
 # ---------------------------------------------------------------------------
+# Rule 5: SCH_ORPHAN_WIRE_GRAPHIC_LINE (Orphaned Deleted-Wire Graphic Shorts)
+# ---------------------------------------------------------------------------
+
+def _segments_touch_or_cross(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    bx1: float,
+    by1: float,
+    bx2: float,
+    by2: float,
+    tol: float = 0.6,
+) -> tuple[bool, bool]:
+    """Return `(touches_or_crosses, is_endpoint_or_collinear_touch)` for two 2D segments."""
+    if max(ax1, ax2) + tol < min(bx1, bx2) or max(bx1, bx2) + tol < min(ax1, ax2):
+        return False, False
+    if max(ay1, ay2) + tol < min(by1, by2) or max(by1, by2) + tol < min(ay1, ay2):
+        return False, False
+    if (
+        _point_on_segment(ax1, ay1, bx1, by1, bx2, by2, tol=tol)
+        or _point_on_segment(ax2, ay2, bx1, by1, bx2, by2, tol=tol)
+        or _point_on_segment(bx1, by1, ax1, ay1, ax2, ay2, tol=tol)
+        or _point_on_segment(bx2, by2, ax1, ay1, ax2, ay2, tol=tol)
+    ):
+        return True, True
+    o1 = (ax2 - ax1) * (by1 - ay1) - (ay2 - ay1) * (bx1 - ax1)
+    o2 = (ax2 - ax1) * (by2 - ay1) - (ay2 - ay1) * (bx2 - ax1)
+    o3 = (bx2 - bx1) * (ay1 - by1) - (by2 - by1) * (ax1 - bx1)
+    o4 = (bx2 - bx1) * (ay2 - by1) - (by2 - by1) * (ax2 - bx1)
+    if (o1 * o2 < 0.0) and (o3 * o4 < 0.0):
+        return True, False
+    return False, False
+
+
+def _audit_rule5_orphan_wire_graphic_lines(
+    sch_docs: list[SchematicDocument],
+    graph: CrossPageSemanticGraph,
+) -> list[SemanticAuditIssue]:
+    """Detect orphaned `SCH_PAGE` `LINE` records whose `lineGroup` references a deleted `WIRE`
+    and geometrically bridge distinct electrical nets / live pins (deceptive visual schematic short)."""
+    if not sch_docs:
+        return []
+
+    merged_sym_pins = {}
+    merged_sym_meta = {}
+    merged_dev_meta = {}
+    all_raw_des_upper: set[str] = set()
+    for sd in sch_docs:
+        merged_sym_pins.update(sd.symbol_pins)
+        merged_sym_meta.update(sd.symbol_meta)
+        merged_dev_meta.update(sd.device_meta)
+        for sc in sd.components.values():
+            if sc.designator and "?" not in sc.designator:
+                all_raw_des_upper.add(sc.designator.strip().upper())
+    graph_des_upper = set(graph.devices.keys())
+    passive_drop_roles = {
+        "resistor",
+        "capacitor",
+        "inductor",
+        "ferrite_bead",
+        "diode",
+        "led",
+        "testpoint_or_jumper",
+    }
+
+    issues: list[SemanticAuditIssue] = []
+    tol = 0.6
+
+    for sd in sch_docs:
+        page_ids = list(sd.pages.keys())
+        for p_uuid in page_ids:
+            pinfo = sd.pages[p_uuid]
+            live_wire_ids = {
+                rec.rec_id
+                for rec in pinfo.compacted_records.values()
+                if rec.rec_type == "WIRE" and rec.data is not None
+            }
+            live_non_line_ids = {
+                rec.rec_id
+                for rec in pinfo.compacted_records.values()
+                if rec.rec_type not in ("LINE", "ATTR") and rec.data is not None
+            }
+
+            orphans_by_lg: dict[str, list[tuple[str, float, float, float, float]]] = defaultdict(list)
+            for rec in pinfo.compacted_records.values():
+                if rec.rec_type != "LINE" or rec.data is None:
+                    continue
+                lg = str(rec.data.get("lineGroup") or "").strip()
+                if not lg or lg in live_wire_ids or lg in live_non_line_ids:
+                    continue
+                sx = float(rec.data.get("startX", 0.0) or 0.0)
+                sy = float(rec.data.get("startY", 0.0) or 0.0)
+                ex = float(rec.data.get("endX", 0.0) or 0.0)
+                ey = float(rec.data.get("endY", 0.0) or 0.0)
+                if math.hypot(ex - sx, ey - sy) < 1e-3:
+                    continue
+                orphans_by_lg[lg].append((rec.rec_id, sx, sy, ex, ey))
+
+            if not orphans_by_lg:
+                continue
+
+            # Build true page-level electrical net identity across live wires, NetFlags & component pins
+            p_comps = [
+                c
+                for c in sd.components.values()
+                if not c.is_drawing_frame
+                and merged_sym_meta.get(c.symbol_uuid, {}).get("docType") != 20
+                and (not c.page_uuid or c.page_uuid == p_uuid or len(page_ids) == 1)
+            ]
+            p_wires = [
+                w
+                for w in sd.wires.values()
+                if (not w.page_uuid or w.page_uuid == p_uuid or len(page_ids) == 1)
+            ]
+
+            local_uf = _UnionFind()
+            wire_segs: list[tuple[str, float, float, float, float]] = []
+            point_nodes: list[tuple[str, float, float]] = []
+            node_pref_net: dict[str, tuple[int, str]] = {}
+
+            def _set_pref(nid: str, prio: int, name: str) -> None:
+                if not name:
+                    return
+                cur = node_pref_net.get(nid)
+                if cur is None or (prio, name) < cur:
+                    node_pref_net[nid] = (prio, name)
+
+            for wg in p_wires:
+                wnode = f"W:{wg.id}"
+                local_uf.add(wnode)
+                wnet = (wg.resolved_net or wg.net_name or "").strip()
+                if wnet:
+                    _set_pref(wnode, 2, wnet)
+                for seg in wg.segments:
+                    wire_segs.append((wnode, seg.start_x, seg.start_y, seg.end_x, seg.end_y))
+                    point_nodes.append((wnode, seg.start_x, seg.start_y))
+                    point_nodes.append((wnode, seg.end_x, seg.end_y))
+
+            # Track component pins & NetFlags on this page
+            # (wx, wy, base_des, pnum, pname, comp_id, pnode, unit_pin_count, is_netflag, nf_label)
+            page_pin_entries: list[
+                tuple[float, float, str, str, str, str, str, int, bool, str]
+            ] = []
+
+            for comp in p_comps:
+                nf_label = _extract_net_connector_label(comp, merged_sym_meta, merged_dev_meta)
+                sym_pins = filter_symbol_pins_for_component(
+                    merged_sym_pins.get(comp.symbol_uuid, {}), comp
+                )
+                if nf_label:
+                    nf_node = f"NF:{comp.id}"
+                    local_uf.add(nf_node)
+                    _set_pref(nf_node, 1, nf_label)
+                    pts = (
+                        [
+                            transform_symbol_pin(
+                                pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                            )
+                            for pin in sym_pins.values()
+                        ]
+                        if sym_pins
+                        else [(comp.x, comp.y)]
+                    )
+                    for px, py in pts:
+                        point_nodes.append((nf_node, px, py))
+                        page_pin_entries.append((px, py, "", "", nf_label, comp.id, nf_node, 1, True, nf_label))
+                    continue
+
+                if not comp.designator or "?" in comp.designator:
+                    continue
+                base_des = _normalize_base_designator(
+                    comp.designator, comp.part_id, all_raw_des_upper, graph_des_upper
+                )
+                if not base_des:
+                    continue
+                dev_g = graph.devices.get(base_des)
+                unit_pin_cnt = len(sym_pins)
+                for pin in sym_pins.values():
+                    pnum = (pin.pin_number or pin.pin_id).strip()
+                    pname = (pin.pin_name or pnum).strip()
+                    pnode = f"P:{comp.id}:{pnum}"
+                    local_uf.add(pnode)
+                    if dev_g is not None and dev_g.pin_nets.get(pnum):
+                        _set_pref(pnode, 0, dev_g.pin_nets[pnum])
+                    px, py = transform_symbol_pin(
+                        pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                    )
+                    point_nodes.append((pnode, px, py))
+                    page_pin_entries.append(
+                        (px, py, base_des, pnum, pname, comp.id, pnode, unit_pin_cnt, False, "")
+                    )
+
+            # Join touching live points & wire segments on this page via O(N) spatial grid
+            pt_grid: dict[tuple[int, int], list[tuple[str, float, float]]] = defaultdict(list)
+            for nid, px, py in point_nodes:
+                gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for onid, opx, opy in pt_grid.get((gx + dx, gy + dy), ()):
+                            if nid != onid and math.hypot(px - opx, py - opy) <= tol:
+                                local_uf.union(nid, onid)
+                pt_grid[(gx, gy)].append((nid, px, py))
+            for wnode, sx, sy, ex, ey in wire_segs:
+                x0 = int(math.floor((min(sx, ex) - tol) / 4.0))
+                x1 = int(math.floor((max(sx, ex) + tol) / 4.0))
+                y0 = int(math.floor((min(sy, ey) - tol) / 4.0))
+                y1 = int(math.floor((max(sy, ey) + tol) / 4.0))
+                if (x1 - x0 + 1) * (y1 - y0 + 1) <= 2500:
+                    for gx in range(x0, x1 + 1):
+                        for gy in range(y0, y1 + 1):
+                            for nid, px, py in pt_grid.get((gx, gy), ()):
+                                if nid != wnode and _point_on_segment(px, py, sx, sy, ex, ey, tol=tol):
+                                    local_uf.union(wnode, nid)
+                else:
+                    for nid, px, py in point_nodes:
+                        if nid != wnode and _point_on_segment(px, py, sx, sy, ex, ey, tol=tol):
+                            local_uf.union(wnode, nid)
+
+            island_best_net: dict[str, tuple[int, str]] = {}
+            for nid, cand in node_pref_net.items():
+                rt = local_uf.find(nid)
+                cur = island_best_net.get(rt)
+                if cur is None or cand < cur:
+                    island_best_net[rt] = cand
+
+            def _node_net(nid: str) -> str:
+                rt = local_uf.find(nid)
+                best = island_best_net.get(rt)
+                return best[1] if best is not None else f"__LOCAL:{rt}"
+
+            page_title = pinfo.title or sd.source_path.stem
+
+            for lg, segs in sorted(orphans_by_lg.items()):
+                # Partition segments inside `lg` into geometrically connected polylines
+                seg_uf = _UnionFind()
+                for idx_s in range(len(segs)):
+                    seg_uf.add(str(idx_s))
+                for i in range(len(segs)):
+                    _, ax1, ay1, ax2, ay2 = segs[i]
+                    for j in range(i + 1, len(segs)):
+                        _, bx1, by1, bx2, by2 = segs[j]
+                        touches, _ = _segments_touch_or_cross(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2, tol=tol)
+                        if touches:
+                            seg_uf.union(str(i), str(j))
+                poly_groups: dict[str, list[tuple[str, float, float, float, float]]] = defaultdict(list)
+                for idx_s, s_rec in enumerate(segs):
+                    poly_groups[seg_uf.find(str(idx_s))].append(s_rec)
+
+                for poly_segs in poly_groups.values():
+                    touched_real_pins: list[tuple[str, str, str, str, str, int]] = []
+                    touched_real_comp_ids: set[str] = set()
+                    touched_nf_nets: set[str] = set()
+                    touched_wire_nets_ep: set[str] = set()
+                    seen_pin_keys: set[tuple[str, str]] = set()
+
+                    for _, sx, sy, ex, ey in poly_segs:
+                        for px, py, bdes, pnum, pname, cid, pnode, upin_cnt, is_nf, _ in page_pin_entries:
+                            if not _point_on_segment(px, py, sx, sy, ex, ey, tol=tol):
+                                continue
+                            pnet = _node_net(pnode)
+                            if is_nf:
+                                if pnet:
+                                    touched_nf_nets.add(pnet)
+                            else:
+                                pk = (cid, pnum)
+                                if pk not in seen_pin_keys:
+                                    seen_pin_keys.add(pk)
+                                    touched_real_pins.append((bdes, pnum, pname, cid, pnet, upin_cnt))
+                                    touched_real_comp_ids.add(cid)
+
+                        for wnode, wx1, wy1, wx2, wy2 in wire_segs:
+                            hits, is_ep = _segments_touch_or_cross(
+                                sx, sy, ex, ey, wx1, wy1, wx2, wy2, tol=tol
+                            )
+                            if hits and is_ep:
+                                touched_wire_nets_ep.add(_node_net(wnode))
+
+                    pin_nets_set = {p[4] for p in touched_real_pins if p[4]}
+                    # Require actual pin/NetFlag/wire-endpoint/T-junction contact on >= 2 distinct electrical nets
+                    # (perpendicular mid-segment wire crossovers without a junction dot do not visually short in schematics).
+                    distinct_nets = pin_nets_set | touched_nf_nets | touched_wire_nets_ep
+
+                    if len(distinct_nets) < 2:
+                        continue
+                    if not touched_real_pins and len(touched_wire_nets_ep | touched_nf_nets) < 2:
+                        continue
+
+                    # Exclude EasyEDA's wire-split-on-2-pin-passive-drop residue:
+                    # a single straight orphaned LINE strictly collinear with and only bridging the 2 pins
+                    # of one 2-pin passive component (e.g., dropping an R/C/L onto an existing straight wire).
+                    if (
+                        len(poly_segs) == 1
+                        and len(touched_real_comp_ids) == 1
+                        and not touched_nf_nets
+                        and len(touched_real_pins) == 2
+                    ):
+                        sole_des = touched_real_pins[0][0]
+                        sole_upins = touched_real_pins[0][5]
+                        sole_dev = graph.devices.get(sole_des)
+                        is_2pin_passive = (
+                            sole_upins == 2
+                            and sole_dev is not None
+                            and sole_dev.role in passive_drop_roles
+                        )
+                        if is_2pin_passive and distinct_nets <= pin_nets_set:
+                            continue
+
+                    des_list = sorted({p[0] for p in touched_real_pins if p[0]})
+                    pin_labels = sorted(
+                        {
+                            f"{p[0]}.{p[1]} ({p[4]})" if p[4] and not p[4].startswith("__") else f"{p[0]}.{p[1]}"
+                            for p in touched_real_pins
+                        }
+                    )
+                    readable_nets = sorted(n for n in distinct_nets if not n.startswith("__LOCAL:"))
+                    if not readable_nets:
+                        readable_nets = sorted(distinct_nets)
+                    all_xs = [coord for _, x1, _, x2, _ in poly_segs for coord in (x1, x2)]
+                    all_ys = [coord for _, _, y1, _, y2 in poly_segs for coord in (y1, y2)]
+                    mid_x = 0.5 * (min(all_xs) + max(all_xs))
+                    mid_y = 0.5 * (min(all_ys) + max(all_ys))
+                    pins_summary = " <-> ".join(pin_labels) if pin_labels else " / ".join(readable_nets[:3])
+
+                    issues.append(
+                        SemanticAuditIssue(
+                            code=RULE_ORPHAN_WIRE_GRAPHIC_LINE,
+                            severity="WARNING",
+                            confidence="CONFIRMED",
+                            category="sch_semantics",
+                            message=(
+                                f"原理图页 '{page_title}' 存在孤立的已删除导线残留图形 LINE "
+                                f"(lineGroup='{lg}', {len(poly_segs)} 段，无对应有效 WIRE 记录)，"
+                                f"其几何线段触碰/跨越了不同电气网络的引脚或导线 ({pins_summary}，"
+                                f"涉及网络 {', '.join(readable_nets[:4])})，在原理图上构成极具误导性的视觉短路假象，建议清理该孤立 LINE！"
+                            ),
+                            designators=des_list,
+                            net_name=" / ".join(readable_nets[:3]),
+                            location_mil=(round(mid_x * 10.0, 1), round(mid_y * 10.0, 1)),
+                            metrics={
+                                "line_group": lg,
+                                "line_ids": [s[0] for s in poly_segs],
+                                "segment_count": len(poly_segs),
+                                "touched_pins": pin_labels,
+                                "distinct_nets": readable_nets,
+                                "page_title": page_title,
+                            },
+                        )
+                    )
+
+    return issues
+
+
+# ---------------------------------------------------------------------------
 # Public Entry Points
 # ---------------------------------------------------------------------------
 
@@ -1657,15 +2024,20 @@ def audit_schematic_semantics(
     project_or_doc: str | Path | PcbDocument,
     sch_docs: list[SchematicDocument] | None = None,
 ) -> SchematicSemanticReport:
-    """Run all 4 deterministic cross-page schematic electrical semantic checks and return full report."""
-    graph = build_cross_page_schematic_graph(project_or_doc, sch_docs=sch_docs)
+    """Run all 5 deterministic cross-page schematic electrical semantic checks and return full report."""
+    pcb_doc, loaded_sch_docs, _ = _resolve_inputs(project_or_doc, sch_docs=sch_docs)
+    graph = build_cross_page_schematic_graph(
+        pcb_doc if pcb_doc is not None else project_or_doc,
+        sch_docs=loaded_sch_docs,
+    )
 
     r1_issues = _audit_rule1_cross_domain_and_backpower(graph)
     r2_issues, i2c_buses = _audit_rule2_i2c_collisions(graph)
     r3_issues, seq_edges = _audit_rule3_pmic_sequencing(graph)
     r4_issues = _audit_rule4_analog_and_adc_frontend(graph)
+    r5_issues = _audit_rule5_orphan_wire_graphic_lines(loaded_sch_docs, graph)
 
-    all_issues = r1_issues + r2_issues + r3_issues + r4_issues
+    all_issues = r1_issues + r2_issues + r3_issues + r4_issues + r5_issues
     crit_cnt = sum(1 for it in all_issues if it.severity == "CRITICAL")
     warn_cnt = sum(1 for it in all_issues if it.severity == "WARNING")
     info_cnt = sum(1 for it in all_issues if it.severity == "INFO")

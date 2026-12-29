@@ -70,6 +70,9 @@ _OPAMP_DRIVER_RE = re.compile(
 )
 _OPAMP_OUT_PIN_RE = re.compile(r"^(?:(?:[VA]?OUT|VO|O)[_ ]?[1-4A-D]?|[1-4A-D][_ ]?(?:[VA]?OUT|VO))$")
 _OPAMP_INM_PIN_RE = re.compile(r"^(?:(?:-IN|IN-|INN)[_ ]?[1-4A-D]?|[1-4A-D][_ ]?(?:-IN|IN-|INN))$")
+_OPAMP_HIGHZ_IN_PIN_RE = re.compile(
+    r"^(?:[+-]IN[1-4A-D]?|IN[1-4A-D]?[+-]|[1-4A-D]IN[+-]|IN[PN][1-4A-D]?|VIN[1-4A-D]?[+-]|V?REF|BIAS)$"
+)
 _VREF_DRIVER_PART_RE = re.compile(
     r"(?<![A-Z])(?:LT1009|TL431|AZ431|TLV431|CJ431|LM4040|LM385|LM285|LM336|"
     r"REF30\d{2}|REF31\d{2}|REF33\d{2}|REF50\d{2}|REF19\d|REF0[123]|"
@@ -435,7 +438,7 @@ def _infer_pdn_max_freq_hz(
     board_speed_profile: str = "digital_mcu_or_rf",
     driver_class: str = "",
 ) -> float:
-    if driver_class in ("opamp_output", "voltage_reference"):
+    if driver_class in ("opamp_output", "voltage_reference", "virtual_ground_ref_input"):
         return min(1.0e6, float(f_max_hz))
     if board_speed_profile == "analog_or_low_speed":
         return min(5.0e6, float(f_max_hz))
@@ -465,6 +468,132 @@ def _classify_board_speed_profile(
         if any(kw in blob for kw in _MCU_KEYWORDS) or any(kw in blob for kw in _DIGITAL_CORE_KEYWORDS):
             has_digital = True
     return "digital_mcu_or_rf" if has_digital else "analog_or_low_speed"
+
+
+def _is_opamp_highz_input_pin_set(
+    doc: PcbDocument,
+    cid: str,
+    rail_pnums: list[str],
+    ppins: dict[str, str],
+    cpads: list[PadPrimitive],
+) -> tuple[bool, list[str]]:
+    """Return `(all_highz_inputs, pin_labels)` for an op-amp IC touching a candidate virtual-ground rail."""
+    pmeta = doc.component_pin_meta.get(cid) or {}
+    labels: list[str] = []
+    if pmeta:
+        for pnum in sorted(rail_pnums):
+            meta = pmeta.get(pnum) or {}
+            pname = re.sub(r"[\s_]", "", str(meta.get("name") or "").strip().upper())
+            ptype = str(meta.get("type") or "").strip().upper()
+            if ptype == "POWER" or not pname or pname in _POWER_SUPPLY_PIN_NAMES:
+                return False, []
+            if not _OPAMP_HIGHZ_IN_PIN_RE.match(pname):
+                return False, []
+            labels.append(f"{pnum}({pname})")
+        return bool(labels), labels
+    # Fallback without symbol pin metadata: JEDEC dual/quad/single op-amp input pin numbers
+    pin_cnt = max(len(cpads), len(ppins))
+    blob = _comp_metadata_blob(doc.components[cid])
+    if pin_cnt == 8 and re.search(r"(?:LM358|LM258|LM2904|TL072|TL082|TL972|NE5532|OPA2|MCP60\d2|TLV\d{3}2)", blob):
+        in_pins = {"2", "3", "5", "6"}
+    elif pin_cnt == 14 and re.search(r"(?:LM324|LM224|LM2902|TL074|TL084|OPA4|MCP60\d4|TLV\d{3}4)", blob):
+        in_pins = {"2", "3", "5", "6", "9", "10", "12", "13"}
+    elif pin_cnt == 5 and re.search(r"(?:LM321|LMV321)", blob):
+        in_pins = {"1", "3"}
+    else:
+        return False, []
+    if all(pnum in in_pins for pnum in rail_pnums):
+        return True, [f"{pnum}(IN)" for pnum in sorted(rail_pnums)]
+    return False, []
+
+
+def _detect_virtual_ground_ref_input(
+    ctx: _BoardPdnContext,
+    net_name: str,
+    rail_cids: list[str],
+    reg_kind: str,
+) -> tuple[bool, list[str], list[dict[str, Any]]]:
+    """Detect off-board virtual-ground/reference headers feeding only analog op-amp high-Z inputs (< 5 mA DC)."""
+    doc, unet = ctx.doc, net_name.strip().upper()
+    if ctx.board_speed_profile != "analog_or_low_speed" or reg_kind in ("pmic", "dcdc", "ldo") or unet in ctx.reg_source_cids_by_unet:
+        return False, [], []
+    # Require 0 active local power regulators on the board so real regulated power trees are never misclassified
+    if ctx.reg_kind_by_unet:
+        return False, [], []
+
+    v_rail = _resolve_rail_voltage(net_name) or 2.5
+    connector_cids: list[str] = []
+    analog_targets: list[str] = []
+    est_dc_ma = 0.0
+
+    for cid in rail_cids:
+        comp = doc.components[cid]
+        role = ctx.roles.get(cid, "other")
+        blob = _comp_metadata_blob(comp)
+        if role in ("ldo", "dcdc") or _POWER_REGULATOR_IDENTITY_RE.search(blob):
+            return False, [], []
+        if role == "connector":
+            connector_cids.append(cid)
+            continue
+        if role in ("capacitor", "testpoint_or_jumper"):
+            continue
+        if role == "ic":
+            if not _OPAMP_DRIVER_RE.search(blob):
+                return False, [], []
+            ppins = dict(doc.component_pin_nets.get(cid) or {})
+            ppins.update(ctx.comp_pins.get(cid) or {})
+            rail_pnums = [pnum for pnum, pnet in ppins.items() if pnet and pnet.strip().upper() == unet]
+            ok_in, plabels = _is_opamp_highz_input_pin_set(doc, cid, rail_pnums, ppins, ctx.comp_pads.get(cid, []))
+            if not ok_in:
+                return False, [], []
+            des = comp.designator or cid
+            analog_targets.extend(f"{des}.{lb}" for lb in plabels)
+            continue
+        if role == "resistor":
+            r_ohm = parse_resistance_ohm(comp)
+            other_nets = [n for n in ctx.comp_pins.get(cid, {}).values() if n and n.strip().upper() != unet]
+            for onet in other_nets:
+                if is_ground_net_name(onet):
+                    est_dc_ma += (v_rail / max(r_ohm or 1000.0, 1.0)) * 1000.0
+                elif is_positive_power_rail(onet) and (v_oth := _resolve_rail_voltage(onet)) is not None:
+                    est_dc_ma += (abs(v_rail - v_oth) / max(r_ohm or 1000.0, 1.0)) * 1000.0
+                else:
+                    for ocid in ctx.cids_by_unet.get(onet.strip().upper(), set()):
+                        if ocid == cid or ocid not in doc.components or is_component_dnp(doc.components[ocid]):
+                            continue
+                        orole = ctx.roles.get(ocid, "other")
+                        if orole in ("resistor", "capacitor", "connector", "testpoint_or_jumper"):
+                            continue
+                        ob = _comp_metadata_blob(doc.components[ocid])
+                        if orole == "ic" and _OPAMP_DRIVER_RE.search(ob):
+                            opins = dict(doc.component_pin_nets.get(ocid) or {})
+                            opins.update(ctx.comp_pins.get(ocid) or {})
+                            on_pnums = [pn for pn, pnet in opins.items() if pnet and pnet.strip().upper() == onet.strip().upper()]
+                            ok_h, hlabels = _is_opamp_highz_input_pin_set(doc, ocid, on_pnums, opins, ctx.comp_pads.get(ocid, []))
+                            if ok_h:
+                                analog_targets.extend(f"{doc.components[ocid].designator or ocid}.{lb} via {comp.designator or cid}" for lb in hlabels)
+                        else:
+                            return False, [], []
+            continue
+        return False, [], []
+
+    if not connector_cids or not analog_targets or est_dc_ma >= 5.0:
+        return False, [], []
+
+    conn_des = sorted({doc.components[c].designator or c for c in connector_cids})
+    details = [
+        {
+            "designator": des,
+            "device": _extract_device_name(doc.components[c]) or des,
+            "driver_class": "virtual_ground_ref_input",
+            "output_pins": [],
+            "input_connectors": conn_des,
+            "analog_input_targets": sorted(set(analog_targets))[:8],
+            "estimated_dc_load_ma": round(est_dc_ma, 3),
+        }
+        for c, des in [(c, doc.components[c].designator or c) for c in connector_cids]
+    ]
+    return True, conn_des, details
 
 
 def _detect_rail_driver_source(
@@ -574,6 +703,9 @@ def _detect_rail_driver_source(
         return "voltage_reference", [h["designator"] for h in vref_hits], vref_hits
     if reg_kind in ("pmic", "dcdc", "ldo"):
         return reg_kind, [], []
+    is_vgnd, vgnd_des, vgnd_details = _detect_virtual_ground_ref_input(ctx, net_name, rail_cids, reg_kind)
+    if is_vgnd:
+        return "virtual_ground_ref_input", vgnd_des, vgnd_details
     return "external_or_unclassified", [], []
 
 
@@ -826,7 +958,7 @@ def _extract_rail_model(
             reg_kind = "external"
 
     driver_class, driver_designators, driver_details = _detect_rail_driver_source(ctx, net_name, rail_cids, reg_kind)
-    pdn_digital_cap_exempt = driver_class in ("opamp_output", "voltage_reference")
+    pdn_digital_cap_exempt = driver_class in ("opamp_output", "voltage_reference", "virtual_ground_ref_input")
     if driver_designators:
         for d_des in driver_designators:
             for cid in rail_cids:
@@ -848,7 +980,7 @@ def _extract_rail_model(
     else:
         prof_peak_a, _ = estimate_rail_peak_current_a(net_name)
         if pdn_digital_cap_exempt:
-            peak_i_a = min(prof_peak_a, 0.05)
+            peak_i_a = min(prof_peak_a, 0.005 if driver_class == "virtual_ground_ref_input" else 0.05)
             delta_i_a, transient_source = 0.5 * peak_i_a, f"analog_{driver_class}_conservative_default"
         elif ctx.board_speed_profile == "analog_or_low_speed":
             peak_i_a = min(prof_peak_a, 0.20)
@@ -1681,6 +1813,16 @@ def analyze_pdn_impedance(
                     f"Rail '{r_net}' ({rmodel['vdd_v']:.2f}V) is driven by op-amp output {drv_desc}; exempt from digital "
                     f"PDN MLCC synthesis because directly paralleling low-ESR MLCCs degrades phase margin and can oscillate "
                     f"(existing direct capacitive load: {cap_summary}). Use series R_iso or in-the-loop compensation if filtering is required."
+                )
+            elif driver_class == "virtual_ground_ref_input":
+                f_code = "PDN_ANALOG_DRIVER_EXEMPT"
+                f_sev = "INFO"
+                targets_str = ", ".join(driver_details[0].get("analog_input_targets", [])[:5]) if driver_details else "op-amp high-Z inputs"
+                f_msg = (
+                    f"Rail '{r_net}' ({rmodel['vdd_v']:.2f}V) enters via external connector(s) {','.join(driver_designators)} "
+                    f"and feeds only analog op-amp high-Z inputs/bias resistors ({targets_str}, < 5 mA DC load); classified as "
+                    f"virtual_ground_ref_input and EXEMPT from digital 10 uF low-ESR MLCC additions (recommended_additions=[]) "
+                    f"to avoid destabilizing an off-board op-amp virtual-ground buffer (existing caps: {cap_summary})."
                 )
             else:
                 f_code = "PDN_ANALOG_DRIVER_EXEMPT"

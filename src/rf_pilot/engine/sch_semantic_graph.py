@@ -57,6 +57,7 @@ from rf_pilot.eprj3.sch_parser import (
     _extract_device_uuid_from_raw,
     _is_net_flag_component,
     _point_on_segment,
+    filter_symbol_pins_for_component,
     find_esch2_files,
     parse_esch2,
     transform_symbol_pin,
@@ -376,7 +377,7 @@ class _UnionFind:
 
 
 _SCH_SEMANTIC_RECORD_BYTES_RE = re.compile(
-    rb'"type"\s*:\s*"(?:DOCHEAD|META|PIN|ATTR|COMPONENT|WIRE|LINE)"'
+    rb'"type"\s*:\s*"(?:DOCHEAD|META|CANVAS|PIN|ATTR|COMPONENT|WIRE|LINE)"'
 )
 
 
@@ -518,6 +519,7 @@ def _stream_parse_multi_esch2(esch2_files: list[Path], proj_root: Path | None) -
                     and '"WIRE"' not in raw_line
                     and '"COMPONENT"' not in raw_line
                     and '"META"' not in raw_line
+                    and '"CANVAS"' not in raw_line
                 ):
                     continue
                 parsed = parse_epcb2_line(raw_line)
@@ -589,6 +591,7 @@ def _stream_parse_multi_esch2(esch2_files: list[Path], proj_root: Path | None) -
                     pin_name=pname,
                     pin_type=ptype,
                     raw=dict(rec.data),
+                    part_id=str(rec.data.get("partId") or ""),
                 )
         if pins_map:
             symbol_pins[sym_uuid] = pins_map
@@ -622,6 +625,12 @@ def _stream_parse_multi_esch2(esch2_files: list[Path], proj_root: Path | None) -
                 block_end_line=b_end,
                 compacted_records=live,
             )
+            canvas_rec = live.get(("CANVAS", "CANVAS"))
+            page_canvas_y_up = bool(
+                canvas_rec
+                and canvas_rec.data
+                and str(canvas_rec.data.get("yAxisDirection") or "").strip().lower() == "up"
+            )
             page_comps: dict[str, SchComponent] = {}
             page_wires: dict[str, SchWireGroup] = {}
             pending_lines: list[RawRecord] = []
@@ -631,6 +640,8 @@ def _stream_parse_multi_esch2(esch2_files: list[Path], proj_root: Path | None) -
                 assert d is not None
                 t = rec.rec_type
                 if t == "COMPONENT":
+                    comp_ydir = str(d.get("yAxisDirection") or "").strip().lower()
+                    comp_y_up = (comp_ydir == "up") or (not comp_ydir and page_canvas_y_up)
                     page_comps[rec.rec_id] = SchComponent(
                         id=rec.rec_id,
                         ticket=rec.ticket,
@@ -642,6 +653,7 @@ def _stream_parse_multi_esch2(esch2_files: list[Path], proj_root: Path | None) -
                         attrs=dict(d.get("attrs") or {}),
                         page_uuid=p_uuid,
                         raw=dict(d),
+                        y_axis_up=comp_y_up,
                     )
                 elif t == "WIRE":
                     page_wires[rec.rec_id] = SchWireGroup(
@@ -1537,9 +1549,16 @@ def build_cross_page_schematic_graph(
                     nf_node = f"NF:{comp.id}"
                     local_uf.add(nf_node)
                     local_labels[nf_node].append((0, f"GLOBAL:{nf_label}"))
-                    sym_pins = merged_sym_pins.get(comp.symbol_uuid, {})
+                    sym_pins = filter_symbol_pins_for_component(
+                        merged_sym_pins.get(comp.symbol_uuid, {}), comp
+                    )
                     pts = (
-                        [transform_symbol_pin(pin, comp.x, comp.y, comp.rotation, comp.is_mirror) for pin in sym_pins.values()]
+                        [
+                            transform_symbol_pin(
+                                pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                            )
+                            for pin in sym_pins.values()
+                        ]
                         if sym_pins
                         else [(comp.x, comp.y)]
                     )
@@ -1552,11 +1571,13 @@ def build_cross_page_schematic_graph(
                         continue
                     real_page_comps.append(comp)
 
-            # Component pin tips
+            # Component pin tips (filtered by `partId` for multi-unit symbols)
             comp_pin_nodes: dict[tuple[str, str], str] = {}
             comp_pin_overrides: dict[tuple[str, str], str] = {}
             for comp in real_page_comps:
-                sym_pins = merged_sym_pins.get(comp.symbol_uuid, {})
+                sym_pins = filter_symbol_pins_for_component(
+                    merged_sym_pins.get(comp.symbol_uuid, {}), comp
+                )
                 for pin in sym_pins.values():
                     pnum = (pin.pin_number or pin.pin_id).strip()
                     p_override = comp.pin_attrs.get(pin.pin_id, {}).get("NET")
@@ -1568,7 +1589,9 @@ def build_cross_page_schematic_graph(
                     pnode = f"P:{comp.id}:{pnum}"
                     local_uf.add(pnode)
                     comp_pin_nodes[(comp.id, pnum)] = pnode
-                    px, py = transform_symbol_pin(pin, comp.x, comp.y, comp.rotation, comp.is_mirror)
+                    px, py = transform_symbol_pin(
+                        pin, comp.x, comp.y, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up
+                    )
                     point_nodes.append((pnode, px, py))
 
             # Spatial grid bucketing (cell size 4.0 sch units) for O(N) point-point and point-segment joins at tol=0.6
@@ -1632,7 +1655,9 @@ def build_cross_page_schematic_graph(
                 base_des = _normalize_base_designator(comp.designator, comp.part_id, all_raw_sch_des_upper, pcb_des_upper)
                 if not base_des:
                     continue
-                sym_pins = merged_sym_pins.get(comp.symbol_uuid, {})
+                sym_pins = filter_symbol_pins_for_component(
+                    merged_sym_pins.get(comp.symbol_uuid, {}), comp
+                )
                 pin_tok_map: dict[str, str] = {}
                 for pin in sym_pins.values():
                     pnum = (pin.pin_number or pin.pin_id).strip()
@@ -1648,7 +1673,8 @@ def build_cross_page_schematic_graph(
                         net_token_pages[tok].add(page_label)
                 unit_records[base_des].append((comp, page_label, pin_tok_map, sym_pins))
 
-    # Cross-correlate with PCB `component_pin_nets` by `(designator, pin_number)`!
+    # Cross-correlate with PCB `component_pin_nets` by `(designator, pin_number)`,
+    # guarding against 2-pin passive pin swaps and NEVER merging distinct power/ground rails!
     for base_des, pmap in pcb_pins_by_des.items():
         for pnum, pcb_net in pmap.items():
             if not pcb_net:
@@ -1658,7 +1684,6 @@ def build_cross_page_schematic_graph(
             net_label_candidates[pcb_tok].add(pcb_net)
 
     for base_des, units in unit_records.items():
-        pcb_pmap = pcb_pins_by_des.get(base_des, {})
         for comp, _, pin_tok_map, _ in units:
             for pnum, sch_tok in pin_tok_map.items():
                 if sch_tok.startswith("GLOBAL:"):
@@ -1667,9 +1692,160 @@ def build_cross_page_schematic_graph(
                     net_label_candidates[sch_tok].add(sch_tok.split(":", 1)[1])
                 else:
                     net_label_candidates[sch_tok].add(sch_tok)
+
+    def _is_named_rail_label(lbl: str) -> bool:
+        s = lbl.strip()
+        if not s or s.startswith("__") or _ANON_LOCAL_NET_RE.match(s) or _HIER_LOCAL_NET_RE.match(s):
+            return False
+        return (
+            _is_gnd_rail_name(s)
+            or is_positive_power_rail(s)
+            or _infer_signed_rail_voltage_from_name(s) is not None
+        )
+
+    root_labels: dict[str, set[str]] = defaultdict(set)
+    root_pcb_rails: dict[str, set[str]] = defaultdict(set)
+    for tok in list(net_uf.parent.keys()):
+        rt = net_uf.find(tok)
+        if tok.startswith("GLOBAL:"):
+            root_labels[rt].add(tok[len("GLOBAL:"):])
+        elif tok.startswith("PCB:"):
+            pnet_raw = tok[len("PCB:"):]
+            root_labels[rt].add(pnet_raw)
+            if _is_named_rail_label(pnet_raw):
+                root_pcb_rails[rt].add(pnet_raw.strip().upper())
+        if tok in net_label_candidates:
+            root_labels[rt].update(net_label_candidates[tok])
+
+    def _rail_sig(labels: set[str]) -> tuple[bool, set[float], bool]:
+        has_gnd = False
+        vs: set[float] = set()
+        has_nonzero_rail = False
+        for lbl in labels:
+            s = lbl.strip()
+            if not s or s.startswith("__") or _ANON_LOCAL_NET_RE.match(s) or _HIER_LOCAL_NET_RE.match(s):
+                continue
+            if _is_gnd_rail_name(s):
+                has_gnd = True
+                vs.add(0.0)
+                continue
+            v = _infer_signed_rail_voltage_from_name(s)
+            if v is not None:
+                vs.add(v)
+                if v != 0.0:
+                    has_nonzero_rail = True
+            elif is_positive_power_rail(s):
+                has_nonzero_rail = True
+        return has_gnd, vs, has_nonzero_rail
+
+    def _roots_conflict_on_rails(ra: str, rb: str) -> bool:
+        if ra == rb:
+            return False
+        la = root_labels.get(ra, set())
+        lb = root_labels.get(rb, set())
+        gnd_a, vs_a, nz_a = _rail_sig(la)
+        gnd_b, vs_b, nz_b = _rail_sig(lb)
+        if (gnd_a and nz_b) or (gnd_b and nz_a):
+            return True
+        if vs_a and vs_b:
+            for va in vs_a:
+                for vb in vs_b:
+                    if abs(va - vb) > 0.15:
+                        return True
+        pr_a = root_pcb_rails.get(ra, set())
+        pr_b = root_pcb_rails.get(rb, set())
+        if pr_a and pr_b and pr_a.isdisjoint(pr_b):
+            return True
+        return False
+
+    def _safe_union_sch_pcb(tok_a: str, tok_b: str) -> bool:
+        net_uf.add(tok_a)
+        net_uf.add(tok_b)
+        ra, rb = net_uf.find(tok_a), net_uf.find(tok_b)
+        if ra == rb:
+            return True
+        if _roots_conflict_on_rails(ra, rb):
+            return False
+        net_uf.union(ra, rb)
+        nr = net_uf.find(ra)
+        other = rb if nr == ra else ra
+        root_labels[nr].update(root_labels.pop(other, set()))
+        root_pcb_rails[nr].update(root_pcb_rails.pop(other, set()))
+        return True
+
+    def _is_nonpolarized_2pin_passive(des: str, comp: SchComponent) -> bool:
+        if not re.match(r"^(?:R|C|L|FB)\d", des.upper()):
+            return False
+        desc_u = " ".join(
+            str(x)
+            for x in (
+                comp.value,
+                comp.name,
+                comp.attrs.get("Manufacturer Part") or "",
+                comp.attrs.get("DeviceName") or "",
+                comp.attrs.get("Description") or "",
+            )
+            if x
+        ).upper()
+        if des.upper().startswith("C") and any(
+            pol in desc_u for pol in ("ELECTROLYTIC", "TANTALUM", "ALUMINUM", "电解", "钽电容", "POLAR")
+        ):
+            return False
+        return True
+
+    for base_des, units in unit_records.items():
+        pcb_pmap = pcb_pins_by_des.get(base_des, {})
+        if not pcb_pmap:
+            continue
+        for comp, _, pin_tok_map, _ in units:
+            if (
+                len(units) == 1
+                and len(pin_tok_map) == 2
+                and len(pcb_pmap) == 2
+                and _is_nonpolarized_2pin_passive(base_des, comp)
+            ):
+                sch_pnums = sorted(pin_tok_map.keys())
+                if all(pn in pcb_pmap and pcb_pmap[pn] for pn in sch_pnums):
+                    p0, p1 = sch_pnums[0], sch_pnums[1]
+                    direct_pairs = [(p0, pin_tok_map[p0], f"PCB:{pcb_pmap[p0]}"), (p1, pin_tok_map[p1], f"PCB:{pcb_pmap[p1]}")]
+                    swap_pairs = [(p0, pin_tok_map[p0], f"PCB:{pcb_pmap[p1]}"), (p1, pin_tok_map[p1], f"PCB:{pcb_pmap[p0]}")]
+
+                    def _score_pairs(pairs: list[tuple[str, str, str]]) -> tuple[int, int]:
+                        conflicts = 0
+                        exact_matches = 0
+                        for _, st, pt in pairs:
+                            rs, rp = net_uf.find(st), net_uf.find(pt)
+                            if _roots_conflict_on_rails(rs, rp):
+                                conflicts += 1
+                            p_raw = pt[len("PCB:"):].strip().upper()
+                            if p_raw and not _ANON_LOCAL_NET_RE.match(p_raw):
+                                s_lbls_u = {x.strip().upper() for x in root_labels.get(rs, set())}
+                                if p_raw in s_lbls_u:
+                                    exact_matches += 1
+                        return (conflicts, -exact_matches)
+
+                    chosen = direct_pairs
+                    if _score_pairs(swap_pairs) < _score_pairs(direct_pairs) and _score_pairs(swap_pairs)[0] == 0:
+                        chosen = swap_pairs
+                    for _, sch_tok, pcb_tok in chosen:
+                        _safe_union_sch_pcb(sch_tok, pcb_tok)
+                    continue
+
+            for pnum, sch_tok in pin_tok_map.items():
                 pcb_net = pcb_pmap.get(pnum, "")
                 if pcb_net:
-                    net_uf.union(sch_tok, f"PCB:{pcb_net}")
+                    _safe_union_sch_pcb(sch_tok, f"PCB:{pcb_net}")
+
+    # Align identical non-anonymous global net names between SCH (`GLOBAL:<X>`) and PCB (`PCB:<X>`)
+    # (prevents split `GND` / `GND#2` when a schematic lacks embedded symbol definitions).
+    all_uf_tokens = set(net_uf.parent.keys())
+    for tok in sorted(all_uf_tokens):
+        if tok.startswith("GLOBAL:"):
+            gname = tok[len("GLOBAL:"):]
+            if gname and not _ANON_LOCAL_NET_RE.match(gname) and not _HIER_LOCAL_NET_RE.match(gname):
+                pcb_cand = f"PCB:{gname}"
+                if pcb_cand in all_uf_tokens:
+                    _safe_union_sch_pcb(tok, pcb_cand)
 
     # Choose canonical human-readable net name for each unified net root
     root_candidates: dict[str, set[str]] = defaultdict(set)

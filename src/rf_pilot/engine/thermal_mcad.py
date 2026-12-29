@@ -94,6 +94,7 @@ class ComponentThermalProfile:
     severity: str | None = None
     load_breakdown_ma: dict[str, float] = field(default_factory=dict)
     remedies: list[dict[str, Any]] = field(default_factory=list)
+    vin_assumed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -221,6 +222,11 @@ class ThermalMcadReport:
                     "heuristic_load_ic_count": heuristic_loads,
                     "user_override_load_ic_count": override_loads,
                     "inferred_z_height_parts_count": inferred_z,
+                    "assumed_vin_regulators": {
+                        p.designator: {"vin_net": p.vin_net, "assumed_vin_v": p.vin_v}
+                        for p in self.thermal.profiles
+                        if p.vin_assumed
+                    },
                     "model_boundary": "Steady-state single-board copper+via thermal resistance estimate; does not model forced airflow or 3D heatsink CFD.",
                 },
                 "override_hints": [
@@ -396,20 +402,73 @@ def measure_thermal_copper_and_vias(
         for lid in other_layers:
             best_l = 0.0
             for net in clean_nets:
+                nu = net.upper()
+                net_vias = [v for v in thermal_vias if v.net_name.strip().upper() == nu or (is_ground_net_name(net) and is_ground_net_name(v.net_name))]
+                net_th_pads = [pad_to_geometry(p) for p in pads_here if p.layer_id == 12 and (p.net_name.strip().upper() == nu or (is_ground_net_name(net) and is_ground_net_name(p.net_name)))]
+                if not net_vias and not net_th_pads:
+                    continue
+                net_seed_geoms: list[BaseGeometry] = [Point(v.center_x, v.center_y).buffer(max(v.via_diameter / 2.0, 8.0)) for v in net_vias] + net_th_pads
+                net_seed = unary_union(net_seed_geoms) if net_seed_geoms else via_seed
                 ig = build_layer_copper_geometry(doc, lid, net)
                 if ig.is_empty and is_ground_net_name(net):
                     ig = build_layer_any_ground_geometry(doc, lid)
-                if not ig.is_empty:
-                    best_l = max(best_l, _extract_connected_touching_area_mm2(ig, via_seed, window))
+                wide_lines = [
+                    line_to_geometry(ln)
+                    for ln in doc.lines.values()
+                    if ln.layer_id == lid
+                    and ln.width >= 18.0
+                    and (ln.net_name.strip().upper() == nu or (is_ground_net_name(net) and is_ground_net_name(ln.net_name)))
+                    and max(ln.start_x, ln.end_x) >= wx0 and min(ln.start_x, ln.end_x) <= wx1
+                    and max(ln.start_y, ln.end_y) >= wy0 and min(ln.start_y, ln.end_y) <= wy1
+                ]
+                layer_geoms: list[BaseGeometry] = ([] if ig.is_empty else [ig]) + wide_lines
+                if layer_geoms:
+                    comb_ig = layer_geoms[0] if len(layer_geoms) == 1 else unary_union(layer_geoms)
+                    best_l = max(best_l, _extract_connected_touching_area_mm2(comb_ig, net_seed, window))
             inner_area_mm2 += best_l
         inner_area_mm2 = min(2.0 * max_disk_mm2, inner_area_mm2)
     return (round(outer_area_mm2, 2), round(inner_area_mm2, 2), int(via_count))
 
 
-def _infer_fixed_regulator_vout(comp: ComponentPrimitive, search_txt: str) -> float | None:
-    if (out_attr := comp.attrs.get("Output Voltage")) not in (None, "") and (m := re.search(r"(\d+(?:\.\d+)?)\s*V", str(out_attr), re.IGNORECASE)) and 0.6 <= float(m.group(1)) <= 48.0:
-        return float(m.group(1))
-    u = search_txt.upper()
+_ADJ_REGULATOR_FAMILY_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(?:LM317|LM337|LM350|LM338|LT3080|LT3081|LT3083|TL431|TLV431|AZ431)(?:[^0-9]|$)"
+    r"|[-_]ADJ\b|\bADJUSTABLE\b|输出类型[:：]?\s*可调",
+    re.IGNORECASE,
+)
+_ATTR_VOLTAGE_RANGE_RE = re.compile(r"\d+(?:\.\d+)?\s*V?\s*(?:[~～\-–—]|\bto\b)\s*\d+(?:\.\d+)?\s*V?", re.IGNORECASE)
+_TEXT_VOLTAGE_RANGE_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*V\s*(?:[~～\-–—]|\bto\b)\s*\d+(?:\.\d+)?\s*V?"
+    r"|\d+(?:\.\d+)?\s*(?:[~～]|\bto\b)\s*\d+(?:\.\d+)?\s*V",
+    re.IGNORECASE,
+)
+_FLOATING_ADJ_LDO_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(?:LM317|LM337|LM350|LM338|LT108[3-6]|LT1117|AMS1117|LM1117|LD1117|TLV1117|NCP1117|AZ1117|SPX1117)(?:[^0-9]|$)",
+    re.IGNORECASE,
+)
+_POT_OR_TRIMMER_RE = re.compile(r"(?:POT|TRIM|3296|3362|3314|3386|3006|电位器|可调电阻|微调)", re.IGNORECASE)
+
+
+def _has_dedicated_adj_pin(pin_meta: dict[str, dict[str, Any]] | None) -> bool:
+    if not pin_meta:
+        return False
+    for meta in pin_meta.values():
+        pname = str(meta.get("name") or "").strip().upper()
+        pnet = str(meta.get("net") or "").strip()
+        if re.fullmatch(r"ADJ(?:UST)?", pname) or ("ADJ" in pname and pnet and not is_ground_net_name(pnet)):
+            return True
+    return False
+
+
+def _infer_fixed_regulator_vout(comp: ComponentPrimitive, search_txt: str, pin_meta: dict[str, dict[str, Any]] | None = None) -> float | None:
+    if _has_dedicated_adj_pin(pin_meta) or _ADJ_REGULATOR_FAMILY_RE.search(search_txt):
+        return None
+    if (out_attr := comp.attrs.get("Output Voltage")) not in (None, ""):
+        out_str = str(out_attr).strip()
+        if _ATTR_VOLTAGE_RANGE_RE.search(out_str):
+            return None
+        if (m := re.search(r"(\d+(?:\.\d+)?)\s*V", out_str, re.IGNORECASE)) and 0.6 <= float(m.group(1)) <= 48.0:
+            return float(m.group(1))
+    u = _TEXT_VOLTAGE_RANGE_RE.sub(" ", search_txt.upper())
     if "ADJ" in u:
         return None
     if m78 := re.search(r"(?:^|[^A-Z0-9])(?:L|LM|MC|CJ)?78(?:M|L|S)?(05|06|08|09|12|15|18|24)(?:[^0-9]|$)", u):
@@ -436,28 +495,47 @@ def _infer_regulator_vref(search_txt: str, reg_kind: str) -> float | None:
     return 1.25 if reg_kind == "ldo" else None
 
 
-def _solve_fb_divider_vout(doc: PcbDocument, cid: str, vout_net: str, vref_v: float | None, comp_pins: dict[str, dict[str, str]], net_to_comps: dict[str, set[str]], roles: dict[str, str]) -> float | None:
+def _solve_fb_divider_vout(doc: PcbDocument, cid: str, vout_net: str, vref_v: float | None, comp_pins: dict[str, dict[str, str]], net_to_comps: dict[str, set[str]], roles: dict[str, str], *, search_txt: str = "", reg_kind: str = "") -> float | None:
     if vref_v is None or vref_v <= 0.05:
         return None
     pmeta, pmap = doc.component_pin_meta.get(cid, {}), comp_pins.get(cid, {})
     cand_fb = [pnet for pnum, pnet in pmap.items() if pnet and not is_ground_net_name(pnet) and pnet != vout_net and (any(k in str(pmeta.get(pnum, {}).get("name") or "").upper() for k in ("FB", "ADJ", "VFB", "SENSE")) or re.search(r"(?:^|_)(?:FB|VFB|ADJ)\d*$", pnet.upper()))] or [n for n in set(pmap.values()) if n and not is_ground_net_name(n) and not is_positive_power_rail(n) and n != vout_net]
+    is_floating_adj = reg_kind == "ldo" and bool(_FLOATING_ADJ_LDO_RE.search(search_txt))
     for fb_net in cand_fb:
         r_top: float | None = None
         r_bot: float | None = None
         for ocid in sorted(net_to_comps.get(fb_net, set())):
             if ocid != cid and ocid in doc.components and not is_component_dnp(doc.components[ocid]) and roles.get(ocid) == "resistor":
+                ocomp = doc.components[ocid]
+                if len(comp_pins.get(ocid, {})) >= 3 or _POT_OR_TRIMMER_RE.search(_comp_search_text(ocomp)):
+                    continue
                 onets = [n for n in set(comp_pins.get(ocid, {}).values()) if n and n != fb_net]
-                if len(onets) == 1 and (rv := parse_resistance_ohm(doc.components[ocid])) is not None and rv > 10.0:
+                if len(onets) == 1 and (rv := parse_resistance_ohm(ocomp)) is not None and rv > 10.0:
                     if is_ground_net_name(onets[0]):
                         r_bot = rv
                     elif onets[0].upper() == vout_net.upper() or is_positive_power_rail(onets[0]):
                         r_top = rv
-        if r_top and r_bot and 0.6 <= (v_calc := vref_v * (1.0 + r_top / r_bot)) <= 48.0:
-            return round(v_calc, 3)
+        if r_top and r_bot:
+            v_calc = vref_v * (1.0 + (r_bot / r_top if is_floating_adj else r_top / r_bot))
+            if 0.6 <= v_calc <= 48.0:
+                return round(v_calc, 3)
     return None
 
 
-def _infer_rail_voltage_with_upstream_hop(doc: PcbDocument, net_name: str, comp_pins: dict[str, dict[str, str]], net_to_comps: dict[str, set[str]], roles: dict[str, str]) -> float | None:
+def _infer_explicit_net_voltage(net_name: str) -> float | None:
+    u = (net_name or "").strip().upper()
+    if not u or is_ground_net_name(u) or u in ("VIN", "VCC", "VDD", "VSYS", "PWR", "VCC_IN", "PWR_IN", "VOUT"):
+        return None
+    if any(k in u for k in ("VBAT", "BATT", "LIPO", "LI_ION")):
+        return 3.8
+    if "VBUS" in u or "USB_5V" in u:
+        return 5.0
+    if not re.search(r"\d", u):
+        return None
+    return _infer_effective_rail_voltage(net_name)
+
+
+def _infer_rail_voltage_with_upstream_hop(doc: PcbDocument, net_name: str, comp_pins: dict[str, dict[str, str]], net_to_comps: dict[str, set[str]], roles: dict[str, str], *, exclude_nets: set[str] | None = None) -> float | None:
     u = (net_name or "").strip().upper()
     if not u or is_ground_net_name(u):
         return None
@@ -468,6 +546,7 @@ def _infer_rail_voltage_with_upstream_hop(doc: PcbDocument, net_name: str, comp_
     direct = _infer_effective_rail_voltage(net_name)
     if direct is not None and u not in ("VIN", "VCC", "VDD", "VSYS", "PWR", "VCC_IN", "PWR_IN"):
         return direct
+    excl_u = {n.strip().upper() for n in (exclude_nets or ()) if n}
     best_up: float | None = None
     for cid in sorted(net_to_comps.get(net_name, set())):
         if (comp := doc.components.get(cid)) is None or is_component_dnp(comp):
@@ -476,11 +555,71 @@ def _infer_rail_voltage_with_upstream_hop(doc: PcbDocument, net_name: str, comp_
         is_pass = (parse_resistance_ohm(comp) or 99.0) <= 4.7 if rc == "resistor" else (rc in ("diode", "ferrite_bead", "inductor", "switch", "transistor") or des_u.startswith(("F", "FB", "D", "SW", "K")))
         if is_pass and len(others := [n for n in set(comp_pins.get(cid, {}).values()) if n and n != net_name and not is_ground_net_name(n)]) == 1:
             up_u = others[0].strip().upper()
+            if up_u in excl_u:
+                continue
+            if rc == "diode" and (dmeta := doc.component_pin_meta.get(cid)):
+                net_pnames = {str(dmeta.get(pn, {}).get("name") or "").strip().upper() for pn, pnet in comp_pins.get(cid, {}).items() if pnet == net_name}
+                oth_pnames = {str(dmeta.get(pn, {}).get("name") or "").strip().upper() for pn, pnet in comp_pins.get(cid, {}).items() if pnet == others[0]}
+                if net_pnames <= {"A", "ANODE", "+"} and oth_pnames <= {"K", "CATHODE", "-"} and net_pnames and oth_pnames:
+                    continue
             up_v = 5.0 if "VBUS" in up_u else (3.8 if any(k in up_u for k in ("VBAT", "BATT")) else _infer_effective_rail_voltage(others[0]))
             if up_v is not None:
                 cand = max(0.6, up_v - (0.35 if rc == "diode" else 0.0))
                 best_up = cand if best_up is None else max(best_up, cand)
     return round(best_up, 2) if best_up is not None else direct
+
+
+def _resolve_thermal_tab_nets(
+    pads_here: list[PadPrimitive],
+    *,
+    reg_kind: str,
+    pkg_family: str,
+    vout_net: str,
+    gnd_nets: list[str],
+    sw_nets: list[str] | None = None,
+) -> list[str]:
+    """Identify the thermal tab/EP pad dynamically by max pad area (falling back to package defaults)."""
+    sized_pads: list[tuple[float, str, str]] = []
+    for p in pads_here:
+        pnet = (p.net_name or "").strip()
+        if not pnet:
+            continue
+        parea = float(pad_to_geometry(p).area)
+        if parea > 0.0:
+            sized_pads.append((parea, str(p.num or "").strip().upper(), pnet))
+
+    tab_pad_nets: list[str] = []
+    if len(sized_pads) >= 2:
+        areas_sorted = sorted(a for a, _, _ in sized_pads)
+        median_area = areas_sorted[len(areas_sorted) // 2]
+        max_area = areas_sorted[-1]
+        for parea, pnum_u, pnet in sorted(sized_pads, key=lambda it: -it[0]):
+            is_named_tab = pnum_u in ("EP", "EPAD", "TAB", "HEAT", "0")
+            is_dominant_tab = (max_area >= 1.5 * median_area) and (parea >= 0.85 * max_area)
+            if (is_named_tab or is_dominant_tab) and pnet.upper() not in {t.upper() for t in tab_pad_nets}:
+                tab_pad_nets.append(pnet)
+
+    tabs: list[str] = list(tab_pad_nets)
+    if reg_kind == "power_mosfet":
+        tabs.extend(sw_nets or [])
+        tabs.extend(gnd_nets)
+    elif reg_kind == "ldo":
+        if tab_pad_nets:
+            tabs.extend(gnd_nets)
+        elif pkg_family in ("SOT-223", "TO-252 / DPAK", "TO-263 / D2PAK", "TO-220", "SOT-89"):
+            tabs.extend([vout_net] + gnd_nets)
+        else:
+            tabs.extend(gnd_nets or ["GND"])
+    else:
+        tabs.extend(gnd_nets)
+
+    dedup: list[str] = []
+    seen_u: set[str] = set()
+    for n in tabs:
+        if (s := (n or "").strip()) and s.upper() not in seen_u:
+            seen_u.add(s.upper())
+            dedup.append(s)
+    return dedup or ["GND"]
 
 
 _STEADY_LOAD_TABLE: tuple[tuple[tuple[str, ...], float], ...] = (
@@ -627,7 +766,8 @@ def audit_board_thermals(
                 resolved_regs.append({**entry, "in_rails": in_rails, "out_rails": out_rails, "sw_nets": sorted(sw_nets), "gnd_nets": gnd_nets})
             continue
 
-        vout_fixed, vref_v = _infer_fixed_regulator_vout(comp, search_txt), _infer_regulator_vref(search_txt, reg_kind)
+        vout_fixed, vref_v = _infer_fixed_regulator_vout(comp, search_txt, pin_meta=pmeta), _infer_regulator_vref(search_txt, reg_kind)
+        reg_pin_nets_u = {n.strip().upper() for n in pmap.values() if n}
         if reg_kind in ("buck", "power_mosfet") and ind_rails:
             out_net = sorted(ind_rails.keys())[0]
             in_net = pin_in_nets[0] if pin_in_nets else next((n for n in pos_nets if n != out_net), "VIN")
@@ -638,9 +778,9 @@ def audit_board_thermals(
         elif pin_in_nets and pin_out_nets and pin_in_nets[0] != pin_out_nets[0]:
             in_net, out_net = pin_in_nets[0], pin_out_nets[0]
         elif len(pos_nets) >= 2:
-            known = sorted([(v, n) for n in pos_nets if (v := _infer_rail_voltage_with_upstream_hop(doc, n, comp_pins, net_to_comps, roles)) is not None], key=lambda t: t[0], reverse=True)
+            known = sorted([(v, n) for n in pos_nets if (v := _infer_rail_voltage_with_upstream_hop(doc, n, comp_pins, net_to_comps, roles, exclude_nets=reg_pin_nets_u - {n.strip().upper()})) is not None], key=lambda t: t[0], reverse=True)
             if vout_fixed is not None:
-                out_net = min(pos_nets, key=lambda n: abs((_infer_rail_voltage_with_upstream_hop(doc, n, comp_pins, net_to_comps, roles) or vout_fixed) - vout_fixed) + (50.0 if n in pin_in_nets else 0.0) + (25.0 if buck_produced_u.get(n.upper()) not in (None, cid) else 0.0))
+                out_net = min(pos_nets, key=lambda n: abs((_infer_rail_voltage_with_upstream_hop(doc, n, comp_pins, net_to_comps, roles, exclude_nets=reg_pin_nets_u - {n.strip().upper()}) or vout_fixed) - vout_fixed) + (50.0 if n in pin_in_nets else 0.0) + (25.0 if buck_produced_u.get(n.upper()) not in (None, cid) else 0.0))
                 in_net = next(n for n in pos_nets if n != out_net)
             elif len(known) >= 2:
                 in_net, out_net = known[0][1], known[-1][1]
@@ -649,26 +789,38 @@ def audit_board_thermals(
             else:
                 in_net, out_net = pos_nets[0], pos_nets[1]
         elif len(pos_nets) == 1:
-            ov = _infer_rail_voltage_with_upstream_hop(doc, pos_nets[0], comp_pins, net_to_comps, roles)
+            ov = _infer_rail_voltage_with_upstream_hop(doc, pos_nets[0], comp_pins, net_to_comps, roles, exclude_nets=reg_pin_nets_u - {pos_nets[0].strip().upper()})
             in_net, out_net = (pos_nets[0], "VOUT") if (vout_fixed is not None and ov is not None and ov > vout_fixed + 0.4) else ("VIN", pos_nets[0])
         else:
             continue
 
-        v_in_raw = _infer_rail_voltage_with_upstream_hop(doc, in_net, comp_pins, net_to_comps, roles)
-        v_out_rail = _infer_rail_voltage_with_upstream_hop(doc, out_net, comp_pins, net_to_comps, roles)
-        v_out_fb = _solve_fb_divider_vout(doc, cid, out_net, vref_v, comp_pins, net_to_comps, roles)
-        v_out = vout_fixed if vout_fixed is not None else (v_out_fb if v_out_fb is not None else (v_out_rail if v_out_rail is not None else (5.0 if reg_kind == "boost" else 3.3)))
-        v_in = v_in_raw if v_in_raw is not None else (3.7 if reg_kind == "boost" else (5.0 if v_out <= 3.6 else v_out + 2.5))
+        v_in_raw = _infer_rail_voltage_with_upstream_hop(doc, in_net, comp_pins, net_to_comps, roles, exclude_nets=(reg_pin_nets_u | {out_net.strip().upper()}) - {in_net.strip().upper()})
+        v_out_rail = _infer_rail_voltage_with_upstream_hop(doc, out_net, comp_pins, net_to_comps, roles, exclude_nets=(reg_pin_nets_u | {in_net.strip().upper()}) - {out_net.strip().upper()})
+        v_out_explicit = _infer_explicit_net_voltage(out_net)
+        v_out_fb = _solve_fb_divider_vout(doc, cid, out_net, vref_v, comp_pins, net_to_comps, roles, search_txt=search_txt, reg_kind=reg_kind)
+        if vout_fixed is not None:
+            v_out = vout_fixed
+        elif v_out_explicit is not None:
+            v_out = v_out_explicit
+        elif v_out_fb is not None:
+            v_out = v_out_fb
+        elif v_out_rail is not None:
+            v_out = v_out_rail
+        else:
+            v_out = 5.0 if reg_kind == "boost" else 3.3
+        vin_assumed = v_in_raw is None
+        v_in = v_in_raw if v_in_raw is not None else (3.7 if reg_kind == "boost" else (5.0 if v_out <= 3.6 else max(v_out + 2.5, 9.0)))
         if reg_kind in ("ldo", "buck", "power_mosfet") and v_in <= v_out:
-            if v_out_rail is not None and v_in_raw is not None and v_out_rail > v_in_raw and vout_fixed is None:
+            if v_out_rail is not None and v_in_raw is not None and v_out_rail > v_in_raw and vout_fixed is None and in_net not in pin_in_nets and out_net not in pin_out_nets:
                 in_net, out_net, v_in, v_out = out_net, in_net, v_out_rail, v_in_raw
             else:
-                v_in = round(max(5.0, v_out + 1.5), 2)
+                v_in = round(max(v_out + 2.5, 9.0 if v_out > 3.6 else 5.0), 2)
+                vin_assumed = True
         elif reg_kind == "boost" and v_out <= v_in:
             v_out = round(max(5.0, v_in + 1.5), 2)
 
         rail_producers_count[out_net.upper()] += 1
-        resolved_regs.append({**entry, "in_rails": [in_net], "out_rails": [out_net], "vin_v": round(v_in, 3), "vout_v": round(v_out, 3), "sw_nets": sorted(sw_nets), "gnd_nets": gnd_nets})
+        resolved_regs.append({**entry, "in_rails": [in_net], "out_rails": [out_net], "vin_v": round(v_in, 3), "vout_v": round(v_out, 3), "vin_assumed": vin_assumed, "sw_nets": sorted(sw_nets), "gnd_nets": gnd_nets})
         if reg_kind in ("buck", "boost") and _ASYNC_DCDC_RE.search(search_txt):
             for swn in sw_nets:
                 for ocid in sorted(net_to_comps.get(swn, set())):
@@ -754,7 +906,7 @@ def audit_board_thermals(
     profiles: list[ComponentThermalProfile] = []
     issues: list[ThermalMcadIssue] = []
 
-    def _record(cid_k: str, comp_k: ComponentPrimitive, rk_k: str, vin_n: str, vout_n: str, vin_k: float, vout_k: float, i_ma_k: float, src_k: str, iq_k: float, p_w_k: float, tabs_k: list[str], bd_k: dict[str, float], extra_des: list[str] | None = None) -> None:
+    def _record(cid_k: str, comp_k: ComponentPrimitive, rk_k: str, vin_n: str, vout_n: str, vin_k: float, vout_k: float, i_ma_k: float, src_k: str, iq_k: float, p_w_k: float, tabs_k: list[str], bd_k: dict[str, float], extra_des: list[str] | None = None, vin_assumed_k: bool = False) -> None:
         des_k, part_k = comp_k.designator or cid_k, _extract_device_name(comp_k) or comp_k.designator or cid_k
         pkg_f, th_min, th_fl, th_jc, sk = classify_thermal_package(comp_k, doc)
         ocu, icu, nvias = measure_thermal_copper_and_vias(doc, comp_k, tabs_k, pad_to_comp=p2c, comp_pads=comp_pads)
@@ -764,13 +916,15 @@ def audit_board_thermals(
         rems = _build_thermal_remedies(rk_k, vin_k, vout_k, i_ma_k, p_w_k, pkg_f, th_min, th_fl, sk, ocu, nvias, float(ambient_temp_c), float(tj_warn_c)) if sev else []
         bp = estimate_component_body_polygon(doc, comp_k, comp_pins=comp_pins, pad_to_comp=p2c, comp_pads=comp_pads)[0]
         cxy = (round(float(bp.centroid.x), 2), round(float(bp.centroid.y), 2))
-        profiles.append(ComponentThermalProfile(cid_k, des_k, part_k, rk_k, pkg_f, int(comp_k.layer_id), cxy, vin_n, vout_n, round(vin_k, 2), round(vout_k, 2), round(i_ma_k, 1), src_k, round(iq_k, 2), round(p_w_k, 3), th_min, th_fl, th_jc, th_eff, ocu, icu, nvias, float(ambient_temp_c), tj, float(tj_max_c), round(float(tj_max_c) - tj, 1), sev, bd_k, rems))
+        profiles.append(ComponentThermalProfile(cid_k, des_k, part_k, rk_k, pkg_f, int(comp_k.layer_id), cxy, vin_n, vout_n, round(vin_k, 2), round(vout_k, 2), round(i_ma_k, 1), src_k, round(iq_k, 2), round(p_w_k, 3), th_min, th_fl, th_jc, th_eff, ocu, icu, nvias, float(ambient_temp_c), tj, float(tj_max_c), round(float(tj_max_c) - tj, 1), sev, bd_k, rems, vin_assumed_k))
         if sev is not None:
             msg = f"{rk_k.upper()} `{des_k}` (`{part_k}`, {pkg_f}) steady-state T_J = {tj:.1f}°C (limit {tj_max_c:.0f}°C, T_amb = {ambient_temp_c:.0f}°C): {vin_k:.2f}V -> {vout_k:.2f}V @ {i_ma_k:.0f} mA dissipates P_diss = {p_w_k:.2f} W into Theta_JA,eff = {th_eff:.1f} °C/W (Cu = {ocu:.1f} mm², vias = {nvias}). {rems[0]['summary'] if rems else ''}".strip()
-            issues.append(ThermalMcadIssue("THERMAL_RUNAWAY_RISK", sev, "CONFIRMED", "thermal", msg, [des_k] + (extra_des or []), vout_n, cxy, {"regulator_kind": rk_k, "package_family": pkg_f, "vin_v": round(vin_k, 2), "vout_v": round(vout_k, 2), "i_load_avg_ma": round(i_ma_k, 1), "p_diss_w": round(p_w_k, 3), "theta_ja_eff_c_per_w": th_eff, "outer_cu_area_mm2": ocu, "inner_cu_area_mm2": icu, "thermal_via_count": nvias, "ambient_temp_c": float(ambient_temp_c), "tj_c": tj, "tj_max_c": float(tj_max_c), "remedies": rems}))
+            issues.append(ThermalMcadIssue("THERMAL_RUNAWAY_RISK", sev, "CONFIRMED", "thermal", msg, [des_k] + (extra_des or []), vout_n, cxy, {"regulator_kind": rk_k, "package_family": pkg_f, "vin_v": round(vin_k, 2), "vout_v": round(vout_k, 2), "vin_assumed": vin_assumed_k, "i_load_avg_ma": round(i_ma_k, 1), "p_diss_w": round(p_w_k, 3), "theta_ja_eff_c_per_w": th_eff, "outer_cu_area_mm2": ocu, "inner_cu_area_mm2": icu, "thermal_via_count": nvias, "ambient_temp_c": float(ambient_temp_c), "tj_c": tj, "tj_max_c": float(tj_max_c), "remedies": rems}))
 
     for reg in resolved_regs:
         cid, comp, rk, stxt = reg["cid"], reg["comp"], reg["reg_kind"], reg["search_txt"]
+        pkg_f_reg = classify_thermal_package(comp, doc)[0]
+        pads_reg = comp_pads.get(cid, [])
         if rk == "pmic":
             vin_net = reg["in_rails"][0]
             vin_v = _infer_rail_voltage_with_upstream_hop(doc, vin_net, comp_pins, net_to_comps, roles) or 5.0
@@ -789,16 +943,16 @@ def audit_board_thermals(
                     p_w += max(0.0, v_par - rv) * (rma / 1000.0)
                 i_sum += rma
                 bd_p[orail] = round(rma, 1)
-            _record(cid, comp, rk, vin_net, ",".join(reg["out_rails"][:3]) + ("..." if len(reg["out_rails"]) > 3 else ""), vin_v, 1.8, i_sum, "pmic_multi_rail_sum", 2.5, p_w, reg["gnd_nets"] or ["GND"], bd_p)
+            tabs_p = _resolve_thermal_tab_nets(pads_reg, reg_kind=rk, pkg_family=pkg_f_reg, vout_net=reg["out_rails"][0], gnd_nets=reg["gnd_nets"])
+            _record(cid, comp, rk, vin_net, ",".join(reg["out_rails"][:3]) + ("..." if len(reg["out_rails"]) > 3 else ""), vin_v, 1.8, i_sum, "pmic_multi_rail_sum", 2.5, p_w, tabs_p, bd_p)
         else:
             vin_net, vout_net, vin_v, vout_v = reg["in_rails"][0], reg["out_rails"][0], reg["vin_v"], reg["vout_v"]
             i_ma, ia = reg_out_ma.get(cid, 100.0), reg_out_ma.get(cid, 100.0) / 1000.0
             if rk == "ldo":
                 iq = 5.0 if _BIPOLAR_HIGH_IQ_LDO_RE.search(stxt) else 0.08
                 p_w = max(0.0, vin_v - vout_v) * ia + vin_v * (iq / 1000.0)
-                tabs = ([vout_net] + reg["gnd_nets"]) if classify_thermal_package(comp, doc)[0] == "SOT-223" else (reg["gnd_nets"] or ["GND"])
             elif rk == "power_mosfet":
-                iq, p_w, tabs = 0.0, (ia ** 2) * 0.035 + 0.003 * vin_v * ia, reg["sw_nets"] + (reg["gnd_nets"] or ["GND"])
+                iq, p_w = 0.0, (ia ** 2) * 0.035 + 0.003 * vin_v * ia
             else:
                 is_async, ust = bool(_ASYNC_DCDC_RE.search(stxt)), stxt.upper()
                 f_khz = 150.0 if any(k in ust for k in ("LM2596", "XL4015", "XL6009")) else (52.0 if "LM2576" in ust else (2200.0 if "TCS452" in ust else (1400.0 if any(k in ust for k in ("SY80", "MT2492", "MT3608", "TLV62")) else 600.0)))
@@ -811,8 +965,8 @@ def audit_board_thermals(
                     duty = max(0.05, min(0.95, vout_v / max(vin_v, vout_v + 0.2)))
                     p_cond = (1.15 * duty * ia) if any(k in ust for k in ("LM2596", "LM2576")) else ((ia ** 2) * (duty * (0.16 if "MP1584" in ust else 0.12) + (1.0 - duty) * (0.0 if is_async else 0.09)))
                     p_w = p_cond + 0.006 * vin_v * ia * (f_khz / 500.0) + vin_v * (iq / 1000.0)
-                tabs = reg["gnd_nets"] or ["GND"]
-            _record(cid, comp, rk, vin_net, vout_net, vin_v, vout_v, i_ma, reg_src.get(cid, "power_tree_estimate"), iq, p_w, tabs, reg_bd.get(cid, {}))
+            tabs = _resolve_thermal_tab_nets(pads_reg, reg_kind=rk, pkg_family=pkg_f_reg, vout_net=vout_net, gnd_nets=reg["gnd_nets"], sw_nets=reg["sw_nets"])
+            _record(cid, comp, rk, vin_net, vout_net, vin_v, vout_v, i_ma, reg_src.get(cid, "power_tree_estimate"), iq, p_w, tabs, reg_bd.get(cid, {}), vin_assumed_k=bool(reg.get("vin_assumed", False)))
 
     seen_diodes: set[str] = set()
     for cd in async_catch_diodes:

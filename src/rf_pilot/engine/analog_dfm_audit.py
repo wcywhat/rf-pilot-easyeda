@@ -102,14 +102,14 @@ RF_STAGE_CATALOG: list[dict[str, Any]] = [
     {"family": "ADF4351/4350", "patterns": ("ADF4351", "ADF4350"), "stage_type": "source", "p_out_dbm": 5.0},
     {"family": "SI5351", "patterns": ("SI5351",), "stage_type": "source", "p_out_dbm": 10.0},
     {"family": "AD9833", "patterns": ("AD9833",), "stage_type": "source", "p_out_dbm": -4.0},
-    {"family": "ERA-3+", "patterns": ("ERA-3SM", "ERA-3+", "ERA-3"), "stage_type": "amplifier", "gain_db": 21.0, "op1db_dbm": 12.5, "ip1db_dbm": -7.5},
-    {"family": "SPF5189Z", "patterns": ("SPF5189",), "stage_type": "amplifier", "gain_db": 18.5, "op1db_dbm": 22.5, "ip1db_dbm": 5.0},
-    {"family": "MAR-6+", "patterns": ("MAR-6SM", "MAR-6+", "MAR-6"), "stage_type": "amplifier", "gain_db": 20.0, "op1db_dbm": 3.5, "ip1db_dbm": -15.5},
-    {"family": "BGA2817", "patterns": ("BGA2817",), "stage_type": "amplifier", "gain_db": 24.5, "op1db_dbm": 1.5, "ip1db_dbm": -22.0},
-    {"family": "BGA2869", "patterns": ("BGA2869",), "stage_type": "amplifier", "gain_db": 25.0, "op1db_dbm": -3.0, "ip1db_dbm": -27.0},
-    {"family": "PGA-103+", "patterns": ("PGA-103", "PGA103"), "stage_type": "amplifier", "gain_db": 21.0, "op1db_dbm": 22.0, "ip1db_dbm": 2.0},
-    {"family": "GALI-39+", "patterns": ("GALI-39", "GALI39"), "stage_type": "amplifier", "gain_db": 22.5, "op1db_dbm": 14.5, "ip1db_dbm": -7.0},
-    {"family": "SBB5089Z", "patterns": ("SBB5089",), "stage_type": "amplifier", "gain_db": 20.0, "op1db_dbm": 20.5, "ip1db_dbm": 1.5},
+    {"family": "ERA-3+", "patterns": ("ERA-3SM", "ERA-3+", "ERA-3"), "stage_type": "amplifier", "gain_db": 21.0, "op1db_dbm": 12.5, "ip1db_dbm": -7.5, "i_bias_ma": 35.0},
+    {"family": "SPF5189Z", "patterns": ("SPF5189",), "stage_type": "amplifier", "gain_db": 18.5, "op1db_dbm": 22.5, "ip1db_dbm": 5.0, "i_bias_ma": 90.0},
+    {"family": "MAR-6+", "patterns": ("MAR-6SM", "MAR-6+", "MAR-6"), "stage_type": "amplifier", "gain_db": 20.0, "op1db_dbm": 3.5, "ip1db_dbm": -15.5, "i_bias_ma": 16.0},
+    {"family": "BGA2817", "patterns": ("BGA2817",), "stage_type": "amplifier", "gain_db": 24.5, "op1db_dbm": 1.5, "ip1db_dbm": -22.0, "i_bias_ma": 12.5},
+    {"family": "BGA2869", "patterns": ("BGA2869",), "stage_type": "amplifier", "gain_db": 25.0, "op1db_dbm": -3.0, "ip1db_dbm": -27.0, "i_bias_ma": 20.0},
+    {"family": "PGA-103+", "patterns": ("PGA-103", "PGA103"), "stage_type": "amplifier", "gain_db": 21.0, "op1db_dbm": 22.0, "ip1db_dbm": 2.0, "i_bias_ma": 97.0},
+    {"family": "GALI-39+", "patterns": ("GALI-39", "GALI39"), "stage_type": "amplifier", "gain_db": 22.5, "op1db_dbm": 14.5, "ip1db_dbm": -7.0, "i_bias_ma": 65.0},
+    {"family": "SBB5089Z", "patterns": ("SBB5089",), "stage_type": "amplifier", "gain_db": 20.0, "op1db_dbm": 20.5, "ip1db_dbm": 1.5, "i_bias_ma": 75.0},
     {"family": "ADE-3G+", "patterns": ("ADE-3G",), "stage_type": "mixer", "lo_nom_dbm": 7.0, "lo_min_dbm": 4.0, "lo_max_dbm": 10.0, "conv_loss_db": 6.5, "rf_ip1db_dbm": 1.0},
     {"family": "ADE-25MH+", "patterns": ("ADE-25MH",), "stage_type": "mixer", "lo_nom_dbm": 13.0, "lo_min_dbm": 10.0, "lo_max_dbm": 16.0, "conv_loss_db": 7.0, "rf_ip1db_dbm": 9.0},
     {"family": "ADE-25+", "patterns": ("ADE-25",), "stage_type": "mixer", "lo_nom_dbm": 7.0, "lo_min_dbm": 4.0, "lo_max_dbm": 10.0, "conv_loss_db": 7.0, "rf_ip1db_dbm": 1.0},
@@ -261,6 +261,35 @@ def _is_low_z_active_pin(pin_name: str, role: str) -> bool:
     return not ("OUT" not in u and any(u == h or u.startswith(h) or u.endswith(h) for h in high_z))
 
 
+def _infer_mmic_bias_drop(doc: PcbDocument, r_cid: str, r_ohm: float, n1: str, n2: str, comp_pins: dict[str, dict[str, str]], net_to_comps: dict[str, set[str]], roles: dict[str, str]) -> tuple[float, dict[str, Any]] | None:
+    """Estimate voltage drop I_bias*R across a series RF MMIC bias resistor (0-2 choke hops to known MMIC)."""
+    if is_ground_net_name(n1) or is_ground_net_name(n2) or r_ohm > 1000.0:
+        return None
+    for mmic_side, sup_side in ((n1, n2), (n2, n1)):
+        if _infer_signed_dc_rail_voltage(sup_side)[0] is None and not any(
+            sc != r_cid and not is_component_dnp(doc.components[sc]) and (roles.get(sc) in ("ldo", "dcdc") or (roles.get(sc) == "connector" and not _is_rf_connector(doc.components[sc], _extract_device_name(doc.components[sc]))) or (roles.get(sc) == "capacitor" and (parse_capacitance_farad(doc.components[sc]) or 0.0) >= 1e-9 and any(is_ground_net_name(pn) for pn in comp_pins.get(sc, {}).values())))
+            for sc in net_to_comps.get(sup_side, set())
+        ):
+            continue
+        q, seen = deque([(mmic_side, 0)]), {mmic_side, sup_side}
+        while q:
+            cur, depth = q.popleft()
+            for oc in sorted(net_to_comps.get(cur, set())):
+                if oc == r_cid or is_component_dnp(doc.components[oc]):
+                    continue
+                if (spec := _match_rf_stage_spec(doc.components[oc])) and (i_ma := spec.get("i_bias_ma")):
+                    pnames = [str(doc.component_pin_meta.get(oc, {}).get(pn, {}).get("name") or "").upper() for pn, pnet in comp_pins.get(oc, {}).items() if pnet == cur]
+                    if pnames and all("IN" in p and not any(k in p for k in ("OUT", "DC", "VCC", "VDD", "BIAS")) for p in pnames):
+                        continue
+                    if 0.05 <= (dv := (float(i_ma) * 1e-3) * r_ohm) <= 24.0:
+                        return dv, {"mmic_designator": doc.components[oc].designator or oc, "mmic_family": spec["family"], "assumed_i_bias_ma": float(i_ma), "model_transparency": {"i_bias_source": "typical_datasheet_spec", "mmic_family": spec["family"], "i_bias_ma": float(i_ma)}}
+                if depth < 2 and roles.get(oc) in ("inductor", "ferrite_bead"):
+                    for nxt in [x for x in comp_pins.get(oc, {}).values() if x and x not in seen and not is_ground_net_name(x)]:
+                        seen.add(nxt)
+                        q.append((nxt, depth + 1))
+    return None
+
+
 def check_resistor_power_derating(doc: PcbDocument) -> list[AnalogDfmFinding]:
     """Audit all non-DNP SMD resistors against a strict 50% steady-state power derating ceiling."""
     findings: list[AnalogDfmFinding] = []
@@ -348,6 +377,9 @@ def check_resistor_power_derating(doc: PcbDocument) -> list[AnalogDfmFinding]:
                     if v_other is not None and v_rail is not None and abs(v_rail - v_other) > 2.0:
                         dv, topology, is_confirmed = abs(v_rail - v_other) - 2.0, "led_series", False
                         extra = {"led_designator": doc.components[led_cid].designator, "led_vf_assumed_v": 2.0}
+        if dv is None and (mmic_res := _infer_mmic_bias_drop(doc, cid, r_ohm, n1, n2, comp_pins, net_to_comps, roles)) is not None:
+            dv, extra = mmic_res
+            topology, is_confirmed = "mmic_bias_resistor", False
 
         if dv is None or dv <= 1e-6:
             continue

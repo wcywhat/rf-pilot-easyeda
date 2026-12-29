@@ -65,7 +65,7 @@ pitfalls:
     source: builtin
 
   - id: through_hole_straight_sma_rf_discontinuity
-    title: "Through-Hole Straight SMA RF Impedance Discontinuity (直插立式SMA射频阻抗突变与反射)"
+    title: "Through-Hole SMA (Straight / Right-Angle) RF Impedance Discontinuity (通孔直插/弯插SMA射频阻抗突变与反射)"
     severity: WARNING
     category: rf_high_freq
     tags: [rf, sma, connector, impedance, highspeed, matching, 2.4ghz]
@@ -78,11 +78,12 @@ pitfalls:
     symptom_keywords:
       - "SMA through hole poor S11 return loss"
       - "straight SMA stub reflection"
+      - "right-angle through-hole SMA-KWE pad capacitance"
       - "oversized RF pad capacitance"
-      - "直插SMA 反射大 回波损耗差 S11不达标"
+      - "直插SMA 弯插SMA 反射大 回波损耗差 S11不达标"
       - "射频焊盘阻抗不连续 反焊盘 antipad"
-    root_cause: "Through-hole straight SMA connectors and oversized RF launch pads introduce large plated barrel stubs and excess shunt capacitance to inner ground planes, causing severe 50-ohm impedance dips and RF reflections above 1 GHz."
-    recommendation: "Replace straight through-hole SMA connectors with edge-launch SMD SMA connectors sized to the PCB thickness, match pad width to the 50-ohm microstrip/CPWG, and cut an L2 reference-plane antipad under oversized launch pads."
+    root_cause: "Through-hole straight (SMA-KE) and right-angle (SMA-KWE) SMA connectors introduce plated center-pin barrels, vertical stubs, and oversized launch pads with excess shunt capacitance to inner ground planes, causing 50-ohm impedance dips and RF/LO/IF/OUT reflections above 1 GHz."
+    recommendation: "Replace through-hole (straight or right-angle) SMA connectors on RF/LO/IF/VCO ports with edge-launch SMD SMA connectors sized to the PCB thickness, match pad width to the 50-ohm microstrip/CPWG, and cut an L2 reference-plane antipad under oversized launch pads."
     source: builtin
 
   - id: usb_typec_cc_shared_or_missing_5k1

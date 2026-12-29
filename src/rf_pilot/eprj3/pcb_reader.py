@@ -469,6 +469,7 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     footprint_slot_records: dict[str, dict[str, RawRecord]] = {}
     footprint_body_pts: dict[str, list[tuple[float, float]]] = {}
     footprint_shape_pts: dict[str, list[tuple[float, float]]] = {}
+    footprint_canvas_origin: dict[str, tuple[int, float, float]] = {}  # fp_uuid -> (ticket, originX, originY)
     footprint_titles: dict[str, str] = {}
     footprint_uuids_seen: set[str] = set()
     device_uuids_seen: set[str] = set()
@@ -498,6 +499,15 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             title = str(inner.get("title") or "")
             if title:
                 footprint_titles[doc_uuid] = title
+            return
+
+        if doc_type == "FOOTPRINT" and rec_type == "CANVAS" and isinstance(inner, dict):
+            ticket = int(outer.get("ticket", 0))
+            ox = float(inner.get("originX") or 0.0)
+            oy = float(inner.get("originY") or 0.0)
+            prev_co = footprint_canvas_origin.get(doc_uuid)
+            if prev_co is None or ticket >= prev_co[0]:
+                footprint_canvas_origin[doc_uuid] = (ticket, ox, oy)
             return
 
         if doc_type == "FOOTPRINT" and rec_type == "PAD":
@@ -1023,12 +1033,13 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
 
     # Store footprint pad & silkscreen/body bounding boxes (used for module PCB antenna overhang audit)
     for fp_uuid, pad_map in footprint_pad_records.items():
+        _, fp_ox, fp_oy = footprint_canvas_origin.get(fp_uuid, (0, 0.0, 0.0))
         pxs, pys = [], []
         eid_map: dict[str, str] = {}
         for pr in pad_map.values():
             if pr.data:
-                pxs.append(float(pr.data.get("centerX", 0.0)))
-                pys.append(float(pr.data.get("centerY", 0.0)))
+                pxs.append(float(pr.data.get("centerX", 0.0)) - fp_ox)
+                pys.append(float(pr.data.get("centerY", 0.0)) - fp_oy)
                 pnum_fp = str(pr.data.get("num", "")).strip()
                 if pnum_fp:
                     eid_map[pnum_fp] = pr.rec_id
@@ -1039,8 +1050,9 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
     for pts_map, bbox_map in ((footprint_body_pts, doc.footprint_body_bboxes), (footprint_shape_pts, doc.footprint_shape_bboxes)):
         for fp_uuid, bpts in pts_map.items():
             if bpts:
-                bxs = [p[0] for p in bpts]
-                bys = [p[1] for p in bpts]
+                _, fp_ox, fp_oy = footprint_canvas_origin.get(fp_uuid, (0, 0.0, 0.0))
+                bxs = [p[0] - fp_ox for p in bpts]
+                bys = [p[1] - fp_oy for p in bpts]
                 bbox_map[fp_uuid] = (min(bxs), min(bys), max(bxs), max(bys))
 
     # Populate component_pin_meta from embedded SYMBOL pin tables + PAD_NET
@@ -1105,12 +1117,13 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
         cos_a = math.cos(rad)
         sin_a = math.sin(rad)
         on_bottom = comp.layer_id == 2
+        _, fp_ox, fp_oy = footprint_canvas_origin.get(fp_uuid, (0, 0.0, 0.0))
         for pad_rec in footprint_pad_records[fp_uuid].values():
             pd = pad_rec.data
             if pd is None:
                 continue
-            lx = float(pd.get("centerX", 0.0))
-            ly = float(pd.get("centerY", 0.0))
+            lx = float(pd.get("centerX", 0.0)) - fp_ox
+            ly = float(pd.get("centerY", 0.0)) - fp_oy
             if on_bottom:
                 ly = -ly
             wx = comp.x + lx * cos_a - ly * sin_a
@@ -1152,7 +1165,15 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             sd = slot_rec.data
             if not isinstance(sd, dict):
                 continue
-            wpath = _transform_v3_path(sd.get("path") or [], comp.x, comp.y, comp.angle, on_bottom)
+            wpath = _transform_v3_path(
+                sd.get("path") or [],
+                comp.x,
+                comp.y,
+                comp.angle,
+                on_bottom,
+                origin_x=fp_ox,
+                origin_y=fp_oy,
+            )
             world_fid = f"{comp.id}{slot_rec.rec_id}"
             if wpath and world_fid not in doc.fills:
                 doc.fills[world_fid] = FillPrimitive(
@@ -1176,6 +1197,9 @@ def _transform_v3_path(
     ty: float,
     angle_deg: float,
     mirror_y: bool = False,
+    *,
+    origin_x: float = 0.0,
+    origin_y: float = 0.0,
 ) -> list[Any]:
     """Transform an EasyEDA V3 path (`CIRCLE`, `R`, or coordinate stream) by `(tx, ty, angle_deg)`."""
     if not path:
@@ -1184,6 +1208,8 @@ def _transform_v3_path(
     ca, sa = math.cos(rad), math.sin(rad)
 
     def _xform_pt(lx: float, ly: float) -> tuple[float, float]:
+        lx = lx - origin_x
+        ly = ly - origin_y
         if mirror_y:
             ly = -ly
         return (round(tx + lx * ca - ly * sa, 4), round(ty + lx * sa + ly * ca, 4))

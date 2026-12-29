@@ -330,9 +330,9 @@ def test_blind_first_principles_review_packet_on_lab1_epru() -> None:
     assert cap_cluster["value"] == "100nF"
     assert {"P2", "P4", "P5", "P7"} <= set(cap_cluster["distant_headers_over_10mm"])
 
-    # 3) Pitfall hints surface both U2 LM317 pinout mismatch and U4 Class-B deadband without duplicating giant rule dumps
+    # 3) Pitfall hints surface U4 Class-B deadband while physically-correct 3-pad DPAK U2 has 0 pinout FP (UPG-002)
     hint_des = {d for h in pkt["pitfall_hints"] for d in h["designators"]}
-    assert "U2" in hint_des and "U4" in hint_des
+    assert "U4" in hint_des and "U2" not in hint_des
 
 
 def test_review_packet_architectural_ceilings_and_zero_board_hardcoding() -> None:

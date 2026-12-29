@@ -127,6 +127,7 @@ class DiagnosisReport:
     pad_parasitic_warning_count: int
     health_score: int
     edge_radiation_count: int = 0
+    suture_via_count: int = 0
     segments: list[SegmentProfile] = field(default_factory=list)
     corners: list[CornerFinding] = field(default_factory=list)
     defects: list[DefectItem] = field(default_factory=list)
@@ -651,20 +652,98 @@ def _pad_radius_mil(pad: PadPrimitive) -> float:
     return 0.0
 
 
+def _resolve_copper_pour_pad_conn_type(
+    doc: PcbDocument,
+    pad: PadPrimitive,
+) -> tuple[str, float]:
+    """Resolve EasyEDA V3 copper pour pad connection style (`DIVERGENCE`/`THERMAL` vs `DIRECT`) and spoke width."""
+    # 1) Per-pad explicit override
+    for k in ("padConnect", "connType", "copperConnect", "thermalConnect"):
+        v = pad.raw.get(k)
+        if v is not None and str(v).strip():
+            sw = float(pad.raw.get("spoWidth") or pad.raw.get("spokeWidth") or 10.0)
+            return str(v).strip().upper(), sw
+
+    # 2) RULE_SELECTOR (GND net or matching pour) -> RULE ["RULE","COPPER",<ruleName>]
+    copper_rules: dict[str, dict[str, Any]] = {}
+    default_rule_name: str | None = None
+    gnd_selected_rule: str | None = None
+    for (rt, rid), rec in doc.compacted_records.items():
+        if not isinstance(rec.data, dict):
+            continue
+        if rt == "RULE" and rid.startswith("["):
+            try:
+                arr = json.loads(rid)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(arr, list) and len(arr) >= 3 and str(arr[1]).upper() == "COPPER":
+                rname = str(arr[2])
+                copper_rules[rname] = rec.data
+                if str(rec.data.get("ruleState") or "").upper() == "DEFAULT":
+                    default_rule_name = rname
+        elif rt == "RULE_SELECTOR" and rid.startswith("["):
+            try:
+                arr = json.loads(rid)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(arr, list) and len(arr) >= 2 and isinstance(arr[1], list) and len(arr[1]) >= 2:
+                scope_kind, scope_val = str(arr[1][0]).upper(), str(arr[1][1])
+                if scope_kind == "NET" and is_ground_net_name(scope_val):
+                    rkv = rec.data.get("ruleKeyValue")
+                    if isinstance(rkv, dict) and rkv.get("COPPER"):
+                        gnd_selected_rule = str(rkv["COPPER"])
+
+    chosen_name = gnd_selected_rule or default_rule_name or (next(iter(copper_rules)) if copper_rules else None)
+    if chosen_name and chosen_name in copper_rules:
+        ctx = copper_rules[chosen_name].get("ruleContext")
+        if isinstance(ctx, dict):
+            section_key = "mulPad" if _is_through_hole_pad(pad) else "sglPad"
+            sec = ctx.get(section_key)
+            if isinstance(sec, dict) and sec.get("isOpen", True):
+                content = sec.get("content")
+                if isinstance(content, list) and content:
+                    # Prefer layer-specific entry matching pad.layer_id, else first entry
+                    chosen_item = next(
+                        (it for it in content if isinstance(it, dict) and int(it.get("layerId", -1)) == pad.layer_id),
+                        content[0] if isinstance(content[0], dict) else None,
+                    )
+                    if isinstance(chosen_item, dict):
+                        ctype = str(chosen_item.get("connType") or "").strip().upper()
+                        swidth = float(chosen_item.get("spoWidth") or 10.0)
+                        if ctype:
+                            return ctype, swidth
+
+    # 3) Pour-level fallback attribute (for synthetic fixtures)
+    for pr in doc.pours.values():
+        if not is_ground_net_name(pr.net_name):
+            continue
+        for k in ("padConnect", "connType"):
+            v = pr.raw.get(k)
+            if v is not None and str(v).strip():
+                sw = float(pr.raw.get("spoWidth") or pr.raw.get("spokeWidth") or 10.0)
+                return str(v).strip().upper(), sw
+        if pr.raw.get("thermalRelief") is True:
+            return "THERMAL", float(pr.raw.get("spokeWidth") or 10.0)
+
+    return "", 0.0
+
+
 def _detect_pad_parasitics_and_antipad(
     doc: PcbDocument,
     net_name: str,
     freq_ghz: float,
     rec_width_mil: float,
     ref_gnd_poly: Any,
+    get_gnd_copper_fn: Any = None,
 ) -> list[DefectItem]:
-    """Check shunt matching pad GND via inductance and oversized RF pad L2 anti-pad compensation."""
+    """Check shunt matching pad GND via inductance, RF GND thermal-relief spokes, and oversized RF pad anti-pads."""
+    from .rf_chain import _extract_device_name, _is_rf_connector, _is_rf_transceiver
+
     defects: list[DefectItem] = []
     gnd_vias = [v for v in doc.vias.values() if is_ground_net_name(v.net_name)]
     th_gnd_pads = [p for p in doc.pads.values() if is_ground_net_name(p.net_name) and _is_through_hole_pad(p)]
-    gnd_via_pts = [Point(v.center_x, v.center_y) for v in gnd_vias] + [
-        Point(p.center_x, p.center_y) for p in th_gnd_pads
-    ]
+    only_gnd_via_pts = [Point(v.center_x, v.center_y) for v in gnd_vias]
+    th_gnd_pts = [Point(p.center_x, p.center_y) for p in th_gnd_pads]
 
     # Group expanded component pads by component prefix (world_id = f"{comp_id}{pad_elem_id}")
     comp_pads: dict[str, list[PadPrimitive]] = {}
@@ -684,31 +763,123 @@ def _detect_pad_parasitics_and_antipad(
                     # Plated through-hole GND pad itself bridges Top & Bottom ground planes (distance = 0.0 mil)
                     continue
                 pt = Point(gp.center_x, gp.center_y)
-                nearest_mil = min((pt.distance(vp) for vp in gnd_via_pts), default=float("inf"))
+                nearest_via_mil = min((pt.distance(vp) for vp in only_gnd_via_pts), default=float("inf"))
+                nearest_th_mil = min((pt.distance(tp) for tp in th_gnd_pts), default=float("inf"))
+                nearest_mil = min(nearest_via_mil, nearest_th_mil)
                 if nearest_mil > 40.0:
                     dist_mm = nearest_mil * MIL_TO_MM if math.isfinite(nearest_mil) else 5.0
                     # ~0.8 nH/mm typical narrow trace parasitic inductance
                     l_nh = dist_mm * 0.8
                     xl_ohm = 2.0 * math.pi * freq_ghz * l_nh
                     sev = "CRITICAL" if xl_ohm >= 5.0 else "WARNING"
+                    if not gnd_vias:
+                        th_clause = (
+                            f"，最近插件地焊盘距离 {nearest_th_mil:.1f} mil ({nearest_th_mil * MIL_TO_MM:.2f} mm)"
+                            if math.isfinite(nearest_th_mil)
+                            else ""
+                        )
+                        msg = (
+                            f"并联匹配器件 {des} 的 GND 焊盘缺少就近回流地孔（全板无 GND 过孔{th_clause}），"
+                            f"寄生电感约 {l_nh:.2f} nH (@{freq_ghz}GHz 感抗 {xl_ohm:.1f}Ω)，建议就近盘边打地孔"
+                        )
+                        via_metric = None
+                    else:
+                        msg = (
+                            f"并联匹配器件 {des} 的 GND 焊盘距最近地过孔达 "
+                            f"{nearest_via_mil:.1f} mil ({dist_mm:.2f} mm), 寄生电感约 {l_nh:.2f} nH "
+                            f"(@{freq_ghz}GHz 感抗 {xl_ohm:.1f}Ω)，建议就近盘边打地孔"
+                        )
+                        via_metric = round(nearest_via_mil, 1) if math.isfinite(nearest_via_mil) else None
                     defects.append(
                         DefectItem(
                             code="HIGH_GND_RETURN_INDUCTANCE",
                             severity=sev,
-                            message=(
-                                f"并联匹配器件 {des} 的 GND 焊盘距最近地过孔达 "
-                                f"{nearest_mil:.1f} mil ({dist_mm:.2f} mm), 寄生电感约 {l_nh:.2f} nH "
-                                f"(@{freq_ghz}GHz 感抗 {xl_ohm:.1f}Ω)，建议就近盘边打地孔"
-                            ),
+                            message=msg,
                             location_mil=(gp.center_x, gp.center_y),
                             metrics={
                                 "component": des,
-                                "nearest_gnd_via_mil": round(nearest_mil, 1) if math.isfinite(nearest_mil) else None,
+                                "nearest_gnd_via_mil": via_metric,
+                                "nearest_th_gnd_pad_mil": round(nearest_th_mil, 1) if math.isfinite(nearest_th_mil) else None,
+                                "board_gnd_via_count": len(gnd_vias),
                                 "est_inductance_nh": round(l_nh, 2),
                                 "est_reactance_ohm": round(xl_ohm, 2),
                             },
                         )
                     )
+
+    # 1b) UPG-011b: RF IC / RF Connector GND Pad Thermal-Relief Spoke Inductance (`freq_ghz >= 1.0`)
+    if freq_ghz >= 1.0 and get_gnd_copper_fn is not None:
+        outer_layers = [lid for lid in (doc.copper_layer_ids() or [1, 2]) if lid in (1, 2)] or [1, 2]
+        for comp_id, pads in comp_pads.items():
+            comp = doc.components[comp_id]
+            has_rf = any(p.net_name == net_name for p in pads)
+            if not has_rf:
+                continue
+            dev_name = _extract_device_name(comp)
+            is_rf_ic_or_conn = (
+                _is_rf_connector(comp, dev_name)
+                or _is_rf_transceiver(comp, dev_name)
+                or len(pads) >= 4
+            )
+            if not is_rf_ic_or_conn:
+                continue
+            gnd_pads = [p for p in pads if is_ground_net_name(p.net_name)]
+            if not gnd_pads:
+                continue
+            spoke_pins: list[str] = []
+            spoke_width_mil = 10.0
+            spoke_conn_type = ""
+            worst_via_dist = 0.0
+            first_loc: tuple[float, float] | None = None
+            for gp in gnd_pads:
+                ctype, sw = _resolve_copper_pour_pad_conn_type(doc, gp)
+                if ctype not in ("DIVERGENCE", "THERMAL", "SPOKE"):
+                    continue
+                check_layers = outer_layers if _is_through_hole_pad(gp) else [gp.layer_id]
+                gp_probe = Point(gp.center_x, gp.center_y).buffer(max(_pad_radius_mil(gp), 12.0) + 18.0)
+                in_pour = False
+                for lid in check_layers:
+                    gpoly = get_gnd_copper_fn(lid)
+                    if gpoly is not None and not gpoly.is_empty and gp_probe.intersects(gpoly):
+                        in_pour = True
+                        break
+                if not in_pour:
+                    continue
+                pt = Point(gp.center_x, gp.center_y)
+                nearest_via_mil = min((pt.distance(vp) for vp in only_gnd_via_pts), default=float("inf"))
+                if nearest_via_mil > 45.0:
+                    spoke_pins.append(gp.num or gp.id)
+                    spoke_width_mil = sw
+                    spoke_conn_type = ctype
+                    if math.isfinite(nearest_via_mil):
+                        worst_via_dist = max(worst_via_dist, nearest_via_mil)
+                    if first_loc is None:
+                        first_loc = (round(gp.center_x, 1), round(gp.center_y, 1))
+            if spoke_pins:
+                des = comp.designator or comp_id[:8]
+                via_txt = f"{worst_via_dist:.1f} mil" if worst_via_dist > 0.0 else "无就近地过孔"
+                defects.append(
+                    DefectItem(
+                        code="RF_GND_PAD_THERMAL_SPOKE_INDUCTANCE",
+                        severity="WARNING",
+                        message=(
+                            f"高频射频器件/连接器 {des} ({dev_name}) 的 GND 焊盘 {spoke_pins} 在覆铜区内采用 "
+                            f"{spoke_conn_type} 花焊盘十字热连接 (线宽 {spoke_width_mil:g} mil) 且 45 mil 内无紧贴地过孔 "
+                            f"(最近 GND 过孔: {via_txt})，在 {freq_ghz:g} GHz 下会引入额外寄生接地电感并劣化隔离度/相位噪声，"
+                            f"建议改为全连接 (DIRECT) 并在焊盘旁就近打地过孔"
+                        ),
+                        location_mil=first_loc,
+                        metrics={
+                            "component": des,
+                            "device_name": dev_name,
+                            "conn_type": spoke_conn_type,
+                            "spoke_width_mil": round(spoke_width_mil, 2),
+                            "affected_pins": spoke_pins,
+                            "nearest_gnd_via_mil": round(worst_via_dist, 1) if worst_via_dist > 0.0 else None,
+                            "freq_ghz": freq_ghz,
+                        },
+                    )
+                )
 
     # 2) Oversized RF SMD pad directly over solid L2 GND -> parasitic capacitance / anti-pad cutout hint
     if ref_gnd_poly is not None and not ref_gnd_poly.is_empty:
@@ -750,13 +921,16 @@ def analyze_rf_pcb(
     z0_tolerance_pct: float = 5.0,
 ) -> DiagnosisReport:
     """Run complete 10-rule RF-engineer-grade electromagnetic & geometric diagnosis."""
+    from .rf_chain import extract_copper_poly_segments
+
     resolution = resolve_stackup_with_source(doc, stackup_name)
     stackup: StackupPreset = resolution.stackup
-    rf_lines = doc.net_lines(net_name)
-    rf_arcs = doc.net_arcs(net_name)
+    poly_lines, poly_arcs, poly_meta = extract_copper_poly_segments(doc, net_name)
+    rf_lines = list(doc.net_lines(net_name)) + poly_lines
+    rf_arcs = list(doc.net_arcs(net_name)) + poly_arcs
     rf_prims: list[LinePrimitive | ArcPrimitive] = list(rf_lines) + list(rf_arcs)
     if not rf_prims:
-        raise ValueError(f"No LINE/ARC primitives found for net '{net_name}' in {doc.source_path}")
+        raise ValueError(f"No LINE/ARC/POLY primitives found for net '{net_name}' in {doc.source_path}")
 
     primary_layer = rf_prims[0].layer_id
     ref_layer = _reference_layer_for(doc, primary_layer)
@@ -795,6 +969,30 @@ def analyze_rf_pcb(
 
     segments: list[SegmentProfile] = []
     defects: list[DefectItem] = []
+    for pm in poly_meta:
+        off_pads = pm.get("off_center_pad_landings") or []
+        off_txt = ""
+        if off_pads:
+            worst_off = max(off_pads, key=lambda it: float(it.get("center_offset_mil", 0.0)))
+            off_txt = (
+                f"（且端点距同网焊盘中心偏移达 {worst_off['center_offset_mil']:.1f} mil > 10 mil，"
+                f"存在偏心虚搭风险）"
+            )
+        s_pt = pm.get("start_mil") or [0.0, 0.0]
+        e_pt = pm.get("end_mil") or [0.0, 0.0]
+        defects.append(
+            DefectItem(
+                code="NON_STANDARD_COPPER_POLY_TRACK",
+                severity="WARNING",
+                message=(
+                    f"射频网络 '{net_name}' 使用了铜层多边形 POLY ({pm['poly_id']}, L{pm['layer_id']}, 宽 {pm['width_mil']:.2f} mil, "
+                    f"长 {pm['total_length_mil']:.1f} mil) 代替标准走线 LINE{off_txt}；"
+                    f"建议转换为标准 LINE 铜箔导线以保证规则绑定、阻抗控制与 DRC 检查正常生效"
+                ),
+                location_mil=(round((s_pt[0] + e_pt[0]) / 2.0, 1), round((s_pt[1] + e_pt[1]) / 2.0, 1)),
+                metrics=dict(pm),
+            )
+        )
     if resolution.warning:
         defects.append(
             DefectItem(
@@ -956,20 +1154,72 @@ def analyze_rf_pcb(
             )
         )
 
-    # 4. GND stitching via coverage audit (lambda_g / 20)
+    # 4. UPG-012a: GND stitching via coverage audit (lambda_g / 20) — unified unobstructed CPWG lateral corridor
+    # Count ALL GND vias (NORMAL or SUTURE) inside the unobstructed CPWG lateral corridor consistently
+    # for BOTH `stitching_via_count` and `stitching_coverage_pct` (never counting THT pins as stitching vias!).
     gnd_vias = [v for v in doc.vias.values() if is_ground_net_name(v.net_name)]
-    gnd_via_pts = [Point(v.center_x, v.center_y) for v in gnd_vias]
-    stitching_count = sum(1 for v in gnd_vias if v.is_stitching)
+    rf_seg_entries: list[tuple[LinePrimitive | ArcPrimitive, LineString]] = []
+    for ln in rf_prims:
+        ls = arc_to_linestring(ln) if isinstance(ln, ArcPrimitive) else LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+        rf_seg_entries.append((ln, ls))
+
+    foreign_traces_by_layer: dict[int, list[tuple[LineString, tuple[float, float, float, float]]]] = {}
+    rf_layers_used = {ln.layer_id for ln, _ in rf_seg_entries}
+    for other in doc.lines.values():
+        if other.layer_id not in rf_layers_used:
+            continue
+        if other.net_name == net_name or not other.net_name or is_ground_net_name(other.net_name):
+            continue
+        ols = LineString([(other.start_x, other.start_y), (other.end_x, other.end_y)])
+        foreign_traces_by_layer.setdefault(other.layer_id, []).append((ols, ols.bounds))
+    for oarc in doc.arcs.values():
+        if oarc.layer_id not in rf_layers_used:
+            continue
+        if oarc.net_name == net_name or not oarc.net_name or is_ground_net_name(oarc.net_name):
+            continue
+        ols = arc_to_linestring(oarc)
+        foreign_traces_by_layer.setdefault(oarc.layer_id, []).append((ols, ols.bounds))
+
+    def _ray_unobstructed(layer_id: int, p0: tuple[float, float], p1: tuple[float, float]) -> bool:
+        ft_list = foreign_traces_by_layer.get(layer_id)
+        if not ft_list:
+            return True
+        ray = LineString([p0, p1])
+        rx0, ry0, rx1, ry1 = ray.bounds
+        for ols, (ox0, oy0, ox1, oy1) in ft_list:
+            if ox1 < rx0 or ox0 > rx1 or oy1 < ry0 or oy0 > ry1:
+                continue
+            if ray.intersects(ols):
+                return False
+        return True
+
+    eff_gap_for_corridor = dominant_gap if dominant_gap is not None else 8.0
+    corridor_via_ids: set[str] = set()
+    for ln, ls in rf_seg_entries:
+        if ls.length < 1e-4:
+            continue
+        corridor_r = ln.width / 2.0 + eff_gap_for_corridor + 65.0
+        for v in gnd_vias:
+            vp = Point(v.center_x, v.center_y)
+            if vp.distance(ls) > corridor_r:
+                continue
+            np_ls = ls.interpolate(ls.project(vp))
+            if _ray_unobstructed(ln.layer_id, (np_ls.x, np_ls.y), (v.center_x, v.center_y)):
+                corridor_via_ids.add(v.id)
+
+    corridor_gnd_vias = [v for v in gnd_vias if v.id in corridor_via_ids]
+    corridor_via_pts = [(v, Point(v.center_x, v.center_y)) for v in corridor_gnd_vias]
+    stitching_count = len(corridor_gnd_vias)
+    suture_count = sum(1 for v in corridor_gnd_vias if v.is_stitching)
 
     sample_total = 0
     sample_covered = 0
     search_radius = max_pitch_mil * 1.05
     step = max(max_pitch_mil * 0.5, 40.0)
-    for ln in rf_prims:
-        ls = arc_to_linestring(ln) if isinstance(ln, ArcPrimitive) else LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+    for ln, ls in rf_seg_entries:
         if ls.length < 30.0:
             continue
-        offset = ln.width / 2.0 + (dominant_gap or 8.0) + 15.0
+        offset = ln.width / 2.0 + eff_gap_for_corridor + 15.0
         n_steps = max(1, int(ls.length / step))
         for k in range(n_steps + 1):
             d = min(k * step, ls.length)
@@ -987,22 +1237,34 @@ def analyze_rf_pcb(
             for side in (-1.0, 1.0):
                 probe = Point(pt.x + side * offset * nx, pt.y + side * offset * ny)
                 sample_total += 1
-                if any(probe.distance(vp) <= search_radius for vp in gnd_via_pts):
+                covered = False
+                for v, vp in corridor_via_pts:
+                    if probe.distance(vp) > search_radius:
+                        continue
+                    # Require via to sit on the probed side of the RF trace and remain unobstructed
+                    side_proj = (v.center_x - pt.x) * (side * nx) + (v.center_y - pt.y) * (side * ny)
+                    if side_proj < -5.0:
+                        continue
+                    if _ray_unobstructed(ln.layer_id, (pt.x, pt.y), (v.center_x, v.center_y)):
+                        covered = True
+                        break
+                if covered:
                     sample_covered += 1
 
-    stitch_cov_pct = (sample_covered / sample_total * 100.0) if sample_total > 0 else 100.0
+    stitch_cov_pct = (sample_covered / sample_total * 100.0) if sample_total > 0 else (0.0 if (total_len >= 30.0 and stitching_count == 0) else 100.0)
     if stitch_cov_pct < 90.0:
         defects.append(
             DefectItem(
                 code="LOW_VIA_STITCHING",
                 severity="WARNING",
                 message=(
-                    f"射频走线两侧 GND 缝合过孔覆盖率仅 {stitch_cov_pct:.1f}% (< 90%)，"
+                    f"射频走线两侧 GND 缝合过孔覆盖率仅 {stitch_cov_pct:.1f}% (< 90%，有效走廊内 GND 过孔 {stitching_count} 颗)，"
                     f"{freq_ghz} GHz 下建议最大过孔间距 <= {max_pitch_mil:.1f} mil ({max_pitch_mil * MIL_TO_MM:.2f} mm)"
                 ),
                 metrics={
                     "coverage_pct": round(stitch_cov_pct, 1),
                     "existing_stitching_vias": stitching_count,
+                    "suture_via_count": suture_count,
                     "max_pitch_mil": round(max_pitch_mil, 1),
                 },
             )
@@ -1051,8 +1313,10 @@ def analyze_rf_pcb(
     return_via_defects = _detect_missing_return_vias(doc, net_name)
     defects.extend(return_via_defects)
 
-    # 10. Shunt matching pad GND inductance & oversized pad anti-pad cutout audit
-    pad_defects = _detect_pad_parasitics_and_antipad(doc, net_name, freq_ghz, rec.width_mil, ref_gnd_poly)
+    # 10. Shunt matching pad GND inductance, RF thermal-spoke inductance & oversized pad anti-pad cutout audit
+    pad_defects = _detect_pad_parasitics_and_antipad(
+        doc, net_name, freq_ghz, rec.width_mil, ref_gnd_poly, get_gnd_copper_fn=_get_gnd_copper
+    )
     defects.extend(pad_defects)
 
     # 11. Board-edge RF radiation & edge GND shielding via fence audit
@@ -1137,6 +1401,7 @@ def analyze_rf_pcb(
         pad_parasitic_warning_count=len(pad_defects),
         health_score=health_score,
         edge_radiation_count=len(edge_defects),
+        suture_via_count=suture_count,
         segments=segments,
         corners=corners,
         defects=defects,

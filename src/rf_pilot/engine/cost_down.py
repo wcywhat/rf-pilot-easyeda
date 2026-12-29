@@ -38,6 +38,8 @@ from .rlc_audit import (
 
 EXTENDED_PART_FEEDER_FEE_CNY = 20.0
 FEEDER_FEE_REFERENCE_NOTE = "约 ¥20/款参考值，以嘉立创 SMT 下单实时计价为准"
+AUTO_SWAP_SI_REL_TOL = 0.002  # Strict 0.2% nominal SI match required for silent auto-swap (blocks E96->E24 drift!)
+APPROX_REVIEW_SI_REL_TOL = 0.025  # 0.2%..2.5% approximate Basic Parts routed to manual_review_rf_precision
 
 _PACKAGE_ORDER = ("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512")
 _STANDARD_2PIN_SMD_PACKAGES = frozenset(_PACKAGE_ORDER)
@@ -306,6 +308,16 @@ def _classify_part_library(comp: ComponentPrimitive, lcsc_id: str) -> str:
     return "Unset / Missing Supplier Part"
 
 
+def _si_rel_diff(target_si: float | None, cand_si: float | None) -> float | None:
+    if target_si is None or cand_si is None:
+        return None
+    if target_si == 0.0 and cand_si == 0.0:
+        return 0.0
+    if target_si <= 0.0:
+        return 1.0
+    return abs(cand_si - target_si) / target_si
+
+
 def _query_basic_parts(
     *,
     role: str,
@@ -313,14 +325,25 @@ def _query_basic_parts(
     value_si: float | None,
     package: str,
     min_voltage_v: float | None,
+    max_rel_tol: float = AUTO_SWAP_SI_REL_TOL,
     allow_live_lookup: bool = False,
     live_session_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query JLCPCB Basic Parts matching SI value, min voltage, and explicit standard SMD package."""
+    """Query JLCPCB Basic Parts matching SI value (within `max_rel_tol`), min voltage, and explicit SMD package."""
     pkg_u = (package or "").strip().upper()
     if not pkg_u or pkg_u not in _STANDARD_2PIN_SMD_PACKAGES:
         return []
     candidates: list[dict[str, Any]] = []
+    norm_target = _norm_part_value_token(value_str)
+
+    def _matches_si_or_token(item_val: str) -> tuple[bool, float]:
+        item_si = _parse_catalog_si(role, item_val)
+        rel = _si_rel_diff(value_si, item_si)
+        if rel is not None:
+            return (rel <= max_rel_tol, rel)
+        if value_si is None and norm_target and _norm_part_value_token(item_val) == norm_target:
+            return (True, 0.0)
+        return (False, 1.0)
 
     if allow_live_lookup and live_session_id:
         try:
@@ -334,7 +357,9 @@ def _query_basic_parts(
             )
             for c in res.get("candidates") or []:
                 if c.get("is_basic_part") and pkg_u == str(c.get("package", "")).strip().upper():
-                    candidates.append(dict(c))
+                    ok_v, _ = _matches_si_or_token(str(c.get("value") or ""))
+                    if ok_v:
+                        candidates.append(dict(c))
         except (FileNotFoundError, OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
             logging.getLogger(__name__).debug(
                 "Live LCSC basic-part lookup unavailable for %s %s (%s); using offline catalog.",
@@ -343,7 +368,6 @@ def _query_basic_parts(
                 exc,
             )
 
-    norm_target = _norm_part_value_token(value_str)
     for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG:
         if not item.get("is_basic_part"):
             continue
@@ -364,31 +388,26 @@ def _query_basic_parts(
             if vv is None or float(vv) + 1e-6 < min_voltage_v:
                 continue
 
-        # Exact SI value or normalized token match
+        # Exact SI value (within max_rel_tol) or normalized token fallback when SI unavailable
         item_val = str(item.get("value") or "")
-        matched_val = False
-        if value_si is not None:
-            item_si = _parse_catalog_si(role, item_val)
-            if item_si is not None:
-                if value_si == 0.0 and item_si == 0.0:
-                    matched_val = True
-                elif value_si > 0 and abs(item_si - value_si) / value_si <= 0.02:
-                    matched_val = True
-        if not matched_val and norm_target and _norm_part_value_token(item_val) == norm_target:
-            matched_val = True
+        matched_val, _ = _matches_si_or_token(item_val)
         if not matched_val:
             continue
 
         if not any(c.get("lcsc_id") == item["lcsc_id"] for c in candidates):
             candidates.append(dict(item))
 
-    candidates.sort(
-        key=lambda c: (
+    def _cand_sort_key(c: dict[str, Any]) -> tuple[float, float, float, str]:
+        csi = _parse_catalog_si(role, str(c.get("value") or ""))
+        rel = _si_rel_diff(value_si, csi)
+        return (
+            round(rel, 6) if rel is not None else 0.0,
             float(c.get("price_usd") or 999.0),
             float(c.get("voltage_v") or 999.0),
             str(c.get("lcsc_id") or ""),
         )
-    )
+
+    candidates.sort(key=_cand_sort_key)
     return candidates
 
 
@@ -423,7 +442,11 @@ def analyze_cost_down_basic_bom(
     for ch in rf_discovery.get("chains") or []:
         if ch.get("chain_category") != "rf_high_freq":
             continue
-        for item in (ch.get("series_components") or []) + (ch.get("shunt_components") or []):
+        for item in (
+            (ch.get("series_components") or [])
+            + (ch.get("shunt_components") or [])
+            + (ch.get("bias_feed_components") or [])
+        ):
             if isinstance(item, dict):
                 if item.get("comp_id"):
                     rf_protected_cids.add(str(item["comp_id"]))
@@ -442,18 +465,31 @@ def analyze_cost_down_basic_bom(
 
     active_team_rules = resolve_team_rules_for_doc(doc)
 
-    def _filter_and_rank_cands(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if active_team_rules is None:
-            return cands
-        allowed = [
-            c for c in cands
-            if not is_part_forbidden(str(c.get("lcsc_id") or ""), str(c.get("mpn") or ""), active_team_rules, str(c.get("value") or ""))
-            and not any(_package_matches_forbidden(str(c.get("package") or ""), fp) for fp in active_team_rules.forbidden_packages)
-        ]
-        allowed.sort(
-            key=lambda c: 0 if is_part_preferred(str(c.get("lcsc_id") or ""), str(c.get("mpn") or ""), active_team_rules) else 1
-        )
-        return allowed
+    def _filter_and_rank_cands(
+        cands: list[dict[str, Any]],
+        *,
+        role: str = "",
+        target_si: float | None = None,
+        max_rel_tol: float = AUTO_SWAP_SI_REL_TOL,
+    ) -> list[dict[str, Any]]:
+        filtered: list[dict[str, Any]] = []
+        for c in cands:
+            if target_si is not None and role:
+                csi = _parse_catalog_si(role, str(c.get("value") or ""))
+                rel = _si_rel_diff(target_si, csi)
+                if rel is not None and rel > max_rel_tol:
+                    continue
+            if active_team_rules is not None:
+                if is_part_forbidden(str(c.get("lcsc_id") or ""), str(c.get("mpn") or ""), active_team_rules, str(c.get("value") or "")):
+                    continue
+                if any(_package_matches_forbidden(str(c.get("package") or ""), fp) for fp in active_team_rules.forbidden_packages):
+                    continue
+            filtered.append(c)
+        if active_team_rules is not None:
+            filtered.sort(
+                key=lambda c: 0 if is_part_preferred(str(c.get("lcsc_id") or ""), str(c.get("mpn") or ""), active_team_rules) else 1
+            )
+        return filtered
 
     entries: list[CostDownCandidate] = []
     total_populated = 0
@@ -655,9 +691,13 @@ def analyze_cost_down_basic_bom(
                 value_si=val_si,
                 package=pkg,
                 min_voltage_v=req_min_v,
+                max_rel_tol=AUTO_SWAP_SI_REL_TOL,
                 allow_live_lookup=allow_live_lookup,
                 live_session_id=live_session_id,
-            )
+            ),
+            role=role,
+            target_si=val_si,
+            max_rel_tol=AUTO_SWAP_SI_REL_TOL,
         )
 
         # If exempt, NEVER silently auto-swap; emit MANUAL_REVIEW if a candidate exists
@@ -734,6 +774,59 @@ def analyze_cost_down_basic_bom(
             )
             continue
 
+        # UPG-009: If an approximate (0.2% < |ΔV|/V <= 2.5%) Basic Part exists (e.g. E96 102kΩ -> E24 100kΩ),
+        # NEVER silently auto-swap; route to manual_review_rf_precision with exact nominal drift disclosure!
+        approx_same_pkg = _filter_and_rank_cands(
+            _query_basic_parts(
+                role=role,
+                value_str=val_fmt,
+                value_si=val_si,
+                package=pkg,
+                min_voltage_v=req_min_v,
+                max_rel_tol=APPROX_REVIEW_SI_REL_TOL,
+                allow_live_lookup=False,
+                live_session_id=None,
+            ),
+            role=role,
+            target_si=val_si,
+            max_rel_tol=APPROX_REVIEW_SI_REL_TOL,
+        )
+        if approx_same_pkg and val_si is not None and val_si > 0.0:
+            approx_top = approx_same_pkg[0]
+            approx_si = _parse_catalog_si(role, str(approx_top.get("value") or ""))
+            signed_pct = ((approx_si - val_si) / val_si * 100.0) if approx_si is not None else 0.0
+            drift_reason = (
+                f"基础库无精确标称值 ({val_fmt}，严格容差 ≤ 0.2%)，近似料号 {approx_top['lcsc_id']} "
+                f"({approx_top['value']}) 标称偏差 {signed_pct:+.2f}%（禁止静默将 E96 精密标称值近似替换为 E24）"
+            )
+            manual_cnt += 1
+            entries.append(
+                CostDownCandidate(
+                    designator=des,
+                    comp_id=cid,
+                    role=role,
+                    current_class=part_class,
+                    current_lcsc_id=lcsc_id,
+                    current_mpn=mpn,
+                    current_package=pkg,
+                    current_value=val_fmt,
+                    current_voltage_v=existing_v,
+                    attached_rail_max_v=attached_rail_max_v,
+                    required_min_voltage_v=req_min_v,
+                    action="manual_review_rf_precision",
+                    recommended_candidate=approx_top,
+                    exempt_reason=drift_reason,
+                    counts_toward_feeder_savings=False,
+                    plain_summary=(
+                        f"{des} ({pkg} {val_fmt}) 在基础库仅存在近似标称值候选 {approx_top['lcsc_id']} "
+                        f"({approx_top['mpn']}，{approx_top['value']}，标称偏差 {signed_pct:+.2f}% > 0.2% 严格阈值)，"
+                        f"系统已禁止静默自动替换，请评估滤波/分压/增益影响后手动决定。"
+                    ),
+                    risk_note=f"标称值偏差拦截：{val_fmt} -> {approx_top['value']} ({signed_pct:+.2f}%) 超出 0.2% 精确匹配红线。",
+                )
+            )
+            continue
+
         # Check larger-package Basic fallback -> MUST flag package_change_required=True and MANUAL_REVIEW!
         larger_cand: dict[str, Any] | None = None
         if pkg in _PACKAGE_ORDER:
@@ -746,9 +839,13 @@ def analyze_cost_down_basic_bom(
                         value_si=val_si,
                         package=alt_pkg,
                         min_voltage_v=req_min_v,
+                        max_rel_tol=AUTO_SWAP_SI_REL_TOL,
                         allow_live_lookup=allow_live_lookup,
                         live_session_id=live_session_id,
-                    )
+                    ),
+                    role=role,
+                    target_si=val_si,
+                    max_rel_tol=AUTO_SWAP_SI_REL_TOL,
                 )
                 if alt_cands:
                     larger_cand = alt_cands[0]

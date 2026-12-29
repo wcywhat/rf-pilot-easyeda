@@ -631,9 +631,10 @@ def invalidate_live_snapshot_cache(session_id: str | None = None) -> None:
                     cache.pop(k, None)
 
 
-def _cli_cache_key(cli: Any) -> tuple[str, str]:
+def _cli_cache_key(cli: Any) -> tuple[str, str, int]:
     exe = getattr(cli, "executable", "")
-    return (type(cli).__qualname__, str(exe or ""))
+    ls_fn = getattr(type(cli), "list_sessions", None)
+    return (type(cli).__qualname__, str(exe or ""), id(ls_fn))
 
 
 def get_cached_session_title(session_id: str, ttl_sec: float = _SESSION_CACHE_TTL_SEC) -> str:

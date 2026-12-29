@@ -30,7 +30,8 @@ logger = logging.getLogger(__name__)
 from ..eprj3.geometry import is_ground_net_name
 from ..eprj3.parser import ComponentPrimitive, PadPrimitive, PcbDocument, find_epcb2_files, pad_belongs_to_comp_id, parse_epcb2
 from .ir_drop import infer_rail_nominal_voltage, is_positive_power_rail
-from .rf_chain import _build_comp_net_maps, _extract_device_name
+from .package_pinout_geom import evaluate_component_pinout
+from .rf_chain import _build_comp_net_maps, _extract_device_name, discover_rf_chains
 from .rlc_audit import is_component_dnp, parse_capacitance_farad, parse_resistance_ohm
 from .team_rules import TeamRulesValidationError, _parse_yaml_quoted_string, _parse_yaml_scalar, _strip_yaml_comment
 
@@ -689,12 +690,12 @@ PACKAGE_PINOUT_TRUTH_TABLE: tuple[PinoutSpec, ...] = (
     PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "SOT-223", r"(?i)SOT-?223", {"1": "ADJ", "2": "VOUT", "3": "VIN", "4": "VOUT"}, "pos_reg", "LM317 SOT-223: 1=ADJ, 2/4=VOUT, 3=VIN"),
     PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "TO-92", r"(?i)TO-?92", {"1": "ADJ", "2": "VOUT", "3": "VIN"}, "pos_reg", "LM317 TO-92 (onsemi/ST front-view: 1=ADJ, 2=VOUT, 3=VIN; verify vendor datasheet for TI LP)"),
     PinoutSpec("LM317", r"(?i)\bLM317[A-Z0-9-]*\b", "SOIC-8", r"(?i)(?:SOIC-?8|SOP-?8)", {"1": "VIN", "2": "VOUT", "3": "VOUT", "4": "ADJ", "6": "VOUT", "7": "VOUT"}, "pos_reg", "LM317L SOIC-8: 1=VIN, 2/3/6/7=VOUT, 4=ADJ (TI/ST/onsemi D-pkg)"),
-    PinoutSpec("AMS1117", r"(?i)\b(?:AMS|LM|TLV|LD|NCP)1117[A-Z0-9.-]*\b", "SOT-223/TO-252/TO-220", r"(?i)(?:SOT-?223|TO-?252|DPAK|TO-?220|SOT-?89)", {"1": "GND_OR_ADJ", "2": "VOUT", "3": "VIN", "4": "VOUT"}, "pos_reg", "1117 family: 1=GND/ADJ, 2/4=VOUT, 3=VIN"),
+    PinoutSpec("AMS1117", r"(?i)\b(?:AMS|LM|TLV|LD|NCP)1117[A-Z0-9.-]*\b", "SOT-223/TO-252/TO-220", r"(?i)(?:SOT-?223|TO-?252|DPAK|TO-?263|D2PAK|TO-?220|SOT-?89)", {"1": "GND_OR_ADJ", "2": "VOUT", "3": "VIN", "4": "VOUT"}, "pos_reg", "1117 family: 1=GND/ADJ, 2/4=VOUT, 3=VIN"),
     PinoutSpec("78Lxx", r"(?i)\b(?:LM|L|MC|UA|CJ)?78L(?:05|06|08|09|12|15|33)[A-Z0-9-]*\b", "TO-92", r"(?i)TO-?92", {"1": "VOUT", "2": "GND", "3": "VIN"}, "pos_reg", "78Lxx TO-92: 1=VOUT, 2=GND, 3=VIN (reversed vs 7805 TO-220)"),
     PinoutSpec("78Lxx", r"(?i)\b(?:LM|L|MC|UA|CJ)?78L(?:05|06|08|09|12|15|33)[A-Z0-9-]*\b", "SOT-89", r"(?i)SOT-?89", {"1": "VOUT", "2": "GND", "3": "VIN"}, "pos_reg", "78Lxx SOT-89: 1=VOUT, 2=GND, 3=VIN"),
     PinoutSpec("78Lxx", r"(?i)\b(?:LM|L|MC|UA|CJ)?78L(?:05|06|08|09|12|15|33)[A-Z0-9-]*\b", "SOIC-8", r"(?i)(?:SOIC-?8|SOP-?8)", {"1": "VOUT", "2": "GND", "3": "GND", "6": "GND", "7": "GND", "8": "VIN"}, "pos_reg", "78Lxx SOIC-8: 1=VOUT, 2/3/6/7=GND, 8=VIN"),
     PinoutSpec("78xx", r"(?i)\b(?:LM|L|MC|UA|CJ)?78(?:M)?(?:05|06|08|09|12|15|24)[A-Z0-9-]*\b", "TO-220/TO-252", r"(?i)(?:TO-?220|TO-?252|DPAK|TO-?263|D2PAK)", {"1": "VIN", "2": "GND", "3": "VOUT", "4": "GND"}, "pos_reg", "78xx TO-220/TO-252: 1=VIN, 2/TAB=GND, 3=VOUT", exclude_part_pattern=r"(?i)78L"),
-    PinoutSpec("79xx", r"(?i)\b(?:LM|L|MC|UA)?79(?:05|08|09|12|15)[A-Z0-9-]*\b", "TO-220/TO-252", r"(?i)(?:TO-?220|TO-?252|DPAK)", {"1": "GND", "2": "VIN", "3": "VOUT"}, "neg_reg", "79xx negative regulator: 1=GND, 2/TAB=VIN, 3=VOUT"),
+    PinoutSpec("79xx", r"(?i)\b(?:LM|L|MC|UA)?79(?:05|08|09|12|15)[A-Z0-9-]*\b", "TO-220/TO-252", r"(?i)(?:TO-?220|TO-?252|DPAK|TO-?263|D2PAK)", {"1": "GND", "2": "VIN", "3": "VOUT", "4": "VIN"}, "neg_reg", "79xx negative regulator: 1=GND, 2/TAB=VIN, 3=VOUT"),
     PinoutSpec("XC6206/HT7333", r"(?i)\b(?:XC6206|ME6206|HT73\d{2}|HT75\d{2})[A-Z0-9-]*\b", "SOT-23", r"(?i)SOT-?23(?:-?3)?(?![0-9-])", {"1": "GND", "2": "VOUT", "3": "VIN"}, "pos_reg", "XC6206/HT7333 SOT-23: 1=GND, 2=VOUT, 3=VIN"),
     PinoutSpec("XC6206/HT7333", r"(?i)\b(?:XC6206|ME6206|HT73\d{2}|HT75\d{2})[A-Z0-9-]*\b", "SOT-89", r"(?i)SOT-?89", {"1": "GND", "2": "VIN", "3": "VOUT"}, "pos_reg", "XC6206/HT7333 SOT-89: 1=GND, 2=VIN, 3=VOUT (pins 2/3 swapped vs SOT-23)"),
     PinoutSpec("SOT23-5-LDO", r"(?i)\b(?:ME6211|AP2112|RT9013|RT9193|LP2985|SGM2019|XC6210)[A-Z0-9-]*\b", "SOT-23-5", r"(?i)SOT-?23-?5", {"1": "VIN", "2": "GND", "3": "EN", "5": "VOUT"}, "pos_reg", "SOT-23-5 LDO: 1=VIN, 2=GND, 3=EN, 4=NC/BP, 5=VOUT"),
@@ -704,17 +705,6 @@ PACKAGE_PINOUT_TRUTH_TABLE: tuple[PinoutSpec, ...] = (
     PinoutSpec("SOT23-NMOS", r"(?i)\b(?:AO3400|AO3402|SI2302|2N7002|BSS138|IRLML2502)[A-Z0-9-]*\b", "SOT-23", r"(?i)SOT-?23(?:-?3)?(?![0-9-])", {"1": "GATE", "2": "SOURCE", "3": "DRAIN"}, "nmos", "SOT-23 N-MOSFET: 1=G, 2=S, 3=D"),
     PinoutSpec("SOT23-PMOS", r"(?i)\b(?:AO3401|AO3407|SI2301|SI2305|BSS84|IRLML6402)[A-Z0-9-]*\b", "SOT-23", r"(?i)SOT-?23(?:-?3)?(?![0-9-])", {"1": "GATE", "2": "SOURCE", "3": "DRAIN"}, "pmos", "SOT-23 P-MOSFET: 1=G, 2=S, 3=D"),
 )
-
-_SYM_ROLE_MAP = {
-    "GND": "GND", "VSS": "GND", "COM": "GND", "GROUND": "GND", "DGND": "GND", "AGND": "GND", "PGND": "GND",
-    "ADJ": "ADJ", "VADJ": "ADJ", "FB": "ADJ", "VFB": "ADJ", "ADJUST": "ADJ", "GND/ADJ": "GND_OR_ADJ", "ADJ/GND": "GND_OR_ADJ",
-    "VOUT": "VOUT", "OUT": "VOUT", "VO": "VOUT", "OUTPUT": "VOUT", "VIN": "VIN", "IN": "VIN", "VI": "VIN", "INPUT": "VIN",
-    "V3": "V3", "V33": "V3", "EN": "EN", "CE": "EN", "SHDN": "EN", "ON": "EN", "ENABLE": "EN",
-    "UD+": "UD+", "DP": "UD+", "D+": "UD+", "USB_DP": "UD+", "UD-": "UD-", "DM": "UD-", "D-": "UD-", "USB_DM": "UD-",
-    "TXD": "TXD", "TX": "TXD", "RXD": "RXD", "RX": "RXD",
-}
-_FET_ROLE_MAP = {"G": "GATE", "GATE": "GATE", "S": "SOURCE", "SRC": "SOURCE", "SOURCE": "SOURCE", "D": "DRAIN", "DRN": "DRAIN", "DRAIN": "DRAIN", "B": "BJT_B", "BASE": "BJT_B", "C": "BJT_C", "COLLECTOR": "BJT_C", "E": "BJT_E", "EMITTER": "BJT_E"}
-
 
 def _is_dnp(comp: ComponentPrimitive) -> bool:
     return is_component_dnp(comp) or str(comp.attrs.get("Add into BOM") or "").strip().lower() in ("no", "false", "0") or bool(re.search(r"(?i)\b(?:DNP|DNI|DNS|NO[-_ ]?FIT)\b", str(comp.attrs.get("Value") or "")))
@@ -766,73 +756,18 @@ def _match_pinout_spec(part_blob: str, pkg_blob: str) -> PinoutSpec | None:
 def audit_package_pinout_mismatches(doc: PcbDocument) -> list[PitfallFinding]:
     """Audit schematic symbol pin names & connected PCB nets against verified physical package pinouts."""
     findings: list[PitfallFinding] = []
-    comp_pins, _, _ = _collect_comp_pin_nets(doc)
+    comp_pins, _, comp_pads = _collect_comp_pin_nets(doc)
     for cid, comp in sorted(doc.components.items(), key=lambda kv: kv[1].designator or kv[0]):
         if _is_dnp(comp) or (spec := _match_pinout_spec(_part_blob(comp), _pkg_blob(comp))) is None:
             continue
-        des, pin_meta, pin_nets, reasons = (comp.designator or cid).strip(), doc.component_pin_meta.get(cid, {}), comp_pins.get(cid, {}), []
-
-        for pnum, exp in spec.pins.items():
-            sname = str((pin_meta.get(pnum) or {}).get("name") or "").strip()
-            u = sname.upper()
-            act = None if (not u or re.fullmatch(r"\d+", u)) else (("VCC" if spec.kind == "ch340" else "VIN") if u in ("VCC", "VDD") else (_FET_ROLE_MAP[u] if spec.kind in ("nmos", "pmos") and u in _FET_ROLE_MAP else _SYM_ROLE_MAP.get(u)))
-            if act is not None and act != exp and not (exp == "GND_OR_ADJ" and act in ("GND", "ADJ")) and not (act == "GND_OR_ADJ" and exp in ("GND", "ADJ")):
-                reasons.append(f"Pin {pnum}: symbol='{sname}' ({act}) contradicts {spec.package_name} expected {exp}")
-
-        if spec.kind == "pos_reg":
-            vin_vs: list[tuple[str, float]] = []
-            vout_vs: list[tuple[str, float]] = []
-            for pnum, role in spec.pins.items():
-                if not (net := (pin_nets.get(pnum) or "").strip()):
-                    continue
-                if role in ("GND", "GND_OR_ADJ") and is_positive_power_rail(net):
-                    reasons.append(f"Pin {pnum} (expected {role}) wired to positive power rail '{net}'")
-                elif role in ("VIN", "VOUT"):
-                    if is_ground_net_name(net):
-                        reasons.append(f"Pin {pnum} (expected {role}) shorted to GND '{net}'")
-                    elif (v := infer_rail_nominal_voltage(net)) is not None:
-                        (vin_vs if role == "VIN" else vout_vs).append((net, v))
-                elif role == "ADJ" and is_positive_power_rail(net) and (va := infer_rail_nominal_voltage(net)) is not None and va >= 4.5:
-                    reasons.append(f"Pin {pnum} (expected ADJ) wired directly to high power rail '{net}' ({va:g}V)")
-            if vin_vs and vout_vs:
-                in_n, in_v = max(vin_vs, key=lambda x: x[1])
-                out_n, out_v = max(vout_vs, key=lambda x: x[1])
-                if out_v > in_v + 0.5:
-                    reasons.append(f"Voltage inversion: expected VOUT '{out_n}' ({out_v:g}V) > expected VIN '{in_n}' ({in_v:g}V)")
-        elif spec.kind == "neg_reg":
-            for pnum, role in spec.pins.items():
-                if not (net := (pin_nets.get(pnum) or "").strip()):
-                    continue
-                if role == "GND" and (is_positive_power_rail(net) or re.search(r"(?i)(?:^|[_-])(?:-\d|VEE|VNEG|NEG_)", net)):
-                    reasons.append(f"Pin {pnum} (expected GND) wired to power rail '{net}'")
-                elif role in ("VIN", "VOUT") and is_ground_net_name(net):
-                    reasons.append(f"Pin {pnum} (expected {role}) wired to GND '{net}'")
-        elif spec.kind == "ch340":
-            for pnum, role in spec.pins.items():
-                if not (net := (pin_nets.get(pnum) or "").strip()):
-                    continue
-                if role == "GND" and is_positive_power_rail(net):
-                    reasons.append(f"Pin {pnum} (expected GND) wired to power rail '{net}'")
-                elif role in ("VCC", "V3") and is_ground_net_name(net):
-                    reasons.append(f"Pin {pnum} (expected {role}) shorted to GND '{net}'")
-            p5, p7 = (pin_nets.get("5") or "").strip(), (pin_nets.get("7") or "").strip()
-            if spec.family_name == "CH340E/X/K" and is_positive_power_rail(p5) and not is_positive_power_rail(p7):
-                reasons.append(f"CH340E/X/K 10-pin expects Pin 7=VCC, but Pin 5 is wired to power '{p5}' (CH340N SOP-8 pinout swap)")
-            elif spec.family_name == "CH340N" and is_positive_power_rail(p7) and not is_positive_power_rail(p5):
-                reasons.append(f"CH340N SOP-8 expects Pin 5=VCC, but Pin 7 is wired to power '{p7}' (CH340E/X/K 10-pin pinout swap)")
-        elif spec.kind in ("nmos", "pmos"):
-            gn, sn, dn = (pin_nets.get("1") or "").strip(), (pin_nets.get("2") or "").strip(), (pin_nets.get("3") or "").strip()
-            if spec.kind == "nmos" and (vg := infer_rail_nominal_voltage(gn) if gn else None) is not None and vg >= 4.5 and is_ground_net_name(dn) and sn and not is_ground_net_name(sn):
-                reasons.append(f"N-MOS Pin 1(G)='{gn}' ({vg:g}V) with Pin 3(D)='{dn}' (GND) & Pin 2(S)='{sn}' suggests swapped pinout")
-            elif spec.kind == "pmos" and is_ground_net_name(sn) and (vd := infer_rail_nominal_voltage(dn) if dn else None) is not None and vd >= 3.0:
-                reasons.append(f"P-MOS Pin 2(S) shorted to GND '{sn}' while Pin 3(D)='{dn}' ({vd:g}V) forward-biases body diode")
-
+        des, pin_meta, pin_nets = (comp.designator or cid).strip(), doc.component_pin_meta.get(cid, {}), comp_pins.get(cid, {})
+        reasons, geom_meta = evaluate_component_pinout(comp, spec, pin_meta, pin_nets, comp_pads.get(cid, []))
         if reasons:
             findings.append(PitfallFinding(
                 RULE_PACKAGE_PINOUT_MISMATCH, "CRITICAL", "CONFIRMED", "package_pinout",
                 f"封装引脚错序风险 [{des} / {spec.family_name} @ {spec.package_name}]：{'；'.join(reasons[:3])}。核验标准：{spec.notes}",
                 [des], next((n for n in pin_nets.values() if n), ""), (round(comp.x, 2), round(comp.y, 2)),
-                {"family": spec.family_name, "package": spec.package_name, "expected_pinout": dict(spec.pins), "reasons": reasons},
+                {"family": spec.family_name, "package": spec.package_name, "expected_pinout": dict(spec.pins), "reasons": reasons, **geom_meta},
             ))
     return findings
 
@@ -947,15 +882,72 @@ def _eval_pitfall_entry(
                     out.append(_hit(e, f"乙类运放虚地交越死区风险：{des} 缓冲输出 '{net}' 未检测到 1kΩ–2.2kΩ 对地假负载下拉电阻，电流换向时易在后级产生交越台阶。", "NEEDS_MANUAL_CHECK", des=[des], net=net, loc=loc))
 
     elif cond == "through_hole_sma_rf":
-        rf_re = re.compile(r"(?i)(?:RF|ANT|50OHM|LNA|PA|SMA|COAX|TX|RX)")
-        for cid, _, des, pblob, kblob, loc in active:
-            blob = f"{pblob} {kblob}".upper()
-            if "SMA" not in blob or any(k in blob for k in ("EDGE", "ENDLAUNCH", "END-LAUNCH", "SMD", "SIDE")):
+        sma_re = re.compile(r"(?i)(?<![A-Z])SMA(?![A-Z])")
+        rf_re = re.compile(r"(?i)(?:RF|ANT|50OHM|LNA|PA|SMA|COAX|TX|RX|(?<![A-Z0-9])(?:LO|IF)(?![A-Z0-9]))")
+        rf_ic_re = re.compile(r"(?i)(?:\b(?:VCO|MIXER|LNA|PA|MMIC|RFIC|TRANSCEIVER|MODULATOR|DEMODULATOR|PLL|SYNTH)\b|混频器|压控振荡器|射频放大器|低噪声放大器|功率放大器|ERA-|MAX275|ADE-|ADF4|HMC\d|BGA2|SPF5|PGA-|SX12[678]|NRF5[23]|NRF24|ESP32|CC2[56]\d|CC1101|AP62|SKY\d{4}|QPF\d{4}|ADL5\d{3}|AD83\d{2}|TRF\d{4}|MAX28\d{2}|PE4\d{3})")
+        dc_ctrl = {"TUNE", "VTUNE", "VCTRL", "VCONT", "BYP", "SHDN", "EN", "CE", "LE", "CLK", "DATA", "SCLK", "SDATA", "MUXOUT", "LD", "VREF", "VCC", "VDD", "VCC1", "VCC2", "GND", "VSS"}
+        smd_re = re.compile(r"(?i)(?:END[-_ ]?LAUNCH|EDGE[-_ ]?LAUNCH|\bSMD\b|\bSMT\b|贴片|表贴|SMA[-_ ]?KHD)")
+        th_re = re.compile(r"(?i)(?:\b(?:TH|THT|DIP|THROUGH[-_ ]?HOLE|STRAIGHT|VERTICAL)\b|[-_]TH(?:[-_]|$)|插件|直插|弯插|\bSMA[-_ ]?[KJ]W?E(?![A-Z]))")
+        ra_re = re.compile(r"(?i)(?:SMA[-_ ]?[KJ]WE(?![A-Z])|RIGHT[-_ ]?ANGLE|90\s*[°度]|(?<![A-Z0-9])RA(?![A-Z0-9])|弯头|弯插|卧式|侧弯|\bEDGE\b)")
+        chains = discover_rf_chains(doc).get("chains") or []
+        rf_anchor_chains: dict[str, list[str]] = {}
+        lf_anchors: set[str] = set()
+        for ch in chains:
+            aid = str((ch.get("anchor_component") or {}).get("comp_id") or "")
+            if not aid:
                 continue
-            is_th = any(k in blob for k in ("TH", "DIP", "STRAIGHT", "VERTICAL", "THROUGH")) or any(p.hole is not None and not is_ground_net_name(p.net_name) for p in pads_map.get(cid, []))
-            sig = [n for n in cp.get(cid, {}).values() if n and not is_ground_net_name(n)]
-            if is_th and any(rf_re.search(n) for n in sig):
-                out.append(_hit(e, f"直插立式 SMA 阻抗突变风险：{des} 为通孔直插 SMA 且连接射频网络 '{sig[0]}'，建议改用侧插贴片 SMA 并加 L2 反焊盘。", "CONFIRMED", des=[des], net=sig[0], loc=loc))
+            if ch.get("chain_category") == "low_freq_analog":
+                lf_anchors.add(aid)
+            elif ch.get("chain_category") == "rf_high_freq" and (ch.get("endpoint_components") or any(rf_re.search(str(n.get("net_name") or "")) for n in (ch.get("nets") or []))):
+                rf_anchor_chains.setdefault(aid, []).append(str(ch.get("chain_id") or ""))
+
+        def _has_drill(p: PadPrimitive) -> bool:
+            if p.hole is None:
+                return False
+            if isinstance(p.hole, dict):
+                return max(float(p.hole.get("width") or 0.0), float(p.hole.get("height") or 0.0)) > 0.0
+            return float(p.hole) > 0.0 if isinstance(p.hole, (int, float)) else bool(p.hole)
+
+        for cid, _, des, pblob, kblob, loc in active:
+            blob = f"{pblob} {kblob}"
+            if not sma_re.search(blob):
+                continue
+            sig = [n for n in cp.get(cid, {}).values() if n and not is_ground_net_name(n) and not is_positive_power_rail(n)]
+            if not sig:
+                continue
+            sig_pads = [p for p in pads_map.get(cid, []) if p.net_name and not is_ground_net_name(p.net_name)]
+            is_th = any(_has_drill(p) for p in sig_pads) if sig_pads else (bool(th_re.search(blob)) and not smd_re.search(blob))
+            if not is_th:
+                continue
+            chain_ids = rf_anchor_chains.get(cid, [])
+            direct_rf_net, saw_dc_ctrl, saw_non_dc_ic = "", False, False
+            for sn in sig:
+                for oid in n2c.get(sn, ()):
+                    if oid == cid or (oc := doc.components.get(oid)) is None or _is_dnp(oc):
+                        continue
+                    opins = [str((doc.component_pin_meta.get(oid, {}).get(pn) or {}).get("name") or "").strip().upper() for pn, pn_net in cp.get(oid, {}).items() if pn_net == sn]
+                    opins_ne = [x for x in opins if x]
+                    if opins_ne and all(x in dc_ctrl for x in opins_ne):
+                        saw_dc_ctrl = True
+                        continue
+                    if not (_is_passive(oc, _part_blob(oc), "R") or _is_passive(oc, _part_blob(oc), "C")):
+                        saw_non_dc_ic = True
+                    if rf_ic_re.search(_part_blob(oc)) and not direct_rf_net:
+                        direct_rf_net = sn
+            if saw_dc_ctrl and not saw_non_dc_ic:
+                continue
+            regex_rf_net = "" if cid in lf_anchors else next((n for n in sig if rf_re.search(n)), "")
+            if not (chain_ids or direct_rf_net or regex_rf_net):
+                continue
+            mount_style = "right_angle" if ra_re.search(blob) else "straight"
+            src_tag = "rf_chain" if chain_ids else ("rf_ic_port" if direct_rf_net else "rf_net_regex")
+            sig_net = direct_rf_net or regex_rf_net or sig[0]
+            msg = (
+                f"通孔弯插 SMA 阻抗突变风险：{des} 为 90° 弯插通孔 SMA（非表贴侧插）且连接射频网络 '{sig_net}'，通孔中心焊盘与引脚残桩在高频段易引入寄生电容与反射，建议改用侧插贴片（Edge-Launch SMD）SMA 并加 L2 反焊盘。"
+                if mount_style == "right_angle"
+                else f"直插立式 SMA 阻抗突变风险：{des} 为直插立式通孔 SMA 且连接射频网络 '{sig_net}'，通孔残桩与大焊盘寄生电容易恶化回波损耗，建议改用侧插贴片（Edge-Launch SMD）SMA 并加 L2 反焊盘。"
+            )
+            out.append(_hit(e, msg, "CONFIRMED", des=[des], net=sig_net, loc=loc, extra={"sma_mount_style": mount_style, "detection_source": src_tag, "rf_chain_ids": chain_ids}))
 
     elif cond == "ac_coupling_missing_bias":
         ana_re, in_re = re.compile(r"(?i)(?:OPAMP|LM358|LM324|LM321|TL07|TL08|TL97|OPA\d|NE5532|MCP60|MCP32|ADS1|ADC|AD8\d{2})"), re.compile(r"(?i)^(?:IN\+|IN-|\+IN|-IN|IN\d[+-]|AIN\d*|ADC_IN\d*)$")
