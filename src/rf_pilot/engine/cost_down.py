@@ -848,17 +848,19 @@ def build_cost_down_reshape_items(
         if entry.action == "auto_swap_basic" and entry.recommended_candidate:
             cand = entry.recommended_candidate
             is_ext_swap = entry.counts_toward_feeder_savings
-            title_txt = (
-                f"基础库降本替换 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
-                if is_ext_swap
-                else f"推荐补齐基础库料号 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
-            )
-            fcode = "COST_DOWN_EXTENDED_PART" if is_ext_swap else "COST_DOWN_MISSING_PART_BASIC_FILL"
-            reason_txt = (
-                f"嘉立创 SMT 基础库换型降本 ({entry.current_class} -> Basic Part，{FEEDER_FEE_REFERENCE_NOTE})"
-                if is_ext_swap
-                else f"推荐补齐嘉立创 SMT 基础库料号 ({entry.current_class} -> Basic Part，不计入换料费节省)"
-            )
+            is_partial_ext = (entry.current_class == "Extended Part") and (not is_ext_swap)
+            if is_ext_swap:
+                title_txt = f"基础库降本替换 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
+                fcode = "COST_DOWN_EXTENDED_PART"
+                reason_txt = f"嘉立创 SMT 基础库换型降本 ({entry.current_class} -> Basic Part，{FEEDER_FEE_REFERENCE_NOTE})"
+            elif is_partial_ext:
+                title_txt = f"基础库替换 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']}，同SKU未清零)"
+                fcode = "COST_DOWN_EXTENDED_PART"
+                reason_txt = f"嘉立创 SMT 基础库替换 ({entry.current_class} -> Basic Part，同料号未整板清零，暂不计入换料费节省)"
+            else:
+                title_txt = f"推荐补齐基础库料号 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
+                fcode = "COST_DOWN_MISSING_PART_BASIC_FILL"
+                reason_txt = f"推荐补齐嘉立创 SMT 基础库料号 ({entry.current_class} -> Basic Part，不计入换料费节省)"
             items.append(
                 {
                     "tier": "P2_OPTIMIZE",

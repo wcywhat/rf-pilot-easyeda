@@ -114,7 +114,7 @@ flowchart LR
 | **跨封装主控升级（保孤岛 + 三厂商通用五域）** | `WIFI3` / `AD9833` / 虚构芯片 `AETHER_RV32_X77` / `ESP32-C3` / `STM32F405RGT6` / `CH32V203G6U6` | 保孤岛锁定外设 `100%`（`max Δxy = 0.0 mil`）；三厂商实机闭环均 `100%` 布通、`format=0`、原生 `ERC=0`、重铺铜原生 `DRC=0`、美学分 `83.5–92.7` | ✅ PASS |
 | **双向电源 · 声明式外设 · 2L→4L · 生产包** | `Case 5` + 4 层高密 `ESP32-S3` 板 + 凹 L 异形板 | `LDO → TPS54302DDCR Buck → ME6211 LDO` 往返 `hot_loop=0`；单次同时扩展 OLED+LED `5/5` 布通；2L→4L & 凹 L 异形板 `format=0 / DRC=0`；生产包真实导出 Gerber ZIP + CPL + STEP | ✅ PASS |
 | **8 层 Linux SoC 商业大板核心锁区外科手术** | 立创·泰山派 `RK3566`（8 层、497 器件，隔离副本零破坏） | `0.57s` 聚类 16 组总线 & 23 条 RK809-5 电源树；硬锁 5 大核心区（4,771 线 / 721 孔哈希零改动）调优 `RGMII_PHY_RX` `35.32 → 24.52 ps (-30.6%)`，`format` 新增 `0` 错 | ✅ PASS |
-| **20 块野生开源真板回归与全仓测试门禁** | 20 块跨 2–8 层野生真板（含 `H610` 1,060 器件）+ 全仓 `pytest` + AST 守护 | 20/20 零崩溃、0 误报 `CRITICAL`（`H610` `18.66s`，`mutation_guard` 扫 6,529 焊盘 `38.2 ms`）；全仓 `pyflakes = 0`、业务静默 `except: pass = 0`、`42/42` 零漂移 | ✅ PASS |
+| **20+ 块野生开源真板回归、Lab1 极速实机与全仓测试门禁** | 25 块跨 2–8 层真板（含 `H610` 1,060 器件 & `Lab1` 实机）+ 干净 venv + 全仓实机 `pytest` | 25/25 零崩溃、0 误报 `CRITICAL`（`H610` `18.66s`，`Lab1` 冷抓完整归档+单遍DRC+卷宗 `3.31s` / 缓存复用 `265ms`）；全仓实机 **`511 passed, 0 skipped, 0 failed`**、`pyflakes = 0`、`42/42` + `8/8` 零漂移 | ✅ PASS |
 | **多厂商大模型同版本兼容性评测** | 同一 Git Commit + Cases 1–3 | Google Antigravity MCP 宿主已通过同版本全套 Cases 1–3 实机归档（详见 [benchmarks/LEADERBOARD.md](benchmarks/LEADERBOARD.md)）；其余厂商支持 `.env` 一键复现 | 🚧 持续扩展 |
 | **物理仪器打样回板实测闭环** | 4 层 2.45GHz 对比打样板（VNA + SA） | 规划嘉立创打样改版前后对比板，补充 S11/S21 与频谱杂散实测 | 📋 计划中 |
 
