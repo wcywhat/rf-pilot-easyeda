@@ -1494,6 +1494,7 @@ def _check_silkscreen_and_pour_layout(
         loc = (round(tc.x, 1), round(tc.y, 1))
 
         # Rule #77: SILKSCREEN_OUT_OF_BOARD (DFM warning — never a board bring-up electrical blocker)
+        comp_obj = doc.components.get(pid)
         if board_ok_zone is not None and not board_ok_zone.contains(tpoly):
             outside_part = tpoly.difference(board_ok_zone)
             if outside_part.area >= 20.0:
@@ -1512,9 +1513,27 @@ def _check_silkscreen_and_pour_layout(
                         metrics={"designator": des, "outside_area_mil2": round(outside_part.area, 1)},
                     )
                 )
+        elif board_ok_zone is None and comp_obj is not None:
+            # Fallback when BoardOutline is absent: flag visible designator silkscreen floating far (>350 mil) from parent
+            p_dist = math.hypot(tc.x - comp_obj.x, tc.y - comp_obj.y)
+            if p_dist > 350.0:
+                findings.append(
+                    PreflightFinding(
+                        code="SILKSCREEN_OUT_OF_BOARD",
+                        severity="WARNING",
+                        confidence="CONFIRMED",
+                        category="layout_silkscreen",
+                        message=(
+                            f"器件 {des} 可见位号丝印位于 ({loc[0]}, {loc[1]}) mil，"
+                            f"距所属器件本体高达 {p_dist:.0f} mil ({p_dist * 0.0254:.1f} mm > 350 mil)，疑似悬飞出板区"
+                        ),
+                        designators=[des],
+                        location_mil=loc,
+                        metrics={"designator": des, "parent_distance_mil": round(p_dist, 1), "no_board_outline": True},
+                    )
+                )
 
         # Rule #78: SILKSCREEN_OVERLAP_PAD
-        comp_obj = doc.components.get(pid)
         lid_attr = int(ad.get("layerId") or (4 if (comp_obj and comp_obj.layer_id == 2) else 3))
         if lid_attr == 3:
             pad_tree, pad_list = top_pad_tree, top_pads

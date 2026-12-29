@@ -12,7 +12,7 @@ license: MIT
 
 # RF-Pilot for EasyEDA — Agent Skill
 
-Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent) with **42 deterministic hardware engineering tools** (or **8-tool compact mode** via `RF_PILOT_TOOLSET=compact`), **119 deterministic rules**, and **EasyEDA Pro (`lceda-pro v4.1.70+`) native ERC/DRC closed-loop verification**.
+Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent) with **42 deterministic hardware engineering tools** (or **8-tool compact mode** via `RF_PILOT_TOOLSET=compact`), **154 deterministic rules**, and **EasyEDA Pro (`lceda-pro v4.1.70+`) native ERC/DRC closed-loop verification**.
 
 > **Zero Hallucination Principle**: Never hand-calculate microstrip/differential impedance, DC-bias derating, thermal resistance, PDN anti-resonance, or PCB coordinates. Always delegate physics, geometry, simulation, and V3 file mutations to deterministic MCP tools.
 
@@ -79,6 +79,6 @@ Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae
 ## Progressive Reference Docs (Load On Demand)
 
 - **Complete 42-Tool & CLI Catalog**: [references/tools_catalog.md](references/tools_catalog.md)
-- **119 Preflight, Wave-2/4, Team Rules & Physics Formulas**: [references/rules_and_physics.md](references/rules_and_physics.md)
+- **154 Deterministic Preflight, Wave-2/4/4.3, Team Rules & Physics Formulas**: [references/rules_and_physics.md](references/rules_and_physics.md)
 - **Step-by-Step Playbooks (RF, HITL Reshape, MCU Swap, Wave-2/4, 8L SoC)**: [references/workflows.md](references/workflows.md)
 - **Plain-Chinese Engineer Prompt Templates**: [docs/ENGINEER_PROMPTS.md](docs/ENGINEER_PROMPTS.md)

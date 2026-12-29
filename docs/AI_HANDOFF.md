@@ -19,7 +19,7 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（418 项测试实机全绿，0 跳过；42 个 MCP/Agent/CLI 100% 对称工具；113 条前置体检 + 6 条 PDN/固件协同规则 = 119 条；全仓 `pyflakes = 0`）
+## 二、当前已完成的核心架构与功能（575 项测试实机全绿，0 跳过；42 个 MCP/Agent/CLI 100% 对称工具 + 8 个中小模型紧凑门面；154 项确定性工程规则；全仓 `pyflakes = 0`）
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。
@@ -257,3 +257,12 @@ $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m rf_pilot.cli bench --status
   - 0 新增 MCP 工具（严守 42/42 与 8/8 紧凑覆盖），`extract_circuit_digest(..., include_review_packet=True)` 与 `inspect_active_easyeda()` 直接吐出零坐标垃圾、自动控容 `<= 12 KB` 的 `review_packet`（有源引脚符号功能拓扑、修正驱动源的电源树与运放直挂容值/隔离电阻、无源电容空间距离与同值扎堆矩阵、踩坑记忆命中），配合双轨自由盲审 + 反幻觉交叉验真门禁。
 - **P1 视觉与门面收口**：修复 `wave4_bode_demo.png` 深色主题与图例避让；`benchmark.py` 归档自动过滤 `pytest` 临时脏日志；主 `README.md` 瘦身至 25.5 KB 并拆出 `docs/CHANGELOG.md`，全篇口径统一。
 - **独立红军两轮签收与全量实机闭环**：`Chief Red-Team Adversary v42` 两轮对抗复审（Round-1 揪出 6 P1 + 4 P2 并逐条根治 + 25 块野板复测，Round-2 签发 **`VERDICT: APPROVED (P0=0, P1=0)`**）；`Lab1` 实机冷抓完整归档+单遍 DRC+`review_packet` **`3.31s`**、紧接 `plan_board_reshape("live")` 命中跨缓存 **`265ms`**；全新干净 venv `pip install -e ".[dev]"` → `rf-pilot showcase` → 离线 `443 passed`；全仓实机 **`511 passed, 0 skipped, 0 failed`**、`pyflakes = 0`。
+
+---
+
+## 十四、Wave-4.3 5 块真实雷达板「Skill vs 裸 AI」双盲打磨与 `Gemini Carbon (High)` 红军终审（`wip/skill-vs-raw-ai-polishing`）
+
+- **双盲对照评测与 13 项通用根因升级（`UPG-001`–`UPG-013` + 3 项 `P2` 抛光，0 单板硬编码）**：
+  - 在 `Lab1`–`LAB5` 5 块真实板子（共 `53` 项由独立 `Gemini Carbon (High)` 物理核实的真实缺陷）上完成 Skill vs 裸旗舰 AI 双盲评测，逐条根治原理图顺时针旋转与多单元 `PIN.partId`、`SCH_ORPHAN_WIRE_GRAPHIC_LINE`、Bias-Tee 直流支路隔离与 `RF_BIAS_TEE_BYPASS_OR_SRF_RISK`/`RF_DECAP_EXCEEDS_SRF`/`RF_GND_PAD_THERMAL_SPOKE_INDUCTANCE`、铜层 `POLY` RF 走线、物理空间 TAB/引脚脚序 (`package_pinout_geom.py`)、精确 `OVAL`/`ELLIPSE`/`RECT` + `FOOTPRINT CANVAS (originX, originY)` 原点扣除、12 项通用 CAD/DFM/模拟/接口规则 (`cad_dfm_rules.py`)、Uni-Royal `J/K/L/M` + `±` 容差剥离 + `C22977→C22984` 料号修复、`BOM_VALUE_MPN_MISMATCH`/`POTENTIOMETER_FLOATING_TERMINAL`/`REGULATOR_TRIMMER_OVERVOLTAGE_HAZARD`、`cost_down` `0.2%` 精密 E96 保护、热阻过孔/宽铜条计入、虚地 PDN 豁免与 MMIC 偏置电阻降额；
+  - 独立 `Gemini Carbon (High)` Round-2 红军终审签发 **`VERDICT: APPROVED (P0=0, P1=0)`**，并已顺手清零全部 3 项非阻断 `P2`：确定性规则代码达 **154 项**，**Track-1 仅确定性引擎召回 `51/53 (96.2%)`（`LAB2`–`LAB5` 全 `100%`）、Track 1+2 达 `52/53 (98.1%)`、`0 CRITICAL` 误报 / `0` 手册幻觉 / `0` 有害建议**（对比裸 AI `48/53 [90.6%]` 且伴随 `3 CRITICAL + 1 WARNING` 幻觉与 `4` 条有害建议）；
+  - 25 块野板回归 0 崩溃 0 新增误报 `CRITICAL`（`H610` `18.16s <= 25s`）；全仓实机 **`575 passed, 0 skipped, 0 failed`**、`pyflakes = 0`、`42/42` + `8/8` 工具零漂移、`cases/` 零改动。

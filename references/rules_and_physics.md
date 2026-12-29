@@ -2,7 +2,7 @@
 
 ## 1. Deterministic Rule Coverage Overview
 
-RF-Pilot enforces **113 preflight rules** wired into `preflight_check` (including 10 Wave-4 pinout, pitfall-memory, analog, RF-cascade & DFM rules and 5 team-charter rules via `rfpilot.rules.yaml`) plus **6 standalone PDN & firmware pinmux rules** (**119 deterministic checks total**).
+RF-Pilot enforces **154 distinct deterministic rule codes** across `preflight_check`, RF/differential analyzers, PDN, thermal/MCAD, cross-page schematic semantics, team charters (`rfpilot.rules.yaml`), and firmware pinmux verification.
 
 ### Core Bring-Up, Connectivity, R/L/C & Grounding (Rules #1–#79)
 - **Connectivity & Power Bring-Up**: `COMPONENT_OUTSIDE_BOARD_OUTLINE`, `UNROUTED_NET` (FILL thermal-copper aware), power rail shorts/opens, decoupling cap proximity, crystal trace length & under-crystal routing, `EN`/`NRST` RC lockup (`τ = R·C`), USB `D+/D-` polarity swap, Type-C shared `CC1/CC2` pulldown, UART `TX-TX` collision, wireless module onboard PCB antenna keepout intrusion.
@@ -46,6 +46,11 @@ Auto-discovered from the project directory or parent folders and injected into b
 - **`AC_COUPLING_MISSING_DC_BIAS`**, **`OPAMP_CLASSB_VIRTUAL_GND_DEADBAND`**, **`UNUSED_OPAMP_PINS_FLOATING`** (`analog_dfm_audit.py`): High-Z AC-coupled inputs missing DC return resistor, single-supply Class-B (`LM321`/`LM358`/`LM324`) virtual-GND crossover deadband without dummy load, and floating unused op-amp channels.
 - **`RF_CASCADE_BUDGET_VIOLATION`** (`analog_dfm_audit.py`): Stage-by-stage RF cascade gain/loss (exact 50Ω Pi/T ABCD pads), amplifier `P1dB` compression margin, and mixer LO drive window (`ADE-3G+`/`ADE-1`/`ADE-25`, `ERA-3+`/`SPF5189Z`/`MAR-6+`, with `model_transparency`).
 - **`SMD_THERMAL_RELIEF_MISSING`**, **`FINE_PITCH_SOLDER_BRIDGE_RISK`**, **`INTERFACE_POLARITY_SILKSCREEN_MISSING`** (`analog_dfm_audit.py`): SMD pads directly tied to copper fills/pours (`connectMode == DIRECT`), fine-pitch solder-web `< 0.25 mm` bridging risk, and board-edge power/RF/header connectors missing polarity/direction silkscreen.
+
+### Wave-4.3 Universal CAD/DFM, Exact Geometry, RF Bias-Tee & Schematic Rules (`cad_dfm_rules.py`, `package_pinout_geom.py`, `rlc_audit.py`, `sch_semantic_audit.py`)
+- **Schematic Integrity & Spatial Pinout**: `SCH_ORPHAN_WIRE_GRAPHIC_LINE` (catches deleted-wire graphical `LINE` residues visually bridging different pins/nets); EasyEDA CW `-rotation` + `yAxisDirection=="up"` + multi-unit `PIN.partId` filtering; physical spatial TAB/lead pinout projection (`package_pinout_geom.py`) immune to DPAK/SOT-223 pad-numbering permutations.
+- **Exact Copper/Mask Geometry & Manufacturing Gates**: Exact stadium `OVAL`, scaled `ELLIPSE`, rounded `RECT`, and `FOOTPRINT CANVAS (originX, originY)` subtraction; `MISSING_BOARD_OUTLINE`, `FLOATING_UNASSIGNED_VIA`, `UNPLUGGED_VIA_IN_SMD_PAD`, `COPPER_CLEARANCE_DRC_VIOLATION`, `SOLDER_MASK_OPENING_BRIDGE_RISK`, `ASYMMETRIC_CUSTOM_RULE_BINDING`, `SPARSE_GND_STITCHING_VIAS`, `PORT_LABEL_SILKSCREEN_MISPLACED`, `BOM_FOOTPRINT_INCONSISTENCY`.
+- **Analog, Trimmer, BOM & RF Precision**: `BOM_VALUE_MPN_MISMATCH` (with Uni-Royal `J/K/L/M` sub-ohm & `±` tolerance stripping), `POTENTIOMETER_FLOATING_TERMINAL`, `REGULATOR_TRIMMER_OVERVOLTAGE_HAZARD`, `OPAMP_CAPACITIVE_LOAD_STABILITY_RISK`, `OPAMP_HIGH_DC_GAIN_OFFSET_RISK`, `OUTPUT_PORT_HIGH_SERIES_IMPEDANCE`, `DIGITAL_CONNECTOR_MISSING_GND_RETURN`, `RF_BIAS_TEE_BYPASS_OR_SRF_RISK`, `RF_DECAP_EXCEEDS_SRF`, `RF_GND_PAD_THERMAL_SPOKE_INDUCTANCE`, `NON_STANDARD_COPPER_POLY_TRACK`.
 
 ## 2. Core Physics Equations & Boundaries
 

@@ -823,19 +823,25 @@ def check_sparse_gnd_stitching_vias(
 
 
 # 12 (UPG-013a): PORT_LABEL_SILKSCREEN_MISPLACED & BOM_FOOTPRINT_INCONSISTENCY
+_GENERIC_RAIL_PORT_LABELS = frozenset({"GND", "AGND", "DGND", "5V", "+5V", "3V3", "+3V3", "3.3V", "VCC", "VDD", "VBUS", "2.5V", "12V", "+12V"})
+
+
 def _string_text_polygon(data: dict[str, Any]) -> Polygon | None:
     txt = str(data.get("text") or "").strip()
     xv = data.get("x") if data.get("x") is not None else data.get("positionX")
     yv = data.get("y") if data.get("y") is not None else data.get("positionY")
     if not txt or xv is None or yv is None:
         return None
-    x, y, fs, sw, ang = _sf(xv), _sf(yv), max(15.0, _sf(data.get("fontSize"), 45.0)), max(3.0, _sf(data.get("strokeWidth"), 6.0)), _sf(data.get("angle"))
-    gw = sum(fs * (1.0 if ord(c) > 127 else (0.78 if c.upper() in ("W", "M") else (0.45 if c.upper() in ("I", "1", ".", "-", ":", "'") else 0.68))) for c in txt)
-    w, h = max(fs * 0.6 + sw, gw + sw), fs + sw * 0.5
+    x, y = _sf(xv), _sf(yv)
+    fs, sw, ang = max(15.0, _sf(data.get("fontSize"), 45.0)), max(3.0, _sf(data.get("strokeWidth"), 6.0)), _sf(data.get("angle"))
+    gw = sum(fs * (0.95 if ord(c) > 127 else (0.72 if c.upper() in ("W", "M") else (0.38 if c.upper() in ("I", "1", ".", "-", ":", "'") else 0.62))) for c in txt)
+    w, h = max(fs * 0.60 + sw * 0.5, gw + sw * 0.5), fs * 0.96 + sw * 0.4
     ro = data.get("origin", "LEFT_BOTTOM")
     orig = _ORIGIN_INT_MAP.get(int(ro), "LEFT_BOTTOM") if isinstance(ro, int) else str(ro or "LEFT_BOTTOM").upper()
     lx0, lx1 = (-0.5 * w, 0.5 * w) if ("CENTER" in orig and "LEFT" not in orig and "RIGHT" not in orig) else ((-w, 0.0) if "RIGHT" in orig else (0.0, w))
     ly0, ly1 = (-h, 0.0) if "TOP" in orig else ((-0.5 * h, 0.5 * h) if ("MIDDLE" in orig or orig == "CENTER") else (0.0, h))
+    if bool(data.get("mirror")):
+        lx0, lx1 = -lx1, -lx0
     ca, sa = math.cos(math.radians(ang)), math.sin(math.radians(ang))
     poly = Polygon([(x + lx * ca - ly * sa, y + lx * sa + ly * ca) for lx, ly in ((lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1))])
     return poly if (not poly.is_empty and poly.is_valid) else None
@@ -882,7 +888,7 @@ def check_port_label_silkscreen_and_bom_footprint(
                 if emitted_silk >= 12 or not _PORT_LABEL_RE.match(u_txt):
                     continue
                 reasons, metrics, matched_des = [], {"text": txt, "layer_id": slid, "string_id": rid}, []
-                if ptree is not None and len(hits := ptree.query(poly, predicate="intersects")) > 0 and (ov_a := float(poly.intersection(unary_union([pgeoms[int(h)] for h in hits])).area)) >= 10.0:
+                if ptree is not None and len(hits := ptree.query(poly, predicate="intersects")) > 0 and (ov_a := float(poly.intersection(unary_union([pgeoms[int(h)] for h in hits])).area)) >= 5.0:
                     reasons.append(f"压盖裸铜焊盘 ({ov_a:.0f} mil²)")
                     metrics["pad_overlap_mil2"] = round(ov_a, 1)
                 if board_poly is not None and not board_poly.is_empty:
@@ -898,7 +904,16 @@ def check_port_label_silkscreen_and_bom_footprint(
                 if (cands := [c for al in _PORT_LABEL_ALIASES.get(u_txt, (u_txt,)) for c in conn_pts.get(al, ())]):
                     tc = poly.centroid
                     best_c = min(cands, key=lambda c: min(math.hypot(anchor[0] - c[1], anchor[1] - c[2]), math.hypot(tc.x - c[1], tc.y - c[2])))
-                    if (d_eff := min(math.hypot(anchor[0] - best_c[1], anchor[1] - best_c[2]), math.hypot(tc.x - best_c[1], tc.y - best_c[2]))) > 250.0:
+                    d_eff = min(math.hypot(anchor[0] - best_c[1], anchor[1] - best_c[2]), math.hypot(tc.x - best_c[1], tc.y - best_c[2]))
+                    near_same_net_pad = False
+                    if d_eff > 250.0 and u_txt in _GENERIC_RAIL_PORT_LABELS:
+                        alias_set = set(_PORT_LABEL_ALIASES.get(u_txt, (u_txt,)))
+                        near_same_net_pad = any(
+                            (p.net_name or "").strip().upper() in alias_set
+                            and min(math.hypot(anchor[0] - p.center_x, anchor[1] - p.center_y), math.hypot(tc.x - p.center_x, tc.y - p.center_y)) <= 160.0
+                            for p in doc.pads.values()
+                        )
+                    if d_eff > 250.0 and not near_same_net_pad:
                         reasons.append(f"距对应接口 {best_c[0]} 过远 ({d_eff:.0f} mil > 250 mil)")
                         matched_des.append(best_c[0])
                         metrics["nearest_connector"], metrics["distance_to_connector_mil"] = best_c[0], round(d_eff, 1)

@@ -536,6 +536,16 @@ def _detect_crosstalk_3w(
     """Check 3W / 3H electromagnetic isolation from RF trace to neighboring parallel non-GND nets."""
     defects: list[DefectItem] = []
     reported_pairs: set[tuple[str, str]] = set()
+    # Identify nets directly series-bridged to `net_name` across a 2-pin passive (e.g. DC-blocking cap C1/C2):
+    # collinear end-to-end segments (par_len < 1 mil) on opposite sides of a series 0603 cap are NOT broadside crosstalk.
+    target_u = net_name.strip().upper()
+    series_bridged_unets: set[str] = set()
+    for cid, pmap in doc.component_pin_nets.items():
+        cnets = [str(v).strip().upper() for v in pmap.values() if str(v).strip()]
+        if len(cnets) == 2 and target_u in cnets:
+            other_u = cnets[1] if cnets[0] == target_u else cnets[0]
+            if other_u != target_u and other_u not in ("GND", "AGND", "DGND"):
+                series_bridged_unets.add(other_u)
     for rf in rf_lines:
         rf_geom = line_to_geometry(rf)
         # For CPWG on thick 2-layer boards, coplanar ground shields lateral E-field beyond ~(2.5*G + W)
@@ -567,6 +577,8 @@ def _detect_crosstalk_3w(
             if d_edge < req_dist:
                 par_len = _parallel_overlap_mil(rf, other)
                 if par_len < 18.0 and d_edge > 2.0 * rf.width:
+                    continue
+                if par_len < 1.0 and other.net_name.strip().upper() in series_bridged_unets:
                     continue
                 reported_pairs.add(pair_key)
                 net_upper = other.net_name.upper()

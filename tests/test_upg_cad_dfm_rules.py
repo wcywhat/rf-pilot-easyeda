@@ -536,3 +536,35 @@ def test_footprint_canvas_origin_offset_eliminates_false_clearance_short(tmp_pat
     assert p2.center_y == pytest.approx(516.7323, abs=0.05)
     issues = run_cad_dfm_and_analog_interface_audit(doc)
     assert not any(i.code == "COPPER_CLEARANCE_DRC_VIOLATION" for i in issues)
+
+
+def test_p2_polish_collinear_series_cap_and_empty_outline_detached_silkscreen(tmp_path: Path) -> None:
+    """Verify Carbon High P2-002 (no collinear DC-block cap crosstalk) & P2-003 (detached refdes when outline missing)."""
+    from rf_pilot.engine.analyzer import analyze_rf_pcb
+    from rf_pilot.engine.preflight import run_preflight_audit
+
+    lines = [
+        _rec("DOCHEAD", "DOCHEAD", 1, {"docType": "FOOTPRINT", "uuid": "fp_0603", "client": "t"}),
+        _rec("PAD", "p1", 2, {"num": "1", "centerX": -25, "centerY": 0, "layerId": 1, "defaultPad": {"padType": "RECT", "width": 24, "height": 28}}),
+        _rec("PAD", "p2", 3, {"num": "2", "centerX": 25, "centerY": 0, "layerId": 1, "defaultPad": {"padType": "RECT", "width": 24, "height": 28}}),
+        _rec("DOCHEAD", "DOCHEAD", 1, {"docType": "PCB", "uuid": "pcb_p2", "client": "t"}),
+        _rec("LAYER", '["LAYER",1]', 1, {"layerId": 1, "layerType": "TOP", "layerName": "Top", "use": True}),
+        _rec("LAYER", '["LAYER",2]', 2, {"layerId": 2, "layerType": "BOTTOM", "layerName": "Bottom", "use": True}),
+        _rec("POUR", "gnd2", 3, {"netName": "GND", "layerId": 2, "path": [[0, 0, "L", 1200, 0, 1200, 800, 0, 800, 0, 0]]}),
+        _rec("COMPONENT", "c1", 10, {"layerId": 1, "x": 500, "y": 400, "angle": 0, "attrs": {"Designator": "C1", "Footprint": "fp_0603", "Value": "100pF"}}),
+        _rec("PAD_NET", '["PAD_NET","c1","1","p1"]', 11, {"padNet": "RF_IN"}),
+        _rec("PAD_NET", '["PAD_NET","c1","2","p2"]', 12, {"padNet": "RF_STAGE"}),
+        # Collinear end-to-end segments separated by 36 mil across series cap C1 (par_len = 0.0 mil!)
+        _rec("LINE", "l1", 13, {"netName": "RF_IN", "layerId": 1, "startX": 250, "startY": 400, "endX": 475, "endY": 400, "width": 32}),
+        _rec("LINE", "l2", 14, {"netName": "RF_STAGE", "layerId": 1, "startX": 525, "startY": 400, "endX": 750, "endY": 400, "width": 32}),
+        # Refdes floating 460 mil away from parent on a board with NO BoardOutline
+        _rec("ATTR", "a_c1_des", 15, {"parentId": "c1", "key": "Designator", "value": "C1", "x": 960, "y": 400, "layerId": 3, "fontSize": 45, "origin": "LEFT_BOTTOM", "valueVisible": True}),
+    ]
+    p = tmp_path / "pcb" / "p2_polish.epcb2"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    doc = parse_epcb2(p)
+    rep_rf = analyze_rf_pcb(doc, net_name="RF_IN", freq_ghz=2.45)
+    assert not any(d.code == "CROSSTALK_3W_VIOLATION" for d in rep_rf.defects)
+    pf = run_preflight_audit(doc)
+    assert any(f.code == "SILKSCREEN_OUT_OF_BOARD" and "C1" in f.designators and f.metrics.get("no_board_outline") for f in pf.findings)

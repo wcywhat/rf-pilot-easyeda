@@ -1,6 +1,25 @@
 # RF-Pilot for EasyEDA — 工程演进与版本变更日志 (CHANGELOG)
 
-本文档归档 **RF-Pilot for EasyEDA** 自立项以来各阶段（Wave-0 至 Wave-4.2）的详细研发里程碑、架构重构数据、野生开源真板压测记录与独立红军对抗终审签收日志。产品概览与 30 秒离线开箱指南请返回 [README.md](../README.md)。
+本文档归档 **RF-Pilot for EasyEDA** 自立项以来各阶段（Wave-0 至 Wave-4.3）的详细研发里程碑、架构重构数据、双盲对照评测、野生开源真板压测记录与独立红军对抗终审签收日志。产品概览与 30 秒离线开箱指南请返回 [README.md](../README.md)。
+
+---
+
+## Wave-4.3 — 5 块真实雷达板「Skill vs 裸 AI」双盲打磨、13 项通用物理引擎升维与 `Gemini Carbon (High)` 红军终审 (`wip/skill-vs-raw-ai-polishing`)
+
+### 1. 严格双盲 A/B 实测对照（`Lab1`–`LAB5` 全 5 块真实板子，`53` 项独立核实真缺陷）
+- 在 `Lab1`（LM317 电源+虚地+SPI DAC）、`LAB2`（TL972 前置放大+4 阶 Bessel 有源滤波）、`LAB3`（ERA-3SM+ 宽带 MMIC 射频放大）、`LAB4`（MAX2750 2.45GHz VCO）、`LAB5`（ADE-25MH+ 混频器）5 块真实板上开展 **Group A（Skill）vs Group B（裸旗舰 AI，零 `rf_pilot` 工具）vs Group C（独立 `Gemini Carbon (High)` 物理裁判）** 严格双盲评测；
+- 裸旗舰 AI 首轮检出 `48/53 (90.6%)`，但犯下 **`3 CRITICAL + 1 WARNING` 几何与手册幻觉及 `4` 条有害改板建议**（矩形近似误报 `OVAL` 焊盘 `0.86/1.34 mil` 假短路、误称内置隔直电容的 `MAX2750` Pin 7 缺隔直、将 `ERA-3SM+` 偏置误算为 `43Ω` 导致过流）；
+- 严禁任何针对单板的硬编码特化，提炼 13 项全场景通用根因升级（`UPG-001`–`UPG-013`）+ 3 项非阻断 `P2` 抛光，使确定性规则代码升至 **154 项**，独立 `Gemini Carbon (High)` Round-2 终审签发 **`VERDICT: APPROVED (P0=0, P1=0)`**：
+  - **Skill 仅确定性 Track-1 引擎**：从 `25/53 (47.2%)` 跃升至 **`51/53 (96.2%)`**（`LAB2`/`LAB3`/`LAB4`/`LAB5` 均达 **`100%`**），**`0 CRITICAL` 误报**；
+  - **Skill 双轨 Track 1+2（确定性引擎 + `review_packet` 第一性原理盲审）**：跃升至 **`52/53 (98.1%)`**，**`0` 误报、`0` 手册幻觉、`0` 有害建议**，全面超越裸旗舰 AI。
+
+### 2. 13 项通用根因升级 (`UPG-001`–`UPG-013`) 与野板自检根治
+- **原理图解析与跨页语义 (`sch_parser.py`, `sch_semantic_graph.py`, `sch_semantic_audit.py`)**：修正 EasyEDA 顺时针 `-rotation` + `yAxisDirection=="up"` 变换与多单元 `PIN.partId` 过滤（根治 `TL972IDR.1/.2` 混拼与电源短地）；新增 `SCH_ORPHAN_WIRE_GRAPHIC_LINE`（精准检出 `LAB2` 残留导线假短路，并在开源野板 `gh_esp32s31`/`gh_fresnel_laser_evm` 上实锤揪出真实断网/短路残留线）。
+- **物理空间封装脚序与射频 SMA 感知 (`package_pinout_geom.py`, `pitfall_memory.py`, `default_pitfalls.yaml`)**：按真实物理散热片（TAB）+ 左右引脚空间投影验证脚序（支持正反面手性翻转），彻底消灭 `DPAK`/`SOT-223` 焊盘编号习惯导致的误报同时稳抓真实错脚；`through_hole_sma_rf` 联动 RF 链并区分 90° 弯插/直插与直流调谐口。
+- **精确几何内核与 12 项通用 CAD/DFM/模拟/接口规则 (`geometry.py`, `pcb_reader.py`, `cad_dfm_rules.py`)**：`OVAL` 精确体育场（stadium）建模、`ELLIPSE` 缩放、圆角 `RECT` 与 `FOOTPRINT CANVAS (originX, originY)` 原点扣除（根治 `gh_ra6e2` / `gh_x86_pc` 封装原点偏移）；新增 `MISSING_BOARD_OUTLINE`、`FLOATING_UNASSIGNED_VIA`、`UNPLUGGED_VIA_IN_SMD_PAD`、`COPPER_CLEARANCE_DRC_VIOLATION`、`SOLDER_MASK_OPENING_BRIDGE_RISK`、`ASYMMETRIC_CUSTOM_RULE_BINDING`、`OPAMP_CAPACITIVE_LOAD_STABILITY_RISK`、`OPAMP_HIGH_DC_GAIN_OFFSET_RISK`、`OUTPUT_PORT_HIGH_SERIES_IMPEDANCE`、`DIGITAL_CONNECTOR_MISSING_GND_RETURN`、`SPARSE_GND_STITCHING_VIAS`、`PORT_LABEL_SILKSCREEN_MISPLACED`、`BOM_FOOTPRINT_INCONSISTENCY`。
+- **射频 Bias-Tee / 铜皮 POLY / SRF / 缝合孔统一 (`rf_chain.py`, `rlc_audit.py`, `analyzer.py`, `cost_down.py`, `power_topology.py`)**：Bias-Tee 直流馈电支路自动隔离与并联 ABCD 建模（新增 `RF_BIAS_TEE_BYPASS_OR_SRF_RISK`、`RF_DECAP_EXCEEDS_SRF`、`RF_GND_PAD_THERMAL_SPOKE_INDUCTANCE`、`NON_STANDARD_COPPER_POLY_TRACK`）；统一 `stitching_via_count` 与 `stitching_coverage_pct`；新增 `BOM_VALUE_MPN_MISMATCH`（支持 Uni-Royal `J/K/L/M` 小数倍乘码与 `±` 容差词剥离，并修复内置表 `C22977 → C22984` 30kΩ 料号）、`POTENTIOMETER_FLOATING_TERMINAL`、`REGULATOR_TRIMMER_OVERVOLTAGE_HAZARD` 与 `cost_down` `0.2%` 精密 E96 保护；消除串联隔直电容两端共线走线假 3W 串扰与无板框悬飞丝印漏检。
+- **热阻 / PDN / MMIC 偏置降额 (`thermal_mcad.py`, `pdn_impedance.py`, `analog_dfm_audit.py`)**：稳压器动态散热焊盘网络过孔与宽铜条面积计入、`Vout/Vin` 真实推理与披露；虚地参考输入轨 PDN 豁免；MMIC 偏置电阻功耗 50% 降额审计。
+- **25 块野板回归与全仓实机签收**：25/25 零崩溃、`0` 新增误报 `CRITICAL`、`H610` 1,060 器件全板预检 **`18.16s <= 25s`**；全仓实机 **`575 passed, 0 skipped, 0 failed`**、`pyflakes = 0`。
 
 ---
 
