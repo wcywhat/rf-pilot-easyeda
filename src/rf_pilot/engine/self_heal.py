@@ -42,6 +42,13 @@ from .layout_router import (
     auto_place_clean_silkscreen,
     tune_diff_pair_length_serpentine,
 )
+from .mutation_guard import (
+    diff_diagnostic_signatures,
+    extract_drc_signatures,
+    extract_preflight_signatures,
+    snapshot_pad_nets,
+    verify_pad_net_blast_radius,
+)
 from .preflight import run_preflight_audit
 
 
@@ -541,6 +548,7 @@ def verify_and_self_heal_pcb(
     auto_heal_diff_pairs: bool = True,
     auto_heal_decoupling: bool = True,
     auto_heal_drc_clearance: bool = True,
+    authorized_pad_net_designators: set[str] | None = None,
 ) -> dict[str, Any]:
     """Universal post-edit 86-rule + native DRC verification & automatic self-healing delivery gate."""
     proj_dir = Path(project_dir)
@@ -554,6 +562,12 @@ def verify_and_self_heal_pcb(
     for sf_it in sch_files_all:
         sanitize_v3_schema_files(sf_it, None)
     sanitize_v3_schema_files(None, pcb_file)
+    initial_pad_snap = snapshot_pad_nets(parse_epcb2(pcb_file))
+    first_pf_sigs = None
+    first_drc_sigs = None
+    last_drc_sigs = None
+    blast_rolled_back = False
+    blast_violation_detail: dict[str, Any] | None = None
     has_lceda = bool(validate_erc_drc and detect_lceda_executable() is not None)
     cli = LcedaCli() if has_lceda else None
 
@@ -668,6 +682,8 @@ def verify_and_self_heal_pcb(
 
         # Fast offline 86-rule + diff-pair + Shapely audit FIRST (<0.2s) before invoking heavy lceda-pro!
         doc, eff_gnd_l, eff_pwr_l, cset, pf_findings, crit_cnt, warn_cnt, diff_pair_audit, missing_ret_pairs, skew_pairs, offline_clr_hits, fixable_codes = _audit_offline()
+        if first_pf_sigs is None:
+            first_pf_sigs = extract_preflight_signatures(pf_findings)
         validation["offline_clearance_count"] = len(offline_clr_hits)
         offline_needs_heal = bool(
             fixable_codes or missing_ret_pairs or skew_pairs or (auto_heal_drc_clearance and len(offline_clr_hits) > 0)
@@ -702,6 +718,11 @@ def verify_and_self_heal_pcb(
                     drc = cli.run_native_drc(eprj3_path, headless=True, rebuild_copper=True, save_after_rebuild=True)
                 sanitize_v3_schema_files(sch_file, pcb_file)
                 drc_raw_dict = drc.raw if isinstance(drc.raw, dict) else None
+                if drc.ran:
+                    cur_drc_sigs = extract_drc_signatures(drc_raw_dict)
+                    if first_drc_sigs is None:
+                        first_drc_sigs = cur_drc_sigs
+                    last_drc_sigs = cur_drc_sigs
                 validation.update(
                     {
                         "drc_ran": drc.ran,
@@ -1058,11 +1079,26 @@ def verify_and_self_heal_pcb(
         if r_idx >= total_round_cap:
             break
 
-        # Atomically write repaired project & re-enter next verification round
+        # Atomically write repaired project & verify zero unauthorized pad-net drift BEFORE promoting over proj_dir
         heal_tmp = proj_dir.parent / f"_{proj_dir.name}_heal_tmp"
         if heal_tmp.exists():
             shutil.rmtree(heal_tmp)
         heal_patcher.write_to_project(heal_tmp)
+        cand_pcb = next(heal_tmp.rglob("*.epcb2"), None)
+        if cand_pcb is not None:
+            round_blast = verify_pad_net_blast_radius(
+                initial_pad_snap,
+                snapshot_pad_nets(parse_epcb2(cand_pcb)),
+                authorized_designators=authorized_pad_net_designators or set(),
+                allow_new_designators=False,
+            )
+            if not round_blast["passed"]:
+                shutil.rmtree(heal_tmp, ignore_errors=True)
+                blast_rolled_back = True
+                blast_violation_detail = round_blast
+                _record_warn(f"blast_radius_rollback(round={r_idx}): {round_blast['summary']}")
+                round_rec["blast_radius_rolled_back"] = True
+                break
         shutil.rmtree(proj_dir)
         shutil.move(str(heal_tmp), str(proj_dir))
         eprj3_path = next(proj_dir.glob("*.eprj3"), None)
@@ -1072,6 +1108,19 @@ def verify_and_self_heal_pcb(
         for sf_it in sch_files_all:
             sanitize_v3_schema_files(sf_it, None)
         sanitize_v3_schema_files(None, pcb_file)
+
+    final_blast = blast_violation_detail or verify_pad_net_blast_radius(
+        initial_pad_snap,
+        snapshot_pad_nets(doc),
+        authorized_designators=authorized_pad_net_designators or set(),
+        allow_new_designators=False,
+    )
+    final_pf_sigs = extract_preflight_signatures(pf_findings)
+    sig_diff: dict[str, Any] = {
+        "preflight": diff_diagnostic_signatures(first_pf_sigs or final_pf_sigs, final_pf_sigs, kind="PREFLIGHT"),
+    }
+    if first_drc_sigs is not None and last_drc_sigs is not None:
+        sig_diff["native_drc"] = diff_diagnostic_signatures(first_drc_sigs, last_drc_sigs, kind="DRC")
 
     crit_final = sum(1 for f in pf_findings if str(f.get("severity")).upper() == "CRITICAL")
     warn_final = sum(1 for f in pf_findings if str(f.get("severity")).upper() == "WARNING")
@@ -1093,7 +1142,9 @@ def verify_and_self_heal_pcb(
         "diff_pair_audit": diff_pair_audit,
         "audit_warnings": audit_warnings,
         "self_heal_rounds": self_heal_rounds,
-        "converged": bool(self_heal_rounds and self_heal_rounds[-1].get("converged")),
+        "converged": bool(self_heal_rounds and self_heal_rounds[-1].get("converged")) and (not blast_rolled_back),
+        "blast_radius_guard": {**final_blast, "rolled_back": blast_rolled_back},
+        "signature_diff": sig_diff,
         "remaining_findings": [
             {
                 "severity": f.get("severity"),

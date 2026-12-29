@@ -60,6 +60,7 @@ _WAVE4_MODULAR_ENGINES = (
     "engine/outline_geom.py",
     "engine/dfm_thermal_fixer.py",
     "engine/lcsc_pricing.py",
+    "engine/mutation_guard.py",
 )
 
 

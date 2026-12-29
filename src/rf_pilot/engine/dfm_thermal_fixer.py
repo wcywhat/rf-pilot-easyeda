@@ -1092,8 +1092,11 @@ def apply_dfm_and_thermal_fix(
             "writes_performed": 0, "hint": "Set confirmed=True after engineer approval to write changes.",
         }
 
+    from .mutation_guard import rollback_project_dir_from_backup, snapshot_pad_nets, verify_pad_net_blast_radius
+
     src_proj_dir = epcb2_path.parent.parent if epcb2_path.parent.name.lower() == "pcb" else epcb2_path.parent
     target_out_dir = Path(out_dir) if out_dir is not None else (src_proj_dir.parent / f"{src_proj_dir.name}_dfm_thermal_fixed")
+    before_pad_snap = snapshot_pad_nets(before_doc)
     work_doc = parse_epcb2(epcb2_path)
     before_thermal = audit_board_thermals(before_doc)
     patcher = SafeEpcb2Patcher(work_doc)
@@ -1109,15 +1112,23 @@ def apply_dfm_and_thermal_fix(
         if run_self_heal else None
     )
     after_doc = parse_epcb2(out_epcb2)
+    auth_des = (
+        {str(opamp_follower_spec.get("designator") or "").strip().upper()}
+        if ("unused_opamp_follower" in eff_actions and opamp_follower_spec) else set()
+    )
+    blast_res = verify_pad_net_blast_radius(before_pad_snap, snapshot_pad_nets(after_doc), authorized_designators=auth_des, allow_new_designators=False)
+    rolled_back = rollback_project_dir_from_backup(target_out_dir, src_proj_dir) if not blast_res["passed"] else False
     after_thermal = audit_board_thermals(after_doc)
 
     summary: dict[str, Any] = {
-        "ok": True, "status": "APPLIED", "confirmed": True, "project_name": proj_name,
+        "ok": bool(blast_res["passed"]), "status": "APPLIED" if blast_res["passed"] else "ROLLED_BACK_BLAST_RADIUS",
+        "confirmed": True, "project_name": proj_name,
         "source_epcb2": str(epcb2_path), "output_dir": str(target_out_dir), "output_epcb2": str(out_epcb2),
         "requested_actions": eff_actions, "outline_geometry": outline_info, "pending_records_written": patcher.pending_count,
         "before_thermal_peak_tj_c": before_thermal.peak_tj_c, "after_thermal_peak_tj_c": after_thermal.peak_tj_c,
         "delta_peak_tj_c": round(after_thermal.peak_tj_c - before_thermal.peak_tj_c, 1),
         "results": results, "subcircuit_specs": specs_out, "self_heal": self_heal_res,
+        "mutation_guard": {"passed": bool(blast_res["passed"]), "rolled_back": rolled_back, "blast_radius": blast_res},
     }
     summary["report_html"] = str(render_dfm_thermal_fix_html(before_doc, after_doc, before_thermal, after_thermal, summary, target_out_dir / "report_dfm_thermal_fix.html"))
     return summary

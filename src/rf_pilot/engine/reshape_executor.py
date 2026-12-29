@@ -38,6 +38,7 @@ from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .gpio_remap import apply_gpio_remap_item
 from .grounding_si import audit_high_speed_return_paths
 from .mcu_swap import verify_post_mcu_swap_convergence
+from .mutation_guard import evaluate_reshape_mutation_guard, precheck_bom_swap_pad_geometry, snapshot_pad_nets
 from .power_upgrade import _pick_free_sch_spot
 from .preflight import run_preflight_audit
 
@@ -597,6 +598,7 @@ def execute_board_reshape(
     doc = parse_epcb2(epcb2_src)
     sch_doc = _rp._try_parse_sch(proj_p)
     before_rep = run_preflight_audit(doc)
+    before_pad_snap = snapshot_pad_nets(doc)
 
     pcb_patcher = SafeEpcb2Patcher(doc)
     sch_patcher = SafeEschPatcher(sch_doc) if sch_doc is not None else None
@@ -660,6 +662,11 @@ def execute_board_reshape(
                 skipped_items.append({"item_id": iid, "reason": "missing_designator"})
                 continue
             comp = des_to_comp.get(des.upper())
+            pad_chk = precheck_bom_swap_pad_geometry(doc, des, params.get("target_footprint_pads"))
+            if pad_chk is not None and not pad_chk["compatible"]:
+                skipped_items.append({"item_id": iid, "reason": pad_chk["reason"], "pad_geometry_check": pad_chk})
+                eco_warnings.append(f"[{iid}] 拦截 {des} 同封装换料：{pad_chk['summary']}")
+                continue
             new_val = str(params.get("value") or "").strip()
             new_lcsc = str(params.get("lcsc_id") or "").strip()
             cur_val = str((comp.attrs.get("Value") if comp is not None else "") or "").strip()
@@ -1436,13 +1443,16 @@ def execute_board_reshape(
                 "summary": drc_res.summary,
             }
 
-    # Optional live EasyEDA execution with pre-edit backup & abort-without-save on failure
+    # Post-mutation full-board pad-net blast-radius & signature-diff guard (offline patch + EasyEDA importChanges)
+    guard_doc = parse_epcb2(out_epcb2) if (native_drc_dict and native_drc_dict.get("ran") and out_epcb2.is_file()) else after_doc
+    mutation_guard = evaluate_reshape_mutation_guard(before_pad_snap, guard_doc, executed_items, selected_sorted, before_rep.findings, after_rep.findings, patched_proj_dir=patched_proj_dir, backup_proj_dir=proj_p, auto_rollback=True)
+    if not mutation_guard["passed"]:
+        eco_warnings.append(f"安全防误伤门禁拦截并回滚：{mutation_guard['blast_radius']['summary']}")
     live_res: dict[str, Any] | None = None
     has_live_sch = any(bool(live_sch_ops[k]) for k in live_sch_ops)
     has_live_pcb = any(bool(live_pcb_ops[k]) for k in live_pcb_ops)
     has_live_pour = bool(live_pour_sync_ops["pour_updates"] or live_pour_sync_ops["create_pours"] or live_pour_sync_ops["pad_net_updates"])
-
-    if apply_to_live_easyeda and (has_live_sch or has_live_pcb or has_live_pour):
+    if apply_to_live_easyeda and mutation_guard["passed"] and (has_live_sch or has_live_pcb or has_live_pour):
         cli = _rp.LcedaCli()
         backup_dir = out_root / "live_backup"
         pre_snap = cli.export_active_project_snapshot(backup_dir, session_id=str(target_sid))
@@ -1639,8 +1649,8 @@ def execute_board_reshape(
     eco_path.write_text(eco_md, encoding="utf-8", newline="\n")
 
     result: dict[str, Any] = {
-        "status": "EXECUTED",
-        "executed": True,
+        "status": "EXECUTED" if mutation_guard["passed"] else "ROLLED_BACK_BLAST_RADIUS",
+        "executed": bool(mutation_guard["passed"]),
         "plan_id": plan.get("plan_id"),
         "plan_hash": actual_hash,
         "project_name": before_rep.project_name,
@@ -1667,6 +1677,7 @@ def execute_board_reshape(
         "live_easyeda_sync": live_res,
         "post_swap_verification": post_swap_verification,
         "firmware_sync": firmware_sync,
+        "mutation_guard": mutation_guard,
     }
 
     res_json_path = out_root / "reshape_result.json"
