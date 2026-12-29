@@ -1752,27 +1752,34 @@ const getPinNet = (sp, pnum) => {{
 // Self-correcting orientation helper for 2-pin passives/diodes/switches:
 // Guarantees desired axis ('V' or 'H') AND guarantees the target net sits on the positive side (+Y for V, +X for H)!
 const orientTwoPin = async (pid, sp, wantAxis, posSideNet) => {{
-  let curRot = Number(sp.rot || 0) % 360;
+  const compObj = (eda.sch_PrimitiveComponent.get) ? (await eda.sch_PrimitiveComponent.get(pid)) : null;
+  let curRot = ((compObj && compObj.getState_Rotation) ? Number(compObj.getState_Rotation()) : Number(sp.rot || 0)) % 360;
+  if (!Number.isFinite(curRot)) curRot = 0;
   let pts = await readPins(pid);
   if (pts.length !== 2) return pts;
 
-  const dx = Math.abs(pts[0].x - pts[1].x);
-  const dy = Math.abs(pts[0].y - pts[1].y);
-  if ((wantAxis === 'V' && dy < dx) || (wantAxis === 'H' && dx < dy)) {{
-    curRot = (curRot + 90) % 360;
-    await eda.sch_PrimitiveComponent.modify(pid, {{ rotation: curRot }});
-    pts = await readPins(pid);
-  }}
-  if (posSideNet) {{
-    const pPos = pts.find(pt => String(getPinNet(sp, pt.num)).toUpperCase() === String(posSideNet).toUpperCase());
-    const pNeg = pts.find(pt => pt !== pPos);
-    if (pPos && pNeg) {{
-      const wrong = (wantAxis === 'V') ? (pPos.y < pNeg.y) : (pPos.x < pNeg.x);
-      if (wrong) {{
-        curRot = (curRot + 180) % 360;
-        await eda.sch_PrimitiveComponent.modify(pid, {{ rotation: curRot }});
-        pts = await readPins(pid);
-      }}
+  const isAxisWrong = (ps) => {{
+    const dx = Math.abs(ps[0].x - ps[1].x);
+    const dy = Math.abs(ps[0].y - ps[1].y);
+    return (wantAxis === 'V' && dy < dx) || (wantAxis === 'H' && dx < dy);
+  }};
+  const isSideWrong = (ps) => {{
+    if (!posSideNet) return false;
+    const pPos = ps.find(pt => String(getPinNet(sp, pt.num)).toUpperCase() === String(posSideNet).toUpperCase());
+    const pNeg = ps.find(pt => pt !== pPos);
+    if (!pPos || !pNeg) return false;
+    return (wantAxis === 'V') ? (pPos.y < pNeg.y) : (pPos.x < pNeg.x);
+  }};
+
+  if (isAxisWrong(pts) || isSideWrong(pts)) {{
+    const candidates = [(curRot + 180) % 360, (curRot + 90) % 360, (curRot + 270) % 360, 0, 90, 180, 270];
+    const tried = new Set([curRot]);
+    for (const rCand of candidates) {{
+      if (tried.has(rCand)) continue;
+      tried.add(rCand);
+      await eda.sch_PrimitiveComponent.modify(pid, {{ rotation: rCand }});
+      pts = await readPins(pid);
+      if (!isAxisWrong(pts) && !isSideWrong(pts)) break;
     }}
   }}
   return pts;

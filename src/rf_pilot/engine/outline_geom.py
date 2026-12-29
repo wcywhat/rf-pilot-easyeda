@@ -253,41 +253,43 @@ def build_board_outline_polygon(
     Preserves circular, rounded-rectangle, L-shaped, U-notched, and interior-cutout geometries faithfully.
     Falls back to a bounding `box(...)` ONLY when outline segments are completely unclosed/degenerate.
     """
-    l11_sig = tuple(
-        (
-            rtype,
-            rid,
-            rec.ticket,
-            repr(rec.data.get("path")),
-            rec.data.get("startX"),
-            rec.data.get("startY"),
-            rec.data.get("endX"),
-            rec.data.get("endY"),
-            rec.data.get("angle"),
-        )
+    def _l11_rec_sig(rtype: str, rid: str, rec: Any) -> tuple[Any, ...]:
+        d = rec.data
+        return (rtype, rid, rec.ticket, repr(d.get("path")), d.get("startX"), d.get("startY"), d.get("endX"), d.get("endY"), d.get("angle"))
+
+    header_key = (
+        doc.max_ticket,
+        len(doc.compacted_records),
+        len(doc.board_outline),
+        round(float(snap_tol_mil), 4),
+    )
+    outline_sig = tuple((ln.id, ln.ticket, ln.start_x, ln.start_y, ln.end_x, ln.end_y) for ln in doc.board_outline)
+    cached = getattr(doc, "_rfp_outline_geom_cache", None)
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 5
+        and cached[0] == header_key
+        and cached[1] == outline_sig
+    ):
+        c_refs, c_l11_sig, c_poly = cached[2], cached[3], cached[4]
+        if all(
+            doc.compacted_records.get((rt, ri)) is rc and isinstance(rc.data, dict)
+            for rt, ri, rc in c_refs
+        ) and tuple(_l11_rec_sig(rt, ri, rc) for rt, ri, rc in c_refs) == c_l11_sig:
+            return c_poly
+
+    l11_refs = [
+        (rtype, rid, rec)
         for (rtype, rid), rec in doc.compacted_records.items()
         if rtype in ("POLY", "ARC", "LINE")
         and isinstance(rec.data, dict)
         and (int(rec.data.get("layerId", 0) or 0) == 11 or str(rec.data.get("polyType") or "").upper() == "BOARD_OUTLINE")
-    )
-    outline_sig = tuple(
-        (ln.id, ln.ticket, ln.start_x, ln.start_y, ln.end_x, ln.end_y)
-        for ln in doc.board_outline
-    )
-    cache_key = (
-        doc.max_ticket,
-        len(doc.compacted_records),
-        round(float(snap_tol_mil), 4),
-        outline_sig,
-        l11_sig,
-    )
-    cached = getattr(doc, "_rfp_outline_geom_cache", None)
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
-        return cached[1]
+    ]
+    l11_sig = tuple(_l11_rec_sig(rt, ri, rc) for rt, ri, rc in l11_refs)
 
     def _store_and_return(res: Polygon | None) -> Polygon | None:
         try:
-            setattr(doc, "_rfp_outline_geom_cache", (cache_key, res))
+            setattr(doc, "_rfp_outline_geom_cache", (header_key, outline_sig, l11_refs, l11_sig, res))
         except AttributeError:
             pass
         return res

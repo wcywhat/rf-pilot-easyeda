@@ -15,12 +15,17 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from shapely.errors import GEOSException
+
+logger = logging.getLogger(__name__)
 
 from ..eprj3.geometry import is_ground_net_name
 from ..eprj3.parser import ComponentPrimitive, PadPrimitive, PcbDocument, find_epcb2_files, pad_belongs_to_comp_id, parse_epcb2
@@ -726,11 +731,21 @@ def _pkg_blob(comp: ComponentPrimitive) -> str:
 def _collect_comp_pin_nets(doc: PcbDocument) -> tuple[dict[str, dict[str, str]], dict[str, set[str]], dict[str, list[PadPrimitive]]]:
     comp_pins, net_to_comps = _build_comp_net_maps(doc)
     comp_pads: dict[str, list[PadPrimitive]] = {cid: [] for cid in doc.components}
-    sorted_cids = sorted(doc.components.keys(), key=len, reverse=True)
+    b4: dict[str, list[str]] = {}
+    short: list[str] = []
+    for cid in sorted(doc.components.keys(), key=len, reverse=True):
+        (b4.setdefault(cid[:4], []) if len(cid) >= 4 else short).append(cid)
+    grid: dict[tuple[int, int], list[tuple[str, float, float]]] | None = None
     for pad in doc.pads.values():
-        mcid = next((c for c in sorted_cids if pad_belongs_to_comp_id(pad.id, c)), None)
+        cands = (b4.get(pad.id[:4], []) if len(pad.id) > 4 else []) + short
+        mcid = next((c for c in cands if pad_belongs_to_comp_id(pad.id, c)), None)
         if mcid is None and doc.components:
-            best = min(((math.hypot(pad.center_x - c.x, pad.center_y - c.y), cid) for cid, c in doc.components.items()), default=(999.0, ""))
+            if grid is None:
+                grid = {}
+                for cid, c in doc.components.items():
+                    grid.setdefault((int(c.x // 60.0), int(c.y // 60.0)), []).append((cid, c.x, c.y))
+            gx, gy = int(pad.center_x // 60.0), int(pad.center_y // 60.0)
+            best = min(((math.hypot(pad.center_x - cx, pad.center_y - cy), cid) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for cid, cx, cy in grid.get((gx + dx, gy + dy), ())), default=(999.0, ""))
             if best[0] < 60.0:
                 mcid = best[1]
         if mcid is not None:
@@ -884,15 +899,10 @@ def _eval_pitfall_entry(
                 out.append(_hit(e, f"CH340 3.3V供电V3未短接：{des} 由 {vcc_net} 供电但 V3 为 '{v3_net or '悬空'}'，3.3V 模式 V3 必须直连 3.3V。", "CONFIRMED", des=[des], net=v3_net or vcc_net, loc=loc, extra={"vcc_v": vcc_v, "v3_net": v3_net}))
 
     elif cond == "usb_typec_cc_pulldown":
-        pd_re = re.compile(
-            r"(?i)(?:FUSB30[23]|CH224|TPS659|TPS257|CYPD|TUSB32|STUSB|HUSB|LDR6|PTN5150|IP2721|WUSB3801|CC1608|TCPC|SC200|PD.?CTRL)"
-        )
+        pd_re = re.compile(r"(?i)(?:FUSB30[23]|CH224|TPS659|TPS257|CYPD|TUSB32|STUSB|HUSB|LDR6|PTN5150|IP2721|WUSB3801|CC1608|TCPC|SC200|PD.?CTRL)")
         conn_re = re.compile(r"(?i)(?:TYPE.?C|USB.?C|USBC|RECEPT|CONN|JACK|PORT)")
         for cid, comp, des, pblob, _, loc in active:
-            if pd_re.search(pblob):
-                continue
-            des_u = des.upper()
-            if des_u.startswith("U") and not conn_re.search(pblob):
+            if pd_re.search(pblob) or (des.upper().startswith("U") and not conn_re.search(pblob)):
                 continue
             pins = cp.get(cid, {})
             c1p, c1n = _find_pin(cid, doc, pins, ("CC1",))
@@ -904,16 +914,8 @@ def _eval_pitfall_entry(
                 continue
             if any(
                 pd_re.search(_part_blob(doc.components[o]))
-                or (
-                    not _is_passive(doc.components[o], _part_blob(doc.components[o]), "R")
-                    and not _is_passive(doc.components[o], _part_blob(doc.components[o]), "C")
-                    and len(cp.get(o, {})) >= 8
-                    and any(str(pi.get("name") or "").strip().upper() in ("CC1", "CC2") for pi in doc.component_pin_meta.get(o, {}).values())
-                )
-                for n in (c1n, c2n)
-                if n
-                for o in n2c.get(n, ())
-                if o in doc.components and o != cid and not _is_dnp(doc.components[o])
+                or (not _is_passive(doc.components[o], _part_blob(doc.components[o]), "R") and not _is_passive(doc.components[o], _part_blob(doc.components[o]), "C") and len(cp.get(o, {})) >= 8 and any(str(pi.get("name") or "").strip().upper() in ("CC1", "CC2") for pi in doc.component_pin_meta.get(o, {}).values()))
+                for n in (c1n, c2n) if n for o in n2c.get(n, ()) if o in doc.components and o != cid and not _is_dnp(doc.components[o])
             ):
                 continue
             missing = [f"{lbl}(悬空)" if not net else f"{lbl}('{net}' 无 5.1kΩ 下拉)" for lbl, net in (("CC1", c1n), ("CC2", c2n)) if not net or not any((r := parse_resistance_ohm(rc)) is not None and 4500.0 <= r <= 5700.0 for rc in _net_passives_to_gnd(net, doc, cp, n2c, "R"))]
@@ -1017,32 +1019,36 @@ def _eval_pitfall_entry(
         solid_geoms_by_ln: dict[tuple[int, str], list[tuple[tuple[float, float, float, float], Any]]] = {}
         for fl in doc.fills.values():
             if fl.fill_style == 0 and fl.net_name:
-                fg = fill_to_geometry(fl)
+                try:
+                    fg = fill_to_geometry(fl)
+                except (ValueError, TypeError, GEOSException) as exc:
+                    logger.debug("Skipping malformed FILL %s in pitfall audit: %s", fl.id, exc)
+                    fg = None
                 if (fg is None or fg.is_empty) and len(fl.path) == 4 and all(isinstance(v, (int, float)) for v in fl.path):
                     x0, y0, x1, y1 = (float(v) for v in fl.path)
                     fg = shapely_box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
                 if fg is not None and not fg.is_empty:
                     solid_geoms_by_ln.setdefault((fl.layer_id, fl.net_name.upper()), []).append((fg.bounds, fg))
         for pr in doc.pours.values():
-            if pr.net_name and pr.raw and any(k in json.dumps(pr.raw, ensure_ascii=False).upper() for k in ('"DIRECT"', '"SPOKE": FALSE', '"THERMAL": FALSE', "DIRECT_CONNECT")):
-                pg = parse_complex_polygon(pr.path)
-                if pg is not None and not pg.is_empty:
-                    solid_geoms_by_ln.setdefault((pr.layer_id, pr.net_name.upper()), []).append((pg.bounds, pg))
+            if pr.net_name and pr.raw:
+                meta_txt = " ".join(f"{k}:{v}" for k, v in pr.raw.items() if k not in ("path", "pourFill")).upper()
+                if any(k in meta_txt for k in ("DIRECT", "SPOKE: FALSE", "THERMAL: FALSE", "DIRECT_CONNECT")):
+                    try:
+                        pg = parse_complex_polygon(pr.path)
+                    except (ValueError, TypeError, GEOSException) as exc:
+                        logger.debug("Skipping malformed POUR %s in pitfall audit: %s", pr.id, exc)
+                        pg = None
+                    if pg is not None and not pg.is_empty:
+                        solid_geoms_by_ln.setdefault((pr.layer_id, pr.net_name.upper()), []).append((pg.bounds, pg))
 
         def _pad_is_direct_solid(p: PadPrimitive) -> bool:
             if str((p.raw or {}).get("connectMode") or "").upper() == "DIRECT":
                 return True
-            nu = (p.net_name or "").upper()
-            if not nu:
-                return False
-            cands = solid_geoms_by_ln.get((p.layer_id, nu))
+            cands = solid_geoms_by_ln.get((p.layer_id, (p.net_name or "").upper()))
             if not cands:
                 return False
             pt = Point(p.center_x, p.center_y)
-            for (bx0, by0, bx1, by1), geom in cands:
-                if bx0 <= p.center_x <= bx1 and by0 <= p.center_y <= by1 and geom.contains(pt):
-                    return True
-            return False
+            return any(bx0 <= p.center_x <= bx1 and by0 <= p.center_y <= by1 and g.contains(pt) for (bx0, by0, bx1, by1), g in cands)
 
         tombstone_hits: list[tuple[str, str, tuple[float, float], list[float], list[bool]]] = []
         for cid, comp, des, pblob, kblob, loc in active:
@@ -1051,21 +1057,10 @@ def _eval_pitfall_entry(
             pads = [p for p in pads_map.get(cid, []) if p.hole is None]
             if len(pads) != 2:
                 continue
-            stats = [
-                (
-                    max(
-                        (
-                            w
-                            for sx, sy, ex, ey, w in lines_by_ln.get((p.layer_id, (p.net_name or "").upper()), ())
-                            if min(math.hypot(sx - p.center_x, sy - p.center_y), math.hypot(ex - p.center_x, ey - p.center_y)) <= 20.0
-                        ),
-                        default=0.0,
-                    ),
-                    _pad_is_direct_solid(p),
-                )
+            (w1, s1), (w2, s2) = [
+                (max((w for sx, sy, ex, ey, w in lines_by_ln.get((p.layer_id, (p.net_name or "").upper()), ()) if min(math.hypot(sx - p.center_x, sy - p.center_y), math.hypot(ex - p.center_x, ey - p.center_y)) <= 20.0), default=0.0), _pad_is_direct_solid(p))
                 for p in pads
             ]
-            (w1, s1), (w2, s2) = stats
             if ((s1 != s2) and min(w1 if not s1 else 999.0, w2 if not s2 else 999.0) <= 10.0) or (w1 > 0 and w2 > 0 and max(w1, w2) >= 28.0 and min(w1, w2) <= 8.0 and max(w1, w2) / min(w1, w2) >= 3.5):
                 tombstone_hits.append((des, pads[0].net_name or pads[1].net_name, loc, [round(w1, 2), round(w2, 2)], [s1, s2]))
         if len(tombstone_hits) <= 3:
@@ -1076,7 +1071,7 @@ def _eval_pitfall_entry(
             out.append(_hit(e, f"贴片器件散热不均立碑风险：共 {len(tombstone_hits)} 颗贴片器件（{', '.join(all_des[:6])} 等）两端焊盘铜箔热容严重不对称，建议统一启用十字花热焊盘（DIVERGENCE）。", "CONFIRMED", des=all_des[:10], net=tombstone_hits[0][1], loc=tombstone_hits[0][2], extra={"affected_count": len(tombstone_hits), "affected_designators": all_des[:25]}))
 
     elif cond == "legacy_ldo_mlcc_esr":
-        pat, cer_re, dmp_re = e.match_criteria.get("part_regex") or r"(?i)\b(?:AMS1117|LM1117|LD1117|NCP1117)[A-Z0-9-]*\b", re.compile(r"(?i)(?:MLCC|X5R|X7R|X6S|C0G|NP0|CERAMIC)"), re.compile(r"(?i)(?:TANT|ELEC|ALUM|POLYMER|ESR)")
+        pat, cer_re, dmp_re = e.match_criteria.get("part_regex") or r"(?i)\b(?:AMS1117|LM1117|LD1117|NCP1117)[A-Z0-9-]*\b", re.compile(r"(?i)(?:MLCC|X5R|X7R|X6S|C0G|NP0|CERAMIC)"), re.compile(r"(?i)(?:TANT|TAJ[A-E]|ELEC|ALUM|POLYMER|ESR)")
         for cid, _, des, pblob, _, loc in active:
             if not re.search(pat, pblob):
                 continue

@@ -720,13 +720,16 @@ def _derive_interface_silk_label(doc: PcbDocument, comp: ComponentPrimitive) -> 
         return "ANT" if (des_u.startswith("ANT") or "ANT" in name_u) else "RF 50R"
 
     pos_rails = [n for n in non_gnd if is_positive_power_rail(n)]
+    rail_lbl = ""
+    if pos_rails:
+        rail_lbl = pos_rails[0].strip()
+        if not rail_lbl.startswith(("+", "-")) and re.match(r"^\d", rail_lbl):
+            rail_lbl = f"+{rail_lbl}"
     if pos_rails and (len(set(non_gnd_u)) == 1 or des_u.startswith(("DC", "PWR", "BAT", "VIN")) or "DC_JACK" in name_u or "POWER" in name_u):
-        rail = pos_rails[0].strip()
-        if not rail.startswith(("+", "-")) and re.match(r"^\d", rail):
-            rail = f"+{rail}"
-        return f"{rail} / GND" if has_gnd else rail
+        return f"{rail_lbl} / GND" if has_gnd else rail_lbl
 
     joined = " ".join(non_gnd_u)
+    bus_lbl = None
     for cond, lbl in (
         (("USB_DP" in joined or "D+" in joined or "USB_DM" in joined) and ("USB" in joined or "VBUS" in joined or "USB" in name_u), "USB"),
         ("CAN_H" in joined or "CANH" in joined, "CAN"),
@@ -737,7 +740,14 @@ def _derive_interface_silk_label(doc: PcbDocument, comp: ComponentPrimitive) -> 
         ("SWDIO" in joined and "SWCLK" in joined, "SWD"),
     ):
         if cond:
-            return lbl
+            bus_lbl = lbl
+            break
+    if bus_lbl:
+        if len(set(nets)) <= 4 and pos_rails and has_gnd:
+            return f"{bus_lbl} {rail_lbl}"
+        return bus_lbl
+    if len(set(nets)) <= 4 and pos_rails and has_gnd:
+        return f"{rail_lbl} GND"
     return None
 
 

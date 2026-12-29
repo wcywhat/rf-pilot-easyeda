@@ -12,13 +12,17 @@ Implements 4 zero-hallucination physics & manufacturability sign-off suites for 
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from shapely.errors import GEOSException
 from shapely.geometry.base import BaseGeometry
+
+logger = logging.getLogger(__name__)
 from shapely.ops import unary_union
 from shapely.prepared import prep
 from shapely.strtree import STRtree
@@ -909,7 +913,14 @@ def _collect_silkscreen_labels(doc: PcbDocument) -> list[tuple[int, float, float
         if rx is None or ry is None:
             continue
         if rec.rec_type == "STRING" and (txt := str(rec.data.get("text") or "").strip()):
-            labels.append((int(rec.data["layerId"]), float(rx), float(ry), txt.upper()))
+            lid, x0, y0, u_txt = int(rec.data["layerId"]), float(rx), float(ry), txt.upper()
+            labels.append((lid, x0, y0, u_txt))
+            fs = float(rec.data.get("fontSize", 40.0) or 40.0)
+            est_w, est_h = max(fs * 0.8, len(u_txt) * fs * 0.78), fs * 1.05
+            ang = math.radians(float(rec.data.get("angle", 0.0) or 0.0))
+            ca, sa = math.cos(ang), math.sin(ang)
+            labels.append((lid, x0 + 0.5 * est_w * ca - 0.5 * est_h * sa, y0 + 0.5 * est_w * sa + 0.5 * est_h * ca, u_txt))
+            labels.append((lid, x0 + est_w * ca - 0.5 * est_h * sa, y0 + est_w * sa + 0.5 * est_h * ca, u_txt))
         elif rec.rec_type == "ATTR" and str(rec.data.get("key") or "") not in skip_keys and rec.data.get("valueVisible") is not False and (val := str(rec.data.get("value") or "").strip()):
             labels.append((int(rec.data["layerId"]), float(rx), float(ry), val.upper()))
     return labels
@@ -930,8 +941,14 @@ def check_dfm_hand_solder_and_testability(doc: PcbDocument) -> list[AnalogDfmFin
     pour_keys = {(pr.layer_id, pr.net_name.strip().upper()) for pr in doc.pours.values() if pr.layer_id in (1, 2) and pr.net_name.strip()}
     fill_geoms: dict[tuple[int, str], list[BaseGeometry]] = {}
     for fl in doc.fills.values():
-        if fl.layer_id in (1, 2) and fl.fill_style == 0 and fl.net_name.strip() and not (fg := fill_to_geometry(fl)).is_empty and fg.area >= 4000.0:
-            fill_geoms.setdefault((fl.layer_id, fl.net_name.strip().upper()), []).append(fg)
+        if fl.layer_id in (1, 2) and fl.fill_style == 0 and fl.net_name.strip():
+            try:
+                fg = fill_to_geometry(fl)
+            except (ValueError, TypeError, GEOSException) as exc:
+                logger.debug("Skipping malformed FILL %s in DFM thermal-relief audit: %s", fl.id, exc)
+                continue
+            if not fg.is_empty and fg.area >= 4000.0:
+                fill_geoms.setdefault((fl.layer_id, fl.net_name.strip().upper()), []).append(fg)
     fill_prep = {k: prep(g[0] if len(g) == 1 else unary_union(g)) for k, g in fill_geoms.items()}
     copper_prep: dict[tuple[int, str], Any] = {}
 

@@ -49,6 +49,7 @@ _AUTO_HEALABLE_PREFLIGHT_CODES: frozenset[str] = frozenset(
     {
         "SILKSCREEN_OUT_OF_BOARD",
         "SILKSCREEN_OVERLAP_PAD",
+        "INTERFACE_POLARITY_SILKSCREEN_MISSING",
         "POUR_COVERAGE_ANOMALY",
         "BOARD_EDGE_RADIATION_NO_FENCE",
         "BOARD_EDGE_RADIATION",
@@ -645,9 +646,14 @@ def verify_and_self_heal_pcb(
                 except Exception as exc:
                     _record_warn(f"diff_pair_audit({dp.pos_net}/{dp.neg_net}): {type(exc).__name__}: {exc}")
             och = _offline_clearance_violation_points(d, min_clearance_mil=5.8)
-            fc = {str(f.get("code")) for f in pff} & _AUTO_HEALABLE_PREFLIGHT_CODES
+            fc = {
+                str(f.get("code"))
+                for f in pff
+                if str(f.get("code")) != "INTERFACE_POLARITY_SILKSCREEN_MISSING"
+                or str(f.get("severity") or "").upper() in ("WARNING", "CRITICAL")
+            } & _AUTO_HEALABLE_PREFLIGHT_CODES
             if not auto_heal_silkscreen:
-                fc -= {"SILKSCREEN_OUT_OF_BOARD", "SILKSCREEN_OVERLAP_PAD"}
+                fc -= {"SILKSCREEN_OUT_OF_BOARD", "SILKSCREEN_OVERLAP_PAD", "INTERFACE_POLARITY_SILKSCREEN_MISSING"}
             if not auto_heal_pour:
                 fc.discard("POUR_COVERAGE_ANOMALY")
             if not auto_heal_edge_vias:
@@ -839,11 +845,27 @@ def verify_and_self_heal_pcb(
             if stitched_n > 0:
                 repairs.append(f"stitched {stitched_n} pinched-off inner-plane pad(s)")
 
-        # 1. Silkscreen out-of-board / overlap pad
+        # 1. Silkscreen out-of-board / overlap pad & missing board-edge power/RF polarity silkscreen
         if fixable_codes & {"SILKSCREEN_OUT_OF_BOARD", "SILKSCREEN_OVERLAP_PAD"}:
             s_fix = auto_place_clean_silkscreen(doc, heal_patcher, board_margin_mil=10.0, pad_margin_mil=4.0, label_gap_mil=8.5)
             if s_fix["relocated_count"] > 0:
                 repairs.append(f"relocated {s_fix['relocated_count']} silkscreen label(s)")
+        if "INTERFACE_POLARITY_SILKSCREEN_MISSING" in fixable_codes:
+            miss_iface_des = sorted({
+                str(d)
+                for f in pf_findings
+                if f.get("code") == "INTERFACE_POLARITY_SILKSCREEN_MISSING"
+                and str(f.get("severity") or "").upper() in ("WARNING", "CRITICAL")
+                for d in (f.get("designators") or [])
+            })
+            if miss_iface_des:
+                from .dfm_thermal_fixer import apply_interface_polarity_silkscreen
+
+                pol_fix = apply_interface_polarity_silkscreen(
+                    doc, heal_patcher, target_designators=miss_iface_des, font_size_mil=34.0, stroke_width_mil=5.5, dry_run=False
+                )
+                if int(pol_fix.get("labels_added") or 0) > 0:
+                    repairs.append(f"added {pol_fix['labels_added']} interface polarity silkscreen label(s)")
 
         # 2. Pour coverage anomaly -> expand declared pour contour to exact (possibly non-rectangular) board inset minus PROHIBIT
         if "POUR_COVERAGE_ANOMALY" in fixable_codes:

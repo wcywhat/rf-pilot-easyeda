@@ -1901,10 +1901,10 @@ def run_preflight_audit(
             build_layer_any_ground_geometry(doc, lid_w)
 
         ir_view = _build_pruned_ir_drop_doc_view(doc, pad_to_comp)
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            fut_conn = pool.submit(_check_copper_connectivity, doc, pad_to_comp, out_cids)
+        with ThreadPoolExecutor(max_workers=2) as pool:
             fut_ir = pool.submit(check_power_ir_drop, ir_view, pad_to_comp)
             fut_gnd = pool.submit(audit_multi_domain_grounding, doc)
+            fut_conn = pool.submit(_check_copper_connectivity, doc, pad_to_comp, out_cids)
             fut_ret = pool.submit(audit_high_speed_return_paths, doc)
 
             raw_sch_sem = check_schematic_semantics_for_preflight(doc)

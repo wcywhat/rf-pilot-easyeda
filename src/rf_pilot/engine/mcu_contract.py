@@ -1563,7 +1563,7 @@ def synthesize_universal_upgrade_plan(
         {"des": ldo_des, "cid": ldo_cid, "role": "ldo", "x": 1180, "y": 260, "rot": 0, "nets": {"1": "GND", "2": "3V3", "3": "5V", "4": "3V3"}},
         {"des": c_in_b, "cid": "C45783", "role": "pwr_in", "x": 880, "y": 340, "rot": 0, "nets": {"1": "5V", "2": "GND"}},
         {"des": c_in_h, "cid": "C14663", "role": "pwr_in", "x": 880, "y": 180, "rot": 0, "nets": {"1": "5V", "2": "GND"}},
-        {"des": c_out_b, "cid": "C45783", "role": "pwr_out", "x": 1480, "y": 340, "rot": 0, "nets": {"1": "3V3", "2": "GND"}},
+        {"des": c_out_b, "cid": "C7171", "role": "pwr_out", "x": 1480, "y": 340, "rot": 0, "nets": {"1": "3V3", "2": "GND"}},
         {"des": c_out_h, "cid": "C14663", "role": "pwr_out", "x": 1480, "y": 180, "rot": 0, "nets": {"1": "3V3", "2": "GND"}},
         {
             "des": uart_des,
