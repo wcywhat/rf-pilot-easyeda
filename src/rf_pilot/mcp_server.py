@@ -29,6 +29,8 @@ from rf_pilot.eda.workspace_pull import pull_workspace_project as engine_pull_wo
 from rf_pilot.eprj3.parser import find_epcb2_files, parse_epcb2
 from rf_pilot.eprj3.sch_parser import find_esch2_files, parse_esch2
 from rf_pilot.engine.analyzer import analyze_rf_pcb
+from rf_pilot.engine.audit_board import audit_board as engine_audit_board
+from rf_pilot.engine.audit_report_export import export_audit_reports
 from rf_pilot.engine.bus_timing import audit_highspeed_bus_timing
 from rf_pilot.engine.circuit_digest import extract_circuit_digest
 from rf_pilot.engine.circuit_sim import simulate_circuit_bode as engine_simulate_circuit_bode
@@ -40,7 +42,6 @@ from rf_pilot.engine.fixer import apply_rf_optimization
 from rf_pilot.engine.fw_pinmux_sync import sync_firmware_pinmux as engine_sync_firmware_pinmux
 from rf_pilot.engine.lab_diagnostics import diagnose_lab_symptom as engine_diagnose_lab_symptom
 from rf_pilot.engine.layout_router import (
-    _resolve_epcb2_path,
     relocate_and_route_pcb as engine_relocate_and_route_pcb,
     tune_bus_group_delay as engine_tune_bus_group_delay,
 )
@@ -147,10 +148,18 @@ def _mcp_json_with_trace(tool_name: str, args: dict[str, Any], fn) -> str:
     return json.dumps(res_obj, ensure_ascii=False, indent=2)
 
 
+def _resolve_pcb_file_for_mcp(project_path: str | Path) -> Path:
+    """Resolve `.epro2`, `.epru`, `.epcb2`, `.eprj3` file or project directory to a readable PCB file."""
+    p = Path(project_path)
+    if p.is_file() and p.suffix.lower() == ".eprj3":
+        return find_epcb2_files(p.parent)[0]
+    return find_epcb2_files(p)[0]
+
+
 def inspect_project_overview(project_path: str) -> dict[str, Any]:
-    """Inspect nets, copper layers, components, and stackup status of an .eprj3 / .epcb2 project."""
-    files = find_epcb2_files(project_path)
-    doc = parse_epcb2(files[0])
+    """Inspect nets, copper layers, components, and stackup status of an .eprj3 / .epcb2 / .epro2 project."""
+    pcb_file = _resolve_pcb_file_for_mcp(project_path)
+    doc = parse_epcb2(pcb_file)
     net_counts: dict[str, int] = {}
     for ln in doc.lines.values():
         if ln.net_name:
@@ -170,7 +179,7 @@ def inspect_project_overview(project_path: str) -> dict[str, Any]:
         for c in doc.components.values()
     ]
     return {
-        "epcb2_path": str(files[0]),
+        "epcb2_path": str(pcb_file),
         "copper_layers": doc.copper_layer_ids(),
         "total_lines": len(doc.lines),
         "total_arcs": len(doc.arcs),
@@ -358,14 +367,18 @@ def validate_with_lceda_json(
     fv_err_cnt = sum(int(item_fv.error_count) for item_fv in all_fvs)
     fv_warn_cnt = sum(int(item_fv.warning_count) for item_fv in all_fvs)
 
-    proj_dir = Path(project_path)
+    raw_p = Path(project_path)
+    proj_dir = raw_p
     if proj_dir.is_file():
         proj_dir = proj_dir.parent.parent if proj_dir.parent.name.lower() == "pcb" else proj_dir.parent
-    eprj3_files = (
-        sorted(proj_dir.glob("*.eprj3"))
-        or sorted(proj_dir.glob("*.epru"))
-        or sorted(proj_dir.glob("*.epro2"))
-    )
+    if raw_p.is_file() and raw_p.suffix.lower() in (".eprj3", ".epru", ".epro2"):
+        eprj3_files = [raw_p]
+    else:
+        eprj3_files = (
+            sorted(proj_dir.glob("*.eprj3"))
+            or sorted(proj_dir.glob("*.epru"))
+            or sorted(proj_dir.glob("*.epro2"))
+        )
 
     native_drc = None
     native_erc = None
@@ -373,7 +386,7 @@ def validate_with_lceda_json(
         # Always stage an isolated temporary copy so read-only validation NEVER mutates source project files
         with tempfile.TemporaryDirectory(prefix="rf_pilot_validate_") as tmp_dir:
             tmp_root = Path(tmp_dir)
-            if proj_dir.is_dir():
+            if proj_dir.is_dir() and not (raw_p.is_file() and raw_p.suffix.lower() in (".epru", ".epro2")):
                 staged_proj = tmp_root / proj_dir.name
                 shutil.copytree(proj_dir, staged_proj)
                 staged_entry = staged_proj / eprj3_files[0].name
@@ -518,10 +531,14 @@ def preflight_check_json(
     output_dir: str | None = None,
     engineer_profile: str | None = None,
     fast_scan: bool = False,
+    report_output_path: str | None = None,
+    audit_board_mode: bool = False,
 ) -> dict[str, Any]:
-    """Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit and optionally write SVG report.html."""
-    files = find_epcb2_files(project_path)
-    doc = parse_epcb2(files[0])
+    """Run deterministic Pre-Flight Board Bring-Up & Fatal Routing Audit (or full unified audit_board when audit_board_mode=True) and optionally export SVG/MD/HTML reports."""
+    if audit_board_mode:
+        return engine_audit_board(project_path, report_output_path=report_output_path)
+    pcb_file = _resolve_pcb_file_for_mcp(project_path)
+    doc = parse_epcb2(pcb_file)
     rep = run_preflight_audit(doc, engineer_profile=engineer_profile, fast_scan=fast_scan)
     data = rep.to_dict()
     if output_dir:
@@ -529,7 +546,33 @@ def preflight_check_json(
         html_target = out_p if out_p.suffix.lower() == ".html" else (out_p / "report.html")
         report_path = generate_preflight_html_report(doc, rep, html_target)
         data["report_html"] = str(report_path)
+    if report_output_path:
+        data["report_paths"] = export_audit_reports(data, report_output_path)
     return data
+
+
+def audit_board_json(
+    project_path: str,
+    report_output_path: str | None = None,
+    stackup_name: str | None = None,
+    include_pdn: bool = True,
+    include_thermal: bool = True,
+    include_rf: bool = True,
+    compact: bool = True,
+) -> dict[str, Any]:
+    """Run unified single-call board audit across preflight, SCH<->PCB parity, review packet, PDN, thermal/MCAD, and RF chains."""
+    try:
+        return engine_audit_board(
+            project_path,
+            report_output_path=report_output_path,
+            stackup_name=stackup_name,
+            include_pdn=include_pdn,
+            include_thermal=include_thermal,
+            include_rf=include_rf,
+            compact=compact,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def _discover_differential_pairs(doc: Any) -> list[tuple[str, str]]:
@@ -1238,7 +1281,7 @@ def audit_highspeed_bus_and_pmic_json(
 ) -> dict[str, Any]:
     """Read-only multilayer high-speed bus timing (ps Time-of-Flight, dual-ref splits, via stubs) and PMIC/BGA power audit."""
     try:
-        epcb2_path, _ = _resolve_epcb2_path(project_path)
+        epcb2_path = _resolve_pcb_file_for_mcp(project_path)
         doc = parse_epcb2(epcb2_path)
         bus_rep = audit_highspeed_bus_timing(doc, max_skew_overrides=max_skew_overrides)
         pmic_rep = audit_pmic_and_bga_power(doc, rail_currents_a=rail_currents_a)
@@ -1264,7 +1307,7 @@ def audit_highspeed_bus_and_pmic_json(
             "bus_timing": bus_rep.to_dict(),
             "pmic_power": pmic_rep.to_dict(),
         }
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, OSError, zipfile.BadZipFile, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -1417,7 +1460,7 @@ def audit_thermal_and_mcad_json(
 ) -> dict[str, Any]:
     """Run steady-state IC junction temperature (T_J) thermal physics, mechanical anchor lock, 3D Z-height, and plug-in overhang collision audit."""
     try:
-        epcb2_path, _ = _resolve_epcb2_path(project_path)
+        epcb2_path = _resolve_pcb_file_for_mcp(project_path)
         doc = parse_epcb2(epcb2_path)
         rep = engine_run_thermal_mcad_audit(
             doc,

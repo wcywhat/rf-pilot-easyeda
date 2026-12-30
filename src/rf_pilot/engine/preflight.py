@@ -61,7 +61,8 @@ from .pi_emc import (
     check_power_trunk_capacity,
 )
 from .pmic_audit import check_pmic_and_bga_power
-from .sch_semantic_audit import check_schematic_semantics_for_preflight
+from .sch_pcb_parity import check_sch_pcb_parity_for_preflight, resolve_parity_sch_docs
+from .sch_semantic_audit import audit_schematic_semantics
 from .supply_chain_alt import check_mlcc_dc_bias_for_preflight
 from .thermal_mcad import check_thermal_mcad_for_preflight_with_report
 from .rlc_audit import (
@@ -129,10 +130,12 @@ class PreflightReport:
     hs_bus_timing_issue_count: int = 0
     pmic_power_issue_count: int = 0
     sch_semantic_issue_count: int = 0
+    sch_pcb_parity_issue_count: int = 0
     thermal_mcad_issue_count: int = 0
     team_rule_issue_count: int = 0
     analog_dfm_issue_count: int = 0
     pitfall_issue_count: int = 0
+    parity: dict[str, Any] = field(default_factory=dict)
     team_rules_applied: str | None = None
     engineer_profile_applied: str | None = None
     profile_focus: dict[str, Any] = field(default_factory=dict)
@@ -1926,20 +1929,19 @@ def run_preflight_audit(
         if not hasattr(doc, "_layer_copper_geom_cache"):
             setattr(doc, "_layer_copper_geom_cache", {})
         pour_pairs = sorted({(pr.layer_id, pr.net_name) for pr in doc.pours.values() if pr.net_name})
-        with ThreadPoolExecutor(max_workers=6) as warm_pool:
-            list(warm_pool.map(lambda pair: build_layer_copper_geometry(doc, pair[0], pair[1]), pour_pairs))
-        for lid_w in cu_lids:
-            build_layer_any_ground_geometry(doc, lid_w)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            # Start schematic loading immediately so disk/UTF8 scan overlaps warm_pool + ir_view.
+            fut_sch = pool.submit(resolve_parity_sch_docs, doc)
+            list(pool.map(lambda pair: build_layer_copper_geometry(doc, pair[0], pair[1]), pour_pairs))
+            list(pool.map(lambda lid_w: build_layer_any_ground_geometry(doc, lid_w), cu_lids))
 
-        ir_view = _build_pruned_ir_drop_doc_view(doc, pad_to_comp)
-        with ThreadPoolExecutor(max_workers=2) as pool:
+            ir_view = _build_pruned_ir_drop_doc_view(doc, pad_to_comp)
+            fut_thm = pool.submit(check_thermal_mcad_for_preflight_with_report, doc)
             fut_ir = pool.submit(check_power_ir_drop, ir_view, pad_to_comp)
             fut_gnd = pool.submit(audit_multi_domain_grounding, doc)
             fut_conn = pool.submit(_check_copper_connectivity, doc, pad_to_comp, out_cids)
             fut_ret = pool.submit(audit_high_speed_return_paths, doc)
 
-            raw_sch_sem = check_schematic_semantics_for_preflight(doc)
-            raw_thm, base_thermal_rep = check_thermal_mcad_for_preflight_with_report(doc)
             raw_bus = check_highspeed_bus_timing(doc)
             raw_pmic = check_pmic_and_bga_power(doc, pad_to_comp)
             pwr_findings = _check_power_and_decoupling(doc, pad_to_comp)
@@ -1963,6 +1965,10 @@ def run_preflight_audit(
                 include_pinout_audit=True,
             )
 
+            _, shared_sch_docs, _ = fut_sch.result()
+            raw_sch_sem = audit_schematic_semantics(doc, sch_docs=shared_sch_docs).issues
+            raw_parity_findings, parity_summary = check_sch_pcb_parity_for_preflight(doc, sch_docs=shared_sch_docs)
+            raw_thm, base_thermal_rep = fut_thm.result()
             nets_checked, inner_conn_findings = fut_conn.result()
             ir_issues = fut_ir.result()
             gnd_issues = fut_gnd.result()
@@ -2019,7 +2025,9 @@ def run_preflight_audit(
         overlap_findings = _check_component_body_overlap(doc)
         raw_bus = check_highspeed_bus_timing(doc)
         raw_pmic = check_pmic_and_bga_power(doc, pad_to_comp)
-        raw_sch_sem = check_schematic_semantics_for_preflight(doc)
+        _, shared_sch_docs, _ = resolve_parity_sch_docs(doc)
+        raw_sch_sem = audit_schematic_semantics(doc, sch_docs=shared_sch_docs).issues
+        raw_parity_findings, parity_summary = check_sch_pcb_parity_for_preflight(doc, sch_docs=shared_sch_docs)
         raw_thm, base_thermal_rep = check_thermal_mcad_for_preflight_with_report(doc)
         raw_analog_dfm = run_analog_rf_dfm_audit(doc) + run_cad_dfm_and_analog_interface_audit(doc)
         raw_pitfalls = audit_board_pitfalls(
@@ -2084,6 +2092,7 @@ def run_preflight_audit(
     hs_bus_timing_findings = _convert_issues(raw_bus)
     pmic_power_findings = _convert_issues(raw_pmic)
     sch_semantic_findings = _convert_issues(raw_sch_sem)
+    sch_pcb_parity_findings = [PreflightFinding(**it) for it in raw_parity_findings]
     thermal_mcad_findings = _convert_issues(raw_thm)
 
     raw_team = (
@@ -2111,6 +2120,7 @@ def run_preflight_audit(
         + hs_bus_timing_findings
         + pmic_power_findings
         + sch_semantic_findings
+        + sch_pcb_parity_findings
         + thermal_mcad_findings
         + team_rule_findings
         + analog_dfm_findings
@@ -2147,10 +2157,12 @@ def run_preflight_audit(
         hs_bus_timing_issue_count=len(hs_bus_timing_findings),
         pmic_power_issue_count=len(pmic_power_findings),
         sch_semantic_issue_count=len(sch_semantic_findings),
+        sch_pcb_parity_issue_count=len(sch_pcb_parity_findings),
         thermal_mcad_issue_count=len(thermal_mcad_findings),
         team_rule_issue_count=len(team_rule_findings),
         analog_dfm_issue_count=len(analog_dfm_findings),
         pitfall_issue_count=len(pitfall_findings),
+        parity=parity_summary,
         team_rules_applied=(
             active_team_rules.source_path or active_team_rules.team_name or "inline_team_rules"
             if active_team_rules is not None

@@ -66,23 +66,23 @@ _SMALL_PASSIVE_PREFIX_RE = re.compile(r"^(R|C|L|D|FB|LED|RN|RP|TVS|ZD)\d+", re.I
 
 
 def _resolve_epcb2_path(project_or_epcb2: str | Path) -> tuple[Path, Path | None]:
-    """Return `(epcb2_path, eprj3_path_or_none)` from either an `.epcb2`, `.eprj3`, or project dir."""
+    """Return `(epcb2_path, eprj3_path_or_none)` from an `.epcb2`, `.epru`, `.epro2`, `.eprj3`, or project dir."""
     p = Path(project_or_epcb2)
-    if p.is_file() and p.suffix.lower() in (".epcb2", ".epru"):
+    if p.is_file() and p.suffix.lower() in (".epcb2", ".epru", ".epro2"):
         proj_dir = p.parent.parent if p.parent.name.lower() == "pcb" else p.parent
         eprj3_list = sorted(proj_dir.glob("*.eprj3"))
         return p, (eprj3_list[0] if eprj3_list else None)
     if p.is_file() and p.suffix.lower() == ".eprj3":
         proj_dir = p.parent
-        cands = sorted((proj_dir / "pcb").glob("*.epcb2")) or sorted(proj_dir.rglob("*.epcb2"))
+        cands = sorted((proj_dir / "pcb").glob("*.epcb2")) or sorted(proj_dir.rglob("*.epcb2")) or sorted(proj_dir.rglob("*.epru")) or sorted(proj_dir.rglob("*.epro2"))
         if not cands:
-            raise FileNotFoundError(f"No .epcb2 found inside project directory {proj_dir}")
+            raise FileNotFoundError(f"No .epcb2/.epru/.epro2 found inside project directory {proj_dir}")
         return cands[0], p
     if p.is_dir():
         eprj3_list = sorted(p.glob("*.eprj3"))
-        cands = sorted((p / "pcb").glob("*.epcb2")) or sorted(p.rglob("*.epcb2"))
+        cands = sorted((p / "pcb").glob("*.epcb2")) or sorted(p.rglob("*.epcb2")) or sorted(p.rglob("*.epru")) or sorted(p.rglob("*.epro2"))
         if not cands:
-            raise FileNotFoundError(f"No .epcb2 found inside directory {p}")
+            raise FileNotFoundError(f"No .epcb2/.epru/.epro2 found inside directory {p}")
         return cands[0], (eprj3_list[0] if eprj3_list else None)
     raise FileNotFoundError(f"Path not found: {p}")
 

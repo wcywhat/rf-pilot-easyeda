@@ -1,6 +1,22 @@
 # RF-Pilot for EasyEDA — 工程演进与版本变更日志 (CHANGELOG)
 
-本文档归档 **RF-Pilot for EasyEDA** 自立项以来各阶段（Wave-0 至 Wave-4.3）的详细研发里程碑、架构重构数据、双盲对照评测、野生开源真板压测记录与独立红军对抗终审签收日志。产品概览与 30 秒离线开箱指南请返回 [README.md](../README.md)。
+本文档归档 **RF-Pilot for EasyEDA** 自立项以来各阶段（Wave-0 至 Wave-4.4）的详细研发里程碑、架构重构数据、双盲对照评测、野生开源真板压测记录与独立红军对抗终审签收日志。产品概览与 30 秒离线开箱指南请返回 [README.md](../README.md)。
+
+---
+
+## Wave-4.4 — 通用自主改版引擎 + 7 项信任加固 (`wip/redesign-engine-v44`)
+
+### 1. Part 1：通用无硬编码改版引擎与 LAB1–LAB5 全量闭环（Commit `1e643a5`）
+- **通用原理图模块化框图与零重叠布局 (`sch_functional_frames.py`, `sch_symbol_art.py`, `sch_label_layout.py`, `sch_erc_cleaner.py`, `net_split_surgery.py`, `sch_parser.py`)**：自动扩幅图框 + 中文字功能子框 + 真实 PMOS/稳压管/GND 原生 `NetFlag` 符号图元 + 图感知共线批量拆网 + 2D 零遮挡标签偏移。
+- **通用 PCB 改版、扩板与 0° 正向丝印优化 (`board_expansion.py`, `bom_reconcile.py`, `pour_cleanup.py`, `rf_board_polish.py`, `router_silkscreen.py`, `router_astar.py`)**：板边连接器防埋避让扩板、45° 无直角 A* 走线、`LINE ↔ POLY` 50Ω RF 统一与密集缝合地孔、`0°` 绝对正向严格归属防碰撞丝印全局优化、跨盘/跨文档 BOM-SCH-PCB 双向一致性校验；全部配备与 LAB1–LAB5 无关的异构合成单测（`test_v44_*.py` 6 套 122 tests）。
+- **LAB1–LAB5 实机闭环（严格隔离 `output/labs_v44_batch/`）**：全 5 块板从 `00_original/` 洁净生成 `01_revised/`，通过 `mutation_guard`、官方 `lceda-pro format=0 / ERC=0 errors / 重铺铜 DRC=0`、`SCH↔PCB` 100% 一致，并在独立三方双盲 Gate C（Skill + 裸 `Gemini Neon XHigh` + `Gemini Carbon High`）下锁定全 5 板电气与结构 `P0 = 0`。
+
+### 2. Part 2：`v44-trust-hardening` 7 项信任与工程体验升级
+- **Track 1 — 4 级阻容感值回退链与词边界 `DNP` 剔除 (`passive_value_parser.py`)**：`Value/Resistance/Capacitance/Inductance/阻值/容值/感值` → `Comment` → `Name`（严格排除 `01005..2512` 标准 SMD 封装代号误解析）→ `DeviceName`/`LCSC Part Name`/`Manufacturer Part`（含 4 位 EIA 码）；`\b(DNP|DNI|NC|NM|NF|DO NOT POPULATE)\b` + `不焊|空贴` 词边界判定（`LM358NC`/`NTC` 零误伤），同步从 `pdn_impedance.py` 与 `circuit_sim.py` 剔除 `DNP` 器件。
+- **Track 2 — `.epro2` 全工具路径打通与 JLCPCB 官方工艺能力真值表 (`data/jlcpcb_capabilities.yaml`, `jlcpcb_capabilities.py`, `cad_dfm_rules.py`, `router_astar.py`)**：彻底打通 `.epro2/.epru/.eprj3/.epcb2`（含 `audit_thermal_and_mcad`）；按 JLCPCB 官方 `2L/4L/6L+` 标准严格区分 **Via** 与 **PTH Pad**，4L `0.30/0.40 mm`（`0.05 mm` 孔环）等官方合法档位 `0` 误报，仅在过孔孔环 `< 0.048 mm` 或破孔时报 `CRITICAL`。
+- **Track 3 — 全引脚双向 `SCH↔PCB` 一致性审计 (`sch_pcb_parity.py`, `preflight.py`, `circuit_digest.py`)**：自动接入跨页原理图解析，使用连通分量引脚集合同构消除 `$1Nxx` 匿名网假报警，精准捕获真不一致并输出 `SCH_PCB_NETLIST_MISMATCH` (`CRITICAL`) 与 IC/连接器引脚对照摘要。
+- **Track 4 — `review_packet` 三项低 Token 工程体检 (`review_packet_vitals.py`, `review_packet.py`)**：注入 `board_physical_vitals`（尺寸/层数/过孔分档/逐层铜皮占比与空层提示/连接器引脚表/SCH↔PCB 摘要）、`raw_anomaly_radar`（非标层图元/自定义 `RULE`/孤立图元/缺丝印接口）与 `board_engineering_profile`。
+- **Track 5 — 统一 `audit_board` + 正式 Markdown/深色 HTML 审计报告导出 (`audit_report_export.py`, `audit_board.py`, `cli.py`, `mcp_server.py`)**：保持 **`42/42` 规范工具 + `8/8` 精简门面零漂移**，新增 `rf-pilot audit-board`、`--report-output-path` 与 `preflight_check(..., audit_board_mode=True, report_output_path=...)` 一键输出 MD+HTML 正式工程审计报告。
 
 ---
 

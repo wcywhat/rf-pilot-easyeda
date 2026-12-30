@@ -35,6 +35,7 @@ from .analog_dfm_audit import (
     _build_pad_to_comp, _classify_role, _comp_text_upper, _extract_opamp_channels,
     _find_opamp_supply_nets, _infer_signed_dc_rail_voltage, _is_dc_rail_or_vref_net,
 )
+from .jlcpcb_capabilities import audit_jlcpcb_via_and_pth_rules
 from .outline_geom import build_board_outline_polygon
 from .pi_emc import _is_power_net
 from .rf_chain import _build_comp_net_maps, _extract_device_name, _is_rf_connector, discover_rf_chains
@@ -950,8 +951,13 @@ def check_port_label_silkscreen_and_bom_footprint(
     return issues
 
 
+def check_jlcpcb_via_and_pth_annular_rings(doc: PcbDocument, pad_to_comp: dict[str, str]) -> list[CadDfmIssue]:
+    """Audit VIA and PTH PAD annular rings/drills separately against official JLCPCB capabilities."""
+    return [CadDfmIssue(**item) for item in audit_jlcpcb_via_and_pth_rules(doc, pad_to_comp)]
+
+
 def run_cad_dfm_and_analog_interface_audit(doc: PcbDocument) -> list[CadDfmIssue]:
-    """Run all 12 universal deterministic CAD/DFM, clearance DRC, rule-binding & analog/interface checks."""
+    """Run all 13 universal deterministic CAD/DFM, clearance DRC, JLCPCB via/PTH, rule-binding & analog/interface checks."""
     board_poly = build_board_outline_polygon(doc)
     comp_pins, net_to_comps = _build_comp_net_maps(doc)
     pad_to_comp, comp_pads_map = _build_pad_to_comp(doc)
@@ -973,4 +979,5 @@ def run_cad_dfm_and_analog_interface_audit(doc: PcbDocument) -> list[CadDfmIssue
         + check_digital_connector_missing_gnd_return(doc, comp_pins, net_to_comps, comp_pads_map, roles)
         + check_sparse_gnd_stitching_vias(doc, board_poly, pad_to_comp, roles)
         + check_port_label_silkscreen_and_bom_footprint(doc, board_poly, comp_pins, comp_pads_map, pad_geom_cache, roles)
+        + check_jlcpcb_via_and_pth_annular_rings(doc, pad_to_comp)
     )

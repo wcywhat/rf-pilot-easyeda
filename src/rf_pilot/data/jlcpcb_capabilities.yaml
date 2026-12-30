@@ -1,0 +1,160 @@
+schema_version: 1
+source: "Official JLCPCB (jlcpcb.com / jlc.com) Rigid FR4 PCB Manufacturing Capabilities"
+rounding_tolerance_mm: 0.002
+preset_match_tolerance_mm: 0.005
+
+layer_tiers:
+  2L:
+    label: "1-2 Layer Standard FR4"
+    min_layers: 1
+    max_layers: 2
+    via:
+      min_annular_ring_mm: 0.05
+      standard_min_annular_ring_mm: 0.075
+      recommended_annular_ring_mm: 0.10
+      standard_min_drill_mm: 0.30
+      standard_min_pad_mm: 0.45
+      advanced_min_drill_mm: 0.15
+      advanced_min_pad_mm: 0.25
+      max_drill_mm: 6.30
+      legal_presets_mm:
+        - drill_mm: 0.30
+          pad_mm: 0.50
+          tier: standard_free
+          note: "2L standard free recommended via (0.10 mm annular ring)"
+        - drill_mm: 0.30
+          pad_mm: 0.45
+          tier: standard_free
+          note: "2L standard free minimum via (0.075 mm annular ring)"
+        - drill_mm: 0.25
+          pad_mm: 0.35
+          tier: advanced_paid
+          note: "2L micro-drill capability (0.05 mm annular ring, extra fee)"
+        - drill_mm: 0.20
+          pad_mm: 0.30
+          tier: advanced_paid
+          note: "2L micro-drill capability (0.05 mm annular ring, extra fee)"
+        - drill_mm: 0.15
+          pad_mm: 0.25
+          tier: advanced_paid
+          note: "2L extreme micro-drill capability (0.05 mm annular ring, extra fee)"
+    pth_pad:
+      hard_floor_annular_ring_mm: 0.075
+      min_annular_ring_mm: 0.15
+      recommended_annular_ring_mm: 0.20
+      min_drill_mm: 0.20
+      min_pad_over_drill_mm: 0.30
+      note: "2L PTH component pads require >= 0.15 mm annular ring for solderability and drill wander"
+    trace_space_mm:
+      standard_min_trace_mm: 0.127
+      standard_min_space_mm: 0.127
+      advanced_min_trace_mm: 0.090
+      advanced_min_space_mm: 0.090
+    edge_clearance_mm:
+      copper_to_routed_edge_mm: 0.30
+      copper_to_vcut_edge_mm: 0.40
+      hole_to_edge_mm: 0.35
+
+  4L:
+    label: "4-Layer FR4 (Standard / High-Speed)"
+    min_layers: 3
+    max_layers: 4
+    via:
+      min_annular_ring_mm: 0.05
+      standard_min_annular_ring_mm: 0.05
+      recommended_annular_ring_mm: 0.075
+      standard_min_drill_mm: 0.30
+      standard_min_pad_mm: 0.40
+      advanced_min_drill_mm: 0.15
+      advanced_min_pad_mm: 0.25
+      max_drill_mm: 6.30
+      legal_presets_mm:
+        - drill_mm: 0.30
+          pad_mm: 0.40
+          tier: standard_free
+          note: "4L official standard free tier (0.05 mm annular ring, +0.10 mm pad over drill)"
+        - drill_mm: 0.30
+          pad_mm: 0.45
+          tier: standard_free
+          note: "4L standard free with 0.075 mm annular ring"
+        - drill_mm: 0.30
+          pad_mm: 0.50
+          tier: standard_free
+          note: "4L standard free with 0.10 mm annular ring"
+        - drill_mm: 0.25
+          pad_mm: 0.35
+          tier: advanced_paid
+          note: "4L official 0.25/0.35 mm capability (0.05 mm annular ring)"
+        - drill_mm: 0.20
+          pad_mm: 0.30
+          tier: advanced_paid
+          note: "4L official 0.20/0.30 mm capability (0.05 mm annular ring)"
+        - drill_mm: 0.15
+          pad_mm: 0.25
+          tier: advanced_paid
+          note: "4L official 0.15/0.25 mm extreme capability (0.05 mm annular ring)"
+    pth_pad:
+      hard_floor_annular_ring_mm: 0.075
+      min_annular_ring_mm: 0.13
+      recommended_annular_ring_mm: 0.15
+      min_drill_mm: 0.20
+      min_pad_over_drill_mm: 0.26
+      note: "4L PTH component pads require >= 0.13 mm (recommended >= 0.15 mm) annular ring"
+    trace_space_mm:
+      standard_min_trace_mm: 0.090
+      standard_min_space_mm: 0.090
+      advanced_min_trace_mm: 0.0762
+      advanced_min_space_mm: 0.0762
+    edge_clearance_mm:
+      copper_to_routed_edge_mm: 0.30
+      copper_to_vcut_edge_mm: 0.40
+      hole_to_edge_mm: 0.35
+
+  6L_PLUS:
+    label: "6-Layer+ Multilayer / HDI FR4"
+    min_layers: 5
+    max_layers: 32
+    via:
+      min_annular_ring_mm: 0.05
+      standard_min_annular_ring_mm: 0.05
+      recommended_annular_ring_mm: 0.075
+      standard_min_drill_mm: 0.20
+      standard_min_pad_mm: 0.30
+      advanced_min_drill_mm: 0.15
+      advanced_min_pad_mm: 0.25
+      max_drill_mm: 6.30
+      blind_buried_laser_min_drill_mm: 0.075
+      blind_buried_laser_min_annular_ring_mm: 0.075
+      legal_presets_mm:
+        - drill_mm: 0.30
+          pad_mm: 0.40
+          tier: standard_free
+          note: "6L+ standard free tier (0.05 mm annular ring)"
+        - drill_mm: 0.25
+          pad_mm: 0.35
+          tier: standard_free
+          note: "6L+ standard multilayer via (0.05 mm annular ring)"
+        - drill_mm: 0.20
+          pad_mm: 0.30
+          tier: standard_free
+          note: "6L+ standard multilayer via (0.05 mm annular ring)"
+        - drill_mm: 0.15
+          pad_mm: 0.25
+          tier: advanced_paid
+          note: "6L+ mechanical micro-drill capability (0.05 mm annular ring)"
+    pth_pad:
+      hard_floor_annular_ring_mm: 0.075
+      min_annular_ring_mm: 0.13
+      recommended_annular_ring_mm: 0.15
+      min_drill_mm: 0.20
+      min_pad_over_drill_mm: 0.26
+      note: "6L+ PTH component pads require >= 0.13 mm (recommended >= 0.15 mm) annular ring"
+    trace_space_mm:
+      standard_min_trace_mm: 0.0889
+      standard_min_space_mm: 0.0889
+      advanced_min_trace_mm: 0.070
+      advanced_min_space_mm: 0.070
+    edge_clearance_mm:
+      copper_to_routed_edge_mm: 0.30
+      copper_to_vcut_edge_mm: 0.40
+      hole_to_edge_mm: 0.35

@@ -7,8 +7,8 @@ All 42 MCP tools are defined from a single source of truth in `src/rf_pilot/tool
 | # | MCP Tool | CLI Command | Mode | Purpose |
 | :---: | :--- | :--- | :---: | :--- |
 | 1 | `inspect_project` | `rf-pilot inspect` | Read-only | Inspect nets, components, copper layers, stackup (`LAYER_PHYS`), and companion `.elib2`/`.esch2` libraries. |
-| 2 | `extract_circuit_digest` | `rf-pilot digest` | Read-only | Distill grounding architecture, power tree, IC pin wiring, distributed 2-port ABCD RF matching, and SI R/L/C + voltage ratings into compact JSON. |
-| 3 | `preflight_check` | `rf-pilot preflight` | Read-only | Run 113 deterministic bring-up, R/L/C, grounding, diff-pair, layout/silkscreen, 6–8L bus/PMIC, MLCC DC-bias, thermal/3D MCAD, cross-page semantic, Wave-4 pinout/pitfall/analog/RF-cascade/DFM & `rfpilot.rules.yaml` team-rule checks (with `engineer_profile` / `fast_scan`) + SVG `report.html`. |
+| 2 | `extract_circuit_digest` | `rf-pilot digest` | Read-only | Distill grounding architecture, power tree, IC pin wiring, cross-page `SCH↔PCB` parity, distributed 2-port ABCD RF matching, and SI R/L/C + voltage ratings into compact JSON (supports `.epro2/.eprj3/.epru/.epcb2`). |
+| 3 | `preflight_check` | `rf-pilot preflight` | Read-only | Run 154+ deterministic bring-up, R/L/C (4-tier fallback + word-boundary DNP), JLCPCB `2L/4L/6L+` via-vs-PTH, `SCH_PCB_NETLIST_MISMATCH`, grounding, diff-pair, layout/silkscreen, 6–8L bus/PMIC, MLCC DC-bias, thermal/3D MCAD, cross-page semantic, Wave-4 pinout/pitfall/analog/RF-cascade/DFM & team-rule checks (`audit_board_mode=True` aggregates PDN/Thermal/RF + `review_packet` vitals, and `report_output_path` exports formal `.md` + dark-theme `.html`). |
 | 4 | `trace_rf_chain` | `rf-pilot trace-rf` | Read-only | Auto-discover RF signal chains (`SMA/IPEX/ANT` → matching passives → RF IC) and separate RF carriers from Bias-Tee/VCO DC branches. |
 | 5 | `list_stackups` | `rf-pilot list-stackups` | Read-only | List verified JLCPCB (2/4/6/8L, 1.0/1.2/1.6 mm) and Rogers (`RO4350B`/`RO4003C`/`RT5880`/`F4BM-220`) stackup presets. |
 
@@ -86,6 +86,7 @@ All 42 MCP tools are defined from a single source of truth in `src/rf_pilot/tool
 
 ## 9. Utility CLI Commands
 
+- `rf-pilot audit-board <project> [--report-output-path PATH]`: Single-call unified `.epro2`/`.eprj3`/`.epru`/`.epcb2` audit aggregating preflight (RLC + JLCPCB capabilities), SCH↔PCB parity, `review_packet` vitals/anomaly radar/engineering profile, PDN (DNP-excluded), thermal/MCAD, and RF summary + optional Markdown & dark HTML report export.
 - `rf-pilot init`: Environment doctor & MCP host config generator (`antigravity` / `claude` / `cursor` / `trae`).
 - `rf-pilot verify-all`: Batch verification across built-in reference cases.
 - `rf-pilot bench`: Multi-vendor LLM compatibility benchmark runner & status check.

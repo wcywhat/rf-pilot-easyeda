@@ -807,8 +807,3 @@ def prune_orphaned_netflags(
             sch_patcher.delete_component(nf.id)
             removed.append(nf.id)
     return removed
-
-
-
-
-

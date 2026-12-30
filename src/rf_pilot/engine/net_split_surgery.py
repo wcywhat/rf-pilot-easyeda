@@ -1497,4 +1497,3 @@ def execute_split_net_insert_action(
         doc, patcher, sch_patcher, spec, alloc_des=alloc_des, route_after=bool(act.get("route_after", True)),
         extra_frame_rects=extra_frame_rects,
     )
-

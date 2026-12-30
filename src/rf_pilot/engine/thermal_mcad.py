@@ -1493,10 +1493,22 @@ def _check_board_edge_plug_corridors(doc: PcbDocument, p2c: dict[str, str], comp
     if not cand_conns:
         return []
     issues: list[ThermalMcadIssue] = []
-    comp_bodies = {cid: (comp, estimate_component_body_polygon(doc, comp, comp_pins=comp_pins, pad_to_comp=p2c, comp_pads=comp_pads)[0], estimate_component_z_height_mm(comp, doc)) for cid, comp in doc.components.items() if not is_component_dnp(comp) and estimate_component_z_height_mm(comp, doc) >= 0.80}
+    # Only build full Shapely bodies for >=0.80mm components near candidate edge plugs (exact bbox filter + single Z lookup).
+    plug_zones: list[tuple[float, float, float, float]] = []
+    for _, comp_c, _ in cand_conns:
+        plug_zones.append((comp_c.x - 650.0, comp_c.y - 650.0, comp_c.x + 650.0, comp_c.y + 650.0))
+    comp_bodies: dict[str, tuple[ComponentPrimitive, Any, float]] = {}
+    for cid_b, comp_b in doc.components.items():
+        if is_component_dnp(comp_b):
+            continue
+        if not any(zx0 <= comp_b.x <= zx1 and zy0 <= comp_b.y <= zy1 for zx0, zy0, zx1, zy1 in plug_zones):
+            continue
+        zh_b = estimate_component_z_height_mm(comp_b, doc)
+        if zh_b >= 0.80:
+            comp_bodies[cid_b] = (comp_b, estimate_component_body_polygon(doc, comp_b, comp_pins=comp_pins, pad_to_comp=p2c, comp_pads=comp_pads)[0], zh_b)
     for cid, comp, stxt in sorted(cand_conns, key=lambda it: (it[1].designator or it[0])):
         des = (comp.designator or cid).strip()
-        body_poly = estimate_component_body_polygon(doc, comp, comp_pins=comp_pins, pad_to_comp=p2c, comp_pads=comp_pads)[0]
+        body_poly = comp_bodies[cid][1] if cid in comp_bodies else estimate_component_body_polygon(doc, comp, comp_pins=comp_pins, pad_to_comp=p2c, comp_pads=comp_pads)[0]
         cx, cy = float(body_poly.centroid.x), float(body_poly.centroid.y)
         bx0, by0, bx1, by1 = body_poly.bounds
         span_w, half_span = max(80.0, min(bx1 - bx0, by1 - by0) * 0.78), max(60.0, 0.5 * max(bx1 - bx0, by1 - by0))

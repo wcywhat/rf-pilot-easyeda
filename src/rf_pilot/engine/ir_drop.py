@@ -1118,19 +1118,39 @@ class _RailResistiveGraph:
                         )
                     )
 
+        # Precompute per-layer vertex buffer geometries + bounds once instead of O(N_pads * N_verts)
+        vert_geom_by_layer: dict[int, list[tuple[dict[str, Any], BaseGeometry, tuple[float, float, float, float]]]] = {}
+        for lid_k, verts_k in trace_verts_by_layer.items():
+            items_k: list[tuple[dict[str, Any], BaseGeometry, tuple[float, float, float, float]]] = []
+            for v in verts_k:
+                vb = Point(v["x"], v["y"]).buffer(2.0)
+                items_k.append((v, vb, vb.bounds))
+            vert_geom_by_layer[lid_k] = items_k
+
+        via_buf2_by_layer: dict[int, list[tuple[int, ViaPrimitive, BaseGeometry, BaseGeometry, tuple[float, float, float, float]]]] = {}
+        for lid_k, vlist_k in via_layer_nodes.items():
+            v_items: list[tuple[int, ViaPrimitive, BaseGeometry, BaseGeometry, tuple[float, float, float, float]]] = []
+            for vn_id, via, vgeom in vlist_k:
+                vb2 = vgeom.buffer(2.0)
+                v_items.append((vn_id, via, vgeom, vb2, vb2.bounds))
+            via_buf2_by_layer[lid_k] = v_items
+
         # 5. Connect pads -> trace vertices, vias, and pours on matching layers
         for idx, pad in enumerate(self.net_pads):
             p_nid = self.pad_node_ids[idx]
             pgeom = pad_geoms[idx]
             pgeom_touch = pgeom.buffer(2.5)
+            pt0, pt1, pt2, pt3 = pgeom_touch.bounds
             pgeom_pour = pgeom.buffer(22.0)  # Bridge standard thermal-relief spoke moat
 
             for lid in pad_layers_list[idx]:
                 # 5a. Pad <-> trace/arc vertices (exact overlap first, else max(width, 20 mil) snap)
                 verts = trace_verts_by_layer.get(lid, [])
                 touched_any = False
-                for v in verts:
-                    if pgeom_touch.intersects(Point(v["x"], v["y"]).buffer(2.0)):
+                for v, vbuf, (vx0, vy0, vx1, vy1) in vert_geom_by_layer.get(lid, ()):
+                    if pt2 < vx0 or vx1 < pt0 or pt3 < vy0 or vy1 < pt1:
+                        continue
+                    if pgeom_touch.intersects(vbuf):
                         self._add_contact(p_nid, int(v["nid"]))
                         touched_any = True
                 if not touched_any and verts:
@@ -1146,8 +1166,10 @@ class _RailResistiveGraph:
                         self._add_contact(p_nid, int(best_v["nid"]))
 
                 # 5b. Pad <-> same-layer vias directly touching pad
-                for vn_id, via, vgeom in via_layer_nodes.get(lid, []):
-                    if pgeom_touch.intersects(vgeom.buffer(2.0)):
+                for vn_id, _via, _vgeom, vbuf2, (vb0, vb1, vb2, vb3) in via_buf2_by_layer.get(lid, ()):
+                    if pt2 < vb0 or vb2 < pt0 or pt3 < vb1 or vb3 < pt1:
+                        continue
+                    if pgeom_touch.intersects(vbuf2):
                         self._add_contact(p_nid, vn_id)
 
                 # 5c. Pad <-> same-layer connected copper pour supernode
@@ -1173,9 +1195,11 @@ class _RailResistiveGraph:
         # 6. Connect vias -> trace vertices, nearby touching vias, and pours on each layer
         for lid, vlist in via_layer_nodes.items():
             verts = trace_verts_by_layer.get(lid, [])
+            v_geoms_l = vert_geom_by_layer.get(lid, ())
             pours = pour_nodes_by_layer.get(lid, [])
             for vi_idx, (vn_id, via, vgeom) in enumerate(vlist):
                 vgeom_touch = vgeom.buffer(2.5)
+                vt0, vt1, vt2, vt3 = vgeom_touch.bounds
                 vgeom_pour = vgeom.buffer(22.0)
                 vb0, vb1, vb2, vb3 = vgeom_pour.bounds
 
@@ -1200,8 +1224,10 @@ class _RailResistiveGraph:
                         )
 
                 touched_vert = False
-                for v in verts:
-                    if vgeom_touch.intersects(Point(v["x"], v["y"]).buffer(2.0)):
+                for v, vbuf, (vx0, vy0, vx1, vy1) in v_geoms_l:
+                    if vt2 < vx0 or vx1 < vt0 or vt3 < vy0 or vy1 < vt1:
+                        continue
+                    if vgeom_touch.intersects(vbuf):
                         self._add_contact(vn_id, int(v["nid"]))
                         touched_vert = True
                 if not touched_vert and not touched_pour and verts:

@@ -415,4 +415,3 @@ def execute_pcb_geometry_fix_op(
         )
 
     return (None, None, None, None)
-

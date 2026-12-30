@@ -229,6 +229,8 @@ def extract_circuit_netlist_from_pcb(
     power_source_nets: set[str] = set()
 
     for cid, comp in sorted(doc.components.items(), key=lambda kv: kv[1].designator or kv[0]):
+        if is_component_dnp(comp):
+            continue
         role, des, pmap = roles[cid], comp.designator or cid, comp_pins.get(cid, {})
         if role in ("ldo", "dcdc"):
             power_source_nets.update(n for n in pmap.values() if n and _is_power_net(n))
@@ -241,7 +243,7 @@ def extract_circuit_netlist_from_pcb(
                     sig_conns.append((des, _extract_device_name(comp), non_gnd[0]))
         elif role == "ic":
             all_opamps.extend(_extract_opamp_units(doc, cid, comp_pins))
-        elif role in ("resistor", "capacitor", "inductor") and not is_component_dnp(comp):
+        elif role in ("resistor", "capacitor", "inductor"):
             unique_nets = list(dict.fromkeys(n for _, n in sorted(pmap.items()) if n))
             if len(unique_nets) < 2:
                 continue

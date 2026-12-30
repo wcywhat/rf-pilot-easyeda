@@ -19,7 +19,9 @@ from rf_pilot.report.html_report import (
 
 
 def _load_primary_pcb(project_path: str):
-    files = find_epcb2_files(project_path)
+    p = Path(project_path)
+    target = p.parent if (p.is_file() and p.suffix.lower() == ".eprj3") else p
+    files = find_epcb2_files(target)
     return parse_epcb2(files[0])
 
 
@@ -98,6 +100,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_pre.add_argument("--profile", default=None, help="Optional engineer profile name or comma-separated list (e.g. rf,power)")
     p_pre.add_argument("--fast-scan", action="store_true", help="Restrict findings to the active engineer profile's fast-scan categories")
+    p_pre.add_argument(
+        "--report-output-path",
+        default=None,
+        help="Optional path/stem to export dual Markdown (.md) and dark-theme HTML (.html) audit reports",
+    )
+
+    p_ab = sub.add_parser(
+        "audit-board",
+        help="Unified single-call board audit (Preflight, SCH<->PCB parity, Review Packet, PDN, Thermal/MCAD, RF) + MD/HTML report export",
+    )
+    p_ab.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2 file or directory")
+    p_ab.add_argument("--report-output-path", default=None, help="Optional path/stem to export <stem>.md and <stem>.html")
+    p_ab.add_argument("--stackup", default=None, help="Optional stackup preset override")
+    p_ab.add_argument("--no-pdn", action="store_true", help="Skip PDN impedance analysis")
+    p_ab.add_argument("--no-thermal", action="store_true", help="Skip steady-state thermal & 3D MCAD audit")
+    p_ab.add_argument("--no-rf", action="store_true", help="Skip RF chain & trace audit")
+    p_ab.add_argument("--json", dest="as_json", action="store_true", help="Print full structured JSON payload")
 
     p_live = sub.add_parser(
         "inspect-live",
@@ -748,7 +767,48 @@ def main(argv: list[str] | None = None) -> int:
                     json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
             payload["report_html"] = str(html_path)
+        if args.report_output_path:
+            from rf_pilot.engine.audit_report_export import export_audit_reports
+
+            payload["report_paths"] = export_audit_reports(payload, args.report_output_path)
         print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "audit-board":
+        from rf_pilot.engine.audit_board import audit_board
+
+        try:
+            res_ab = audit_board(
+                args.project,
+                report_output_path=args.report_output_path,
+                stackup_name=args.stackup,
+                include_pdn=not args.no_pdn,
+                include_thermal=not args.no_thermal,
+                include_rf=not args.no_rf,
+                compact=True,
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+            return 2
+        if args.as_json:
+            print(json.dumps(res_ab, indent=2, ensure_ascii=False))
+        else:
+            sm = res_ab.get("summary") or {}
+            print(f"=== RF-Pilot Board Audit: {res_ab.get('project_name')} ===")
+            print(
+                f"Verdict: {sm.get('verdict')} | Bring-Up Ready: {sm.get('bringup_ready')} | "
+                f"Critical: {sm.get('critical_count')} | Warning: {sm.get('warning_count')} | "
+                f"Info: {sm.get('info_count')} | Elapsed: {res_ab.get('elapsed_ms')} ms"
+            )
+            print(
+                f"SCH<->PCB: {sm.get('sch_pcb_parity_status')} | PDN Passed: {sm.get('pdn_passed')} "
+                f"(Peaks: {sm.get('pdn_peak_count')}) | Thermal Passed: {sm.get('thermal_passed')} "
+                f"(Peak T_J: {sm.get('peak_tj_c')} C) | RF Board: {sm.get('is_rf_board')}"
+            )
+            rp = res_ab.get("report_paths")
+            if isinstance(rp, dict):
+                print(f"Markdown Report: {rp.get('md_path')}")
+                print(f"HTML Report    : {rp.get('html_path')}")
         return 0
 
     if args.cmd == "inspect-live":

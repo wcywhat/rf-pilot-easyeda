@@ -3,10 +3,10 @@
 ## Playbook 0: Two-Track First-Principles Design Review & Anti-Hallucination Cross-Verification
 
 1. **Track 1 — Deterministic Physical & DRC Baseline**:
-   - Call `preflight_check(project_path)` (or `inspect_active_easyeda()` on an open EasyEDA window, which embeds both deterministic preflight + single-pass live DRC + compact `review_packet`).
-   - Treat every `CRITICAL` / `WARNING` as your verified floor, respecting `drc_cross_verified=True` when live native DRC confirms `Connection Error == 0`.
+   - Call `preflight_check(project_path, audit_board_mode=True, report_output_path=...)` or `rf-pilot audit-board <project>` (supports `.epro2/.eprj3/.epru/.epcb2`; or `inspect_active_easyeda()` on an open EasyEDA window).
+   - Treat every `CRITICAL` / `WARNING` (including `SCH_PCB_NETLIST_MISMATCH`, zero-false-positive RLC/DNP audits, and official JLCPCB `2L/4L/6L+` via-vs-PTH checks) as your verified floor, respecting `drc_cross_verified=True` when live native DRC confirms `Connection Error == 0`.
 2. **Track 2 — First-Principles Free Design Review (Mandatory for Full Reviews)**:
-   - Read `review_packet` from `extract_circuit_digest(project_path, include_review_packet=True)` (or directly from `inspect_active_easyeda()`), plus rendered PNGs when available.
+   - Read `review_packet` from `extract_circuit_digest(project_path, include_review_packet=True)` / `audit_board` (covering `board_physical_vitals`, `raw_anomaly_radar`, `board_engineering_profile`, `sch_pcb_parity`, plus `active_device_topology`, `power_and_analog_loops`, `spatial_passive_placement_matrix`), alongside rendered PNGs when available.
    - Step outside fixed rule checklists and examine **5 universal engineering dimensions**:
      1. **Power flow & driver/load polarity**: verify true rail sources (LDO/Buck/op-amp/reference) vs passive headers/connectors.
      2. **Analog / op-amp / feedback loop stability**: check `power_and_analog_loops` for op-amp `OUT` / feedback pins driving large direct capacitive loads (`direct_capacitance_uf`) without a series isolation resistor (`has_series_isolation_resistor == False`), virtual-ground deadband, and DC bias paths.

@@ -20,6 +20,8 @@ from .grounding_si import classify_grounding_topology
 from .pi_emc import _is_gnd_net, _is_power_net
 from .rf_chain import _build_comp_net_maps, _extract_device_name, discover_rf_chains
 from .review_packet import build_design_review_packet
+from .sch_pcb_parity import audit_sch_pcb_parity, resolve_parity_sch_docs
+from .sch_semantic_graph import build_cross_page_schematic_graph
 from .rlc_audit import (
     _infer_nominal_rail_voltage,
     audit_rf_net_rlc,
@@ -287,6 +289,22 @@ def extract_circuit_digest(
     project_name = (
         doc.source_path.parent.parent.name if doc.source_path.parent.name == "pcb" else doc.source_path.stem
     )
+    _, shared_sch_docs, _ = resolve_parity_sch_docs(doc)
+    parity_res = audit_sch_pcb_parity(doc, sch_docs=shared_sch_docs)
+    if parity_res.get("available"):
+        sch_graph = build_cross_page_schematic_graph(doc, sch_docs=shared_sch_docs)
+        schematic_summary: dict[str, Any] = {
+            "available": True,
+            "source_mode": sch_graph.source_mode,
+            "sch_file_count": sch_graph.sch_file_count,
+            "page_count": sch_graph.page_count,
+            "device_count": len(sch_graph.devices),
+            "net_count": len(sch_graph.nets),
+            "cross_page_nets_bridged": list(sch_graph.cross_page_nets_bridged),
+        }
+    else:
+        schematic_summary = {"available": False, "status": parity_res.get("status", "no_schematic")}
+
     result: dict[str, Any] = {
         "board_overview": {
             "project_name": project_name,
@@ -303,6 +321,18 @@ def extract_circuit_digest(
             },
         },
         "grounding_architecture": classify_grounding_topology(doc),
+        "schematic_summary": schematic_summary,
+        "sch_pcb_parity": {
+            "available": parity_res["available"],
+            "status": parity_res["status"],
+            "sch_file_count": parity_res["sch_file_count"],
+            "page_count": parity_res["page_count"],
+            "checked_component_count": parity_res["checked_component_count"],
+            "checked_pin_count": parity_res["checked_pin_count"],
+            "mismatch_count": parity_res["mismatch_count"],
+            "mismatches": parity_res["mismatches"],
+            "ic_and_connector_summary": parity_res["ic_and_connector_summary"],
+        },
         "power_tree": power_tree,
         "active_components": active_components,
         "rf_chains": rf_chains_enriched,

@@ -21,6 +21,7 @@ from typing import Any
 from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
 from .pi_emc import DCDC_IC_KEYWORDS, _is_gnd_net, _is_power_net
 from .pitfall_memory import RULE_PACKAGE_PINOUT_MISMATCH, audit_board_pitfalls
+from .review_packet_vitals import build_review_packet_enhancements
 from .rf_chain import _build_comp_net_maps, _extract_device_name
 from .rlc_audit import (
     _infer_nominal_rail_voltage,
@@ -361,6 +362,17 @@ def _enforce_compact_budget(packet: dict[str, Any], byte_limit: int = _COMPACT_B
         return packet
     for dev in devs:
         dev["pins"] = (dev.get("pins") or [])[:4]
+    if (vitals := packet.get("board_physical_vitals")) and isinstance(vitals, dict):
+        if len(ct := vitals.get("connector_pin_tables") or []) > 8:
+            vitals["connector_pin_tables"] = [{**c, "pins": (c.get("pins") or [])[:4]} for c in ct[:8]]
+        elif ct:
+            vitals["connector_pin_tables"] = [{**c, "pins": (c.get("pins") or [])[:6]} for c in ct]
+        if isinstance(par := vitals.get("sch_pcb_parity"), dict) and len(rows := par.get("ic_and_connector_pins") or []) > 8:
+            mism = [r for r in rows if r.get("sch_pins") and r.get("pcb_pins") and r["sch_pins"] != r["pcb_pins"]]
+            par["ic_and_connector_pins"] = (mism + [r for r in rows if r not in mism])[:8]
+    if (radar := packet.get("raw_anomaly_radar")) and isinstance(radar, dict):
+        if isinstance(orph := radar.get("orphan_primitives"), dict) and len(ms := orph.get("connectors_missing_silkscreen") or []) > 8:
+            orph["connectors_missing_silkscreen"] = ms[:8]
     for lp in loops:
         lp["capacitors_on_rail"] = (lp.get("capacitors_on_rail") or [])[:3]
         lp["ic_loads"] = (lp.get("ic_loads") or [])[:4]
@@ -370,12 +382,35 @@ def _enforce_compact_budget(packet: dict[str, Any], byte_limit: int = _COMPACT_B
     if _sz() > byte_limit:
         for row in mat:
             row["capacitors"] = []
+        if isinstance(vitals := packet.get("board_physical_vitals"), dict):
+            vitals["connector_pin_tables"] = (vitals.get("connector_pin_tables") or [])[:4]
+            if isinstance(par := vitals.get("sch_pcb_parity"), dict):
+                par["ic_and_connector_pins"] = (par.get("ic_and_connector_pins") or [])[:4]
     while len(devs) > 4 and _sz() > byte_limit:
         devs.pop()
-    while len(loops) > 6 and _sz() > byte_limit:
+    while len(loops) > 4 and _sz() > byte_limit:
         loops.pop()
-    while len(mat) > 6 and _sz() > byte_limit:
+    while len(mat) > 4 and _sz() > byte_limit:
         mat.pop()
+    if _sz() > byte_limit:
+        for lp in loops:
+            lp["external_headers"] = (lp.get("external_headers") or [])[:3]
+            lp["ic_loads"] = (lp.get("ic_loads") or [])[:2]
+        for row in mat:
+            for cl in row.get("clusters") or []:
+                cl["distant_headers_over_10mm"] = (cl.get("distant_headers_over_10mm") or [])[:3]
+    if _sz() > byte_limit:
+        if isinstance(hints := packet.get("pitfall_hints"), list) and len(hints) > 6:
+            packet["pitfall_hints"] = hints[:6]
+        if isinstance(radar := packet.get("raw_anomaly_radar"), dict) and isinstance(orph := radar.get("orphan_primitives"), dict):
+            if len(ms := orph.get("connectors_missing_silkscreen") or []) > 4:
+                orph["connectors_missing_silkscreen"] = ms[:4]
+    if _sz() > byte_limit and isinstance(vitals := packet.get("board_physical_vitals"), dict):
+        vitals["connector_pin_tables"] = []
+        if isinstance(par := vitals.get("sch_pcb_parity"), dict):
+            par["ic_and_connector_pins"] = []
+    if _sz() > byte_limit and isinstance(hints := packet.get("pitfall_hints"), list):
+        packet["pitfall_hints"] = hints[:3]
     packet.setdefault("meta", {})["budget_compacted"] = True
     return packet
 
@@ -633,4 +668,5 @@ def build_design_review_packet(
         "spatial_passive_placement_matrix": spatial,
         "pitfall_hints": _build_pitfall_hints(doc, limit=16 if eff_compact else 32),
     }
+    packet.update(build_review_packet_enhancements(doc, active_topology, spatial))
     return _enforce_compact_budget(packet) if eff_compact else packet

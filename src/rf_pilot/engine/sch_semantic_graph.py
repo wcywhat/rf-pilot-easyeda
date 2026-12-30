@@ -928,10 +928,6 @@ def _extract_net_connector_label(
 
 
 def _is_attrs_dnp(attrs: dict[str, Any], designator: str = "") -> bool:
-    for bom_key in ("Add into BOM", "BOM", "Include in BOM"):
-        v = attrs.get(bom_key)
-        if v is not None and str(v).strip().lower() in ("false", "0", "no", "否"):
-            return True
     proxy = ComponentPrimitive(
         id=designator or "tmp",
         ticket=0,

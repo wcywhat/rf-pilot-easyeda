@@ -39,52 +39,56 @@ from .rf_chain import (
 )
 
 
-_RES_UNIT_MULT = {
-    "m": 1e-3,
-    "": 1.0,
-    "r": 1.0,
-    "k": 1e3,
-    "meg": 1e6,
-    "M": 1e6,
-    "g": 1e9,
-}
-
-_CAP_UNIT_MULT = {
-    "p": 1e-12,
-    "n": 1e-9,
-    "u": 1e-6,
-    "μ": 1e-6,
-    "µ": 1e-6,
-    "m": 1e-3,
-    "": 1.0,
-}
-
-_IND_UNIT_MULT = {
-    "p": 1e-12,
-    "n": 1e-9,
-    "u": 1e-6,
-    "μ": 1e-6,
-    "µ": 1e-6,
-    "m": 1e-3,
-    "": 1.0,
-}
-
-_TOLERANCE_TOKEN_RE = re.compile(
-    r"(?:±|\+/-|\+-)\s*\d+(?:\.\d+)?\s*(?:%|(?:[pPnNuUµμmMkKG])?(?:[fFhH]|Ω|ohm|ohms))(?![A-Za-z0-9])",
-    flags=re.IGNORECASE,
+from .passive_value_parser import (
+    SMD_PACKAGE_CODES,
+    _candidate_value_strings,
+    _decode_capacitor_mpn_farad,
+    _decode_capacitor_mpn_voltage,
+    _decode_eia_digit_code,
+    _decode_inductor_mpn_henry,
+    _decode_resistor_mpn_ohm,
+    _parse_single_text_si,
+    _strip_lcsc_suffix,
+    _strip_tolerance_tokens,
+    extract_passive_value_string,
+    format_capacitance,
+    format_inductance,
+    format_resistance,
+    is_component_dnp,
+    parse_capacitance_farad,
+    parse_capacitor_voltage_rating,
+    parse_inductance_henry,
+    parse_resistance_ohm,
 )
 
-_UNIROYAL_SUB_OHM_MULT = {
-    "J": 1e-1,
-    "K": 1e-2,
-    "L": 1e-3,
-    "M": 1e-4,
-}
-
-
-def _strip_tolerance_tokens(raw: str) -> str:
-    """Strip tolerance clauses (e.g. '±0.05pF', '±10%', '+/-0.1pF') before nominal SI parsing."""
-    return _TOLERANCE_TOKEN_RE.sub(" ", raw or "")
+__all__ = [
+    "AbcdMatchingResult",
+    "MatchingElement",
+    "RlcFinding",
+    "SMD_PACKAGE_CODES",
+    "_candidate_value_strings",
+    "_decode_capacitor_mpn_farad",
+    "_decode_capacitor_mpn_voltage",
+    "_decode_eia_digit_code",
+    "_decode_inductor_mpn_henry",
+    "_decode_resistor_mpn_ohm",
+    "_parse_single_text_si",
+    "_strip_lcsc_suffix",
+    "_strip_tolerance_tokens",
+    "audit_rf_net_rlc",
+    "classify_component_role",
+    "evaluate_rf_matching_abcd",
+    "extract_passive_value_string",
+    "format_capacitance",
+    "format_inductance",
+    "format_resistance",
+    "is_component_dnp",
+    "parse_capacitance_farad",
+    "parse_capacitor_voltage_rating",
+    "parse_inductance_henry",
+    "parse_resistance_ohm",
+    "run_rlc_parameter_audit",
+]
 
 
 @dataclass
@@ -98,453 +102,6 @@ class RlcFinding:
     net_name: str = ""
     location_mil: tuple[float, float] | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
-
-
-def format_resistance(ohms: float) -> str:
-    if ohms == 0.0:
-        return "0Ω"
-    if ohms < 1.0:
-        return f"{ohms * 1e3:.3g}mΩ"
-    if ohms < 1e3:
-        return f"{ohms:.4g}Ω"
-    if ohms < 1e6:
-        return f"{ohms / 1e3:.4g}kΩ"
-    return f"{ohms / 1e6:.4g}MΩ"
-
-
-def format_capacitance(farads: float) -> str:
-    if farads < 1e-9:
-        return f"{farads * 1e12:.4g}pF"
-    if farads < 1e-6:
-        return f"{farads * 1e9:.4g}nF"
-    return f"{farads * 1e6:.4g}μF"
-
-
-def format_inductance(henries: float) -> str:
-    if henries < 1e-6:
-        return f"{henries * 1e9:.4g}nH"
-    if henries < 1e-3:
-        return f"{henries * 1e6:.4g}μH"
-    return f"{henries * 1e3:.4g}mH"
-
-
-def _candidate_value_strings(comp: ComponentPrimitive, specific_key: str) -> list[str]:
-    out: list[str] = []
-    for k in ("Value", specific_key, "LCSC Part Name", "Description", "Manufacturer Part"):
-        v = comp.attrs.get(k)
-        if v is not None:
-            s = str(v).strip()
-            if s and not s.startswith("={"):
-                out.append(s)
-    dname = _extract_device_name(comp)
-    if dname:
-        out.append(dname)
-    return out
-
-
-_DNP_TOKENS = {
-    "NC",
-    "N/C",
-    "DNP",
-    "DNS",
-    "DNI",
-    "NF",
-    "NM",
-    "NO FIT",
-    "NOFIT",
-    "NOT POPULATED",
-    "DO NOT POPULATE",
-    "不贴",
-    "不焊",
-    "不焊接",
-    "空贴",
-    "预留",
-}
-
-
-def is_component_dnp(comp: ComponentPrimitive) -> bool:
-    """Return True when a component is marked Do-Not-Populate / Not-Connected (e.g. Pi-match shunt placeholder `NC`)."""
-    for key in ("Value", "Mount Type", "Mounted", "BOM", "Supplier Part"):
-        raw = comp.attrs.get(key)
-        if raw is None:
-            continue
-        s = str(raw).strip().upper()
-        if s in _DNP_TOKENS or s.startswith(("DNP ", "NC ", "DNS ", "DNI ", "不贴", "不焊")):
-            return True
-    return False
-
-
-def _strip_lcsc_suffix(mpn: str) -> str:
-    return re.sub(r"_C\d+$", "", mpn.strip().upper())
-
-
-def _decode_eia_digit_code(code: str, base_unit: float) -> float | None:
-    """Decode 3- or 4-digit EIA value code (e.g. '104' -> 10*10^4 * base, '4701' -> 470*10^1 * base, '2R2' -> 2.2 * base, 'R47' -> 0.47 * base)."""
-    s = code.strip().upper()
-    if s.startswith("R") and s[1:].isdigit():
-        return float(f"0.{s[1:]}") * base_unit
-    if "R" in s:
-        m_r = re.fullmatch(r"(\d+)R(\d+)", s)
-        if m_r:
-            return float(f"{m_r.group(1)}.{m_r.group(2)}") * base_unit
-        return None
-    if re.fullmatch(r"0{3,4}", s):
-        return 0.0
-    if len(s) == 3 and s.isdigit():
-        return float(s[:2]) * (10 ** int(s[2])) * base_unit
-    if len(s) == 4 and s.isdigit():
-        return float(s[:3]) * (10 ** int(s[3])) * base_unit
-    return None
-
-
-def _decode_resistor_mpn_ohm(mpn: str) -> float | None:
-    """Decode resistance from standard SMD resistor / trimmer MPNs when schematic Value is omitted."""
-    s = _strip_lcsc_suffix(mpn)
-    if not s:
-        return None
-    # 1) Uni-Royal / Royalohm:
-    #    4-char sub-ohm/decimal multiplier codes (J=x0.1, K=x0.01, L=x0.001, M=x0.0001):
-    #    0402WGF499JTCE (49.9R), 0402WGF220JTCE (22R), 0201WMF220KTEE (2.2R),
-    #    0603WAF200KT5E (2R), 0603WAF100KT5E (1R), 0603WAF470KT5E (4.7R), 0805W8F100LT5E (0.1R)
-    m_uni_dec = re.match(
-        r"^(?:0201|0402|0603|0805|1206|1210|2010|2512)W[A-Z0-9]{2}(\d{3})([JKLM])(?:[TBA]|$)",
-        s,
-    )
-    if m_uni_dec:
-        return float(m_uni_dec.group(1)) * _UNIROYAL_SUB_OHM_MULT[m_uni_dec.group(2)]
-    #    4-digit / 3-digit / R-decimal / 0000 codes: 0402WGF4701TCE (4.7k), 0805W8F0000T5E (0R), 0603WAF4R70T5E (4.7R)
-    m = re.match(
-        r"^(?:0201|0402|0603|0805|1206|1210|2010|2512)W[A-Z0-9]{2}(0000|\d+R\d+|\d{4}|\d{3})(?:[JFGKMTBA]|$)",
-        s,
-    )
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1.0)
-    # 2) Yageo RC/RT/RL series: RC0402FR-07240RL (240R), RC0402FR-0710KL (10k), RC0603JR-070RL (0R), RC0402FR-074K7L (4.7k)
-    m = re.match(r"^R[CTLV]\d{4}[A-Z]{2}-\d{2}([0-9]+(?:[RKM][0-9]*)?)L?$", s)
-    if m:
-        tok = m.group(1)
-        if tok in ("0R", "0"):
-            return 0.0
-        m_eu = re.fullmatch(r"(\d+)([RKM])(\d*)", tok)
-        if m_eu:
-            whole, sep, frac = m_eu.groups()
-            num = float(f"{whole}.{frac}") if frac else float(whole)
-            return num * (1.0 if sep == "R" else (1e3 if sep == "K" else 1e6))
-    # 3) Vishay CRCW: CRCW040210K0FKED (10k), CRCW04020000Z0ED (0R), CRCW06034R70FKEA (4.7R)
-    m = re.match(r"^CRCW\d{4}(0000Z|\d+[RKM]\d+)[A-Z0-9]{3,5}$", s)
-    if m:
-        tok = m.group(1)
-        if tok.startswith("0000"):
-            return 0.0
-        m_eu = re.fullmatch(r"(\d+)([RKM])(\d+)", tok)
-        if m_eu:
-            whole, sep, frac = m_eu.groups()
-            return float(f"{whole}.{frac}") * (1.0 if sep == "R" else (1e3 if sep == "K" else 1e6))
-    # 4) Panasonic ERJ: ERJ2GE0R00X (0R), ERJ2RKF1002X (10k), ERJ3GEYJ472V (4.7k)
-    m = re.match(r"^ERJ[0-9A-Z]{3,5}?(0R00|\d+R\d+|\d{3,4})[VX]$", s)
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1.0)
-    # 5) Ralec RMC: RMC04021M5%N (1M), RMC040210K1%N (10k)
-    m = re.match(r"^RMC\d{4}(\d+(?:\.\d+)?)([RKM]?)\d+%", s)
-    if m:
-        num, sep = float(m.group(1)), m.group(2)
-        return num * (1e6 if sep == "M" else (1e3 if sep == "K" else 1.0))
-    # 5b) FOJAN / Fenghua thick-film SMD resistors: FRC0603F3601TS (3.6k), FRC0402J103TS (10k), FRC0603F4R70TS (4.7R), FRC0603J000TS (0R)
-    m = re.match(r"^FRC(?:0201|0402|0603|0805|1206|1210|2010|2512)[BDFGJK](0000|000|R\d+|\d+R\d+|\d{4}|\d{3})(?:\s*[A-Z]{1,4}|$)", s)
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1.0)
-    # 6) Bourns / precision cermet trimmer potentiometers: JT3296X-1-502LF (5k), 3296W-1-103LF (10k), 3362P-1-203LF (20k)
-    m = re.search(r"(?:3296|3266|3362|3386|3006|3314|3299|3329|3352)[A-Z0-9-]*-([1-9]\d[0-6])(?:[A-Z]|$)", s)
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1.0)
-    return None
-
-
-def _decode_capacitor_mpn_farad(mpn: str) -> float | None:
-    """Decode capacitance from standard MLCC MPNs (Samsung CL, Yageo CC, Fenghua/Walsin, Murata GRM, TDK CGA, Taiyo Yuden)."""
-    s = _strip_lcsc_suffix(mpn)
-    if not s:
-        return None
-    # 1) Samsung CL series: CL05A475MQ5NRNC (4.7uF), CL21A106KAYNNNE (10uF), CL05C0R5CB5NNNC (0.5pF)
-    m = re.match(r"^CL\d{2}[A-Z](\d{2}[0-7]|\dR\d)[A-Z0-9]{6,10}$", s)
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1e-12)
-    # 2) Yageo CC series: CC0603KRX7R9BB104 (100nF), CC0402JRNPO9BN220 (22pF)
-    m = re.match(r"^CC\d{4}[A-Z]{2}(?:NPO|NP0|C0G|X5R|X7R|X6S|Y5V)[0-9A-Z]{3}(\d{2}[0-7]|\dR\d)$", s)
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1e-12)
-    # 3) Fenghua / Walsin / TDK CGA / FCC: 0402CG220J500NT (22pF), 0402B681K500NT (680pF), 0603X106M100CT (10uF)
-    m = re.match(
-        r"^(?:FCC|CGA)?(?:0201|0402|0603|0805|1206|1210)(?:CG|NP0|NPO|X5R|X7R|X6S|Y5V|B|X|F|Y)(\d{2}[0-7]|\dR\d)[A-Z]\d{2,3}[A-Z0-9]*$",
-        s,
-    )
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1e-12)
-    # 4) Murata GRM / GCM / GJM: GRM155R71C104KA88D (100nF), GJM1555C1H2R2WB01D (2.2pF)
-    m = re.match(r"^(?:GRM|GCM|GJM)\d{2}[A-Z0-9]{4}(\d{2}[0-7]|\dR\d)[A-Z][A-Z0-9]{3,6}$", s)
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1e-12)
-    # 5) Taiyo Yuden xMK series: JMK063ABJ105MP-F (1uF), LMK107BJ106MALTD (10uF)
-    m = re.match(r"^[JLETMUAG]MK\d{3}[A-Z0-9]{2,4}(\d{2}[0-7]|\dR\d)[A-Z][A-Z0-9-]*$", s)
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1e-12)
-    return None
-
-
-def _decode_inductor_mpn_henry(mpn: str) -> float | None:
-    """Decode inductance from standard RF & power inductor MPNs (Murata LQW/LQG, TDK MLP/VLS/SLF, Sunlord SWPA/WPN, FXL/MCS)."""
-    s = _strip_lcsc_suffix(mpn)
-    if not s:
-        return None
-    # 1) RF nH inductors (Murata LQW18AN47NG00D -> 47nH, LQG15HS2N2S02D -> 2.2nH, SDFL1005Q15NJTF -> 15nH)
-    m = re.match(r"^(?:LQW|LQG|LQP|SDFL|MLG|HK)\d{2,4}[A-Z]{1,3}(\d+N\d*|\d+R\d+|R\d+)[A-Z0-9]+$", s)
-    if m:
-        tok = m.group(1)
-        if "N" in tok:
-            w, f = tok.split("N", 1)
-            return float(f"{w}.{f}" if f else w) * 1e-9
-        if tok.startswith("R"):
-            return float(f"0.{tok[1:]}") * 1e-6
-        if "R" in tok:
-            w, f = tok.split("R", 1)
-            return float(f"{w}.{f}") * 1e-6
-    # 2) Power uH inductors (MLP2520S4R7MT0S1 -> 4.7uH, WPN252012HR24MT -> 0.24uH, WPN252012H100MT -> 10uH, MCS20FC-R47MHC -> 0.47uH, FXL0420-6R8-M -> 6.8uH)
-    m = re.match(
-        r"^(?:MLP|VLS|SLF|SPM|SWPA|MWSA|WPN|FXL|MCS|SRP|IHLP|XAL|XFL|NRS|SRN|LQH)[0-9A-Z]+?(?:-)?(R\d+|\d+R\d+|[1-9]\d[0-2])(?:-)?[MKTN][A-Z0-9]*$",
-        s,
-    )
-    if m:
-        return _decode_eia_digit_code(m.group(1), 1e-6)
-    return None
-
-
-def parse_resistance_ohm(comp: ComponentPrimitive) -> float | None:
-    """Parse exact resistance in Ohms from a resistor component's attributes."""
-    for idx, raw in enumerate(_candidate_value_strings(comp, "Resistance")):
-        clean = _strip_tolerance_tokens(raw)
-        # 1) Explicit unit token: e.g. 5.1kΩ, 100mΩ, 4.7K, 100R, 0Ω, 0R, 1MΩ
-        m_zero = re.search(r"(?<![A-Za-z0-9.])0(?:\.0+)?\s*(?:Ω|ohm|ohms|R)\b", clean, flags=re.IGNORECASE)
-        if m_zero:
-            return 0.0
-        if idx == 0 and clean.strip() in ("0", "0.0", "000", "0000"):
-            return 0.0
-
-        # Euro notation: 4K7, 4R7, 5K1, 0R05, 2M2 (only on clean Value tokens, not part numbers like CR0201)
-        if idx <= 1:
-            m_euro = re.fullmatch(r"(\d+)([RrKkMm])(\d+)", clean.strip())
-            if m_euro:
-                whole, sep, frac = m_euro.groups()
-                num = float(f"{whole}.{frac}")
-                mult = 1.0 if sep in "Rr" else (1e3 if sep in "Kk" else 1e6)
-                return num * mult
-
-        # Explicit Ω / ohm / R / kΩ / MΩ / mΩ
-        for m in re.finditer(
-            r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(meg|m|k|K|M|G|R|r)?\s*(Ω|ohm|ohms)?(?![A-Za-z0-9])",
-            clean,
-        ):
-            num_s, prefix_s, ohm_sym = m.groups()
-            prefix_s = prefix_s or ""
-            ohm_sym = ohm_sym or ""
-            # Require either explicit Ω/ohm/R or explicit k/M suffix on primary Value field
-            if not ohm_sym and not prefix_s:
-                if idx == 0 and re.fullmatch(r"\d+(?:\.\d+)?", clean.strip()):
-                    return float(num_s)
-                continue
-            if not ohm_sym and idx >= 2:
-                # Inside LCSC Part Name / DeviceName without Ω symbol, avoid matching "50mW" or "0603"!
-                continue
-            val = float(num_s)
-            if prefix_s == "M" or prefix_s.lower() == "meg":
-                mult = 1e6
-            elif prefix_s == "m":
-                mult = 1e-3 if ohm_sym else 1e6  # bare "1m" on Value usually 1M or 1mΩ if Ω present
-            elif prefix_s in ("k", "K"):
-                mult = 1e3
-            elif prefix_s == "G":
-                mult = 1e9
-            elif prefix_s in ("R", "r"):
-                mult = 1.0
-            else:
-                mult = 1.0
-            return val * mult
-        mpn_r = _decode_resistor_mpn_ohm(raw)
-        if mpn_r is not None:
-            return mpn_r
-    return None
-
-
-_SAMSUNG_VOLT_CODE = {
-    "R": 4.0,
-    "Q": 6.3,
-    "P": 10.0,
-    "O": 16.0,
-    "A": 25.0,
-    "L": 35.0,
-    "B": 50.0,
-    "C": 100.0,
-    "D": 200.0,
-    "E": 250.0,
-    "G": 500.0,
-    "H": 630.0,
-    "I": 1000.0,
-    "J": 2000.0,
-}
-
-_YAGEO_VOLT_CODE = {
-    "4": 4.0,
-    "5": 6.3,
-    "6": 10.0,
-    "7": 16.0,
-    "8": 25.0,
-    "9": 50.0,
-    "0": 100.0,
-    "A": 200.0,
-    "B": 500.0,
-    "C": 1000.0,
-}
-
-_MURATA_VOLT_CODE = {
-    "0E": 2.5,
-    "0G": 4.0,
-    "0J": 6.3,
-    "1A": 10.0,
-    "1C": 16.0,
-    "1E": 25.0,
-    "YA": 35.0,
-    "1V": 35.0,
-    "1H": 50.0,
-    "2A": 100.0,
-    "2D": 200.0,
-    "2E": 250.0,
-    "2W": 450.0,
-    "2H": 500.0,
-    "3A": 1000.0,
-}
-
-_TAIYO_VOLT_CODE = {
-    "A": 4.0,
-    "J": 6.3,
-    "L": 10.0,
-    "E": 16.0,
-    "T": 25.0,
-    "G": 35.0,
-    "U": 50.0,
-    "H": 100.0,
-    "Q": 250.0,
-}
-
-
-def _decode_capacitor_mpn_voltage(mpn: str) -> float | None:
-    """Decode rated DC voltage (Volts) from standard MLCC manufacturer part numbers."""
-    s = _strip_lcsc_suffix(mpn)
-    if not s:
-        return None
-    # 1) Samsung CL series: CL05A475MQ5NRNC -> 'Q' = 6.3V, CL21A106KAYNNNE -> 'A' = 25V
-    m = re.match(r"^CL\d{2}[A-Z](?:\d{2}[0-7]|\dR\d)[A-Z]([RQPOALBCDEGHIJ])[A-Z0-9]{4,8}$", s)
-    if m:
-        return _SAMSUNG_VOLT_CODE.get(m.group(1))
-    # 2) Yageo CC series: CC0603KRX7R9BB104 -> '9' = 50V
-    m = re.match(r"^CC\d{4}[A-Z]{2}(?:NPO|NP0|C0G|X5R|X7R|X6S|Y5V)([4567890ABC])[A-Z]{2}(?:\d{2}[0-7]|\dR\d)$", s)
-    if m:
-        return _YAGEO_VOLT_CODE.get(m.group(1))
-    # 3) Fenghua / Walsin / TDK CGA / FCC: 0402CG220J500NT -> '500' = 50V, 0603X106M100CT -> '100' = 10V, 6R3 -> 6.3V
-    m = re.match(
-        r"^(?:FCC|CGA)?(?:0201|0402|0603|0805|1206|1210)(?:CG|NP0|NPO|X5R|X7R|X6S|Y5V|B|X|F|Y)(?:\d{2}[0-7]|\dR\d)[A-Z](6R3|\d{3})[A-Z][A-Z0-9]*$",
-        s,
-    )
-    if m:
-        vc = m.group(1)
-        if vc == "6R3":
-            return 6.3
-        # TDK CGA uses 3-digit EIA (500=50V, 250=25V, 160=16V, 100=10V) or code (1C=16V already excluded by \d{3})
-        v_eia = _decode_eia_digit_code(vc, 1.0)
-        if v_eia is not None and 2.5 <= v_eia <= 3000.0:
-            return v_eia
-    # 4) Murata GRM / GCM / GJM: GRM155R71C104KA88D -> '1C' = 16V, GJM1555C1H2R2WB01D -> '1H' = 50V
-    m = re.match(r"^(?:GRM|GCM|GJM)\d{2}[A-Z0-9]{2}(0E|0G|0J|1A|1C|1E|YA|1V|1H|2A|2D|2E|2W|2H|3A)(?:\d{2}[0-7]|\dR\d)[A-Z][A-Z0-9]{3,6}$", s)
-    if m:
-        return _MURATA_VOLT_CODE.get(m.group(1))
-    # 5) Taiyo Yuden xMK series: JMK063ABJ105MP-F -> 'J' = 6.3V
-    m = re.match(r"^([AJLETGUHQ])MK\d{3}[A-Z0-9]{2,4}(?:\d{2}[0-7]|\dR\d)[A-Z][A-Z0-9-]*$", s)
-    if m:
-        return _TAIYO_VOLT_CODE.get(m.group(1))
-    return None
-
-
-def parse_capacitor_voltage_rating(comp: ComponentPrimitive) -> float | None:
-    """Parse capacitor DC voltage rating in Volts from `Voltage Rating`, `Value` ('10uF/6.3V'), or MPN."""
-    candidates: list[str] = []
-    vr_attr = comp.attrs.get("Voltage Rating")
-    if vr_attr not in (None, ""):
-        candidates.append(str(vr_attr))
-    candidates.extend(_candidate_value_strings(comp, "Voltage Rating"))
-    for raw in candidates:
-        s = raw.strip()
-        if not s or s.startswith("={"):
-            continue
-        # Match explicit voltage tokens like "6.3V", "16VDC", "50V", "2kV", "10uF/25V" (avoiding dielectric "Y5V"/"Z5V")
-        for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*([kK])?[vV](?:DC)?(?![A-Za-z0-9])", s):
-            num_v = float(m.group(1)) * (1000.0 if m.group(2) else 1.0)
-            if 1.5 <= num_v <= 5000.0:
-                return num_v
-        v_mpn = _decode_capacitor_mpn_voltage(s)
-        if v_mpn is not None:
-            return v_mpn
-    return None
-
-
-def parse_capacitance_farad(comp: ComponentPrimitive) -> float | None:
-    """Parse exact capacitance in Farads from a capacitor component's attributes."""
-    for idx, raw in enumerate(_candidate_value_strings(comp, "Capacitance")):
-        clean = _strip_tolerance_tokens(raw)
-        # Euro notation: 2p2, 4u7, 1n5, 3P3
-        if idx <= 1:
-            m_euro = re.fullmatch(r"(\d+)([pPnNuUµμ])(\d+)[fF]?", clean.strip())
-            if m_euro:
-                whole, sep, frac = m_euro.groups()
-                num = float(f"{whole}.{frac}")
-                key = "u" if sep in ("U", "u", "μ", "µ") else sep.lower()
-                return num * _CAP_UNIT_MULT[key]
-
-        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUµμm])\s*[fF](?![A-Za-z0-9])", clean):
-            num_s, u_s = m.groups()
-            key = "u" if u_s in ("U", "u", "μ", "µ") else u_s.lower()
-            return float(num_s) * _CAP_UNIT_MULT[key]
-
-        # Pure 3-digit EIA code on explicit Value field (e.g., "104" = 100nF, "220" = 22pF)
-        if idx == 0 and re.fullmatch(r"[1-9]\d[0-7]", clean.strip()):
-            s = clean.strip()
-            pf = float(s[:2]) * (10 ** int(s[2]))
-            return pf * 1e-12
-
-        mpn_c = _decode_capacitor_mpn_farad(raw)
-        if mpn_c is not None:
-            return mpn_c
-    return None
-
-
-def parse_inductance_henry(comp: ComponentPrimitive) -> float | None:
-    """Parse exact inductance in Henries from an inductor component's attributes (excludes ferrite bead Ω)."""
-    for idx, raw in enumerate(_candidate_value_strings(comp, "Inductance")):
-        clean = _strip_tolerance_tokens(raw)
-        if idx <= 1:
-            m_euro = re.fullmatch(r"(\d+)([nNuUµμm])(\d+)[hH]?", clean.strip())
-            if m_euro:
-                whole, sep, frac = m_euro.groups()
-                num = float(f"{whole}.{frac}")
-                key = "u" if sep in ("U", "u", "μ", "µ") else sep.lower()
-                return num * _IND_UNIT_MULT[key]
-
-        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUµμm])\s*[hH](?![A-Za-z0-9])", clean):
-            num_s, u_s = m.groups()
-            key = "u" if u_s in ("U", "u", "μ", "µ") else u_s.lower()
-            return float(num_s) * _IND_UNIT_MULT[key]
-
-        mpn_l = _decode_inductor_mpn_henry(raw)
-        if mpn_l is not None:
-            return mpn_l
-    return None
 
 
 def classify_component_role(
@@ -900,85 +457,6 @@ def _is_potentiometer_or_trimmer(comp: ComponentPrimitive) -> bool:
         return True
     joined_u = joined.upper()
     return bool(_POT_TRIMMER_SERIES_RE.search(joined_u) or _POT_TRIMMER_TOKEN_RE.search(joined_u))
-
-
-def _parse_single_text_si(role: str, raw: str, *, explicit_value_field: bool = False) -> float | None:
-    """Parse SI value from a single attribute string without falling through to other attributes."""
-    s = (raw or "").strip()
-    if not s or s.startswith("={"):
-        return None
-    s_clean = _strip_tolerance_tokens(s)
-    s_clean_stripped = s_clean.strip()
-    if role == "resistor":
-        if explicit_value_field:
-            if s_clean_stripped in ("0", "0.0", "000", "0000"):
-                return 0.0
-            m_euro = re.fullmatch(r"(\d+)([RrKkMm])(\d+)", s_clean_stripped)
-            if m_euro:
-                whole, sep, frac = m_euro.groups()
-                num = float(f"{whole}.{frac}")
-                mult = 1.0 if sep in "Rr" else (1e3 if sep in "Kk" else 1e6)
-                return num * mult
-        m_zero = re.search(r"(?<![A-Za-z0-9.])0(?:\.0+)?\s*(?:Ω|ohm|ohms|R)\b", s_clean, flags=re.IGNORECASE)
-        if m_zero:
-            return 0.0
-        for m in re.finditer(
-            r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(meg|m|k|K|M|G|R|r)?\s*(Ω|ohm|ohms)?(?![A-Za-z0-9])",
-            s_clean,
-        ):
-            num_s, prefix_s, ohm_sym = m.groups()
-            prefix_s = prefix_s or ""
-            ohm_sym = ohm_sym or ""
-            if not ohm_sym and not prefix_s:
-                if explicit_value_field and re.fullmatch(r"\d+(?:\.\d+)?", s_clean_stripped):
-                    return float(num_s)
-                continue
-            if not ohm_sym and not explicit_value_field:
-                if prefix_s not in ("k", "K", "M", "meg"):
-                    continue
-                tail_s = s_clean[m.end() : m.end() + 4].upper()
-                if tail_s.startswith(("HZ", "BPS", "V", "A", "W", "F", "H", "B")):
-                    continue
-            val = float(num_s)
-            if prefix_s == "M" or prefix_s.lower() == "meg":
-                mult = 1e6
-            elif prefix_s == "m":
-                mult = 1e-3 if ohm_sym else 1e6
-            elif prefix_s in ("k", "K"):
-                mult = 1e3
-            elif prefix_s == "G":
-                mult = 1e9
-            else:
-                mult = 1.0
-            return val * mult
-        return _decode_resistor_mpn_ohm(s)
-    if role == "capacitor":
-        if explicit_value_field:
-            m_euro = re.fullmatch(r"(\d+)([pPnNuUµμ])(\d+)[fF]?", s_clean_stripped)
-            if m_euro:
-                whole, sep, frac = m_euro.groups()
-                key = "u" if sep in ("U", "u", "μ", "µ") else sep.lower()
-                return float(f"{whole}.{frac}") * _CAP_UNIT_MULT[key]
-        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUµμm])\s*[fF](?![A-Za-z0-9])", s_clean):
-            num_s, u_s = m.groups()
-            key = "u" if u_s in ("U", "u", "μ", "µ") else u_s.lower()
-            return float(num_s) * _CAP_UNIT_MULT[key]
-        if explicit_value_field and re.fullmatch(r"[1-9]\d[0-7]", s_clean_stripped):
-            return float(s_clean_stripped[:2]) * (10 ** int(s_clean_stripped[2])) * 1e-12
-        return _decode_capacitor_mpn_farad(s)
-    if role == "inductor":
-        if explicit_value_field:
-            m_euro = re.fullmatch(r"(\d+)([nNuUµμm])(\d+)[hH]?", s_clean_stripped)
-            if m_euro:
-                whole, sep, frac = m_euro.groups()
-                key = "u" if sep in ("U", "u", "μ", "µ") else sep.lower()
-                return float(f"{whole}.{frac}") * _IND_UNIT_MULT[key]
-        for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([pPnNuUµμm])\s*[hH](?![A-Za-z0-9])", s_clean):
-            num_s, u_s = m.groups()
-            key = "u" if u_s in ("U", "u", "μ", "µ") else u_s.lower()
-            return float(num_s) * _IND_UNIT_MULT[key]
-        return _decode_inductor_mpn_henry(s)
-    return None
 
 
 def _format_si_for_role(role: str, val_si: float) -> str:
@@ -2612,7 +2090,7 @@ def run_rlc_parameter_audit(
                 identity_sources.append(("LCSC Part Name", lpn_raw, v_lpn))
 
         dev_raw = _extract_device_name(comp)
-        if dev_raw and dev_raw != mpn_raw and dev_raw != lpn_raw:
+        if dev_raw and dev_raw.upper() != des.upper() and dev_raw != mpn_raw and dev_raw != lpn_raw:
             v_dev = _parse_single_text_si(role, dev_raw, explicit_value_field=False)
             if v_dev is not None:
                 identity_sources.append(("DeviceName", dev_raw, v_dev))
