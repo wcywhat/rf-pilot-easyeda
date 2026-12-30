@@ -15,19 +15,19 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import re
 from pathlib import Path
 from typing import Any
 
 from shapely.geometry import LineString, Point
 
-from rf_pilot.eprj3.parser import MIL_TO_MM, PcbDocument, SafeEpcb2Patcher, find_epcb2_files, parse_epcb2
+from rf_pilot.eprj3.parser import PcbDocument, SafeEpcb2Patcher, find_epcb2_files, parse_epcb2
 from rf_pilot.eprj3.sch_parser import SafeEschPatcher
 from rf_pilot.physics.impedance import max_stitching_via_pitch_mil, solve_width_for_impedance_mil
-from rf_pilot.physics.stackups import JLCPCB_STACKUPS, resolve_stackup
+from rf_pilot.physics.stackups import resolve_stackup
 from rf_pilot.report.html_report import generate_preflight_html_report
 from .analyzer import analyze_rf_pcb, detect_antenna_zone
+from .board_expansion import execute_pcb_geometry_fix_op
 from .board_surgery import (
     _render_eco_markdown,
     export_jlcpcb_smt_bom_csv,
@@ -36,7 +36,6 @@ from .board_surgery import (
 from .diff_pair import analyze_diff_pair
 from .fixer import _board_bounds_polygon, _build_foreign_obstacles
 from .gpio_remap import apply_gpio_remap_item
-from .grounding_si import audit_high_speed_return_paths
 from .mcu_swap import verify_post_mcu_swap_convergence
 from .mutation_guard import evaluate_reshape_mutation_guard, precheck_bom_swap_pad_geometry, snapshot_pad_nets
 from .power_upgrade import _pick_free_sch_spot
@@ -87,40 +86,32 @@ def _apply_rf_or_diff_to_patcher(
                     updated += 1
         return f"差分对 ({pos_net}/{neg_net}) 调宽 {updated} 段至目标 {target_z:g}Ω", {"updated_segments": updated}
 
+    import math
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    from rf_pilot.eprj3.geometry import pad_to_geometry
+    from .rf_board_polish import polish_rf_net_cpwg_and_geometry
+
     net_name = str(params.get("net_name") or "RF_ANT")
     freq_ghz = float(params.get("freq_ghz") or 2.45)
     target_z0 = float(params.get("target_z0_ohm") or 50.0)
     min_clr = float(params.get("min_clearance_mil") or 6.0)
-    rep = analyze_rf_pcb(doc, net_name=net_name, freq_ghz=freq_ghz, target_z0_ohm=target_z0)
-    target_w = round(rep.recommended_width_mil, 2)
+    coplanar_gap = params.get("coplanar_gap_mil")
+    use_gap_in = float(coplanar_gap) if coplanar_gap is not None else 8.0
+    polish_res = polish_rf_net_cpwg_and_geometry(
+        doc,
+        pcb_patcher,
+        net_name,
+        freq_ghz=freq_ghz,
+        target_z0_ohm=target_z0,
+        coplanar_gap_mil=use_gap_in,
+        min_clearance_mil=min_clr,
+    )
+    target_w = float(polish_res.get("target_width_mil") or 10.0)
+    tuned = int(polish_res.get("tuned_segments") or 0)
     rf_lines = doc.net_lines(net_name)
     primary_layer = rf_lines[0].layer_id if rf_lines else 1
-    foreign_top = _build_foreign_obstacles(doc, {net_name}, primary_layer)
-    tuned = 0
-    for ln in rf_lines:
-        if ln.locked:
-            continue
-        seg = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
-        safe_w = target_w
-        if not foreign_top.is_empty:
-            max_w = 2.0 * (seg.distance(foreign_top) - min_clr)
-            if max_w < safe_w:
-                safe_w = max(ln.width, round(max(4.0, max_w), 2))
-        if abs(safe_w - ln.width) > 0.2:
-            pcb_patcher.update_line(ln, width=round(safe_w, 4))
-            live_pcb_ops["line_width_updates"].append(
-                {
-                    "id": ln.id,
-                    "net": ln.net_name,
-                    "layer": ln.layer_id,
-                    "start_x": ln.start_x,
-                    "start_y": ln.start_y,
-                    "end_x": ln.end_x,
-                    "end_y": ln.end_y,
-                    "width_mil": round(safe_w, 4),
-                }
-            )
-            tuned += 1
+    rep = analyze_rf_pcb(doc, net_name=net_name, freq_ghz=freq_ghz, target_z0_ohm=target_z0, coplanar_gap_mil=polish_res.get("coplanar_gap_mil"))
 
     # Add antenna keepout if missing (skip for digital HS single-ended `rf_single` mode)
     ant_added = 0
@@ -134,13 +125,20 @@ def _apply_rf_or_diff_to_patcher(
             )
             ant_added = 1
 
-    # Add stitching vias if missing (check foreign obstacles across ALL copper layers for through-hole vias)
+    # Add stitching vias if missing (check foreign obstacles across ALL copper layers + ALL pad annular rings)
     stackup = resolve_stackup(doc, None)
     imp = solve_width_for_impedance_mil(target_z0, stackup, freq_ghz=freq_ghz)
     pitch = min(max_stitching_via_pitch_mil(freq_ghz, imp.er_eff, fraction=20.0) * 0.72, 85.0)
     board_poly = _board_bounds_polygon(doc)
     copper_layers = doc.copper_layer_ids() or [1, 2]
     gnd_all_layer_obs = [_build_foreign_obstacles(doc, {"GND"}, lid) for lid in copper_layers]
+    all_pads_clr = unary_union(
+        [
+            Point(p.center_x, p.center_y).buffer(0.5 * math.hypot(pg.bounds[2] - pg.bounds[0], pg.bounds[3] - pg.bounds[1]) + 12.0 + 8.0)
+            for p in doc.pads.values()
+            for pg in (pad_to_geometry(p),)
+        ]
+    ) if doc.pads else Polygon()
     existing_gnd = [Point(v.center_x, v.center_y) for v in doc.net_vias("GND")]
     vias_added = 0
     for ln in rf_lines:
@@ -161,6 +159,8 @@ def _apply_rf_or_diff_to_patcher(
                 cand = Point(cx, cy)
                 if board_poly is not None and not board_poly.buffer(-15.0).contains(cand.buffer(12.0)):
                     continue
+                if not all_pads_clr.is_empty and all_pads_clr.contains(cand):
+                    continue
                 if any((not obs.is_empty and cand.buffer(12.0).distance(obs) < min_clr) for obs in gnd_all_layer_obs):
                     continue
                 if any(cand.distance(ep) < 35.0 for ep in existing_gnd):
@@ -172,7 +172,7 @@ def _apply_rf_or_diff_to_patcher(
 
     return (
         f"射频网络 '{net_name}' 优化: 调宽 {tuned} 段 -> {target_w} mil, 缝合过孔 +{vias_added}, 天线禁区 +{ant_added}",
-        {"tuned_segments": tuned, "vias_added": vias_added, "antenna_keepouts_added": ant_added},
+        {"tuned_segments": tuned, "vias_added": vias_added, "antenna_keepouts_added": ant_added, **polish_res},
     )
 
 
@@ -650,6 +650,7 @@ def execute_board_reshape(
         "rf_or_diff_fix": 5,
     }
     selected_sorted = sorted(selected_items, key=lambda it: exec_order.get(str(it.get("execution_mode")), 9))
+    batch_frame_rects: list[tuple[float, float, float, float]] = []
 
     for it in selected_sorted:
         mode = str(it.get("execution_mode"))
@@ -689,8 +690,15 @@ def execute_board_reshape(
             if new_lcsc:
                 attr_updates["Supplier Part"] = new_lcsc
                 attr_updates["Supplier"] = "LCSC"
-            if params.get("mpn"):
-                attr_updates["Manufacturer Part"] = str(params["mpn"])
+            new_mpn = str(params.get("mpn") or "").strip()
+            if new_mpn:
+                attr_updates["Manufacturer Part"] = new_mpn
+            cur_lpn = str((comp.attrs.get("LCSC Part Name") if comp is not None else "") or "").strip()
+            if params.get("lcsc_part_name"):
+                attr_updates["LCSC Part Name"] = str(params["lcsc_part_name"]).strip()
+            elif (new_val or new_mpn) and (cur_lpn or new_mpn):
+                eff_v = new_val or cur_val
+                attr_updates["LCSC Part Name"] = f"{eff_v} {new_mpn}".strip() if (eff_v and new_mpn and eff_v.upper() not in new_mpn.upper()) else (new_mpn or eff_v)
             if params.get("manufacturer"):
                 attr_updates["Manufacturer"] = str(params["manufacturer"])
             if params.get("jlcpcb_part_class"):
@@ -1052,6 +1060,62 @@ def execute_board_reshape(
                         "status": "applied",
                     }
                 )
+            elif op in (
+                "split_net_insert",
+                "add_power_rail_protection",
+                "trimmer_overvoltage_clamp",
+                "opamp_r_iso",
+                "tie_floating_pot_terminal",
+            ):
+                from .net_split_surgery import (
+                    apply_opamp_r_iso_fix,
+                    apply_power_rail_protection,
+                    apply_tie_floating_pot_terminal,
+                    apply_trimmer_overvoltage_fix,
+                    execute_split_net_insert_action,
+                )
+
+                if op == "split_net_insert":
+                    s_res = execute_split_net_insert_action(doc, pcb_patcher, sch_patcher, params, extra_frame_rects=batch_frame_rects)
+                elif op == "add_power_rail_protection":
+                    s_res = apply_power_rail_protection(doc, pcb_patcher, sch_patcher, params, extra_frame_rects=batch_frame_rects)
+                elif op == "trimmer_overvoltage_clamp":
+                    s_res = apply_trimmer_overvoltage_fix(doc, pcb_patcher, sch_patcher, params, extra_frame_rects=batch_frame_rects)
+                elif op == "opamp_r_iso":
+                    s_res = apply_opamp_r_iso_fix(doc, pcb_patcher, sch_patcher, params, extra_frame_rects=batch_frame_rects)
+                else:
+                    s_res = apply_tie_floating_pot_terminal(doc, pcb_patcher, sch_patcher, params)
+                for ic in s_res.get("inserted_components") or []:
+                    des_to_comp[ic["designator"].upper()] = doc.components[ic["component_id"]]
+                if s_res.get("inserted_component"):
+                    ic = s_res["inserted_component"]
+                    des_to_comp[ic["designator"].upper()] = doc.components[ic["component_id"]]
+                eco_actions.append({"action": op.upper(), "detail": f"[{iid}] {it.get('title')}"})
+                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, **s_res, "status": "applied"})
+            elif op == "clean_sch_orphans_and_erc" and sch_patcher is not None:
+                from .sch_erc_cleaner import clean_schematic_erc_in_patcher
+
+                erc_res = clean_schematic_erc_in_patcher(sch_patcher.doc, sch_patcher, pcb_doc=doc)
+                eco_actions.append({"action": "CLEAN_SCH_ORPHANS_AND_ERC", "detail": f"[{iid}] 清理原理图孤立线/单脚匿名网络与器件属性同步"})
+                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, **erc_res, "status": "applied"})
+            elif op == "clean_sch_orphan_wire_graphic_lines" and sch_patcher is not None:
+                from .sch_erc_cleaner import clean_orphan_wire_graphic_lines_in_patcher
+
+                og_res = clean_orphan_wire_graphic_lines_in_patcher(
+                    sch_patcher.doc, sch_patcher, target_line_ids=set(params.get("line_ids") or ()) or None
+                )
+                eco_actions.append({"action": "CLEAN_SCH_ORPHAN_WIRE_GRAPHIC_LINES", "detail": f"[{iid}] 清理 {len(og_res)} 条非电气孤立图元导线"})
+                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, "removed_count": len(og_res), "removed_ids": og_res, "status": "applied"})
+            elif op == "upgrade_resistor_package_and_bom":
+                from .rf_board_polish import upgrade_resistor_package_and_bom
+
+                up_res = upgrade_resistor_package_and_bom(doc, pcb_patcher, sch_patcher, params)
+                for udes in up_res.get("upgraded_designators") or []:
+                    for cid_u, comp_u in doc.components.items():
+                        if comp_u.designator.upper() == udes.upper():
+                            des_to_comp[udes.upper()] = comp_u
+                eco_actions.append({"action": "UPGRADE_RESISTOR_PACKAGE_AND_BOM", "detail": f"[{iid}] 电阻升级封装 {up_res}"})
+                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, **up_res, "status": "applied"})
 
         elif mode == "gpio_remap":
             norm_params = dict(params)
@@ -1160,152 +1224,26 @@ def execute_board_reshape(
                 fw_pin_migrations.append(mig_rec)
 
         elif mode == "pcb_geometry_fix":
-            op = str(params.get("op") or "")
-            if op == "add_module_antenna_keepout":
-                coords = [(float(p[0]), float(p[1])) for p in (params.get("coords") or [])]
-                layers = [int(l) for l in (params.get("layers") or [])]
-                des = str(params.get("designator") or "U1")
-                for lid in layers:
-                    pcb_patcher.add_keepout_polygon(
-                        layer_id=lid,
-                        coords=coords,
-                        name=f"ANT_KEEPOUT_{des}_L{lid}",
-                        prohibit_types=["TRACK", "COPPER", "PLANE"],
-                    )
-                live_pcb_ops["create_keepout_regions"].append(
-                    {"name": f"ANT_KEEPOUT_{des}", "layers": layers, "coords": [[x, y] for x, y in coords]}
-                )
-                eco_actions.append({"action": "ADD_MODULE_ANTENNA_KEEPOUT", "detail": f"[{iid}] 为 {des} 添加铜层 {layers} 天线净空 PROHIBIT 区"})
-                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, "layers": layers, "status": "applied"})
-
-            elif op == "widen_power_trunk":
-                rail = str(params.get("net") or "")
-                req_w = float(params.get("target_width_mil") or 20.0)
-                min_clr = float(params.get("min_clearance_mil") or 6.5)
-                obs_cache: dict[int, Any] = {}
-                widened = 0
-                for ln in list(doc.lines.values()):
-                    if ln.net_name.upper() != rail.upper() or ln.locked or ln.width >= req_w - 0.2:
-                        continue
-                    seg_ls = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
-                    if seg_ls.length < 18.0:
-                        continue
-                    if ln.layer_id not in obs_cache:
-                        obs_cache[ln.layer_id] = _build_foreign_obstacles(doc, {ln.net_name}, ln.layer_id)
-                    f_obs = obs_cache[ln.layer_id]
-                    d_obs = float(seg_ls.distance(f_obs)) if not f_obs.is_empty else 999.0
-                    cand_w = round(min(req_w, 2.0 * (d_obs - min_clr)), 2)
-                    if cand_w >= ln.width + 1.5 and cand_w >= 14.0:
-                        pcb_patcher.update_line(ln, width=cand_w)
-                        ln.width = cand_w
-                        live_pcb_ops["line_width_updates"].append(
-                            {
-                                "id": ln.id,
-                                "net": ln.net_name,
-                                "layer": ln.layer_id,
-                                "start_x": ln.start_x,
-                                "start_y": ln.start_y,
-                                "end_x": ln.end_x,
-                                "end_y": ln.end_y,
-                                "width_mil": cand_w,
-                            }
-                        )
-                        widened += 1
-                eco_actions.append({"action": "WIDEN_POWER_TRUNK", "detail": f"[{iid}] 电源干路 '{rail}' 安全加粗 {widened} 段细导线至 ≤{req_w:g} mil"})
-                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, "widened_segments": widened, "status": "applied"})
-
-            elif op == "add_parallel_power_vias":
-                rail = str(params.get("net") or "")
-                hole_mil = float(params.get("hole_diameter_mil") or 11.811)
-                dia_mil = float(params.get("via_diameter_mil") or 23.622)
-                want_cnt = int(params.get("via_count") or 2)
-                coords = [(float(p[0]), float(p[1])) for p in (params.get("via_coords") or [])][:want_cnt]
-                for cx, cy in coords:
-                    pcb_patcher.add_via(cx, cy, net_name=rail, hole_diameter=hole_mil, via_diameter=dia_mil, via_type="NORMAL")
-                    live_pcb_ops["create_vias"].append(
-                        {"net": rail, "x": cx, "y": cy, "hole_mil": hole_mil, "diameter_mil": dia_mil, "suture": False}
-                    )
-                eco_actions.append({"action": "ADD_PARALLEL_POWER_VIAS", "detail": f"[{iid}] 在 '{rail}' 并联补打 {len(coords)} 颗 NORMAL 电源过孔"})
-                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, "vias_added": len(coords), "status": "applied"})
-
-            elif op == "add_hs_return_vias":
-                min_clr = float(params.get("min_clearance_mil") or 6.5)
-                hs_issues = [x for x in audit_high_speed_return_paths(doc) if x.code == "HS_VIA_MISSING_RETURN_VIA"]
-                copper_layers = doc.copper_layer_ids() or [1, 2]
-                placed_pts = [(v.center_x, v.center_y) for v in doc.vias.values()]
-                board_poly = _board_bounds_polygon(doc)
-                added = 0
-                for issue in hs_issues:
-                    if issue.location_mil is None:
-                        continue
-                    vx, vy = issue.location_mil
-                    ref_net = str(issue.metrics.get("ref_net") or "GND")
-                    obs_l = [_build_foreign_obstacles(doc, {ref_net}, lid) for lid in copper_layers]
-                    best_pt = None
-                    for rad_dist in (42.0, 54.0, 66.0, 78.0):
-                        for deg in range(0, 360, 30):
-                            cx = round(vx + rad_dist * math.cos(math.radians(deg)), 2)
-                            cy = round(vy + rad_dist * math.sin(math.radians(deg)), 2)
-                            disc = Point(cx, cy).buffer(11.811 + min_clr)
-                            if board_poly is not None and not board_poly.buffer(-15.0).contains(Point(cx, cy)):
-                                continue
-                            if any(math.hypot(cx - px, cy - py) < 23.622 + min_clr for px, py in placed_pts):
-                                continue
-                            if any((not obs.is_empty and obs.intersects(disc)) for obs in obs_l):
-                                continue
-                            best_pt = (cx, cy)
-                            break
-                        if best_pt:
-                            break
-                    if best_pt:
-                        pcb_patcher.add_stitching_via(best_pt[0], best_pt[1], net_name=ref_net)
-                        placed_pts.append(best_pt)
-                        live_pcb_ops["create_vias"].append({"net": ref_net, "x": best_pt[0], "y": best_pt[1], "suture": True})
-                        added += 1
-                eco_actions.append({"action": "ADD_HS_RETURN_VIAS", "detail": f"[{iid}] 补打 {added} 颗高速回流地过孔"})
-                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, "vias_added": added, "status": "applied"})
-
-            elif op == "write_stackup_layer_phys":
-                stackup_name = str(params.get("stackup_name") or "").strip()
-                if stackup_name in JLCPCB_STACKUPS:
-                    st = JLCPCB_STACKUPS[stackup_name]
-                    written_ids = pcb_patcher.write_stackup_layer_phys(
-                        prepreg_h_mil=st.prepreg_h_mm / MIL_TO_MM,
-                        er=st.er,
-                        loss_tangent=st.loss_tangent,
-                        material_label=stackup_name,
-                        outer_cu_mil=st.outer_copper_mm / MIL_TO_MM,
-                        inner_cu_mil=st.inner_copper_mm / MIL_TO_MM,
-                        total_board_mil=st.board_thickness_mm / MIL_TO_MM,
-                    )
-                    stackup_written = stackup_name
-                    eco_actions.append(
-                        {
-                            "action": "WRITE_STACKUP_LAYER_PHYS",
-                            "detail": (
-                                f"[{iid}] 写入物理叠层 {stackup_name} "
-                                f"(H={st.prepreg_h_mm}mm, Er={st.er}, tanδ={st.loss_tangent}, {len(written_ids)} 条 LAYER_PHYS)"
-                            ),
-                        }
-                    )
-                    executed_items.append(
-                        {
-                            "item_id": iid,
-                            "execution_mode": mode,
-                            "op": op,
-                            "stackup_name": stackup_name,
-                            "written_layer_phys_count": len(written_ids),
-                            "status": "applied",
-                        }
-                    )
-                else:
-                    eco_warnings.append(f"[{iid}] 未知叠层预设 '{stackup_name}'，已跳过 LAYER_PHYS 写入。")
-                    skipped_items.append(
-                        {"item_id": iid, "title": it.get("title"), "reason": f"unknown_stackup:{stackup_name}"}
-                    )
+            eco_act, ex_it, stk_w, eco_w = execute_pcb_geometry_fix_op(doc, pcb_patcher, iid, params, live_pcb_ops)
+            if eco_act is not None:
+                eco_actions.append(eco_act)
+            if ex_it is not None:
+                executed_items.append(ex_it)
+            if stk_w is not None:
+                stackup_written = stk_w
+            if eco_w is not None:
+                eco_warnings.append(eco_w)
+                skipped_items.append({"item_id": iid, "title": it.get("title"), "reason": "unknown_stackup"})
 
         elif mode == "pcb_pour_reshape":
             op = str(params.get("op") or "reshape_pour")
+            if op == "deduplicate_pours":
+                from .pour_cleanup import deduplicate_and_clip_pours
+
+                d_res = deduplicate_and_clip_pours(doc, pcb_patcher)
+                eco_actions.append({"action": "DEDUPLICATE_POURS", "detail": f"[{iid}] 清理重复铺铜 {d_res['removed_pour_count']} 个，裁剪规范铺铜 {d_res['clipped_pour_count']} 个"})
+                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, **d_res, "status": "applied"})
+                continue
             net = str(params.get("net") or "3V3")
             lid = int(params.get("layer_id") or 2)
             coords = [(float(p[0]), float(p[1])) for p in (params.get("coords") or [])]
@@ -1348,6 +1286,18 @@ def execute_board_reshape(
             eco_actions.append({"action": "RF_OR_DIFF_FIX", "detail": f"[{iid}] {detail_msg}"})
             executed_items.append({"item_id": iid, "execution_mode": mode, **metrics, "status": "applied"})
 
+    if any(ex.get("execution_mode") in ("pcb_geometry_fix", "rf_or_diff_fix", "sch_primitive_patch", "dfm_thermal_fix") for ex in executed_items):
+        from .rf_board_polish import prune_dangling_copper_stubs
+        from .router_astar import chamfer_90deg_bends
+
+        chamfer_90deg_bends(doc, pcb_patcher)
+        prune_dangling_copper_stubs(doc, pcb_patcher)
+
+    if any(ex.get("execution_mode") in ("sch_primitive_patch", "bom_3way_sync") for ex in executed_items):
+        from .router_silkscreen import auto_place_clean_silkscreen
+
+        auto_place_clean_silkscreen(doc, pcb_patcher)
+
     # Write patched project
     out_epcb2 = pcb_patcher.write_to_project(
         patched_proj_dir,
@@ -1355,6 +1305,29 @@ def execute_board_reshape(
         sch_patchers=sch_patcher,
     )
     patched_esch_files = sorted(patched_proj_dir.rglob("*.esch2"))
+    from .self_heal import sanitize_v3_schema_files
+
+    for esch_f in patched_esch_files:
+        sanitize_v3_schema_files(esch_f, None)
+    sanitize_v3_schema_files(None, out_epcb2)
+    if any(
+        ex.get("op") == "clean_sch_orphans_and_erc"
+        or ex.get("execution_mode") in ("bom_3way_sync", "sch_primitive_patch")
+        for ex in executed_items
+    ):
+        from .sch_erc_cleaner import clean_schematic_erc_issues, sync_pcb_bom_device_meta
+
+        pcb_for_erc = parse_epcb2(out_epcb2)
+        for esch_f in patched_esch_files:
+            clean_schematic_erc_issues(
+                esch_f,
+                pcb_doc=pcb_for_erc,
+                clean_onenetname=any(ex.get("op") in ("clean_sch_orphans_and_erc", "clean_sch_orphan_wire_graphic_lines") for ex in executed_items),
+                clean_orphan_wires=any(ex.get("op") in ("clean_sch_orphans_and_erc", "clean_sch_orphan_wire_graphic_lines") for ex in executed_items),
+                clean_attrmatchcode=True,
+            )
+        sync_pcb_bom_device_meta(out_epcb2, patched_esch_files)
+        sanitize_v3_schema_files(None, out_epcb2)
 
     # Re-parse & post-audit
     after_doc = parse_epcb2(out_epcb2)
@@ -1422,6 +1395,12 @@ def execute_board_reshape(
                 import time as _t_erc
                 _t_erc.sleep(2.0)
                 erc_res = cli.run_native_erc(open_candidates[0], headless=True)
+            if erc_res.ran and (erc_res.error_count > 0 or erc_res.warning_count > 0) and patched_esch_files:
+                from .sch_erc_cleaner import repair_schematic_erc_with_cli
+
+                erc_res = repair_schematic_erc_with_cli(
+                    cli, open_candidates[0], patched_esch_files, out_epcb2, erc_res
+                )
             native_erc_dict = erc_res.to_dict()
             has_sch_mutations = bool(patched_esch_files) and any(
                 it.get("execution_mode") in ("sch_primitive_patch", "gpio_remap", "bom_3way_sync")
@@ -1434,6 +1413,9 @@ def execute_board_reshape(
                 save_after_rebuild=True,
                 sync_from_sch=has_sch_mutations,
             )
+            for esch_f in patched_esch_files:
+                sanitize_v3_schema_files(esch_f, None)
+            sanitize_v3_schema_files(None, out_epcb2)
             native_drc_dict = {
                 "ran": drc_res.ran,
                 "passed": drc_res.passed,

@@ -44,7 +44,8 @@ from .thermal_mcad import audit_board_thermals, classify_thermal_package, comput
 EPS0_PF_PER_MM = 0.008854187817
 VALID_DFM_THERMAL_ACTIONS: tuple[str, ...] = (
     "antipad", "thermal_vias", "thermal_relief", "polarity_silkscreen",
-    "unused_opamp_follower", "virtual_gnd_dummy_load", "power_input_protection",
+    "relocate_via_in_pad", "gnd_stitching", "solder_mask_bridge", "floating_via",
+    "custom_rule_binding", "port_silkscreen", "unused_opamp_follower", "virtual_gnd_dummy_load", "power_input_protection",
 )
 DEFAULT_DFM_THERMAL_ACTIONS: tuple[str, ...] = ("antipad", "thermal_vias", "thermal_relief", "polarity_silkscreen")
 _RF_CONN_KEYWORDS = ("SMA", "IPEX", "U.FL", "UFL", "COAX", "RF_CONN", "BNC", "MMCX", "MCX", "ANTENNA", "CHIP_ANT")
@@ -702,29 +703,49 @@ def apply_smd_thermal_relief(
     }
 
 
+def _shorten_rail_tok(raw_net: str) -> str:
+    s = (raw_net or "").strip()
+    m = re.match(r"^[+\-]?(\d+(?:\.\d+)?\s*V\d*)", s, re.IGNORECASE)
+    if m:
+        vtok = re.sub(r"\s+", "", m.group(1)).upper()
+        return f"-{vtok}" if s.startswith("-") else f"+{vtok}"
+    if not s or s.startswith("$1N"):
+        return "+"
+    if is_positive_power_rail(s):
+        return s if s.startswith(("+", "-")) else (f"+{s}" if re.match(r"^\d", s) else s)
+    return "+"
+
+
 def _derive_interface_silk_label(doc: PcbDocument, comp: ComponentPrimitive) -> str | None:
     des_u = (comp.designator or "").strip().upper()
     name_u = f"{comp.attrs.get('DeviceName', '')} {comp.attrs.get('Value', '')} {comp.attrs.get('FootprintName', '')}".upper()
-    nets = [p.net_name.strip() for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id) and p.net_name and p.net_name.strip()]
+    comp_pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id) and p.net_name and p.net_name.strip()]
+    nets = [p.net_name.strip() for p in comp_pads]
     if not nets:
         return None
     has_gnd = any(is_ground_net_name(n) for n in nets)
     non_gnd = [n for n in nets if not is_ground_net_name(n)]
     non_gnd_u = [n.upper() for n in non_gnd]
 
-    if des_u.startswith(("ANT", "SMA")) or any(k in name_u for k in _RF_CONN_KEYWORDS) or any(re.search(r"(?:^|_)(?:RF|ANT|LORA|WIFI|BLE)", nu) for nu in non_gnd_u):
+    if des_u.startswith(("ANT", "SMA")) or any(k in name_u for k in _RF_CONN_KEYWORDS) or any(re.search(r"(?:^|_)(?:RF|ANT|LORA|WIFI|BLE|LO|IF)(?:$|_|\d)", nu) for nu in non_gnd_u):
+        if any(re.search(r"(?:^|_)LO(?:$|_|\d)", nu) for nu in non_gnd_u):
+            return "LO 50R"
+        if any(re.search(r"(?:^|_)IF(?:$|_|\d)", nu) for nu in non_gnd_u):
+            return "IF 50R"
         if any("TX" in nu or "OUT" in nu for nu in non_gnd_u):
             return "RF OUT"
         if any("RX" in nu or "IN" in nu for nu in non_gnd_u):
             return "RF IN"
         return "ANT" if (des_u.startswith("ANT") or "ANT" in name_u) else "RF 50R"
 
+    if len(comp_pads) == 2 and has_gnd and len(non_gnd) == 1:
+        gp = next(p for p in comp_pads if is_ground_net_name(p.net_name))
+        pp = next(p for p in comp_pads if not is_ground_net_name(p.net_name))
+        ptok = _shorten_rail_tok(pp.net_name)
+        return f"GND / {ptok}" if gp.center_x <= pp.center_x else f"{ptok} / GND"
+
     pos_rails = [n for n in non_gnd if is_positive_power_rail(n)]
-    rail_lbl = ""
-    if pos_rails:
-        rail_lbl = pos_rails[0].strip()
-        if not rail_lbl.startswith(("+", "-")) and re.match(r"^\d", rail_lbl):
-            rail_lbl = f"+{rail_lbl}"
+    rail_lbl = _shorten_rail_tok(pos_rails[0]) if pos_rails else ""
     if pos_rails and (len(set(non_gnd_u)) == 1 or des_u.startswith(("DC", "PWR", "BAT", "VIN")) or "DC_JACK" in name_u or "POWER" in name_u):
         return f"{rail_lbl} / GND" if has_gnd else rail_lbl
 
@@ -748,7 +769,24 @@ def _derive_interface_silk_label(doc: PcbDocument, comp: ComponentPrimitive) -> 
         return bus_lbl
     if len(set(nets)) <= 4 and pos_rails and has_gnd:
         return f"{rail_lbl} GND"
+    if len(set(nets)) == 2 and has_gnd and len(non_gnd) == 1:
+        return f"{rail_lbl} / GND" if rail_lbl else "+ / GND"
     return None
+
+
+def _derive_interface_pin_labels(doc: PcbDocument, comp: ComponentPrimitive) -> list[tuple[str, PadPrimitive | None]]:
+    lbl = _derive_interface_silk_label(doc, comp)
+    if lbl in ("ANT", "RF 50R", "RF OUT", "RF IN", "LO 50R", "IF 50R"):
+        return [(lbl, None)]
+    comp_pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id) and p.net_name and p.net_name.strip()]
+    if len(comp_pads) == 2:
+        g_pads = [p for p in comp_pads if is_ground_net_name(p.net_name)]
+        p_pads = [p for p in comp_pads if not is_ground_net_name(p.net_name)]
+        if len(g_pads) == 1 and len(p_pads) == 1:
+            gp, pp = g_pads[0], p_pads[0]
+            if abs(pp.center_y - gp.center_y) > abs(pp.center_x - gp.center_x):
+                return [(_shorten_rail_tok(pp.net_name), pp), ("GND", gp)]
+    return [(lbl, None)] if lbl else []
 
 
 def _string_text_polygon(x: float, y: float, text: str, font_size_mil: float, stroke_width_mil: float, angle_deg: float = 0.0) -> Polygon:
@@ -762,7 +800,7 @@ def _string_text_polygon(x: float, y: float, text: str, font_size_mil: float, st
 def _is_interface_component(comp: ComponentPrimitive, role: str) -> bool:
     des_u = (comp.designator or "").strip().upper()
     name_u = f"{comp.attrs.get('DeviceName', '')} {comp.attrs.get('Value', '')}".upper()
-    return role in ("connector", "antenna") or des_u.startswith(("DC", "J", "P", "CN", "H", "CON", "ANT", "SMA", "USB")) or any(k in name_u for k in ("JACK", "SMA", "ANTENNA", "USB", "HEADER", "CONN"))
+    return role in ("connector", "antenna") or des_u.startswith(("DC", "J", "P", "CN", "H", "CON", "ANT", "SMA", "USB", "TB", "PWR", "VIN", "BAT")) or any(k in name_u for k in ("JACK", "SMA", "ANTENNA", "USB", "HEADER", "CONN"))
 
 
 def apply_interface_polarity_silkscreen(
@@ -772,7 +810,7 @@ def apply_interface_polarity_silkscreen(
 ) -> dict[str, Any]:
     """Place collision-safe EasyEDA Pro V3 `STRING` polarity/function silkscreen labels near board-edge interfaces."""
     bpoly = build_board_outline_polygon(doc)
-    safe_board = safe_inset_board_polygon(bpoly, 15.0) if (bpoly is not None and not bpoly.is_empty) else None
+    safe_board = safe_inset_board_polygon(bpoly, 10.0) if (bpoly is not None and not bpoly.is_empty) else None
     comp_pins = {cid: dict(doc.component_pin_nets.get(cid, {})) for cid in doc.components}
     roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
     des_filter = {d.strip().upper() for d in (target_designators or []) if d and d.strip()}
@@ -803,66 +841,73 @@ def apply_interface_polarity_silkscreen(
         des = (comp.designator or comp.id).strip()
         if (des_filter and des.upper() not in des_filter) or (not des_filter and not _is_interface_component(comp, roles.get(comp.id, "other"))):
             continue
-        label_text = _derive_interface_silk_label(doc, comp)
-        if not label_text:
+        pin_labels = _derive_interface_pin_labels(doc, comp)
+        if not pin_labels:
             continue
         silk_layer, cbody = (4 if comp.layer_id == 2 else 3), comp_bodies[comp.id]
-        norm_lbl = re.sub(r"\s+", "", label_text.upper())
-        if any((re.sub(r"\s+", "", ex_t) == norm_lbl or norm_lbl in re.sub(r"\s+", "", ex_t)) and ex_p.distance(cbody) <= 180.0 for ex_t, ex_p in existing_strings[silk_layer]):
-            skipped_labels.append({"designator": des, "label": label_text, "reason": "already_labeled"})
-            continue
-
         cb0, cb1, cb2, cb3 = cbody.bounds
-        cx, cy = 0.5 * (cb0 + cb2), 0.5 * (cb1 + cb3)
-        lw = max(font_size_mil * 0.80, len(label_text) * font_size_mil * 0.78) + stroke_width_mil
-        lh = font_size_mil * 1.05 + stroke_width_mil * 0.5
-        cands = [
-            pt for ring in (18.0, 28.0, 42.0, 60.0, 82.0, 110.0, 145.0) for pt in (
-                (round(cx - 0.5 * lw, 2), round(cb3 + ring, 2), 0.0), (round(cx - 0.5 * lw, 2), round(cb1 - ring - lh, 2), 0.0),
-                (round(cb2 + ring, 2), round(cy - 0.5 * lh, 2), 0.0), (round(cb0 - ring - lw, 2), round(cy - 0.5 * lh, 2), 0.0),
-                (round(cb0, 2), round(cb3 + ring, 2), 0.0), (round(cb2 - lw, 2), round(cb3 + ring, 2), 0.0),
-                (round(cb0, 2), round(cb1 - ring - lh, 2), 0.0), (round(cb2 - lw, 2), round(cb1 - ring - lh, 2), 0.0),
-            )
-        ] + [pt for ring in (18.0, 32.0, 52.0, 80.0) for pt in ((round(cb2 + ring + lh, 2), round(cy - 0.5 * lw, 2), 90.0), (round(cb0 - ring, 2), round(cy - 0.5 * lw, 2), 90.0))]
+        for label_text, anchor_pad in pin_labels:
+            anchor_geom = pad_to_geometry(anchor_pad) if anchor_pad is not None else cbody
+            cx, cy = (anchor_pad.center_x, anchor_pad.center_y) if anchor_pad is not None else (0.5 * (cb0 + cb2), 0.5 * (cb1 + cb3))
+            ab0, ab1, ab2, ab3 = anchor_geom.bounds if anchor_pad is not None else (cb0, cb1, cb2, cb3)
+            from .rf_board_polish import has_existing_port_silkscreen_label
 
-        silk_u = unary_union([g.buffer(8.0) for g in existing_silk[silk_layer]] or [Polygon()])
-        chosen: tuple[float, float, float, Polygon] | None = None
-        for strict_body in (True, False):
-            best_cost: float | None = None
-            for px, py, ang in cands:
-                poly = _string_text_polygon(px, py, label_text, font_size_mil, stroke_width_mil, ang)
-                if (safe_board is not None and not safe_board.contains(poly)) or (not pad_obs[silk_layer].is_empty and poly.intersects(pad_obs[silk_layer])):
-                    continue
-                if (not via_obs.is_empty and poly.intersects(via_obs)) or (not silk_u.is_empty and poly.intersects(silk_u)) or (strict_body and not body_obs[silk_layer].is_empty and poly.intersects(body_obs[silk_layer])):
-                    continue
-                cost = float(poly.distance(cbody)) + (25.0 if ang != 0.0 else 0.0)
-                if best_cost is None or cost < best_cost:
-                    best_cost, chosen = cost, (px, py, ang, poly)
-            if chosen is not None:
-                break
+            norm_lbl = re.sub(r"\s+", "", label_text.upper())
+            if has_existing_port_silkscreen_label(existing_strings[silk_layer], anchor_geom, norm_lbl, anchor_pad is not None):
+                skipped_labels.append({"designator": des, "label": label_text, "reason": "already_labeled"})
+                continue
 
-        if chosen is None:
-            warnings_out.append(f"No collision-free silkscreen slot for `{des}` label `{label_text}`.")
-            skipped_labels.append({"designator": des, "label": label_text, "reason": "no_collision_free_slot"})
-            continue
+            base_fs = min(float(font_size_mil), 32.0) if (anchor_pad is not None or "/" in label_text) else float(font_size_mil)
+            silk_u = unary_union([g.buffer(8.0) for g in existing_silk[silk_layer]] or [Polygon()])
+            chosen: tuple[float, float, float, float, Polygon] | None = None
+            for fs_try, pad_relax, strict_body in ((base_fs, False, True), (base_fs, False, False), (min(base_fs, 26.0), True, False), (min(base_fs, 22.0), True, False)):
+                lw = max(fs_try * 0.80, len(label_text) * fs_try * 0.78) + stroke_width_mil
+                lh = fs_try * 1.05 + stroke_width_mil * 0.5
+                rings = (8.0, 14.0, 22.0, 32.0, 44.0, 62.0, 90.0, 125.0, 155.0) if (anchor_pad is not None or "/" in label_text) else (18.0, 28.0, 42.0, 60.0, 82.0, 110.0, 145.0)
+                cands = [
+                    pt for ring in rings for pt in (
+                        (round(cx - 0.5 * lw, 2), round(ab3 + ring, 2), 0.0), (round(cx - 0.5 * lw, 2), round(ab1 - ring - lh, 2), 0.0),
+                        (round(ab2 + ring, 2), round(cy - 0.5 * lh, 2), 0.0), (round(ab0 - ring - lw, 2), round(cy - 0.5 * lh, 2), 0.0),
+                        (round(ab0, 2), round(ab3 + ring, 2), 0.0), (round(ab2 - lw, 2), round(ab3 + ring, 2), 0.0),
+                        (round(ab0, 2), round(ab1 - ring - lh, 2), 0.0), (round(ab2 - lw, 2), round(ab1 - ring - lh, 2), 0.0),
+                    )
+                ] + [pt for ring in (12.0, 24.0, 40.0, 65.0) for pt in ((round(ab2 + ring + lh, 2), round(cy - 0.5 * lw, 2), 90.0), (round(ab0 - ring, 2), round(cy - 0.5 * lw, 2), 90.0))]
+                pobs = pad_obs[silk_layer] if not pad_relax else unary_union([pad_to_geometry(p).buffer(3.2) for p in doc.pads.values() if p.layer_id in (1 if silk_layer == 3 else 2, 12)] or [Polygon()])
+                best_cost: float | None = None
+                for px, py, ang in cands:
+                    poly = _string_text_polygon(px, py, label_text, fs_try, stroke_width_mil, ang)
+                    if (safe_board is not None and not safe_board.contains(poly)) or (not pobs.is_empty and poly.intersects(pobs)):
+                        continue
+                    if (not via_obs.is_empty and poly.intersects(via_obs)) or (not silk_u.is_empty and poly.intersects(silk_u)) or (strict_body and not body_obs[silk_layer].is_empty and poly.intersects(body_obs[silk_layer])):
+                        continue
+                    cost = float(poly.distance(anchor_geom)) + (25.0 if ang != 0.0 else 0.0)
+                    if best_cost is None or cost < best_cost:
+                        best_cost, chosen = cost, (px, py, ang, fs_try, poly)
+                if chosen is not None:
+                    break
 
-        lx, ly, lang, lpoly = chosen
-        rec_id = ""
-        payload = {
-            "partitionId": "", "groupId": 0, "layerId": silk_layer, "x": round(lx, 4), "y": round(ly, 4),
-            "text": label_text, "fontFamily": "黑体" if any(ord(ch) > 127 for ch in label_text) else "default",
-            "fontSize": round(float(font_size_mil), 4), "strokeWidth": round(float(stroke_width_mil), 4),
-            "bold": 0, "italic": 0, "origin": "LEFT_BOTTOM", "angle": round(lang, 4), "reverse": False,
-            "expansion": 0, "mirror": silk_layer == 4, "locked": False, "zIndex": -1, "specialColor": None,
-        }
-        if not dry_run:
-            rec_id, t_val = patcher._new_id(), patcher._alloc_ticket()
-            patcher._pending_lines.append(patcher._format_record("STRING", rec_id, t_val, payload))
-            doc.compacted_records[("STRING", rec_id)] = RawRecord("PCB", doc.doc_uuid, doc.client, "STRING", rec_id, t_val, payload, -1)
+            if chosen is None:
+                warnings_out.append(f"No collision-free silkscreen slot for `{des}` label `{label_text}`.")
+                skipped_labels.append({"designator": des, "label": label_text, "reason": "no_collision_free_slot"})
+                continue
 
-        existing_silk[silk_layer].append(lpoly)
-        existing_strings[silk_layer].append((label_text.upper(), lpoly))
-        added_labels.append({"record_id": rec_id, "designator": des, "text": label_text, "layer_id": silk_layer, "x_mil": round(lx, 2), "y_mil": round(ly, 2), "angle_deg": round(lang, 1), "font_size_mil": round(float(font_size_mil), 1)})
+            lx, ly, lang, eff_fs, lpoly = chosen
+            rec_id = ""
+            payload = {
+                "partitionId": "", "groupId": 0, "layerId": silk_layer, "x": round(lx, 4), "y": round(ly, 4),
+                "text": label_text, "fontFamily": "黑体" if any(ord(ch) > 127 for ch in label_text) else "default",
+                "fontSize": round(eff_fs, 4), "strokeWidth": round(float(stroke_width_mil), 4),
+                "bold": 0, "italic": 0, "origin": "LEFT_BOTTOM", "angle": round(lang, 4), "reverse": False,
+                "expansion": 0, "mirror": silk_layer == 4, "locked": False, "zIndex": -1, "specialColor": None,
+            }
+            if not dry_run:
+                rec_id, t_val = patcher._new_id(), patcher._alloc_ticket()
+                patcher._pending_lines.append(patcher._format_record("STRING", rec_id, t_val, payload))
+                doc.compacted_records[("STRING", rec_id)] = RawRecord("PCB", doc.doc_uuid, doc.client, "STRING", rec_id, t_val, payload, -1)
+
+            existing_silk[silk_layer].append(lpoly)
+            existing_strings[silk_layer].append((label_text.upper(), lpoly))
+            added_labels.append({"record_id": rec_id, "designator": des, "text": label_text, "layer_id": silk_layer, "x_mil": round(lx, 2), "y_mil": round(ly, 2), "angle_deg": round(lang, 1), "font_size_mil": round(eff_fs, 1)})
 
     return {"applied": (not dry_run) and bool(added_labels), "dry_run": dry_run, "labels_added": len(added_labels), "labels": added_labels, "skipped": skipped_labels, "warnings": warnings_out}
 
@@ -1016,6 +1061,17 @@ def _run_dfm_actions(
             if not any((c := _find_component_by_designator(doc, d)) is not None and _is_interface_component(c, classify_component_role(doc, c.id, comp_pins)) for d in target_designators):
                 silk_targets = None
         results["polarity_silkscreen"] = apply_interface_polarity_silkscreen(doc, patcher, target_designators=silk_targets, dry_run=dry_run)
+    if "relocate_via_in_pad" in eff_actions:
+        from .pour_cleanup import relocate_unplugged_vias_in_smd_pads
+        results["relocate_via_in_pad"] = relocate_unplugged_vias_in_smd_pads(doc, patcher, target_designators=target_designators, dry_run=dry_run)
+    if "gnd_stitching" in eff_actions and not dry_run:
+        from .bom_reconcile import add_collision_free_gnd_stitching_vias
+        results["gnd_stitching"] = add_collision_free_gnd_stitching_vias(doc, patcher)
+    if any(k in eff_actions for k in ("solder_mask_bridge", "floating_via", "custom_rule_binding", "port_silkscreen")):
+        from . import rf_board_polish as _rbp
+        for ak, fn in (("solder_mask_bridge", _rbp.clean_bridging_solder_mask_openings), ("floating_via", _rbp.clean_or_assign_floating_vias), ("custom_rule_binding", _rbp.reconcile_asymmetric_custom_rules), ("port_silkscreen", _rbp.relocate_misplaced_port_strings)):
+            if ak in eff_actions:
+                results[ak] = fn(doc, patcher, dry_run=dry_run)
     if "unused_opamp_follower" in eff_actions:
         if opamp_follower_spec:
             results["unused_opamp_follower"] = apply_unused_opamp_voltage_follower(

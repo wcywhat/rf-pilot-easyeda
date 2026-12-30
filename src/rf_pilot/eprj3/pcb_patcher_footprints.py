@@ -31,7 +31,89 @@ class _PassiveAndIcPatcherMixin:
                 return code
         return "0603"
 
-    def _ensure_passive_footprint(self, pkg_norm: str, footprint_uuid: str | None = None) -> tuple[str, dict[str, tuple[str, float, dict[str, Any]]]]:
+    def _find_reusable_project_footprint(
+        self,
+        pkg_norm: str,
+        lcsc_id: str,
+        polarity_role: str = "",
+        role: str = "",
+    ) -> tuple[str, str, dict[str, tuple[str, float, dict[str, Any]]]] | None:
+        """Reuse an existing project FOOTPRINT when LCSC ID or canonical 2-pin SMD package matches."""
+        pol = (polarity_role or "").strip().lower()
+        is_pol = pol in ("led", "diode", "zener")
+        lcsc_u = (lcsc_id or "").strip().upper()
+        pkg_u = (pkg_norm or "").strip().upper()
+        role_u = (role or "").strip().lower()
+
+        def _extract_2pin_specs(fp_u: str, comp_obj: ComponentPrimitive) -> dict[str, tuple[str, float, dict[str, Any]]] | None:
+            eids = self.doc.footprint_pad_eids.get(fp_u) or {}
+            if set(eids.keys()) != {"1", "2"}:
+                return None
+            pads = {p.num: p for p in self.doc.pads.values() if pad_belongs_to_comp_id(p.id, comp_obj.id)}
+            p1, p2 = pads.get("1"), pads.get("2")
+            if p1 is None or p2 is None:
+                return None
+            rad = math.radians(-float(comp_obj.angle or 0.0))
+            ca, sa = math.cos(rad), math.sin(rad)
+            lx1 = (p1.center_x - comp_obj.x) * ca - (p1.center_y - comp_obj.y) * sa
+            ly1 = (p1.center_x - comp_obj.x) * sa + (p1.center_y - comp_obj.y) * ca
+            lx2 = (p2.center_x - comp_obj.x) * ca - (p2.center_y - comp_obj.y) * sa
+            ly2 = (p2.center_x - comp_obj.x) * sa + (p2.center_y - comp_obj.y) * ca
+            if abs(ly1) > 2.5 or abs(ly2) > 2.5 or lx1 >= -5.0 or lx2 <= 5.0:
+                return None
+            dp1 = dict(p1.default_pad) if p1.default_pad else {"padType": "RECT", "width": 31.496, "height": 35.433, "radius": 0}
+            dp2 = dict(p2.default_pad) if p2.default_pad else {"padType": "RECT", "width": 31.496, "height": 35.433, "radius": 0}
+            return {
+                "1": (eids["1"], round(lx1, 3), dp1),
+                "2": (eids["2"], round(lx2, 3), dp2),
+            }
+
+        # 1) Exact LCSC ID match (even for polarized or non-standard parts)
+        if lcsc_u:
+            for comp_obj in self.doc.components.values():
+                sp = str(comp_obj.attrs.get("Supplier Part") or "").strip().upper()
+                fp_u = str(comp_obj.attrs.get("Footprint") or "").strip()
+                if sp == lcsc_u and fp_u in self.doc.footprint_uuids:
+                    specs = _extract_2pin_specs(fp_u, comp_obj)
+                    if specs is not None:
+                        fp_name = str(comp_obj.attrs.get("FootprintName") or pkg_u)
+                        return fp_u, fp_name, specs
+
+        # 2) Canonical non-polarized 2-pin SMD package reuse (avoids BOM_FOOTPRINT_INCONSISTENCY)
+        if not is_pol and pkg_u in ("0402", "0603", "0805", "1206"):
+            pref_pfx = "C" if role_u.startswith("cap") else ("R" if role_u.startswith(("res", "ferrite", "fb")) else "")
+            cands: list[tuple[int, str, str, dict[str, tuple[str, float, dict[str, Any]]]]] = []
+            for comp_obj in self.doc.components.values():
+                fp_u = str(comp_obj.attrs.get("Footprint") or "").strip()
+                if fp_u not in self.doc.footprint_uuids:
+                    continue
+                fp_name = str(comp_obj.attrs.get("FootprintName") or "").strip()
+                sup_fp = str(comp_obj.attrs.get("Supplier Footprint") or "").strip().upper()
+                if pkg_u not in fp_name.upper() and pkg_u != sup_fp:
+                    continue
+                specs = _extract_2pin_specs(fp_u, comp_obj)
+                if specs is None:
+                    continue
+                score = 0
+                if pref_pfx and fp_name.upper().startswith(pref_pfx):
+                    score = 2
+                elif fp_name.upper() in (pkg_u, f"SMD_{pkg_u}"):
+                    score = 1
+                cands.append((score, fp_u, fp_name or f"SMD_{pkg_u}", specs))
+            if cands:
+                cands.sort(key=lambda t: (-t[0], t[1]))
+                _, fp_u, fp_name, specs = cands[0]
+                return fp_u, fp_name, specs
+        return None
+
+    def _ensure_passive_footprint(
+        self,
+        pkg_norm: str,
+        footprint_uuid: str | None = None,
+        polarity_role: str = "",
+        lcsc_id: str = "",
+        role: str = "",
+    ) -> tuple[str, dict[str, tuple[str, float, dict[str, Any]]]]:
         dims_map = {
             "0402": (17.717, 19.685, 21.26, 39.37, 19.685),
             "0603": (31.496, 31.496, 35.433, 62.992, 31.496),
@@ -39,6 +121,20 @@ class _PassiveAndIcPatcherMixin:
             "1206": (62.992, 43.307, 62.992, 125.984, 62.992),
         }
         pad_cx, pad_w, pad_h, body_w, body_h = dims_map.get(pkg_norm, dims_map["0603"])
+        pol = (polarity_role or "").strip().lower()
+        is_pol = pol in ("led", "diode", "zener")
+        cache_key = f"{pkg_norm}_{pol}" if is_pol else pkg_norm
+
+        if footprint_uuid is None:
+            reused = self._find_reusable_project_footprint(pkg_norm, lcsc_id=lcsc_id, polarity_role=polarity_role, role=role)
+            if reused is not None:
+                fp_u, fp_name, specs = reused
+                fp_titles = getattr(self, "_fp_titles", None)
+                if fp_titles is None:
+                    fp_titles = {}
+                    self._fp_titles = fp_titles
+                fp_titles[fp_u] = fp_name
+                return fp_u, specs
 
         if footprint_uuid and footprint_uuid in self.doc.footprint_uuids and footprint_uuid in self.doc.footprint_pad_eids:
             eids = self.doc.footprint_pad_eids[footprint_uuid]
@@ -49,8 +145,8 @@ class _PassiveAndIcPatcherMixin:
                 "2": (e2, pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
             }
 
-        if footprint_uuid is None and pkg_norm in self._std_fp_uuids:
-            fp_uuid = self._std_fp_uuids[pkg_norm]
+        if footprint_uuid is None and cache_key in self._std_fp_uuids:
+            fp_uuid = self._std_fp_uuids[cache_key]
             return fp_uuid, {
                 "1": ("e1", -pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
                 "2": ("e2", pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
@@ -58,7 +154,7 @@ class _PassiveAndIcPatcherMixin:
 
         fp_uuid = footprint_uuid or self._new_id()
         if ("FOOTPRINT", fp_uuid) not in self._added_lib_uuids and fp_uuid not in self.doc.footprint_uuids:
-            fp_title = f"SMD_{pkg_norm}"
+            fp_title = f"{pol.upper()}_{pkg_norm}" if is_pol else f"SMD_{pkg_norm}"
             dp1 = {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}
             dp2 = {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}
             fp_layers = [
@@ -163,6 +259,19 @@ class _PassiveAndIcPatcherMixin:
                 )
             )
             tk += 1
+            if is_pol:
+                # Top Silkscreen (layerId=3) Pin-1 Cathode bar outside Pad 1 + U-bracket around cathode
+                kx = round(-(pad_cx + pad_w * 0.5 + 7.0), 3)
+                ky = round(max(pad_h * 0.5 + 4.0, hy + 4.0), 3)
+                blk.append(
+                    self._format_record(
+                        "POLY",
+                        "e4",
+                        tk,
+                        {"groupId": 0, "netName": "", "layerId": 3, "width": 6, "path": [-pad_cx, -ky, "L", kx, -ky, kx, ky, -pad_cx, ky], "locked": False, "zIndex": tk, "polyType": "NORMAL"},
+                    )
+                )
+                tk += 1
             for akey, aval in (("Footprint", fp_title), ("Designator", "U?")):
                 blk.append(
                     self._format_record(
@@ -183,13 +292,23 @@ class _PassiveAndIcPatcherMixin:
             )
             self._pending_lib_blocks.append(("FOOTPRINT", fp_uuid, blk))
             self._added_lib_uuids.add(("FOOTPRINT", fp_uuid))
+            gen_fps = getattr(self, "_generated_fp_blocks", None)
+            if gen_fps is None:
+                gen_fps = {}
+                self._generated_fp_blocks = gen_fps
+            gen_fps[fp_uuid] = list(blk)
+            fp_titles = getattr(self, "_fp_titles", None)
+            if fp_titles is None:
+                fp_titles = {}
+                self._fp_titles = fp_titles
+            fp_titles[fp_uuid] = fp_title
             self.doc.footprint_uuids.add(fp_uuid)
             self.doc.footprint_pad_eids[fp_uuid] = {"1": "e1", "2": "e2"}
             self.doc.footprint_pad_bboxes[fp_uuid] = (-pad_cx, 0.0, pad_cx, 0.0)
             self.doc.footprint_body_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
             self.doc.footprint_shape_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
             if footprint_uuid is None:
-                self._std_fp_uuids[pkg_norm] = fp_uuid
+                self._std_fp_uuids[cache_key] = fp_uuid
 
         return fp_uuid, {
             "1": ("e1", -pad_cx, {"padType": "RECT", "width": pad_w, "height": pad_h, "radius": 0}),
@@ -274,10 +393,15 @@ class _PassiveAndIcPatcherMixin:
         angle: float = 0.0,
         layer_id: int = 1,
         manufacturer: str = "",
+        polarity_role: str = "",
+        role: str = "",
     ) -> dict[str, Any]:
         """Append FOOTPRINT (if needed) + COMPONENT + PAD_NET (pins 1/2) on PCB."""
         pkg_norm = self._normalize_smd_package(package)
-        fp_uuid, pad_specs = self._ensure_passive_footprint(pkg_norm, footprint_uuid=footprint_uuid)
+        eff_pol = polarity_role or ("led" if re.match(r"^(?:LED|D)\d", designator.strip().upper()) else "")
+        fp_uuid, pad_specs = self._ensure_passive_footprint(
+            pkg_norm, footprint_uuid=footprint_uuid, polarity_role=eff_pol, lcsc_id=lcsc_id, role=role
+        )
         if x is None or y is None:
             px, py = self.find_free_placement(layer_id=layer_id)
         else:
@@ -346,6 +470,7 @@ class _PassiveAndIcPatcherMixin:
             self._format_record("PAD_NET", pn2_id, self._alloc_ticket(), {"partitionId": "", "padNet": net_b, "padLen": None, "propagationDelay": None, "attrsMap": {}})
         )
 
+        fp_titles = getattr(self, "_fp_titles", {})
         comp_attrs: dict[str, Any] = {
             "Designator": designator,
             "Value": value,
@@ -355,6 +480,8 @@ class _PassiveAndIcPatcherMixin:
             "DeviceName": json.dumps({"name": mpn or value or designator, "source": "", "uuid": dev_uuid}, separators=(",", ":"), ensure_ascii=False),
             "Supplier Footprint": pkg_norm,
         }
+        if fp_uuid in fp_titles:
+            comp_attrs["FootprintName"] = fp_titles[fp_uuid]
         if lcsc_id:
             comp_attrs["Supplier Part"] = lcsc_id
             comp_attrs["Supplier"] = "LCSC"
@@ -464,11 +591,13 @@ class _PassiveAndIcPatcherMixin:
             )
             pad_ids.append(wid)
 
+        gen_fps = getattr(self, "_generated_fp_blocks", {})
         return {
             "component_id": comp_id,
             "designator": designator,
             "unique_id": uid_val,
             "footprint_uuid": fp_uuid,
+            "footprint_lines": gen_fps.get(fp_uuid),
             "device_uuid": dev_uuid,
             "x": px,
             "y": py,
@@ -607,9 +736,15 @@ class _PassiveAndIcPatcherMixin:
             ], (210.0, 195.0))
         if "SMA" in u or "SMB" in u or "SOD-123" in u or "DO-214" in u:
             return ([
-                ("1", -78.0, 0.0, 60.0, 82.0, 0.0),
-                ("2", 78.0, 0.0, 60.0, 82.0, 0.0),
-            ], (200.0, 110.0))
+                ("1", -66.6, 0.0, 38.0, 46.0, 0.0),
+                ("2", 66.6, 0.0, 38.0, 46.0, 0.0),
+            ], (190.0, 100.0))
+        if "3296" in u or "POT" in u or "TRIM" in u:
+            return ([
+                ("1", 0.0, 98.425, 60.0, 60.0, 35.433),
+                ("2", 0.0, 0.0, 60.0, 60.0, 35.433),
+                ("3", 0.0, -98.425, 60.0, 60.0, 35.433),
+            ], (190.0, 375.0))
         if "HDR" in u or "TERM" in u or "CON" in u or "KF" in u or "XH" in u or "OLED" in u or "PIN" in u:
             # 2.54mm (100 mil) through-hole header/terminal block (arbitrary N pins)
             n = max(2, pin_count)
@@ -740,8 +875,26 @@ class _PassiveAndIcPatcherMixin:
 
         hx, hy = round(body_w / 2.0, 3), round(body_h / 2.0, 3)
         blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 48, "width": 2, "path": [-hx, -hy, "L", -hx, hy, hx, hy, hx, -hy, -hx, -hy], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
+        tk += 1
+        # Add Top Silkscreen (layerId=3) Pin-1 / Cathode polarity bar cleanly outside pads
+        if pad_meta:
+            _, p1_num, p1_x, p1_y, p1_dp, _, _ = pad_meta[0]
+            pkg_u = (package or "").upper()
+            if any(k in pkg_u for k in ("SOD", "SMA", "SMB", "DO-214", "LED", "DIODE", "ZENER")):
+                kx = round(p1_x - float(p1_dp.get("width", 40.0)) * 0.5 - 8.0, 3)
+                ky = round(max(float(p1_dp.get("height", 46.0)) * 0.5 + 6.0, hy * 0.7), 3)
+                blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 3, "width": 6, "path": [p1_x, -ky, "L", kx, -ky, kx, ky, p1_x, ky], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
+            else:
+                mx = round(p1_x - float(p1_dp.get("width", 24.0)) * 0.5 - 10.0, 3)
+                my = round(p1_y, 3)
+                blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 3, "width": 8, "path": [mx - 3.0, my - 3.0, "L", mx + 3.0, my - 3.0, mx + 3.0, my + 3.0, mx - 3.0, my + 3.0, mx - 3.0, my - 3.0], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
         self._pending_lib_blocks.append(("FOOTPRINT", fp_uuid, blk))
         self._added_lib_uuids.add(("FOOTPRINT", fp_uuid))
+        gen_fps = getattr(self, "_generated_fp_blocks", None)
+        if gen_fps is None:
+            gen_fps = {}
+            self._generated_fp_blocks = gen_fps
+        gen_fps[fp_uuid] = list(blk)
         self.doc.footprint_uuids.add(fp_uuid)
         self.doc.footprint_pad_eids[fp_uuid] = {pnum: peid for peid, pnum, *_ in pad_meta}
         self.doc.footprint_body_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
@@ -779,6 +932,7 @@ class _PassiveAndIcPatcherMixin:
         comp_ticket = self._alloc_ticket()
         comp_attrs: dict[str, Any] = {
             "Designator": designator, "Value": value, "Footprint": fp_uuid,
+            "FootprintName": fp_title,
             "Device": dev_uuid,
             "DeviceName": json.dumps({"name": mpn or value or designator, "source": "", "uuid": dev_uuid}, separators=(",", ":"), ensure_ascii=False),
             "Unique ID": uid_val, "Supplier": "LCSC",
@@ -844,5 +998,6 @@ class _PassiveAndIcPatcherMixin:
 
         return {
             "component_id": comp_id, "designator": designator, "unique_id": uid_val,
-            "footprint_uuid": fp_uuid, "device_uuid": dev_uuid, "x": px, "y": py, "pad_ids": pad_ids,
+            "footprint_uuid": fp_uuid, "footprint_lines": list(blk),
+            "device_uuid": dev_uuid, "x": px, "y": py, "pad_ids": pad_ids,
         }

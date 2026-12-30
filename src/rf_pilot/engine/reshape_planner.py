@@ -420,6 +420,279 @@ def _build_preflight_and_rf_items(
                         "adjustable_fields": ["lcsc_id", "value", "mpn"],
                     }
                 )
+            elif f.code == "DUPLICATE_OVERLAPPING_POUR":
+                covered_keys.add(fkey)
+                if not any((it.get("params") or {}).get("op") == "deduplicate_pours" for it in items):
+                    items.append(
+                        {
+                            "tier": "P1_RECOMMENDED",
+                            "domain": "pcb_layout",
+                            "title": "清理重叠冗余铜皮并按板框边界裁剪规范铺铜",
+                            "plain_summary": "检测到同层同网络存在高度重叠或超界铺铜，确认后将保留 1 个主铺铜并清除冗余 POUR/POURED 缓存。",
+                            "finding_codes": ["DUPLICATE_OVERLAPPING_POUR"],
+                            "designators": [],
+                            "nets": [f.net_name] if f.net_name else [],
+                            "automatable": True,
+                            "selected_by_default": True,
+                            "execution_mode": "pcb_pour_reshape",
+                            "params": {"op": "deduplicate_pours", "net": f.net_name or "GND"},
+                            "adjustable_fields": [],
+                        }
+                    )
+            elif f.code == "BOM_VALUE_MPN_MISMATCH" and f.designators:
+                from .bom_reconcile import build_bom_reconciliation_spec
+
+                spec_bom = build_bom_reconciliation_spec(doc, dict(f.metrics or {}), f.designators[0])
+                if spec_bom is not None:
+                    covered_keys.add(fkey)
+                    extra_protected_des.add(f.designators[0].upper())
+                    items.append(
+                        {
+                            "tier": "P1_RECOMMENDED",
+                            "domain": "bom_rlc",
+                            "title": (
+                                f"统一 BOM 料号 {f.designators[0]} 至标称 {spec_bom['new_value']} "
+                                f"({spec_bom['new_mpn']} / {spec_bom['new_lcsc_id']})"
+                            ),
+                            "plain_summary": (
+                                f"器件 {f.designators[0]} 原理图 Value='{spec_bom['new_value']}' 与当前 LCSC 料号 "
+                                f"{spec_bom['old_lcsc_id'] or '未知'} 实值冲突；确认后三端同步替换为匹配料号 {spec_bom['new_lcsc_id']}。"
+                            ),
+                            "finding_codes": [f.code],
+                            "designators": [f.designators[0]],
+                            "nets": [f.net_name] if f.net_name else [],
+                            "automatable": True,
+                            "selected_by_default": True,
+                            "execution_mode": "bom_3way_sync",
+                            "params": {
+                                **spec_bom,
+                                "lcsc_id": spec_bom["new_lcsc_id"],
+                                "mpn": spec_bom["new_mpn"],
+                                "manufacturer": spec_bom["new_manufacturer"],
+                                "value": spec_bom["new_value"],
+                                "reason": f"BOM Value/MPN 冲突自动对账为 {spec_bom['new_lcsc_id']}",
+                            },
+                            "adjustable_fields": ["lcsc_id", "value", "mpn"],
+                        }
+                    )
+            elif f.code == "SCH_ORPHAN_WIRE_GRAPHIC_LINE":
+                covered_keys.add(fkey)
+                if not any((it.get("params") or {}).get("op") == "clean_sch_orphan_wire_graphic_lines" for it in items):
+                    items.append(
+                        {
+                            "tier": "P1_RECOMMENDED",
+                            "domain": "connectivity",
+                            "title": "清理原理图非电气孤立 WIRE 线段 (`LINE` without `WIRE`)",
+                            "plain_summary": "检测到失去 WIRE 主记录的孤立非电气原理图线段（易在图面造成伪连接误导）；确认后安全清除。",
+                            "finding_codes": [f.code],
+                            "designators": list(f.designators),
+                            "nets": [f.net_name] if f.net_name else [],
+                            "automatable": True,
+                            "selected_by_default": True,
+                            "execution_mode": "sch_primitive_patch",
+                            "params": {"op": "clean_sch_orphan_wire_graphic_lines"},
+                            "adjustable_fields": [],
+                        }
+                    )
+            elif f.code == "SPARSE_GND_STITCHING_VIAS":
+                covered_keys.add(fkey)
+                if not any((it.get("params") or {}).get("op") == "gnd_stitching" for it in items):
+                    items.append(
+                        {
+                            "tier": "P1_RECOMMENDED",
+                            "domain": "rf_si_emc",
+                            "title": "补打多层地平面防撞 GND 缝合过孔 (`SPARSE_GND_STITCHING_VIAS`)",
+                            "plain_summary": "多层地铜之间缝合过孔偏稀疏；确认后在避让所有异网络铜皮与焊盘前提下均匀补打 SUTURE GND 过孔。",
+                            "finding_codes": [f.code],
+                            "designators": [],
+                            "nets": ["GND"],
+                            "automatable": True,
+                            "selected_by_default": True,
+                            "execution_mode": "pcb_geometry_fix",
+                            "params": {"op": "gnd_stitching", "min_clearance_mil": 7.5},
+                            "adjustable_fields": ["min_clearance_mil"],
+                        }
+                    )
+            elif f.code == "SOLDER_MASK_OPENING_BRIDGE_RISK":
+                covered_keys.add(fkey)
+                if not any((it.get("params") or {}).get("op") == "solder_mask_bridge" for it in items):
+                    items.append(
+                        {
+                            "tier": "P0_CRITICAL",
+                            "domain": "rf_si_emc",
+                            "title": "清除跨异网络连桥阻焊开窗 (`SOLDER_MASK_OPENING_BRIDGE_RISK`)",
+                            "plain_summary": "检测到手动阻焊开窗暴露相邻异网络铜皮存在桥连风险；确认后移除违规手动开窗图元，保留正常焊盘阻焊。",
+                            "finding_codes": [f.code],
+                            "designators": list(f.designators or []),
+                            "nets": [f.net_name] if f.net_name else [],
+                            "automatable": True,
+                            "selected_by_default": True,
+                            "execution_mode": "pcb_geometry_fix",
+                            "params": {"op": "solder_mask_bridge"},
+                        }
+                    )
+            elif f.code == "FLOATING_UNASSIGNED_VIA":
+                covered_keys.add(fkey)
+                if not any((it.get("params") or {}).get("op") == "floating_via" for it in items):
+                    items.append(
+                        {
+                            "tier": "P0_CRITICAL",
+                            "domain": "rf_si_emc",
+                            "title": "清理或绑定无网络悬浮过孔 (`FLOATING_UNASSIGNED_VIA`)",
+                            "plain_summary": "检测到无网络悬浮过孔；确认后将位于 GND 铜皮且满足安全间距的过孔绑定至 GND，删除冲突或悬浮信号旁过孔。",
+                            "finding_codes": [f.code],
+                            "designators": list(f.designators or []),
+                            "nets": [f.net_name] if f.net_name else [],
+                            "automatable": True,
+                            "selected_by_default": True,
+                            "execution_mode": "pcb_geometry_fix",
+                            "params": {"op": "floating_via", "min_clearance_mil": 7.0},
+                            "adjustable_fields": ["min_clearance_mil"],
+                        }
+                    )
+            elif f.code == "ASYMMETRIC_CUSTOM_RULE_BINDING":
+                covered_keys.add(fkey)
+                if not any((it.get("params") or {}).get("op") == "custom_rule_binding" for it in items):
+                    items.append(
+                        {
+                            "tier": "P1_RECOMMENDED",
+                            "domain": "rf_si_emc",
+                            "title": "对称修复自定义安全间距规则绑定 (`ASYMMETRIC_CUSTOM_RULE_BINDING`)",
+                            "plain_summary": "自定义 DRC 间距规则仅单侧绑定局部网络；确认后自动对称补全关联射频/高速网络选择器。",
+                            "finding_codes": [f.code],
+                            "designators": list(f.designators or []),
+                            "nets": [f.net_name] if f.net_name else [],
+                            "automatable": True,
+                            "selected_by_default": True,
+                            "execution_mode": "pcb_geometry_fix",
+                            "params": {"op": "custom_rule_binding"},
+                        }
+                    )
+            elif f.code == "PORT_LABEL_SILKSCREEN_MISPLACED":
+                covered_keys.add(fkey)
+                if not any((it.get("params") or {}).get("op") == "port_silkscreen" for it in items):
+                    items.append(
+                        {
+                            "tier": "P1_RECOMMENDED",
+                            "domain": "rf_si_emc",
+                            "title": "重定位压焊盘/错位端口丝印文本 (`PORT_LABEL_SILKSCREEN_MISPLACED`)",
+                            "plain_summary": "自由端口/接口丝印压在焊盘上或偏离对应连接器；确认后以 0° 正向重定位到对应端口旁无碰撞区。",
+                            "finding_codes": [f.code],
+                            "designators": list(f.designators or []),
+                            "nets": [f.net_name] if f.net_name else [],
+                            "automatable": True,
+                            "selected_by_default": True,
+                            "execution_mode": "pcb_geometry_fix",
+                            "params": {"op": "port_silkscreen"},
+                        }
+                    )
+            elif f.code == "POTENTIOMETER_FLOATING_TERMINAL" and f.designators:
+                covered_keys.add(fkey)
+                pot_des = f.designators[0]
+                m_pot = dict(f.metrics or {})
+                fpin = str(m_pot.get("floating_pin") or "3")
+                conn_pins = dict(m_pot.get("connected_pins") or {})
+                wpin = "2" if "2" in conn_pins else next((str(k) for k in conn_pins if str(k) != fpin), "2")
+                items.append(
+                    {
+                        "tier": "P1_RECOMMENDED",
+                        "domain": "bom_rlc",
+                        "title": f"电位器 {pot_des} 悬空端脚 Pin {fpin} 短接至抽头 Pin {wpin}",
+                        "plain_summary": f"电位器 {pot_des} 第 {fpin} 脚悬空，滑片跳动时存在开路风险；确认后在 SCH 与 PCB 同步短接至 Pin {wpin}。",
+                        "finding_codes": [f.code],
+                        "designators": [pot_des],
+                        "nets": [f.net_name] if f.net_name else [],
+                        "automatable": True,
+                        "selected_by_default": True,
+                        "execution_mode": "sch_primitive_patch",
+                        "params": {
+                            "op": "tie_floating_pot_terminal",
+                            "designator": pot_des,
+                            "floating_pin": fpin,
+                            "wiper_pin": wpin,
+                            "target_net": str(conn_pins.get(wpin) or f.net_name or ""),
+                        },
+                        "adjustable_fields": [],
+                    }
+                )
+            elif f.code == "REGULATOR_TRIMMER_OVERVOLTAGE_HAZARD" and (f.metrics or {}).get("r_top_ohm"):
+                covered_keys.add(fkey)
+                m_tr = dict(f.metrics or {})
+                pot_list = list(m_tr.get("trimmer_designators") or [])
+                items.append(
+                    {
+                        "tier": "P0_CRITICAL",
+                        "domain": "power_upgrade",
+                        "title": f"为可调稳压器 {des or 'REG'} 电位器增加拓扑限幅电阻 (Vout_max <= {m_tr.get('downstream_abs_max_v', 5.5)}V)",
+                        "plain_summary": "微调电位器满量程可拉高输出电压导致后级过压；确认后按上下分压腿拓扑自动并/串联限幅电阻。",
+                        "finding_codes": [f.code],
+                        "designators": list(f.designators),
+                        "nets": [f.net_name] if f.net_name else [],
+                        "automatable": True,
+                        "selected_by_default": True,
+                        "execution_mode": "sch_primitive_patch",
+                        "params": {
+                            "op": "trimmer_overvoltage_clamp",
+                            "pot_leg": "lower_leg",
+                            "v_ref_v": float(m_tr.get("vref_v") or 1.25),
+                            "r_top_ohm": float(m_tr.get("r_top_ohm") or 240.0),
+                            "r_pot_ohm": float(m_tr.get("r_bot_max_ohm") or 20000.0),
+                            "v_out_nominal_v": float(m_tr.get("nominal_rail_v") or 5.0),
+                            "v_downstream_abs_max_v": float(m_tr.get("downstream_abs_max_v") or 5.5),
+                            "adj_net": str(m_tr.get("fb_net") or "ADJ"),
+                            "pot_designator": str(pot_list[0] if pot_list else ""),
+                        },
+                        "adjustable_fields": ["v_downstream_abs_max_v"],
+                    }
+                )
+            elif f.code == "OPAMP_CAPACITIVE_LOAD_STABILITY_RISK" and f.designators and f.net_name:
+                covered_keys.add(fkey)
+                oa_des = f.designators[0]
+                oa_comp = next((c for c in doc.components.values() if (c.designator or "").strip().upper() == oa_des.upper()), None)
+                oa_upstream_pins: list[list[str]] = []
+                oa_out_pin = ""
+                oa_neg_pin = ""
+                if oa_comp is not None:
+                    from rf_pilot.eprj3.parser import pad_belongs_to_comp_id
+
+                    pmeta = doc.component_pin_meta.get(oa_comp.id, {})
+                    for p_obj in doc.pads.values():
+                        if pad_belongs_to_comp_id(p_obj.id, oa_comp.id) and (p_obj.net_name or "").strip().upper() == f.net_name.upper():
+                            pnum_s = str(p_obj.num).strip()
+                            oa_upstream_pins.append([oa_des, pnum_s])
+                            pname_u = str((pmeta.get(pnum_s) or {}).get("name") or "").upper()
+                            if "OUT" in pname_u and not oa_out_pin:
+                                oa_out_pin = pnum_s
+                            elif ("-IN" in pname_u or "IN-" in pname_u or "INV" in pname_u) and not oa_neg_pin:
+                                oa_neg_pin = pnum_s
+                oa_params: dict[str, Any] = {
+                    "op": "opamp_r_iso",
+                    "opamp_designator": oa_des,
+                    "out_net": f.net_name,
+                    "r_iso_ohm": 10.0,
+                }
+                if oa_upstream_pins:
+                    oa_params["upstream_pins"] = oa_upstream_pins
+                if oa_out_pin:
+                    oa_params["out_pin"] = oa_out_pin
+                if oa_neg_pin:
+                    oa_params["neg_in_pin"] = oa_neg_pin
+                items.append(
+                    {
+                        "tier": "P1_RECOMMENDED",
+                        "domain": "analog_circuit",
+                        "title": f"运放 {oa_des} 输出 {f.net_name} 插入环外隔离电阻 R_iso",
+                        "plain_summary": f"运放 {oa_des} 输出直驱容性负载存在自激风险；确认后保持 OUT/-IN 反馈在环内，在输出端串入环外 R_iso。",
+                        "finding_codes": [f.code],
+                        "designators": list(f.designators),
+                        "nets": [f.net_name],
+                        "automatable": True,
+                        "selected_by_default": True,
+                        "execution_mode": "sch_primitive_patch",
+                        "params": oa_params,
+                        "adjustable_fields": ["r_iso_ohm"],
+                    }
+                )
 
     # RF & Diff-Pair diagnostics -> P1_RECOMMENDED rf_or_diff_fix
     if include_rf:
@@ -629,18 +902,23 @@ def plan_board_reshape(
     preflight_report = run_preflight_audit(doc, native_drc=live_native_drc)
     digest = extract_circuit_digest(doc)
 
+    from .rf_board_polish import is_purely_passive_rf_board
+
+    passive_rf_only = is_purely_passive_rf_board(doc) and not upgrade_requests
+    eff_want_power = want_power and not passive_rf_only
+
     # Always compute power_upgrade voltage protections so cost_down never downgrades capacitor ratings
     power_items, prot_min_v, prot_des, covered_keys = build_power_upgrade_reshape_items(
         doc,
         preflight_report,
         sch_doc=sch_doc,
-        upgrade_requests=upgrade_requests if want_power else None,
+        upgrade_requests=upgrade_requests if eff_want_power else None,
         allow_live_lookup=allow_live_lcsc_lookup,
         live_session_id=resolved_sid,
     )
 
     raw_items: list[dict[str, Any]] = []
-    if want_power:
+    if eff_want_power:
         raw_items.extend(power_items)
 
     if want_gpio or remap_requests or new_signal_nets:
@@ -654,7 +932,7 @@ def plan_board_reshape(
         covered_keys |= gpio_covered
         raw_items.extend(gpio_items)
 
-    if want_preflight or want_rf or want_power or want_cost:
+    if want_preflight or want_rf or eff_want_power or want_cost:
         from .wave2_reshape_bridge import build_wave2_reshape_items
 
         w2_items, w2_prot = build_wave2_reshape_items(
@@ -662,13 +940,13 @@ def plan_board_reshape(
             preflight_report,
             covered_keys,
             protected_designators=prot_des,
-            include_pdn_bridge=want_power,
+            include_pdn_bridge=eff_want_power,
         )
         # Always propagate MLCC / ADC divider protections BEFORE cost_down runs
         prot_des |= w2_prot
         if want_preflight or want_rf:
             raw_items.extend(w2_items)
-        elif want_power:
+        elif eff_want_power:
             raw_items.extend(it for it in w2_items if it.get("domain") == "power_upgrade")
 
     if want_preflight or want_rf:

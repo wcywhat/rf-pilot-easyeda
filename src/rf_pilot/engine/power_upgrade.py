@@ -146,21 +146,19 @@ def _known_regulator_vref(comp: ComponentPrimitive | None) -> float | None:
     return None
 
 
-def _pick_free_sch_spot(sch_doc: SchematicDocument | None, anchor_des: str = "") -> tuple[float, float]:
-    """Choose a clean schematic coordinate (0.01-inch units) avoiding existing schematic components."""
-    if sch_doc is None or not sch_doc.components:
-        return (260.0, -220.0)
-    occupied = [(c.x, c.y) for c in sch_doc.components.values() if not c.is_drawing_frame]
-    anchor = sch_doc.get_component(anchor_des) if anchor_des else None
-    base_x = anchor.x + 80.0 if anchor else (max((p[0] for p in occupied), default=100.0) + 60.0)
-    base_y = anchor.y - 40.0 if anchor else -160.0
-    for dy in (0.0, -60.0, 60.0, -120.0, 120.0):
-        for dx in (0.0, 60.0, 120.0, -60.0, 180.0):
-            cx = round(base_x + dx, 2)
-            cy = round(base_y + dy, 2)
-            if all(math.hypot(cx - ox, cy - oy) >= 45.0 for ox, oy in occupied):
-                return (cx, cy)
-    return (round(max((p[0] for p in occupied), default=100.0) + 80.0, 2), round(base_y, 2))
+def _pick_free_sch_spot(
+    sch_doc: SchematicDocument | None,
+    anchor_des: str = "",
+    *,
+    half_w: float = 55.0,
+    half_h: float = 30.0,
+) -> tuple[float, float]:
+    """Choose a strictly non-overlapping schematic slot strictly inside the sheet frame & outside titleblock/wires."""
+    from .sch_label_layout import pick_free_sch_subcircuit_slot
+
+    return pick_free_sch_subcircuit_slot(
+        sch_doc, anchor_des=anchor_des, half_w=half_w, half_h=half_h, clearance_mil=40.0
+    )
 
 
 # Exact SMD passive dimensions matching SafeEpcb2Patcher._ensure_passive_footprint (in mil):

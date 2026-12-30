@@ -622,10 +622,15 @@ def check_analog_circuit_hazards(doc: PcbDocument) -> list[AnalogDfmFinding]:
                 )
                 if not (is_vgnd or (is_follower and inp_mid) or is_audio or drives_ac):
                     continue
-                has_dummy = any(
+                _dum = lambda nu: any(  # noqa: E731
                     roles.get(rc) == "resistor" and not is_component_dnp(doc.components[rc])
                     and (rv := parse_resistance_ohm(doc.components[rc])) is not None and 200.0 <= rv <= 15000.0
-                    and any(on and on != n_out and (is_ground_net_name(on) or on == v_plus or (_infer_signed_dc_rail_voltage(on)[0] or 0.0) > 0.0) for on in comp_pins.get(rc, {}).values())
+                    and any(on and on != nu and (is_ground_net_name(on) or on == v_plus or (_infer_signed_dc_rail_voltage(on)[0] or 0.0) > 0.0) for on in comp_pins.get(rc, {}).values())
+                    for rc in net_to_comps.get(nu, set())
+                )
+                has_dummy = _dum(n_out) or any(
+                    roles.get(rc) == "resistor" and not is_component_dnp(doc.components[rc]) and 0.0 < (parse_resistance_ohm(doc.components[rc]) or 0.0) <= 47.0
+                    and any(ni and ni != n_out and ni != v_plus and not is_ground_net_name(ni) and _dum(ni) for ni in comp_pins.get(rc, {}).values())
                     for rc in net_to_comps.get(n_out, set())
                 )
                 if not has_dummy:

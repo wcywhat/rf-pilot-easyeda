@@ -342,7 +342,21 @@ def validate_with_lceda_json(
         }
     cli = LcedaCli()
     epcb2_files = find_epcb2_files(project_path)
-    fv = cli.format_validate(epcb2_files[0])
+    try:
+        esch2_files = find_esch2_files(project_path)
+    except FileNotFoundError:
+        esch2_files = []
+
+    pcb_fvs = {p.name: cli.format_validate(p) for p in epcb2_files}
+    sch_fvs = {p.name: cli.format_validate(p) for p in esch2_files}
+    all_fvs = list(pcb_fvs.values()) + list(sch_fvs.values())
+    merged_by_code: dict[str, int] = {}
+    for item_fv in all_fvs:
+        for ck, cv in (item_fv.by_code or {}).items():
+            merged_by_code[ck] = merged_by_code.get(ck, 0) + int(cv)
+    fv_ok = all(item_fv.ok for item_fv in all_fvs) if all_fvs else False
+    fv_err_cnt = sum(int(item_fv.error_count) for item_fv in all_fvs)
+    fv_warn_cnt = sum(int(item_fv.warning_count) for item_fv in all_fvs)
 
     proj_dir = Path(project_path)
     if proj_dir.is_file():
@@ -386,10 +400,18 @@ def validate_with_lceda_json(
     res_dict: dict[str, Any] = {
         "available": True,
         "format_validate": {
-            "ok": fv.ok,
-            "error_count": fv.error_count,
-            "warning_count": fv.warning_count,
-            "by_code": fv.by_code,
+            "ok": fv_ok,
+            "error_count": fv_err_cnt,
+            "warning_count": fv_warn_cnt,
+            "by_code": merged_by_code,
+            "pcb_files": {
+                k: {"ok": v.ok, "error_count": v.error_count, "warning_count": v.warning_count, "by_code": v.by_code}
+                for k, v in pcb_fvs.items()
+            },
+            "schematic_files": {
+                k: {"ok": v.ok, "error_count": v.error_count, "warning_count": v.warning_count, "by_code": v.by_code}
+                for k, v in sch_fvs.items()
+            },
         },
         "native_drc": native_drc,
     }

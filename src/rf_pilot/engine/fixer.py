@@ -178,9 +178,36 @@ def apply_rf_optimization(
     chamfered_vertices: list[tuple[float, float]] = []
     pruned_stub_ids: list[str] = []
 
+    from .rf_board_polish import (
+        bridge_ref_gnd_splits,
+        build_th_pad_via_keepout,
+        convert_rf_polys_to_lines_and_arcs,
+        find_rf_bias_stem_nets,
+        nudge_rule_violating_gnd_vias,
+        prune_dangling_copper_stubs,
+        reconcile_asymmetric_custom_rules,
+        sync_rf_custom_rule_gap,
+    )
+    from .analyzer import resolve_net_track_pour_gap_mil
+
+    reconcile_asymmetric_custom_rules(doc, patcher)
+    nudge_rule_violating_gnd_vias(doc, patcher, rf_net_name=net_name)
+    if before.recommended_mode == "cpwg":
+        sync_res = sync_rf_custom_rule_gap(doc, patcher, net_name, coplanar_gap_mil)
+        if not sync_res.get("updated"):
+            rg = resolve_net_track_pour_gap_mil(doc, net_name)
+            if rg is not None and rg > 0.5 and abs(rg - coplanar_gap_mil) > 0.2:
+                coplanar_gap_mil = rg
+                target_imp = solve_width_for_impedance_mil(target_z0_ohm, stackup, coplanar_gap_mil=rg, freq_ghz=freq_ghz)
+                target_w = round(target_imp.width_mil, 2)
+
+    poly_conv = convert_rf_polys_to_lines_and_arcs(doc, patcher, net_name)
+    if poly_conv.get("converted_poly_count"):
+        actions.append(FixActionLog(action="CONVERT_RF_POLY", detail=f"将 {poly_conv['converted_poly_count']} 段射频 POLY 转换为可调线宽/倒角 LINE", metrics=poly_conv))
+
     rf_lines = doc.net_lines(net_name)
     rf_arcs = doc.net_arcs(net_name)
-    primary_layer = rf_lines[0].layer_id if rf_lines else rf_arcs[0].layer_id
+    primary_layer = rf_lines[0].layer_id if rf_lines else (rf_arcs[0].layer_id if rf_arcs else 1)
 
     # 0. Safely prune open-circuited dangling RF stubs branching off T-junctions BEFORE corner/width tuning
     pruned_line_set: set[str] = set()
@@ -282,6 +309,32 @@ def apply_rf_optimization(
                     },
                 )
             )
+
+    # 1a. Tune Bias-Tee stem traces attached to the RF net
+    for stem_u in sorted(find_rf_bias_stem_nets(doc, net_name) - {net_name.strip().upper()}):
+        for ln in list(doc.lines.values()):
+            if ln.locked or (ln.net_name or "").strip().upper() != stem_u:
+                continue
+            seg = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
+            adj_ids = {
+                p.id for p in doc.pads.values()
+                if p.layer_id in (ln.layer_id, 12) and (
+                    pad_to_geometry(p).buffer(2.0).contains(Point(ln.start_x, ln.start_y))
+                    or pad_to_geometry(p).buffer(2.0).contains(Point(ln.end_x, ln.end_y))
+                )
+            }
+            f_stem = unary_union(
+                [pad_to_geometry(p) for p in doc.pads.values() if p.id not in adj_ids and p.layer_id in (ln.layer_id, 12) and (p.net_name or "").strip().upper() != stem_u]
+                + [line_to_geometry(ol) for ol in doc.lines.values() if ol.layer_id == ln.layer_id and (ol.net_name or "").strip().upper() != stem_u]
+            )
+            sw_stem = target_w
+            if not f_stem.is_empty:
+                max_w_s = 2.0 * (seg.distance(f_stem) - min_clearance_mil)
+                if max_w_s < target_w:
+                    sw_stem = max(ln.width, round(max(4.0, max_w_s), 2))
+            if abs(sw_stem - ln.width) > 0.2:
+                patcher.update_line(ln, width=round(sw_stem, 4))
+                ln.width = round(sw_stem, 4)
 
     # 1b. Collision-safe width tuning for curved ARC segments on the RF net
     tuned_arc_widths: dict[str, float] = {}
@@ -392,12 +445,18 @@ def apply_rf_optimization(
                 endY=round(ey, 4),
                 width=round(w, 4),
             )
+            ln.start_x, ln.start_y, ln.end_x, ln.end_y, ln.width = round(sx, 4), round(sy, 4), round(ex, 4), round(ey, 4), round(w, 4)
         seg_ls = LineString([(sx, sy), (ex, ey)])
         final_rf_paths.append((seg_ls, w))
         active_rf_geoms.append(seg_ls.buffer(w / 2.0, cap_style="round"))
 
     for p1, p2, w in added_chamfer_segs:
-        patcher.add_line(net_name, primary_layer, p1[0], p1[1], p2[0], p2[1], w)
+        cid_ch = patcher.add_line(net_name, primary_layer, p1[0], p1[1], p2[0], p2[1], w)
+        doc.lines[cid_ch] = LinePrimitive(
+            id=cid_ch, ticket=patcher._next_ticket, layer_id=primary_layer, net_name=net_name,
+            start_x=round(p1[0], 4), start_y=round(p1[1], 4),
+            end_x=round(p2[0], 4), end_y=round(p2[1], 4), width=round(w, 4),
+        )
         seg_ls = LineString([p1, p2])
         final_rf_paths.append((seg_ls, w))
         active_rf_geoms.append(seg_ls.buffer(w / 2.0, cap_style="round"))
@@ -423,7 +482,16 @@ def apply_rf_optimization(
 
         ant_keepout_poly = box(ant_rect[0], ant_rect[1], ant_rect[0] + ant_rect[2], ant_rect[1] + ant_rect[3])
 
-    # Obstacles for GND vias: all non-GND primitives on top/bottom + RF trace itself
+    # Obstacles for GND vias: all non-GND primitives on top/bottom + RF trace + ALL pads + TH drill-hole keepouts
+    th_hole_keepout = build_th_pad_via_keepout(doc, via_dia_mil=via_dia, via_hole_mil=hole_dia)
+    all_pads_via_clr = unary_union(
+        [
+            Point(p.center_x, p.center_y).buffer(0.5 * math.hypot(pg.bounds[2] - pg.bounds[0], pg.bounds[3] - pg.bounds[1]) + via_r + 8.0)
+            for p in doc.pads.values()
+            for pg in (pad_to_geometry(p),)
+        ]
+        + ([th_hole_keepout] if not th_hole_keepout.is_empty else [])
+    ) if (doc.pads or not th_hole_keepout.is_empty) else Polygon()
     non_gnd_obstacles = unary_union(
         [
             g
@@ -549,8 +617,10 @@ def apply_rf_optimization(
                 # Never place GND via inside antenna keepout
                 if ant_keepout_poly is not None and ant_keepout_poly.buffer(8.0).intersects(cand_circle):
                     continue
-                # Enforce clearance to all non-GND copper & RF trace
-                if not non_gnd_obstacles.is_empty and cand_circle.distance(non_gnd_obstacles) < min_clearance_mil:
+                # Enforce clearance to all non-GND copper & RF trace & ALL pads & custom RF rule spacing
+                if not all_pads_via_clr.is_empty and all_pads_via_clr.contains(cand):
+                    continue
+                if not non_gnd_obstacles.is_empty and cand_circle.distance(non_gnd_obstacles) < max(min_clearance_mil, rf_clearance + 1.0):
                     continue
                 # Avoid crowding existing/new GND vias
                 if any(cand.distance(ep) < (via_dia + 12.0) for ep in existing_gnd_via_pts):
@@ -585,6 +655,8 @@ def apply_rf_optimization(
             cand = Point(cx, cy)
             cand_circle = cand.buffer(via_r)
             if board_poly is not None and not board_poly.buffer(-15.0).contains(cand_circle):
+                continue
+            if not all_pads_via_clr.is_empty and all_pads_via_clr.contains(cand):
                 continue
             if not non_gnd_obstacles.is_empty and cand_circle.distance(non_gnd_obstacles) < min_clearance_mil:
                 continue
@@ -652,6 +724,8 @@ def apply_rf_optimization(
                         continue
                     if ant_keepout_poly is not None and ant_keepout_poly.buffer(8.0).intersects(cand_circle):
                         continue
+                    if not all_pads_via_clr.is_empty and all_pads_via_clr.contains(cand):
+                        continue
                     if not non_gnd_obstacles.is_empty and cand_circle.distance(non_gnd_obstacles) < min_clearance_mil:
                         continue
                     if any(cand.distance(ep) < (fence_dia + 8.0) for ep in existing_gnd_via_pts):
@@ -682,6 +756,23 @@ def apply_rf_optimization(
                 metrics={"rect_mil": list(ant_rect)},
             )
         )
+
+    # 4b. Bridge L2 REF_GND_SPLIT discontinuities beneath RF trace
+    br_res = bridge_ref_gnd_splits(doc, patcher, net_name, min_clearance_mil=min_clearance_mil)
+    if br_res.get("bridged_count"):
+        actions.append(FixActionLog(action="BRIDGE_REF_GND_SPLIT", detail=f"桥接 {br_res['bridged_count']} 处 L2 地平面跨分割缝", metrics=br_res))
+
+    # 4c. Chamfer any residual 90° corners on attached Bias-Tee stems and prune dangling non-antenna stubs
+    from .router_astar import chamfer_90deg_bends
+
+    stem_nets_u = find_rf_bias_stem_nets(doc, net_name) - {net_name.strip().upper()}
+    stem_ids = {ln.id for ln in doc.lines.values() if (ln.net_name or "").strip().upper() in stem_nets_u}
+    if stem_ids:
+        chamfer_90deg_bends(doc, patcher, routed_line_ids=stem_ids)
+    stub_res = prune_dangling_copper_stubs(doc, patcher)
+    if stub_res.get("pruned_count"):
+        pruned_stub_ids.extend(stub_res.get("pruned_line_ids") or [])
+        actions.append(FixActionLog(action="PRUNE_DANGLING_STUBS", detail=f"清理 {stub_res['pruned_count']} 段悬空铜箔枝节", metrics=stub_res))
 
     # 5. Persist explicit physical stackup LAYER_PHYS into patched .epcb2 when specified
     if stackup_name and stackup_name in JLCPCB_STACKUPS:

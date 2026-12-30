@@ -878,7 +878,22 @@ def _eval_pitfall_entry(
             out_nets = [(pins.get(p) or "").strip() for p, i in meta.items() if str(i.get("name") or "").strip().upper().startswith("OUT") or str(i.get("name") or "").strip().upper() in ("VOUT", "OUTPUT")]
             in_m = {(pins.get(p) or "").strip().upper() for p, i in meta.items() if str(i.get("name") or "").strip().upper() in ("IN-", "-IN", "IN1-", "IN2-", "INA-", "INB-")}
             for net in (n for n in out_nets if n and (vref_re.search(n) or n.upper() in in_m)):
-                if not any((r := parse_resistance_ohm(rc)) is not None and 200.0 <= r <= 4700.0 for rc in _net_passives_to_gnd(net, doc, cp, n2c, "R")):
+                has_dummy = any((r := parse_resistance_ohm(rc)) is not None and 200.0 <= r <= 4700.0 for rc in _net_passives_to_gnd(net, doc, cp, n2c, "R"))
+                if not has_dummy:
+                    for rc_id in n2c.get(net.upper(), ()):
+                        rc_obj = doc.components.get(rc_id)
+                        if rc_obj is None or is_component_dnp(rc_obj):
+                            continue
+                        r_iso = parse_resistance_ohm(rc_obj)
+                        if r_iso is not None and 0.0 < r_iso <= 47.0:
+                            for n_iso in cp.get(rc_id, {}).values():
+                                if n_iso and n_iso.upper() != net.upper() and not is_ground_net_name(n_iso):
+                                    if any((r := parse_resistance_ohm(dr)) is not None and 200.0 <= r <= 4700.0 for dr in _net_passives_to_gnd(n_iso, doc, cp, n2c, "R")):
+                                        has_dummy = True
+                                        break
+                        if has_dummy:
+                            break
+                if not has_dummy:
                     out.append(_hit(e, f"乙类运放虚地交越死区风险：{des} 缓冲输出 '{net}' 未检测到 1kΩ–2.2kΩ 对地假负载下拉电阻，电流换向时易在后级产生交越台阶。", "NEEDS_MANUAL_CHECK", des=[des], net=net, loc=loc))
 
     elif cond == "through_hole_sma_rf":

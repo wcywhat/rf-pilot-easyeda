@@ -942,9 +942,34 @@ def build_cost_down_reshape_items(
     )
     items: list[dict[str, Any]] = []
     for entry in report.entries:
-        if entry.action == "auto_swap_basic" and entry.recommended_candidate:
-            cand = entry.recommended_candidate
-            is_ext_swap = entry.counts_toward_feeder_savings
+        exact_unset_cand: dict[str, Any] | None = None
+        if (
+            not entry.current_lcsc_id
+            and entry.role == "resistor"
+            and entry.current_package
+            and entry.current_value
+            and entry.action != "manual_review_protected_passive"
+        ):
+            from .bom_reconcile import find_bom_reconciliation_candidate
+
+            t_si = _parse_catalog_si("resistor", entry.current_value)
+            if t_si is not None and t_si > 0.0:
+                ec = find_bom_reconciliation_candidate(
+                    role="resistor",
+                    target_value_si=t_si,
+                    package_hint=entry.current_package,
+                    mpn_hint=entry.current_mpn,
+                )
+                if ec is not None and str(ec.get("package") or "").strip().upper() == entry.current_package.upper():
+                    ec_si = _parse_catalog_si("resistor", str(ec.get("value") or ""))
+                    ec_rel = _si_rel_diff(t_si, ec_si)
+                    if ec_rel is not None and ec_rel <= 0.005:
+                        exact_unset_cand = ec
+
+        if (entry.action in ("auto_swap_basic", "assign_verified_lcsc") and entry.recommended_candidate) or exact_unset_cand is not None:
+            cand = exact_unset_cand if exact_unset_cand is not None else entry.recommended_candidate
+            assert cand is not None
+            is_ext_swap = entry.counts_toward_feeder_savings if exact_unset_cand is None else False
             is_partial_ext = (entry.current_class == "Extended Part") and (not is_ext_swap)
             if is_ext_swap:
                 title_txt = f"基础库降本替换 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
@@ -955,9 +980,10 @@ def build_cost_down_reshape_items(
                 fcode = "COST_DOWN_EXTENDED_PART"
                 reason_txt = f"嘉立创 SMT 基础库替换 ({entry.current_class} -> Basic Part，同料号未整板清零，暂不计入换料费节省)"
             else:
-                title_txt = f"推荐补齐基础库料号 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
+                cls_lbl = "Basic Part" if cand.get("is_basic_part") else "Extended Part"
+                title_txt = f"推荐补齐已验证料号 {entry.designator} -> {cand['lcsc_id']} ({cand['package']} {cand['value']})"
                 fcode = "COST_DOWN_MISSING_PART_BASIC_FILL"
-                reason_txt = f"推荐补齐嘉立创 SMT 基础库料号 ({entry.current_class} -> Basic Part，不计入换料费节省)"
+                reason_txt = f"推荐补齐嘉立创 SMT 已验证库料号 ({entry.current_class} -> {cls_lbl}，不计入换料费节省)"
             items.append(
                 {
                     "tier": "P2_OPTIMIZE",
@@ -978,7 +1004,7 @@ def build_cost_down_reshape_items(
                         "value": cand.get("value", entry.current_value),
                         "voltage_rating": cand.get("voltage_rating", ""),
                         "package": cand.get("package", entry.current_package),
-                        "jlcpcb_part_class": "Basic Part",
+                        "jlcpcb_part_class": "Basic Part" if cand.get("is_basic_part") else "Extended Part",
                         "old_lcsc_id": entry.current_lcsc_id,
                         "old_mpn": entry.current_mpn,
                         "old_jlcpcb_part_class": entry.current_class,
@@ -1027,4 +1053,63 @@ def build_cost_down_reshape_items(
                     "risk_note": entry.risk_note,
                 }
             )
+
+    # Also populate any remaining unset-LCSC 2-pin SMD resistors (e.g. E96 0603 without Basic Part)
+    covered_bom_des = {str(d).upper() for it in items if it.get("execution_mode") == "bom_3way_sync" for d in (it.get("designators") or [])}
+    blocked_des = {e.designator.upper() for e in report.entries if e.action in ("skip_protected", "manual_review_protected_passive")}
+    from .bom_reconcile import find_bom_reconciliation_candidate
+
+    for cid, comp in sorted(doc.components.items(), key=lambda kv: (kv[1].designator or kv[0])):
+        des = (comp.designator or "").strip()
+        if not des or des.upper() in covered_bom_des or des.upper() in blocked_des or _is_effective_dnp(comp):
+            continue
+        raw_sp = str(comp.attrs.get("Supplier Part") or comp.attrs.get("LCSC Part") or "").strip().upper()
+        if re.match(r"^C[1-9]\d{1,8}$", raw_sp):
+            continue
+        if classify_component_role(doc, cid) != "resistor":
+            continue
+        pkg = _extract_smd_package(comp)
+        val_si = parse_resistance_ohm(comp)
+        if not pkg or val_si is None or val_si <= 0.0:
+            continue
+        mpn = str(comp.attrs.get("Manufacturer Part") or "").strip()
+        ec = find_bom_reconciliation_candidate(role="resistor", target_value_si=val_si, package_hint=pkg, mpn_hint=mpn)
+        if ec is None or str(ec.get("package") or "").strip().upper() != pkg.upper():
+            continue
+        ec_si = _parse_catalog_si("resistor", str(ec.get("value") or ""))
+        ec_rel = _si_rel_diff(val_si, ec_si)
+        if ec_rel is None or ec_rel > 0.005:
+            continue
+        cls_lbl = "Basic Part" if ec.get("is_basic_part") else "Extended Part"
+        items.append(
+            {
+                "tier": "P2_OPTIMIZE",
+                "domain": "cost_down",
+                "title": f"推荐补齐已验证料号 {des} -> {ec['lcsc_id']} ({ec['package']} {ec['value']})",
+                "plain_summary": f"为未指定 LCSC 料号的 {des} ({pkg} {format_resistance(val_si)}) 匹配已验证库料号 {ec['lcsc_id']} ({ec['mpn']}，{cls_lbl})。",
+                "finding_codes": ["COST_DOWN_MISSING_PART_BASIC_FILL"],
+                "designators": [des],
+                "nets": [],
+                "automatable": True,
+                "selected_by_default": False,
+                "execution_mode": "bom_3way_sync",
+                "params": {
+                    "designator": des,
+                    "lcsc_id": ec.get("lcsc_id", ""),
+                    "mpn": ec.get("mpn", ""),
+                    "manufacturer": ec.get("manufacturer", ""),
+                    "value": ec.get("value", format_resistance(val_si)),
+                    "voltage_rating": ec.get("voltage_rating", ""),
+                    "package": ec.get("package", pkg),
+                    "jlcpcb_part_class": cls_lbl,
+                    "old_lcsc_id": "",
+                    "old_mpn": mpn,
+                    "old_jlcpcb_part_class": "Unset / Missing Supplier Part",
+                    "counts_toward_feeder_savings": False,
+                    "reason": f"推荐补齐嘉立创 SMT 已验证库料号 (Unset -> {cls_lbl})",
+                },
+                "adjustable_fields": ["lcsc_id", "value", "voltage_rating", "mpn", "manufacturer"],
+                "risk_note": "",
+            }
+        )
     return items, report

@@ -23,6 +23,7 @@ from .pcb_reader import (
     LinePrimitive,
     PcbDocument,
     PourPrimitive,
+    RawRecord,
     RegionPrimitive,
     ViaPrimitive,
     _transform_v3_path,
@@ -250,26 +251,44 @@ class SafeEpcb2Patcher(_PassiveAndIcPatcherMixin):
         y: float,
         angle: float = 0.0,
         origin: str | None = "LEFT_BOTTOM",
+        font_size: float | None = None,
+        stroke_width: float | None = None,
     ) -> bool:
         """Explicitly position a component's silkscreen Designator ATTR cleanly inside the board."""
-        updated = False
-        for arec in self.doc.compacted_records.values():
-            if (
-                arec.rec_type == "ATTR"
-                and isinstance(arec.data, dict)
-                and str(arec.data.get("parentId") or "") == comp.id
-                and str(arec.data.get("key") or "") == "Designator"
-            ):
-                na = dict(arec.data)
-                na["x"] = round(float(x), 4)
-                na["y"] = round(float(y), 4)
-                na["angle"] = round(float(angle) % 360.0, 4)
-                if origin:
-                    na["origin"] = origin
-                arec.data = na
-                self._pending_lines.append(self._format_record("ATTR", arec.rec_id, self._alloc_ticket(), na))
-                updated = True
-        return updated
+        matching = [
+            arec
+            for arec in self.doc.compacted_records.values()
+            if arec.rec_type == "ATTR"
+            and isinstance(arec.data, dict)
+            and str(arec.data.get("parentId") or "") == comp.id
+            and str(arec.data.get("key") or "") == "Designator"
+        ]
+        if not matching:
+            return False
+        matching.sort(
+            key=lambda r: (
+                1 if isinstance(r.data, dict) and r.data.get("valueVisible") is not False else 0,
+                int(getattr(r, "ticket", 0) or 0),
+                str(r.rec_id),
+            )
+        )
+        keep_rec = matching[-1]
+        for dup_rec in matching[:-1]:
+            self._pending_lines.append(self._format_record("ATTR", dup_rec.rec_id, self._alloc_ticket(), None))
+            self.doc.compacted_records.pop(("ATTR", dup_rec.rec_id), None)
+        na = dict(keep_rec.data)
+        na["x"] = round(float(x), 4)
+        na["y"] = round(float(y), 4)
+        na["angle"] = round(float(angle) % 360.0, 4)
+        if font_size is not None:
+            na["fontSize"] = round(max(26.0, float(font_size)), 4)
+        if stroke_width is not None:
+            na["strokeWidth"] = round(max(5.0, float(stroke_width)), 4)
+        if origin:
+            na["origin"] = origin
+        keep_rec.data = na
+        self._pending_lines.append(self._format_record("ATTR", keep_rec.rec_id, self._alloc_ticket(), na))
+        return True
 
     def set_board_outline_rect(
         self,
@@ -282,15 +301,22 @@ class SafeEpcb2Patcher(_PassiveAndIcPatcherMixin):
         width_mil: float = 10.0,
     ) -> str:
         """Replace PCB Board Outline with a native EasyEDA Pro V3 POLY (`polyType='BOARD_OUTLINE'`, `layerId=11`)."""
-        # Tombstone any existing L11 LINE or BOARD_OUTLINE POLY records
+        # Tombstone any existing L11 LINE/ARC/RECT or BOARD_OUTLINE POLY records
         for (rtype, rid), rec in list(self.doc.compacted_records.items()):
             if not isinstance(rec.data, dict):
                 continue
             lid = int(rec.data.get("layerId", 0) or 0)
-            if rtype == "LINE" and lid == 11:
+            is_outline = (lid == 11) or (rtype == "POLY" and str(rec.data.get("polyType") or "") == "BOARD_OUTLINE")
+            if not is_outline:
+                continue
+            if rtype == "LINE":
                 self.delete_line(rid)
-            elif rtype == "POLY" and (lid == 11 or str(rec.data.get("polyType") or "") == "BOARD_OUTLINE"):
-                self._pending_lines.append(self._format_record("POLY", rid, self._alloc_ticket(), None))
+                self.doc.lines.pop(rid, None)
+            elif rtype in ("POLY", "ARC", "RECT"):
+                self._pending_lines.append(self._format_record(rtype, rid, self._alloc_ticket(), None))
+                if rtype == "ARC":
+                    self.doc.arcs.pop(rid, None)
+            self.doc.compacted_records.pop((rtype, rid), None)
         self.doc.board_outline.clear()
 
         lx, rx = round(min(x0, x1), 4), round(max(x0, x1), 4)
@@ -314,6 +340,9 @@ class SafeEpcb2Patcher(_PassiveAndIcPatcherMixin):
             "polyType": "BOARD_OUTLINE",
         }
         self._pending_lines.append(self._format_record("POLY", rec_id, t_val, payload))
+        self.doc.compacted_records[("POLY", rec_id)] = RawRecord(
+            "PCB", self.doc.doc_uuid, self.doc.client, "POLY", rec_id, t_val, payload, -1
+        )
         # Update in-memory doc.board_outline so A* router & preflight immediately use the new boundary
         pts = [(lx, by), (rx, by), (rx, ty), (lx, ty), (lx, by)]
         for i in range(4):
@@ -487,6 +516,19 @@ class SafeEpcb2Patcher(_PassiveAndIcPatcherMixin):
                 pad.net_name = new_net
         return rec_id
 
+    def update_via_net(self, via_id: str, new_net: str) -> bool:
+        """Reassign an existing PCB VIA record's `netName` cleanly (e.g., via-in-pad net ownership)."""
+        v = self.doc.vias.get(via_id)
+        if v is None:
+            return False
+        if new_net:
+            self._ensure_net_record(new_net)
+        payload = dict(v.raw)
+        payload["netName"] = new_net
+        self._pending_lines.append(self._format_record("VIA", via_id, self._alloc_ticket(), payload))
+        v.net_name = new_net
+        v.raw = payload
+        return True
 
     def _clip_pour_polygon(
         self,
@@ -1039,7 +1081,7 @@ class SafeEpcb2Patcher(_PassiveAndIcPatcherMixin):
                         matched_esch = next((p for p in cloned_eschs if p.name == sp_src.name), None)
                     if matched_esch is not None and matched_esch.is_file():
                         sch_raw = matched_esch.read_text(encoding="utf-8", errors="replace").splitlines()
-                        new_sch_lines = sp.apply_to_lines(sch_raw)
+                        new_sch_lines = _avoid_trailing_tombstone_eof(sp.apply_to_lines(sch_raw))
                         with matched_esch.open("w", encoding="utf-8", newline="\n") as sf:
                             sf.write("\n".join(new_sch_lines) + "\n")
 
@@ -1052,11 +1094,45 @@ class SafeEpcb2Patcher(_PassiveAndIcPatcherMixin):
                 new_sch_lines, touched = patch_schematic_v3_lines(sch_raw, sch_replacements_by_des)
                 if touched:
                     with esch_path.open("w", encoding="utf-8", newline="\n") as sf:
-                        sf.write("\n".join(new_sch_lines) + "\n")
+                        sf.write("\n".join(_avoid_trailing_tombstone_eof(new_sch_lines)) + "\n")
 
+        patched_lines = _avoid_trailing_tombstone_eof(patched_lines)
         with target_epcb2.open("w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(patched_lines) + "\n")
         return target_epcb2
+
+
+def _avoid_trailing_tombstone_eof(lines: list[str]) -> list[str]:
+    """Never emit `|||` tombstones as the final line(s) of a V3 file (`lceda-pro` throws `DATA_NOT_JSON` at EOF)."""
+    out = [ln for ln in lines if ln.strip()]
+    tail_tombs: list[str] = []
+    while out and out[-1].rstrip().endswith("|||"):
+        tail_tombs.insert(0, out.pop())
+    if not tail_tombs:
+        return out
+    if not out:
+        return tail_tombs
+    tomb_keys: set[tuple[str, str]] = set()
+    for tln in tail_tombs:
+        pt = parse_epcb2_line(tln)
+        if pt is not None:
+            tomb_keys.add((str(pt[0].get("type") or ""), str(pt[0].get("id") or "")))
+    # Insert trailing tombstones right before the last live non-DOCHEAD record with a disjoint (type, id)
+    ins_idx: int | None = None
+    for i in range(len(out) - 1, -1, -1):
+        p = parse_epcb2_line(out[i])
+        if p is None:
+            continue
+        rt = str(p[0].get("type") or "")
+        rid = str(p[0].get("id") or "")
+        if rt == "DOCHEAD":
+            break
+        if p[1] is not None and (rt, rid) not in tomb_keys:
+            ins_idx = i
+            break
+    if ins_idx is None:
+        return out + tail_tombs
+    return out[:ins_idx] + tail_tombs + out[ins_idx:]
 
 
 def patch_schematic_v3_lines(

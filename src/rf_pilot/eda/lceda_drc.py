@@ -6,6 +6,7 @@ Split out of `eda/lceda_cli.py`.
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -61,11 +62,13 @@ class _LcedaDrcMixin:
             const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo) ? ((await eda.dmt_Board.getAllBoardsInfo()) || []) : [];
             const linkedBoard = boards.find(b => b && b.pcb && b.pcb.uuid === pcbUuid && b.schematic && b.schematic.uuid) || boards.find(b => b && b.schematic && b.schematic.uuid && b.pcb && b.pcb.uuid);
             compCountBefore = ((await eda.pcb_PrimitiveComponent.getAll()) || []).length;
+            try {{ srcBeforeImport = (eda.sys_FileManager && eda.sys_FileManager.getDocumentSource) ? String(await eda.sys_FileManager.getDocumentSource() || '') : ''; }} catch (e) {{ srcBeforeImport = ''; }}
             if (linkedBoard) {{
               try {{ importedFromSch = Boolean(await eda.pcb_Document.importChanges(linkedBoard.schematic.uuid, true)); }} catch (e) {{ importedFromSch = Boolean(await eda.pcb_Document.importChanges(linkedBoard.schematic.uuid)); }}
               await new Promise(r => setTimeout(r, 400));
             }}
             compCountAfter = ((await eda.pcb_PrimitiveComponent.getAll()) || []).length;
+            try {{ srcAfterImport = (eda.sys_FileManager && eda.sys_FileManager.getDocumentSource) ? String(await eda.sys_FileManager.getDocumentSource() || '') : ''; }} catch (e) {{ srcAfterImport = ''; }}
             """
                 if sync_from_sch
                 else ""
@@ -87,6 +90,8 @@ class _LcedaDrcMixin:
             let importedFromSch = false;
             let compCountBefore = null;
             let compCountAfter = null;
+            let srcBeforeImport = '';
+            let srcAfterImport = '';
             {sync_js}
             {repour_js}
             {save_js}
@@ -111,6 +116,8 @@ class _LcedaDrcMixin:
               importedFromSch,
               compCountBefore,
               compCountAfter,
+              srcBeforeImport,
+              srcAfterImport,
               repourOk,
               savedOk,
               rfLineCount: Array.isArray(rfLines) ? rfLines.length : 0,
@@ -128,8 +135,17 @@ class _LcedaDrcMixin:
                 explicit_drc_ok=val.get("drcOk"),
             )
             passed = ok_exec and drc_ok
+            unrouted_errs = sum(
+                int(v)
+                for k, v in by_cat.items()
+                if any(tok in k.lower() for tok in ("unrouted", "ratline", "飞线", "incomplete"))
+            )
+            if unrouted_errs > 0:
+                passed = False
             comp_before = val.get("compCountBefore")
             comp_after = val.get("compCountAfter")
+            src_before = str(val.pop("srcBeforeImport", "") or "")
+            src_after = str(val.pop("srcAfterImport", "") or "")
             sync_note = ""
             if sync_from_sch:
                 sync_note = (
@@ -142,6 +158,43 @@ class _LcedaDrcMixin:
                         f" [SYNC MISMATCH: importChanges altered PCB component count "
                         f"from {comp_before} to {comp_after}; offline PCB patch missed component sync]"
                     )
+                if src_before.strip() and src_after.strip():
+                    from ..eprj3.parser import parse_epcb2
+                    from ..engine.mutation_guard import snapshot_pad_nets, verify_pad_net_blast_radius
+
+                    with tempfile.TemporaryDirectory(prefix="rf_pilot_sync_chk_") as td:
+                        p_before = Path(td) / "before.epcb2"
+                        p_after = Path(td) / "after.epcb2"
+                        p_before.write_text(src_before, encoding="utf-8")
+                        p_after.write_text(src_after, encoding="utf-8")
+                        doc_b = parse_epcb2(p_before)
+                        doc_a = parse_epcb2(p_after)
+                        blast = verify_pad_net_blast_radius(
+                            snapshot_pad_nets(doc_b),
+                            snapshot_pad_nets(doc_a),
+                            allow_new_designators=False,
+                        )
+                        fp_b = {
+                            c.designator.strip().upper(): str(c.attrs.get("Footprint") or "")
+                            for c in doc_b.components.values()
+                            if c.designator
+                        }
+                        fp_a = {
+                            c.designator.strip().upper(): str(c.attrs.get("Footprint") or "")
+                            for c in doc_a.components.values()
+                            if c.designator
+                        }
+                        changed_fps = sorted(d for d in (set(fp_b) & set(fp_a)) if fp_b[d] != fp_a[d])
+                        val["sync_pad_net_diff"] = blast
+                        val["changed_footprints"] = changed_fps
+                        if not blast["passed"] or changed_fps:
+                            passed = False
+                            sync_note += (
+                                f" [SYNC PAD/FP DRIFT: padDrifts={blast['unauthorized_drift_count']}, "
+                                f"changedFootprints={changed_fps[:8]}]"
+                            )
+            if unrouted_errs > 0:
+                sync_note += f" [UNROUTED NETS: {unrouted_errs}]"
             clearance_errs = by_cat.get("Clearance Error", 0)
             return NativeDrcResult(
                 ran=ok_exec,

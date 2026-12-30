@@ -887,7 +887,6 @@ def execute_interface_expansion(
     added_bom: list[dict[str, str]] = []
     action_logs: list[dict[str, Any]] = []
     all_pushed_passives: list[dict[str, Any]] = []
-    sch_cursor_y = 580.0
 
     # ---- Optional Single-Source-of-Truth Live LCSC SCH -> importChanges -> PCB Sync ----
     # When EasyEDA Pro is installed and all requested actions are `add_subcircuit`/`expand_bus_interface`
@@ -1268,6 +1267,7 @@ def execute_interface_expansion(
                 entry_l["constraint_discovered_zdiff_ohm"] = discovered_zdiff
             action_logs.append(entry_l)
 
+    batch_frame_rects: list[tuple[float, float, float, float]] = []
     for act_raw in ([] if live_sync_used else actions):
         act = dict(act_raw)
         atype = str(act.get("type") or act.get("action") or "").strip().lower()
@@ -1396,12 +1396,12 @@ def execute_interface_expansion(
             pin_allocations.extend(local_allocs)
             all_pushed_passives.extend(grp_pushed_off)
 
-            # 3) Place ALL components into PCB + SCH + BOM!
+            # 3) Place ALL components into PCB + SCH (with footprint/device UUID + Chinese functional frame) + BOM!
             placed_comps: list[dict[str, Any]] = []
             new_comp_ids: list[str] = []
             new_signal_nets: list[str] = []
             seen_nets_sub: set[str] = set()
-            sch_x = 460.0
+            sch_pending_sub: list[dict[str, Any]] = []
 
             for idx_c, cs in enumerate(comp_specs):
                 role = str(cs.get("role") or "passive").strip().lower()
@@ -1410,6 +1410,7 @@ def execute_interface_expansion(
                 pkg = str(cs.get("package") or "0603").strip()
                 lcsc = str(cs.get("lcsc_id") or "").strip()
                 mpn = str(cs.get("mpn") or val or prefix).strip()
+                mfr = str(cs.get("manufacturer") or "").strip()
                 pclass = str(cs.get("part_class") or "Basic Part").strip()
                 v_rat = str(cs.get("voltage_rating") or "").strip()
                 raw_pins: dict[str, str] = {str(k): str(v) for k, v in (cs.get("pins") or {}).items()}
@@ -1423,9 +1424,10 @@ def execute_interface_expansion(
 
                 des = _next_des(doc, prefix, alloc_des)
                 px, py, ang = placements[idx_c]
+                pre_uid = sch_patcher._alloc_unique_id(None) if sch_patcher is not None else ""
 
                 is_simple_2p_passive = (
-                    role in ("resistor", "capacitor")
+                    role in ("resistor", "capacitor", "inductor", "ferrite_bead", "fb", "led", "diode", "zener")
                     and len(resolved_pins) == 2
                     and any(k in pkg.upper() for k in ("0402", "0603", "0805", "1206"))
                 )
@@ -1434,46 +1436,64 @@ def execute_interface_expansion(
                     na, nb = resolved_pins[p_keys[0]], resolved_pins[p_keys[1]]
                     res_p = patcher.add_passive_component_pcb(
                         designator=des, value=val, package=pkg, lcsc_id=lcsc, mpn=mpn,
-                        x=px, y=py, net_a=na, net_b=nb, voltage_rating=v_rat, angle=ang,
+                        x=px, y=py, net_a=na, net_b=nb, voltage_rating=v_rat,
+                        unique_id=pre_uid, angle=ang, manufacturer=mfr, polarity_role=role, role=role,
                     )
-                    if sch_patcher is not None:
-                        sch_patcher.add_passive_component(
-                            designator=des, value=val, package=pkg, lcsc_id=lcsc, mpn=mpn,
-                            x=sch_x, y=sch_cursor_y, net_a=na, net_b=nb, role=role, voltage_rating=v_rat,
-                            unique_id=res_p["unique_id"],
-                        )
+                    sch_pin_map = {"1": na, "2": nb}
                 else:
                     res_p = patcher.add_ic_component_pcb(
                         designator=des, value=val, package=pkg, lcsc_id=lcsc, mpn=mpn,
-                        x=px, y=py, pin_nets=resolved_pins, angle=ang,
+                        x=px, y=py, pin_nets=resolved_pins, unique_id=pre_uid, angle=ang, manufacturer=mfr,
                     )
-                    if sch_patcher is not None:
-                        p_keys = sorted(resolved_pins.keys(), key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
-                        half = (len(p_keys) + 1) // 2
-                        sch_pins = [
-                            {
-                                "num": pk,
-                                "name": pin_names.get(pk) or pk,
-                                "net": resolved_pins[pk],
-                                "side": "left" if i_k < half else "right",
-                            }
-                            for i_k, pk in enumerate(p_keys)
-                        ]
-                        sch_patcher.add_ic_component(
-                            designator=des, value=val, package=pkg, lcsc_id=lcsc, mpn=mpn,
-                            x=sch_x, y=sch_cursor_y, pin_defs=sch_pins,
-                            unique_id=res_p["unique_id"],
-                        )
-                sch_x += 140.0
+                    sch_pin_map = dict(resolved_pins)
+                if sch_patcher is not None:
+                    sch_pending_sub.append(
+                        {
+                            "designator": des,
+                            "cspec": {
+                                **cs,
+                                "role": role,
+                                "value": val,
+                                "package": pkg,
+                                "lcsc_id": lcsc,
+                                "mpn": mpn,
+                                "manufacturer": mfr,
+                                "voltage_rating": v_rat,
+                                "pin_names": pin_names,
+                            },
+                            "pin_nets": sch_pin_map,
+                            "unique_id": res_p["unique_id"],
+                            "footprint_uuid": res_p.get("footprint_uuid"),
+                            "footprint_lines": res_p.get("footprint_lines"),
+                            "device_uuid": res_p.get("device_uuid"),
+                        }
+                    )
                 new_comp_ids.append(res_p["component_id"])
                 placed_comps.append({"role": role, "designator": des, "value": val, "package": pkg, "lcsc_id": lcsc, "x": px, "y": py})
                 added_bom.append({"designator": des, "value": val, "package": pkg, "lcsc_id": lcsc, "part_class": pclass, "mpn": mpn})
-            if sch_patcher is not None and hasattr(sch_patcher, "add_module_frame"):
-                try:
-                    sch_patcher.add_module_frame(410.0, sch_cursor_y - 55.0, max(180.0, sch_x - 380.0), 110.0, sub_name)
-                except (AttributeError, ValueError, TypeError, RuntimeError) as exc:
-                    logging.getLogger(__name__).warning("Schematic module frame skipped for %s: %s", sub_name, exc)
-            sch_cursor_y += 140.0
+            if sch_patcher is not None and sch_pending_sub:
+                from .sch_functional_frames import frame_original_core_circuit, synthesize_functional_sch_block
+                from .sch_symbol_art import sync_unnamed_pcb_anon_sch_wires
+
+                frame_original_core_circuit(sch_patcher)
+                sync_unnamed_pcb_anon_sch_wires(doc, sch_patcher)
+                for rn_sub in new_signal_nets:
+                    core_pairs_rn = [
+                        (owner.designator.strip(), str(p_o.num).strip())
+                        for p_o in doc.pads.values()
+                        if (p_o.net_name or "").strip().upper() == rn_sub.strip().upper()
+                        for owner in [next((c for c in doc.components.values() if pad_belongs_to_comp_id(p_o.id, c.id)), None)]
+                        if owner is not None and owner.designator and owner.id not in new_comp_ids
+                    ]
+                    if core_pairs_rn:
+                        sch_patcher.ensure_anon_core_wire_labeled(rn_sub, core_pairs_rn)
+                synthesize_functional_sch_block(
+                    sch_patcher,
+                    "subcircuit",
+                    sch_pending_sub,
+                    rail_label=sub_name,
+                    extra_frame_rects=batch_frame_rects,
+                )
             for pn_po in sorted(grp_pushed_nets_off):
                 if pn_po not in new_signal_nets:
                     new_signal_nets.append(pn_po)
@@ -1683,10 +1703,11 @@ def execute_interface_expansion(
             elif cy_i < cy_c:
                 tvs_angle = 180.0
 
+            tvs_uid = sch_patcher._alloc_unique_id(None) if sch_patcher is not None else ""
             tvs_pcb = patcher.add_ic_component_pcb(
                 designator=tvs_des, value=tvs_spec["mpn"], package=tvs_spec["package"],
                 lcsc_id=tvs_spec["lcsc_id"], mpn=tvs_spec["mpn"],
-                x=tx, y=ty, pin_nets=tvs_pin_nets, angle=tvs_angle,
+                x=tx, y=ty, pin_nets=tvs_pin_nets, unique_id=tvs_uid, angle=tvs_angle,
             )
             if sch_patcher is not None:
                 sch_patcher.add_ic_component(
@@ -1694,6 +1715,9 @@ def execute_interface_expansion(
                     lcsc_id=tvs_spec["lcsc_id"], mpn=tvs_spec["mpn"],
                     x=400.0, y=500.0, pin_defs=tvs_sch_pins,
                     unique_id=tvs_pcb["unique_id"],
+                    footprint_uuid=tvs_pcb.get("footprint_uuid"),
+                    device_uuid=tvs_pcb.get("device_uuid"),
+                    footprint_lines=tvs_pcb.get("footprint_lines"),
                 )
             added_bom.append({"designator": tvs_des, "value": tvs_spec["mpn"], "package": tvs_spec["package"], "lcsc_id": tvs_spec["lcsc_id"], "part_class": tvs_spec["part_class"], "mpn": tvs_spec["mpn"]})
 
@@ -1804,6 +1828,58 @@ def execute_interface_expansion(
                     action_logs.append({"type": "sch_attr_warning", "ok": True, "warning": msg_w})
             added_bom.append({"designator": comp.designator or des_fb, "value": "0R", "package": pkg_code, "lcsc_id": z_lcsc, "part_class": "Basic Part", "mpn": z_mpn})
             action_logs.append({"type": atype, "ok": True, "designator": comp.designator or des_fb, "new_lcsc": z_lcsc, "new_value": "0R", "package": pkg_code})
+        elif atype in (
+            "split_net_insert",
+            "add_power_rail_protection",
+            "trimmer_overvoltage_clamp",
+            "opamp_r_iso",
+            "tie_floating_pot_terminal",
+        ):
+            from .net_split_surgery import (
+                apply_opamp_r_iso_fix,
+                apply_power_rail_protection,
+                apply_tie_floating_pot_terminal,
+                apply_trimmer_overvoltage_fix,
+                execute_split_net_insert_action,
+            )
+
+            if atype == "split_net_insert":
+                s_res = execute_split_net_insert_action(doc, patcher, sch_patcher, act, alloc_des=alloc_des, extra_frame_rects=batch_frame_rects)
+            elif atype == "add_power_rail_protection":
+                s_res = apply_power_rail_protection(doc, patcher, sch_patcher, act, alloc_des=alloc_des, extra_frame_rects=batch_frame_rects)
+            elif atype == "trimmer_overvoltage_clamp":
+                s_res = apply_trimmer_overvoltage_fix(doc, patcher, sch_patcher, act, alloc_des=alloc_des, extra_frame_rects=batch_frame_rects)
+            elif atype == "opamp_r_iso":
+                s_res = apply_opamp_r_iso_fix(doc, patcher, sch_patcher, act, alloc_des=alloc_des, extra_frame_rects=batch_frame_rects)
+            else:
+                s_res = apply_tie_floating_pot_terminal(doc, patcher, sch_patcher, act)
+
+            for ic in s_res.get("inserted_components") or []:
+                added_bom.append(
+                    {
+                        "designator": ic["designator"],
+                        "value": ic["value"],
+                        "package": ic["package"],
+                        "lcsc_id": ic["lcsc_id"],
+                        "part_class": ic["part_class"],
+                        "mpn": ic["mpn"],
+                    }
+                )
+            if s_res.get("inserted_component"):
+                ic = s_res["inserted_component"]
+                added_bom.append(
+                    {
+                        "designator": ic["designator"],
+                        "value": ic["value"],
+                        "package": ic["package"],
+                        "lcsc_id": ic["lcsc_id"],
+                        "part_class": ic["part_class"],
+                        "mpn": ic["mpn"],
+                    }
+                )
+            if s_res.get("board_expansions"):
+                bpoly = _board_bounds_polygon(doc)
+            action_logs.append({"type": atype, **s_res})
         else:
             action_logs.append({"type": atype or "unknown", "ok": False, "error": f"不支持的动作类型: {atype or '<empty>'}"})
 
@@ -1829,6 +1905,18 @@ def execute_interface_expansion(
         shutil.rmtree(patched_proj)
     out_epcb2 = patcher.write_to_project(patched_proj, sch_patchers=sch_patcher)
     out_esch2 = next(patched_proj.rglob("*.esch2"), None)
+    from .sch_erc_cleaner import clean_schematic_erc_issues, sync_pcb_bom_device_meta
+    from .sch_label_layout import optimize_schematic_labels_file
+    from .self_heal import sanitize_v3_schema_files
+
+    patched_eschs = sorted(patched_proj.rglob("*.esch2"))
+    sch_layout_runs: list[dict[str, Any]] = []
+    for esch_f in patched_eschs:
+        sanitize_v3_schema_files(esch_f, None)
+        clean_schematic_erc_issues(esch_f, pcb_doc=doc, clean_attrmatchcode=True)
+        sch_layout_runs.append(optimize_schematic_labels_file(esch_f))
+    sync_pcb_bom_device_meta(out_epcb2, patched_eschs)
+    sanitize_v3_schema_files(None, out_epcb2)
     stage_cleanup = out_root / "_sch_sync_stage"
     if stage_cleanup.exists():
         shutil.rmtree(stage_cleanup, ignore_errors=True)
@@ -1837,6 +1925,7 @@ def execute_interface_expansion(
     heal_res = verify_and_self_heal_pcb(
         patched_proj,
         validate_erc_drc=validate_erc_drc,
+        run_erc=bool(validate_erc_drc),
         max_rounds=2,
         inner_gnd_layer=inner_gnd,
     )
@@ -1894,6 +1983,7 @@ def execute_interface_expansion(
         "self_heal_rounds": heal_res["self_heal_rounds"],
         "remaining_findings": heal_res["remaining_findings"],
         "silkscreen": {k: v for k, v in silk_res.items() if k != "relocated"},
+        "sch_label_layout": sch_layout_runs,
         "validation": validation,
     }
     try:

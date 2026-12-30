@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from .geometry import is_ground_net_name
 from .parser import RawRecord, parse_epcb2_line
 
 
@@ -230,9 +231,13 @@ class SchematicDocument:
     # symbol_uuid -> pin_id -> SchSymbolPin
     symbol_pins: dict[str, dict[str, SchSymbolPin]] = field(default_factory=dict)
     symbol_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+    symbol_body_bboxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
+    symbol_records: dict[str, dict[tuple[str, str], RawRecord]] = field(default_factory=dict)
     device_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
     footprint_uuids: set[str] = field(default_factory=set)
     compacted_records: dict[tuple[str, str], RawRecord] = field(default_factory=dict)
+    sheet_bounds: tuple[float, float, float, float] | None = None
+    title_block_boxes: list[tuple[float, float, float, float]] = field(default_factory=list)
 
     def get_component(self, comp_id_or_des: str) -> SchComponent | None:
         if comp_id_or_des in self.components:
@@ -567,10 +572,16 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
     _ingest_lib_lines(companion_lines, scan_sch=False)
     sch_blocks = _ingest_lib_lines(raw_lines, scan_sch=True)
 
-    # Build symbol_pins from compacted SYMBOL records
+    # Build symbol_pins and symbol_body_bboxes from compacted SYMBOL records
+    from ..engine.sch_symbol_art import compute_symbol_body_bbox
+
     symbol_pins: dict[str, dict[str, SchSymbolPin]] = {}
+    symbol_body_bboxes: dict[str, tuple[float, float, float, float]] = {}
     for sym_uuid, recs in symbol_records.items():
         live_sym = {k: v for k, v in recs.items() if v.data is not None}
+        sbb = compute_symbol_body_bbox(live_sym)
+        if sbb is not None:
+            symbol_body_bboxes[sym_uuid] = sbb
         pin_attrs_by_eid: dict[str, dict[str, str]] = {}
         for rec in live_sym.values():
             if rec.rec_type == "ATTR" and rec.data:
@@ -610,6 +621,8 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
             sch_block_end_line=len(raw_lines),
             symbol_pins=symbol_pins,
             symbol_meta=symbol_meta,
+            symbol_body_bboxes=symbol_body_bboxes,
+            symbol_records=symbol_records,
             device_meta=device_meta,
             footprint_uuids=footprint_uuids,
         )
@@ -624,6 +637,8 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
         sch_block_end_line=first_end,
         symbol_pins=symbol_pins,
         symbol_meta=symbol_meta,
+        symbol_body_bboxes=symbol_body_bboxes,
+        symbol_records=symbol_records,
         device_meta=device_meta,
         footprint_uuids=footprint_uuids,
     )
@@ -772,6 +787,8 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
             comp.is_drawing_frame = (
                 "@Project Name" in comp.attrs
                 or _extract_device_title_from_raw(comp.attrs).startswith("Drawing-Symbol")
+                or str(dmeta.get("title") or "").startswith("Drawing-Symbol")
+                or str(smeta.get("title") or "").startswith("Drawing-Symbol")
             )
             comp.is_net_flag = _is_net_flag_component(comp.attrs, smeta, dmeta)
             if comp.is_net_flag:
@@ -839,6 +856,113 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
                         w_b.resolved_net = w_a.resolved_net
                         changed = True
 
+    # Derive schematic sheet boundary & title-block exclusion boxes from drawing frame + components
+    tb_boxes: list[tuple[float, float, float, float]] = []
+    frame_rect_bounds: list[tuple[float, float, float, float]] = []
+    explicit_wh_frames: list[tuple[float, float, float, float, float]] = []
+    frame_page_sizes: list[str] = []
+    for comp in doc.components.values():
+        if not comp.is_drawing_frame:
+            continue
+        ps = str(comp.attrs.get("Page Size") or comp.attrs.get("Size") or "").strip().upper()
+        if ps:
+            frame_page_sizes.append(ps)
+        try:
+            cw = float(comp.attrs.get("Width") or 0.0)
+            ch = float(comp.attrs.get("Height") or 0.0)
+            blade = float(comp.attrs.get("Blade Width") or 10.0)
+            if cw >= 400.0 and ch >= 300.0:
+                explicit_wh_frames.append((comp.x, comp.y, cw, ch, blade))
+        except (TypeError, ValueError):
+            pass
+        sym_rec_map = symbol_records.get(comp.symbol_uuid, {})
+        sym_canvas = sym_rec_map.get(("CANVAS", "CANVAS"))
+        sym_y_up = bool(sym_canvas and isinstance(sym_canvas.data, dict) and str(sym_canvas.data.get("yAxisDirection") or "").strip().lower() == "up")
+        sym_frame_pts: list[tuple[float, float]] = []
+        for rec in sym_rec_map.values():
+            d = rec.data or {}
+            if rec.rec_type == "TABLE":
+                sx = comp.x + float(d.get("startX", 0.0) or 0.0)
+                sy = comp.y + float(d.get("startY", 0.0) or 0.0)
+                tw = sum(float(x or 0.0) for x in (d.get("colSizes") or []))
+                th = sum(float(x or 0.0) for x in (d.get("rowSizes") or []))
+                if tw > 10.0 and th > 10.0:
+                    if not sym_y_up and sy <= 0.0:
+                        tb_boxes.append((round(sx - 5.0, 2), round(sy - 5.0, 2), round(sx + tw + 5.0, 2), round(sy + th + 5.0, 2)))
+                    else:
+                        tb_boxes.append((round(sx - 5.0, 2), round(sy - th - 5.0, 2), round(sx + tw + 5.0, 2), round(sy + 5.0, 2)))
+            elif rec.rec_type == "RECT":
+                x1, y1 = comp.x + float(d.get("dotX1", 0.0) or 0.0), comp.y + float(d.get("dotY1", 0.0) or 0.0)
+                x2, y2 = comp.x + float(d.get("dotX2", 0.0) or 0.0), comp.y + float(d.get("dotY2", 0.0) or 0.0)
+                if abs(x2 - x1) >= 400.0 and abs(y2 - y1) >= 300.0:
+                    frame_rect_bounds.append((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+            elif rec.rec_type == "LINE":
+                sym_frame_pts.append((comp.x + float(d.get("startX", 0.0) or 0.0), comp.y + float(d.get("startY", 0.0) or 0.0)))
+                sym_frame_pts.append((comp.x + float(d.get("endX", 0.0) or 0.0), comp.y + float(d.get("endY", 0.0) or 0.0)))
+            elif rec.rec_type == "POLY":
+                raw_p = d.get("path") or []
+                flat_p = raw_p[0] if (raw_p and isinstance(raw_p[0], list)) else raw_p
+                k = 0
+                while k + 1 < len(flat_p):
+                    if isinstance(flat_p[k], (int, float)) and isinstance(flat_p[k + 1], (int, float)):
+                        sym_frame_pts.append((comp.x + float(flat_p[k]), comp.y + float(flat_p[k + 1])))
+                        k += 2
+                    else:
+                        k += 1
+        if sym_frame_pts and not frame_rect_bounds:
+            fx0, fy0 = min(pt[0] for pt in sym_frame_pts), min(pt[1] for pt in sym_frame_pts)
+            fx1, fy1 = max(pt[0] for pt in sym_frame_pts), max(pt[1] for pt in sym_frame_pts)
+            if (fx1 - fx0) >= 400.0 and (fy1 - fy0) >= 300.0:
+                frame_rect_bounds.append((fx0, fy0, fx1, fy1))
+
+    _STD_SHEET_DIMS = {
+        "A4": (1169.0, 826.0),
+        "A3": (1654.0, 1169.0),
+        "A2": (2339.0, 1654.0),
+        "A1": (3311.0, 2339.0),
+        "LETTER": (1100.0, 850.0),
+    }
+    elec_comps = [c for c in doc.components.values() if not c.is_drawing_frame]
+    is_neg_y_sheet = (bool(tb_boxes) and max(b[3] for b in tb_boxes) <= 0.0) or (
+        bool(elec_comps) and max(c.y for c in elec_comps) <= 0.0
+    )
+    if frame_rect_bounds:
+        sx0 = min(b[0] for b in frame_rect_bounds) + 25.0
+        sy0 = min(b[1] for b in frame_rect_bounds) + 25.0
+        sx1 = max(b[2] for b in frame_rect_bounds) - 25.0
+        sy1 = max(b[3] for b in frame_rect_bounds) - 25.0
+    elif explicit_wh_frames:
+        bx, by, cw, ch, blade = explicit_wh_frames[0]
+        m_in = blade + 10.0
+        if is_neg_y_sheet:
+            sx0, sy0, sx1, sy1 = bx + m_in, by - ch + m_in, bx + cw - m_in, by - m_in
+        else:
+            sx0, sy0, sx1, sy1 = bx + m_in, by + m_in, bx + cw - m_in, by + ch - m_in
+    else:
+        sw, sh = _STD_SHEET_DIMS.get(frame_page_sizes[0], (1169.0, 826.0)) if frame_page_sizes else (1169.0, 826.0)
+        if is_neg_y_sheet:
+            max_tb_y = max((b[3] for b in tb_boxes), default=None)
+            max_el_y = max((c.y + 40.0 for c in elec_comps), default=None)
+            sy1_cand = max_tb_y if max_tb_y is not None else (max_el_y if max_el_y is not None else -185.0)
+            if max_el_y is not None:
+                sy1_cand = max(sy1_cand, max_el_y)
+            sx0, sy0, sx1, sy1 = 35.0, sy1_cand - (sh - 50.0), sw - 29.0, sy1_cand
+        else:
+            sx0, sy0, sx1, sy1 = 35.0, 55.0, sw - 29.0, sh - 16.0
+
+    # Expand only if original non-frame schematic components themselves extend beyond frame
+    if elec_comps:
+        min_cx = min(c.x for c in elec_comps) - 40.0
+        min_cy = min(c.y for c in elec_comps) - 40.0
+        max_cx = max(c.x for c in elec_comps) + 40.0
+        max_cy = max(c.y for c in elec_comps) + 40.0
+        sx0 = min(sx0, min_cx)
+        sy0 = min(sy0, min_cy)
+        sx1 = max(sx1, max_cx)
+        sy1 = max(sy1, max_cy)
+    doc.sheet_bounds = (round(sx0, 2), round(sy0, 2), round(sx1, 2), round(sy1, 2))
+    doc.title_block_boxes = tb_boxes
+
     return doc
 
 
@@ -854,11 +978,13 @@ class SafeEschPatcher:
         if self._default_page_uuid and self._default_page_uuid not in self._next_ticket_by_page:
             self._next_ticket_by_page[self._default_page_uuid] = doc.max_ticket + 1
         self._pending_by_page: dict[str, list[str]] = {}
+        self._pending_symbol_updates: dict[str, list[str]] = {}
         self._pending_lib_blocks: list[tuple[str, str, list[str]]] = []  # (doc_type, doc_uuid, lines)
         self._added_lib_uuids: set[tuple[str, str]] = set()
         self._allocated_designators: set[str] = {d.upper() for d in doc.all_designators()}
         self._allocated_unique_ids: set[str] = set(doc.all_unique_ids())
         self._std_symbol_uuids: dict[str, str] = {}
+        self._netflag_uuids: dict[tuple[bool, str], tuple[str, str]] = {}
 
     def _target_page(self, page_uuid: str | None = None) -> str:
         pid = page_uuid or self._default_page_uuid
@@ -952,6 +1078,7 @@ class SafeEschPatcher:
             return sym_uuid
 
         part_id = "pid8a0e77bacb214e"
+        pin1_name, pin2_name = "1", "2"
         if role_norm.startswith("res"):
             title = "RES_2P_STD"
             tags = ["电阻", "贴片电阻"]
@@ -981,10 +1108,81 @@ class SafeEschPatcher:
                     },
                 )
             ]
-        elif role_norm.startswith("ind"):
-            title = "IND_2P_STD"
-            tags = ["电感/线圈/变压器", "功率电感"]
-            des_tmpl = "L?"
+        elif role_norm in ("led", "zener", "diode"):
+            pin1_name, pin2_name = "K", "A"
+            if role_norm == "led":
+                title = "LED_2P_STD"
+                tags = ["发光二极管", "LED"]
+                des_tmpl = "D?"
+            elif role_norm == "zener":
+                title = "ZENER_2P_STD"
+                tags = ["稳压二极管", "Zener"]
+                des_tmpl = "D?"
+            else:
+                title = "DIODE_2P_STD"
+                tags = ["二极管"]
+                des_tmpl = "D?"
+            # Triangle pointing Pin 2 (A, +6) -> Pin 1 (K, -6) + Cathode bar at x=-6
+            k_bar_pts = (
+                [{"x": -9, "y": -7}, {"x": -6, "y": -5}, {"x": -6, "y": 5}, {"x": -3, "y": 7}]
+                if role_norm == "zener"
+                else [{"x": -6, "y": -6}, {"x": -6, "y": 6}]
+            )
+            body_records = [
+                self._format_record(
+                    "POLY",
+                    "e0",
+                    3,
+                    {
+                        "partId": part_id, "groupId": "", "locked": False, "zIndex": 1,
+                        "points": [{"x": 6, "y": -6}, {"x": 6, "y": 6}, {"x": -6, "y": 0}],
+                        "closed": True, "strokeColor": None, "strokeStyle": "SOLID",
+                        "fillColor": None, "strokeWidth": 1, "fillStyle": "NONE",
+                        "startShape": None, "endShape": None,
+                    },
+                ),
+                self._format_record(
+                    "POLY",
+                    "e10",
+                    4,
+                    {
+                        "partId": part_id, "groupId": "", "locked": False, "zIndex": 2,
+                        "points": k_bar_pts,
+                        "closed": False, "strokeColor": None, "strokeStyle": "SOLID",
+                        "fillColor": None, "strokeWidth": 1, "fillStyle": "NONE",
+                        "startShape": None, "endShape": None,
+                    },
+                ),
+                self._format_record(
+                    "POLY",
+                    "e11",
+                    5,
+                    {
+                        "partId": part_id, "groupId": "", "locked": False, "zIndex": 3,
+                        "points": [{"x": -10, "y": 0}, {"x": -6, "y": 0}],
+                        "closed": False, "strokeColor": None, "strokeStyle": "SOLID",
+                        "fillColor": None, "strokeWidth": 1, "fillStyle": "NONE",
+                        "startShape": None, "endShape": None,
+                    },
+                ),
+                self._format_record(
+                    "POLY",
+                    "e12",
+                    6,
+                    {
+                        "partId": part_id, "groupId": "", "locked": False, "zIndex": 4,
+                        "points": [{"x": 6, "y": 0}, {"x": 10, "y": 0}],
+                        "closed": False, "strokeColor": None, "strokeStyle": "SOLID",
+                        "fillColor": None, "strokeWidth": 1, "fillStyle": "NONE",
+                        "startShape": None, "endShape": None,
+                    },
+                ),
+            ]
+        elif role_norm.startswith("ind") or role_norm in ("ferrite_bead", "fb", "bead"):
+            is_fb = role_norm in ("ferrite_bead", "fb", "bead")
+            title = "FB_2P_STD" if is_fb else "IND_2P_STD"
+            tags = ["磁珠", "铁氧体磁珠"] if is_fb else ["电感/线圈/变压器", "功率电感"]
+            des_tmpl = "FB?" if is_fb else "L?"
             body_records = [
                 self._format_record(
                     "RECT",
@@ -999,8 +1197,8 @@ class SafeEschPatcher:
                         "dotY1": -4,
                         "dotX2": 10,
                         "dotY2": 4,
-                        "radiusX": 2,
-                        "radiusY": 2,
+                        "radiusX": 0 if is_fb else 2,
+                        "radiusY": 0 if is_fb else 2,
                         "rotation": 0,
                         "strokeColor": None,
                         "strokeStyle": "SOLID",
@@ -1139,7 +1337,7 @@ class SafeEschPatcher:
                 10,
                 {"partId": part_id, "groupId": "", "locked": False, "zIndex": 10, "display": True, "x": -20, "y": 0, "length": 10, "rotation": 0, "color": None, "pinShape": "NONE"},
             ),
-            _pin_attr("e2", 11, "e1", "Pin Name", "1", "LEFT_BOTTOM"),
+            _pin_attr("e2", 11, "e1", "Pin Name", pin1_name, "LEFT_BOTTOM"),
             _pin_attr("e3", 12, "e1", "Pin Number", "1", "RIGHT_BOTTOM"),
             _pin_attr("e4", 13, "e1", "Pin Type", "Undefined", "LEFT_BOTTOM"),
             self._format_record(
@@ -1148,7 +1346,7 @@ class SafeEschPatcher:
                 14,
                 {"partId": part_id, "groupId": "", "locked": False, "zIndex": 14, "display": True, "x": 20, "y": 0, "length": 10, "rotation": 180, "color": None, "pinShape": "NONE"},
             ),
-            _pin_attr("e6", 15, "e5", "Pin Name", "2", "RIGHT_BOTTOM"),
+            _pin_attr("e6", 15, "e5", "Pin Name", pin2_name, "RIGHT_BOTTOM"),
             _pin_attr("e7", 16, "e5", "Pin Number", "2", "LEFT_BOTTOM"),
             _pin_attr("e8", 17, "e5", "Pin Type", "Undefined", "LEFT_BOTTOM"),
             _pin_attr("e13", 18, "", "Name", title, "LEFT_BOTTOM"),
@@ -1160,9 +1358,10 @@ class SafeEschPatcher:
             self._std_symbol_uuids[role_norm] = sym_uuid
 
         self.doc.symbol_meta[sym_uuid] = {"title": title, "tags": tags, "docType": 2}
+        self.doc.symbol_body_bboxes[sym_uuid] = (-10.0, -8.0, 10.0, 8.0)
         self.doc.symbol_pins[sym_uuid] = {
-            "e1": SchSymbolPin("e1", -20.0, 0.0, 10.0, 0.0, "1", "1", "Undefined", part_id=part_id),
-            "e5": SchSymbolPin("e5", 20.0, 0.0, 10.0, 180.0, "2", "2", "Undefined", part_id=part_id),
+            "e1": SchSymbolPin("e1", -20.0, 0.0, 10.0, 0.0, "1", pin1_name, "Undefined", part_id=part_id),
+            "e5": SchSymbolPin("e5", 20.0, 0.0, 10.0, 180.0, "2", pin2_name, "Undefined", part_id=part_id),
         }
         return sym_uuid
 
@@ -1186,6 +1385,12 @@ class SafeEschPatcher:
         if role_norm.startswith("res"):
             tags = ["电阻", "贴片电阻"]
             des_tmpl = "R?"
+        elif role_norm in ("led", "zener", "diode"):
+            tags = ["发光二极管", "LED"] if role_norm == "led" else (["稳压二极管", "Zener"] if role_norm == "zener" else ["二极管"])
+            des_tmpl = "D?"
+        elif role_norm in ("ferrite_bead", "fb", "bead"):
+            tags = ["磁珠", "铁氧体磁珠"]
+            des_tmpl = "FB?"
         elif role_norm.startswith("ind"):
             tags = ["电感/线圈/变压器", "功率电感"]
             des_tmpl = "L?"
@@ -1272,6 +1477,8 @@ class SafeEschPatcher:
         points: list[tuple[float, float]],
         net_name: str = "",
         page_uuid: str | None = None,
+        *,
+        label_offset_y: float | None = None,
     ) -> str:
         """Append a V3 WIRE + LINE(s) with lineGroup + ATTR(key='NET', value=net_name)."""
         if len(points) < 2:
@@ -1282,66 +1489,68 @@ class SafeEschPatcher:
         w_inner = {"zIndex": 15}
         self._queue_line(self._format_record("WIRE", wire_id, w_ticket, w_inner), pid)
 
+        pin_pts_pg = [
+            pt for c in self.doc.components.values()
+            if not c.is_drawing_frame and (not pid or not c.page_uuid or c.page_uuid == pid)
+            for pt in self.doc.get_component_pin_tips(c.id).values()
+        ]
+
+        def _snap_pt(px_v: float, py_v: float) -> tuple[float, float]:
+            if any(math.hypot(px_v - px, py_v - py) <= 0.6 for px, py in pin_pts_pg):
+                return (round(float(px_v), 4), round(float(py_v), 4))
+            return (round(round(float(px_v) / 5.0) * 5.0, 4), round(round(float(py_v) / 5.0) * 5.0, 4))
+
         segs: list[SchWireSegment] = []
         for idx in range(len(points) - 1):
-            x0, y0 = round(float(points[idx][0]), 4), round(float(points[idx][1]), 4)
-            x1, y1 = round(float(points[idx + 1][0]), 4), round(float(points[idx + 1][1]), 4)
+            x0, y0 = _snap_pt(points[idx][0], points[idx][1])
+            x1, y1 = _snap_pt(points[idx + 1][0], points[idx + 1][1])
             if abs(x0 - x1) < 1e-6 and abs(y0 - y1) < 1e-6:
                 continue
-            lid = self._new_id()
-            lticket = self._alloc_ticket(pid)
+            lid, lticket = self._new_id(), self._alloc_ticket(pid)
             linner = {
-                "fillColor": None,
-                "fillStyle": None,
-                "strokeColor": None,
-                "strokeStyle": None,
-                "strokeWidth": None,
-                "startX": x0,
-                "startY": y0,
-                "endX": x1,
-                "endY": y1,
-                "lineGroup": wire_id,
+                "fillColor": None, "fillStyle": None, "strokeColor": None, "strokeStyle": None, "strokeWidth": None,
+                "startX": x0, "startY": y0, "endX": x1, "endY": y1, "lineGroup": wire_id,
             }
             self._queue_line(self._format_record("LINE", lid, lticket, linner), pid)
             segs.append(SchWireSegment(lid, lticket, wire_id, x0, y0, x1, y1, page_uuid=pid, raw=linner))
 
         if not segs:
-            # Degenerate identical points fallback: emit a 10-unit horizontal stub
-            x0, y0 = round(float(points[0][0]), 4), round(float(points[0][1]), 4)
+            x0, y0 = _snap_pt(points[0][0], points[0][1])
             x1, y1 = x0 + 10.0, y0
-            lid = self._new_id()
-            lticket = self._alloc_ticket(pid)
+            lid, lticket = self._new_id(), self._alloc_ticket(pid)
             linner = {
-                "fillColor": None,
-                "fillStyle": None,
-                "strokeColor": None,
-                "strokeStyle": None,
-                "strokeWidth": None,
-                "startX": x0,
-                "startY": y0,
-                "endX": x1,
-                "endY": y1,
-                "lineGroup": wire_id,
+                "fillColor": None, "fillStyle": None, "strokeColor": None, "strokeStyle": None, "strokeWidth": None,
+                "startX": x0, "startY": y0, "endX": x1, "endY": y1, "lineGroup": wire_id,
             }
             self._queue_line(self._format_record("LINE", lid, lticket, linner), pid)
             segs.append(SchWireSegment(lid, lticket, wire_id, x0, y0, x1, y1, page_uuid=pid, raw=linner))
 
-        mid_x = round((segs[0].start_x + segs[0].end_x) / 2.0, 4)
-        mid_y = round((segs[0].start_y + segs[0].end_y) / 2.0, 4)
+        seg0 = segs[0]
+        pinfo_pg = self.doc.pages.get(pid)
+        mid_x, mid_y = round((seg0.start_x + seg0.end_x) / 2.0, 4), round((seg0.start_y + seg0.end_y) / 2.0, 4)
+        canvas_rec = pinfo_pg.compacted_records.get(("CANVAS", "CANVAS")) if pinfo_pg else None
+        page_y_up = bool(canvas_rec and isinstance(canvas_rec.data, dict) and str(canvas_rec.data.get("yAxisDirection") or "").strip().lower() == "up")
+        horiz = abs(seg0.end_x - seg0.start_x) >= abs(seg0.end_y - seg0.start_y)
+        if horiz:
+            w_est = max(8.0, len(str(net_name or "").strip()) * 5.5)
+            lbl_x = round(round((mid_x - 0.5 * w_est if net_name else mid_x) / 5.0) * 5.0, 4)
+            y_off = float(label_offset_y) if label_offset_y is not None else (15.0 if page_y_up else -15.0)
+            lbl_y = round(round((mid_y + y_off) / 5.0) * 5.0, 4)
+        else:
+            lbl_x = round(round((mid_x + 15.0) / 5.0) * 5.0, 4)
+            lbl_y = round(round((mid_y - 5.0) / 5.0) * 5.0, 4)
         net_aid = self._new_id()
-        net_inner = self._make_attr_dict(wire_id, "NET", net_name, z_index=16, x=mid_x, y=mid_y, value_visible=True)
+        net_inner = self._make_attr_dict(wire_id, "NET", net_name, z_index=16, x=lbl_x, y=lbl_y, value_visible=True)
+        net_inner["align"] = "LEFT_BOTTOM"
         self._queue_line(self._format_record("ATTR", net_aid, self._alloc_ticket(pid), net_inner), pid)
 
+        res_net = net_name or next(
+            (nf.global_net_name for nf in self.doc.components.values() if nf.is_net_flag and nf.global_net_name and (not pid or not nf.page_uuid or nf.page_uuid == pid) and any(_point_on_segment(nx, ny, s.start_x, s.start_y, s.end_x, s.end_y, tol=0.5) for nx, ny in (list(self.doc.get_component_pin_tips(nf.id).values()) or [(nf.x, nf.y)]) for s in segs)),
+            "",
+        )
         self.doc.wires[wire_id] = SchWireGroup(
-            id=wire_id,
-            ticket=w_ticket,
-            net_name=net_name,
-            net_attr_id=net_aid,
-            net_attr_raw=net_inner,
-            segments=segs,
-            resolved_net=net_name,
-            page_uuid=pid,
-            raw=w_inner,
+            id=wire_id, ticket=w_ticket, net_name=net_name, net_attr_id=net_aid, net_attr_raw=net_inner,
+            segments=segs, resolved_net=res_net, page_uuid=pid, raw=w_inner,
         )
         return wire_id
 
@@ -1367,6 +1576,49 @@ class SafeEschPatcher:
                 self._queue_line(self._format_record("ATTR", wg.net_attr_id, self._alloc_ticket(pid), None), pid)
         self._queue_line(self._format_record("WIRE", wire_id, self._alloc_ticket(pid), None), pid)
 
+    def ensure_embedded_footprint(
+        self,
+        fp_uuid: str | None,
+        fp_lines: list[str] | None = None,
+        *,
+        title: str = "",
+        package: str = "",
+        pin_nums: list[str] | None = None,
+    ) -> str:
+        """Ensure a V3 FOOTPRINT block is embedded in `.esch2` so native ERC never raises `MISSFOOTPRINT`."""
+        fpu = (fp_uuid or "").strip() or self._new_id()
+        fp_uuids = getattr(self.doc, "footprint_uuids", None)
+        if fp_uuids is None:
+            fp_uuids = set()
+            self.doc.footprint_uuids = fp_uuids
+        if fpu in fp_uuids or ("FOOTPRINT", fpu) in self._added_lib_uuids:
+            return fpu
+
+        if fp_lines:
+            blk = list(fp_lines)
+        else:
+            fp_title = title or package or f"FP_{fpu[:6]}"
+            pnums = list(pin_nums or ["1", "2"])
+            blk = [
+                self._format_dochead("FOOTPRINT", fpu, self.doc.client or "rf_pilot"),
+                self._format_record("META", "META", 1, {"title": fp_title, "description": package, "tags": [package or "SMD"], "source": ""}),
+                self._format_record("LAYER", '["LAYER",1]', 2, {"layerType": "TOP", "layerName": "Top Layer", "use": True, "show": True, "locked": False, "activeColor": "#FFFFFF", "activateTransparency": 1, "inactiveColor": "#7F7F7F", "inactiveTransparency": 1}),
+                self._format_record("LAYER", '["LAYER",3]', 3, {"layerType": "TOP_SILK", "layerName": "Top Silkscreen Layer", "use": True, "show": True, "locked": False, "activeColor": "#FFFFFF", "activateTransparency": 1, "inactiveColor": "#7F7F7F", "inactiveTransparency": 1}),
+                self._format_record("ACTIVE_LAYER", "ACTIVE_LAYER", 4, {"layerId": 1}),
+                self._format_record("CANVAS", "CANVAS", 5, {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5, "snapXSize": 5, "snapYSize": 5, "gridType": "NONE", "multiGridType": "NONE", "highlightValue": 0.5, "layerBrightness": "NORMAL"}),
+            ]
+            tk = 6
+            for idx_p, pn in enumerate(pnums, start=1):
+                cx = round((idx_p - (len(pnums) + 1) / 2.0) * 50.0, 2)
+                blk.append(self._format_record("PAD", f"e{idx_p}", tk, {"groupId": 0, "netName": "", "layerId": 1, "num": str(pn), "centerX": cx, "centerY": 0, "padAngle": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": 31.5, "height": 35.4, "radius": 0}, "specialPad": [], "padOffsetX": 0, "padOffsetY": 0, "relativeAngle": 0, "plated": True, "padType": "NORMAL", "topSolderExpansion": 2, "bottomSolderExpansion": 2, "locked": False, "zIndex": tk}))
+                tk += 1
+            blk.append(self._format_record("NET", '["NET",""]', tk, {"netType": None, "specialColor": None, "retLine": True, "differentialName": None, "isPositiveNet": False, "equalLengthGroupName": None}))
+
+        self._pending_lib_blocks.append(("FOOTPRINT", fpu, blk))
+        self._added_lib_uuids.add(("FOOTPRINT", fpu))
+        fp_uuids.add(fpu)
+        return fpu
+
     def add_passive_component(
         self,
         designator: str,
@@ -1387,62 +1639,46 @@ class SafeEschPatcher:
         rotation: float = 0.0,
         manufacturer: str = "",
         page_uuid: str | None = None,
+        footprint_lines: list[str] | None = None,
+        add_stubs: bool = True,
     ) -> dict[str, Any]:
         """Append a passive R/C/L component (SYMBOL + DEVICE + COMPONENT + ATTRs + two WIRE stubs)."""
         pid = self._target_page(page_uuid)
         sym_uuid = self._ensure_passive_symbol(role, symbol_uuid=symbol_uuid)
         dev_uuid = device_uuid or self._new_id()
         uid_val = self._alloc_unique_id(unique_id)
-        embedded_fp_p = footprint_uuid if (footprint_uuid and footprint_uuid in getattr(self.doc, "footprint_meta", {})) else None
+        if footprint_uuid:
+            embedded_fp_p: str | None = self.ensure_embedded_footprint(
+                footprint_uuid, footprint_lines, title=package, package=package, pin_nums=["1", "2"]
+            )
+        else:
+            embedded_fp_p = None
         self._ensure_device_block(
-            device_uuid=dev_uuid,
-            title=mpn or f"{value}_{package}",
-            role=role,
-            value=value,
-            package=package,
-            lcsc_id=lcsc_id,
-            mpn=mpn,
-            voltage_rating=voltage_rating,
-            symbol_uuid=sym_uuid,
-            footprint_uuid=embedded_fp_p,
-            manufacturer=manufacturer,
+            device_uuid=dev_uuid, title=mpn or f"{value}_{package}", role=role, value=value, package=package,
+            lcsc_id=lcsc_id, mpn=mpn, voltage_rating=voltage_rating, symbol_uuid=sym_uuid, footprint_uuid=embedded_fp_p, manufacturer=manufacturer,
         )
 
-        comp_id = self._new_id()
-        comp_ticket = self._alloc_ticket(pid)
+        comp_id, comp_ticket = self._new_id(), self._alloc_ticket(pid)
+        sx0, sy0 = round(round(float(x) / 5.0) * 5.0, 4), round(round(float(y) / 5.0) * 5.0, 4)
         dev_name_json = json.dumps({"name": mpn or value or role, "uuid": dev_uuid, "source": ""}, separators=(",", ":"), ensure_ascii=False)
         comp_inner = {
-            "partId": "pid8a0e77bacb214e",
-            "x": round(float(x), 4),
-            "y": round(float(y), 4),
-            "rotation": float(rotation),
-            "isMirror": False,
-            "attrs": {
-                "Footprints": "[]",
-                "Devices": "[]",
-                "DeviceName": dev_name_json,
-                "FootprintName": None,
-                "pinClass": {},
-                "differentialPairClass": {},
-                "Symbols": "[]",
-            },
+            "partId": "pid8a0e77bacb214e", "x": sx0, "y": sy0, "rotation": float(rotation), "isMirror": False,
+            "attrs": {"Footprints": "[]", "Devices": "[]", "DeviceName": dev_name_json, "FootprintName": None, "pinClass": {}, "differentialPairClass": {}, "Symbols": "[]"},
             "zIndex": 10,
         }
         self._queue_line(self._format_record("COMPONENT", comp_id, comp_ticket, comp_inner), pid)
 
+        is_vert = abs(float(rotation) % 180.0 - 90.0) < 1.0
+        des_xy = (round(sx0 - 35.0, 4), round(sy0 - 5.0, 4)) if is_vert else (round(sx0 - 10.0, 4), round(sy0 - 15.0, 4))
+        nam_xy = (round(sx0 + 15.0, 4), round(sy0 - 5.0, 4)) if is_vert else (round(sx0 - 10.0, 4), round(sy0 + 15.0, 4))
         attr_pairs: list[tuple[str, str, float | None, float | None, bool]] = [
-            ("Symbol", sym_uuid, None, None, False),
-            ("Device", dev_uuid, None, None, False),
-            ("Unique ID", uid_val, None, None, False),
-            ("Designator", designator, round(float(x) - 10, 4), round(float(y) - 15, 4), True),
-            ("Name", value or mpn or designator, round(float(x) - 10, 4), round(float(y) + 15, 4), True),
-            ("Value", value, None, None, False),
+            ("Symbol", sym_uuid, None, None, False), ("Device", dev_uuid, None, None, False), ("Unique ID", uid_val, None, None, False),
+            ("Designator", designator, des_xy[0], des_xy[1], True), ("Name", value or mpn or designator, nam_xy[0], nam_xy[1], True), ("Value", value, None, None, False),
         ]
         if embedded_fp_p:
             attr_pairs.append(("Footprint", embedded_fp_p, None, None, False))
         if lcsc_id:
-            attr_pairs.append(("Supplier Part", lcsc_id, None, None, False))
-            attr_pairs.append(("Supplier", "LCSC", None, None, False))
+            attr_pairs.extend([("Supplier Part", lcsc_id, None, None, False), ("Supplier", "LCSC", None, None, False)])
         if mpn:
             attr_pairs.append(("Manufacturer Part", mpn, None, None, False))
         if manufacturer:
@@ -1458,44 +1694,30 @@ class SafeEschPatcher:
             aid = self._new_id()
             ainner = self._make_attr_dict(comp_id, akey, str(aval), z_index=z_off, x=ax, y=ay, value_visible=vis)
             self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), ainner), pid)
-            child_attrs[akey] = (aid, str(aval), ainner)
-            merged_attrs[akey] = str(aval)
+            child_attrs[akey], merged_attrs[akey] = (aid, str(aval), ainner), str(aval)
 
         self._allocated_designators.add(designator.strip().upper())
-        sch_comp = SchComponent(
-            id=comp_id,
-            ticket=comp_ticket,
-            part_id="pid8a0e77bacb214e",
-            x=round(float(x), 4),
-            y=round(float(y), 4),
-            rotation=float(rotation),
-            is_mirror=False,
-            attrs=merged_attrs,
-            child_attrs=child_attrs,
-            designator=designator,
-            name=value or mpn or designator,
-            value=value,
-            unique_id=uid_val,
-            symbol_uuid=sym_uuid,
-            device_uuid=dev_uuid,
-            page_uuid=pid,
-            raw=comp_inner,
+        self.doc.components[comp_id] = SchComponent(
+            id=comp_id, ticket=comp_ticket, part_id="pid8a0e77bacb214e", x=sx0, y=sy0, rotation=float(rotation),
+            is_mirror=False, attrs=merged_attrs, child_attrs=child_attrs, designator=designator,
+            name=value or mpn or designator, value=value, unique_id=uid_val, symbol_uuid=sym_uuid, device_uuid=dev_uuid,
+            page_uuid=pid, raw=comp_inner,
         )
-        self.doc.components[comp_id] = sch_comp
 
         # Attach two WIRE stubs on Pin 1 (-> net_a) and Pin 2 (-> net_b)
         wire_ids: list[str] = []
-        pin_net_targets = [("1", net_a), ("2", net_b)]
-        for pnum, net_val in pin_net_targets:
-            pin_obj, tip = self.doc.get_component_pin_info(comp_id, pnum)
-            if pin_obj is None or tip is None:
-                continue
-            if not net_val:
-                continue
-            dx, dy = transform_pin_outward_dir(pin_obj, rotation=float(rotation), is_mirror=False)
-            end_pt = (round(tip[0] + dx * 20.0, 4), round(tip[1] + dy * 20.0, 4))
-            wid = self.add_wire([tip, end_pt], net_name=net_val, page_uuid=pid)
-            wire_ids.append(wid)
+        if add_stubs:
+            pin_net_targets = [("1", net_a), ("2", net_b)]
+            for pnum, net_val in pin_net_targets:
+                pin_obj, tip = self.doc.get_component_pin_info(comp_id, pnum)
+                if pin_obj is None or tip is None:
+                    continue
+                if not net_val:
+                    continue
+                dx, dy = transform_pin_outward_dir(pin_obj, rotation=float(rotation), is_mirror=False)
+                end_pt = (round(tip[0] + dx * 20.0, 4), round(tip[1] + dy * 20.0, 4))
+                wid = self.add_wire([tip, end_pt], net_name=net_val, page_uuid=pid)
+                wire_ids.append(wid)
 
         return {
             "component_id": comp_id,
@@ -1522,6 +1744,11 @@ class SafeEschPatcher:
                 self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), None), pid)
         self._queue_line(self._format_record("COMPONENT", comp.id, self._alloc_ticket(pid), None), pid)
         self.doc.components.pop(comp.id, None)
+        pinfo_pg = self.doc.pages.get(pid)
+        for gid in list(comp.raw.get("_flag_graphic_ids") or ()):
+            self._queue_line(self._format_record("POLY", gid, self._alloc_ticket(pid), None), pid)
+            if pinfo_pg is not None:
+                pinfo_pg.compacted_records.pop(("POLY", gid), None)
         # Delete short single-segment stub wires touching only this component's pins (not shared trunk wires)
         removed_wires: list[str] = []
         for wid, wg in list(self.doc.wires.items()):
@@ -1551,15 +1778,19 @@ class SafeEschPatcher:
         *,
         unique_id: str | None = None,
         footprint_uuid: str | None = None,
+        device_uuid: str | None = None,
         manufacturer: str = "",
         page_uuid: str | None = None,
+        footprint_lines: list[str] | None = None,
+        add_stubs: bool = True,
+        symbol_role: str = "",
     ) -> dict[str, Any]:
         """Append a native V3 multi-pin SYMBOL, DEVICE, COMPONENT, ATTRs, and connected NET stub WIREs.
 
         `pin_defs`: list of `{"num": "1", "name": "VIN", "net": "12V", "side": "left"|"right"}` (side optional).
         """
         pid = self._target_page(page_uuid)
-        uid_val = unique_id or self._new_id()
+        uid_val = self._alloc_unique_id(unique_id)
         sym_uuid = self._new_id()
         part_id = "pid8a0e77bacb214e"
         left_pins = [p for i, p in enumerate(pin_defs) if str(p.get("side") or ("left" if i < (len(pin_defs) + 1) // 2 else "right")).lower() == "left"]
@@ -1569,7 +1800,7 @@ class SafeEschPatcher:
         half_w = 35.0
         title_str = mpn or value or designator
 
-        def _sym_attr(aid: str, tk_a: int, parent_pin: str, key: str, val: str, align: str) -> str:
+        def _sym_attr(aid: str, tk_a: int, parent_pin: str, key: str, val: str, align: str, *, visible: bool = False) -> str:
             return self._format_record(
                 "ATTR",
                 aid,
@@ -1583,7 +1814,7 @@ class SafeEschPatcher:
                     "key": key,
                     "value": val,
                     "keyVisible": False,
-                    "valueVisible": False,
+                    "valueVisible": visible,
                     "x": None,
                     "y": None,
                     "rotation": 0,
@@ -1599,38 +1830,29 @@ class SafeEschPatcher:
                 },
             )
 
-        sym_lines: list[str] = [
-            self._format_dochead("SYMBOL", sym_uuid, self.doc.client or "rf_pilot"),
-            self._format_record("META", "META", 1, {"title": title_str, "description": f"{value} {package}", "tags": [package], "docType": 2, "source": ""}),
-            self._format_record("CANVAS", "CANVAS", 2, {"originX": 0, "originY": 0}),
-            self._format_record("PART", part_id, 2, {"BBOX": [-half_w, -half_h, half_w, half_h], "title": ""}),
-            self._format_record(
-                "POLY",
-                "e_body",
-                3,
-                {
-                    "partId": part_id,
-                    "groupId": "",
-                    "locked": False,
-                    "zIndex": 3,
-                    "points": [
-                        {"x": -half_w, "y": -half_h},
-                        {"x": half_w, "y": -half_h},
-                        {"x": half_w, "y": half_h},
-                        {"x": -half_w, "y": half_h},
-                    ],
-                    "closed": True,
-                    "strokeColor": None,
-                    "strokeStyle": "SOLID",
-                    "fillColor": None,
-                    "strokeWidth": 1,
-                    "fillStyle": "NONE",
-                    "startShape": None,
-                    "endShape": None,
-                },
-            ),
-        ]
-        tk = 4
+        is_pmos = str(symbol_role or "").strip().lower() == "pmos"
+        if is_pmos:
+            from ..engine.sch_symbol_art import build_pmos_symbol_body_records
+
+            pmos_body_recs, (bx0_p, by0_p, bx1_p, by1_p) = build_pmos_symbol_body_records(part_id, self._format_record, start_ticket=3)
+            half_w, half_h = max(abs(bx0_p), abs(bx1_p)), max(abs(by0_p), abs(by1_p))
+            sym_lines = [
+                self._format_dochead("SYMBOL", sym_uuid, self.doc.client or "rf_pilot"),
+                self._format_record("META", "META", 1, {"title": title_str, "description": f"{value} {package}", "tags": [package, "PMOS"], "docType": 2, "source": ""}),
+                self._format_record("CANVAS", "CANVAS", 2, {"originX": 0, "originY": 0}),
+                self._format_record("PART", part_id, 2, {"BBOX": [bx0_p, by0_p, bx1_p, by1_p], "title": ""}),
+                *pmos_body_recs,
+            ]
+            tk = 3 + len(pmos_body_recs)
+        else:
+            sym_lines = [
+                self._format_dochead("SYMBOL", sym_uuid, self.doc.client or "rf_pilot"),
+                self._format_record("META", "META", 1, {"title": title_str, "description": f"{value} {package}", "tags": [package], "docType": 2, "source": ""}),
+                self._format_record("CANVAS", "CANVAS", 2, {"originX": 0, "originY": 0}),
+                self._format_record("PART", part_id, 2, {"BBOX": [-half_w, -half_h, half_w, half_h], "title": ""}),
+                self._format_record("POLY", "e_body", 3, {"partId": part_id, "groupId": "", "locked": False, "zIndex": 3, "points": [{"x": -half_w, "y": -half_h}, {"x": half_w, "y": -half_h}, {"x": half_w, "y": half_h}, {"x": -half_w, "y": half_h}], "closed": True, "strokeColor": None, "strokeStyle": "SOLID", "fillColor": None, "strokeWidth": 1, "fillStyle": "NONE", "startShape": None, "endShape": None}),
+            ]
+            tk = 4
         pins_map: dict[str, SchSymbolPin] = {}
 
         def _emit_sym_pin(pdict: dict[str, str], px_loc: float, py_loc: float, rot: float, peid: str) -> None:
@@ -1654,9 +1876,9 @@ class SafeEschPatcher:
             tk += 1
             align_name = "LEFT_BOTTOM" if rot == 0.0 else "RIGHT_BOTTOM"
             align_num = "RIGHT_BOTTOM" if rot == 0.0 else "LEFT_BOTTOM"
-            sym_lines.append(_sym_attr(f"{peid}_name", tk, peid, "Pin Name", pname, align_name))
+            sym_lines.append(_sym_attr(f"{peid}_name", tk, peid, "Pin Name", pname, align_name, visible=is_pmos))
             tk += 1
-            sym_lines.append(_sym_attr(f"{peid}_num", tk, peid, "Pin Number", pnum, align_num))
+            sym_lines.append(_sym_attr(f"{peid}_num", tk, peid, "Pin Number", pnum, align_num, visible=is_pmos))
             tk += 1
             sym_lines.append(_sym_attr(f"{peid}_type", tk, peid, "Pin Type", "Undefined", "LEFT_BOTTOM"))
             tk += 1
@@ -1679,10 +1901,17 @@ class SafeEschPatcher:
         self._added_lib_uuids.add(("SYMBOL", sym_uuid))
         self.doc.symbol_pins[sym_uuid] = pins_map
         self.doc.symbol_meta[sym_uuid] = {"title": title_str, "docType": 2}
+        self.doc.symbol_body_bboxes[sym_uuid] = (-half_w - 15.0, -half_h, half_w + 15.0, half_h)
 
-        embedded_fp = footprint_uuid if (footprint_uuid and footprint_uuid in getattr(self.doc, "footprint_meta", {})) else None
+        embedded_fp = self.ensure_embedded_footprint(
+            footprint_uuid,
+            footprint_lines,
+            title=f"FP_{package}" if package else "",
+            package=package,
+            pin_nums=[str(pd.get("num") or i) for i, pd in enumerate(pin_defs, start=1)],
+        )
         dev_uuid = self._ensure_device_block(
-            device_uuid=self._new_id(),
+            device_uuid=device_uuid or self._new_id(),
             title=title_str,
             role="ic",
             value=value,
@@ -1695,23 +1924,20 @@ class SafeEschPatcher:
             manufacturer=manufacturer,
         )
 
-        comp_id = self._new_id()
-        comp_ticket = self._alloc_ticket(pid)
+        sx0, sy0 = round(round(float(x) / 5.0) * 5.0, 4), round(round(float(y) / 5.0) * 5.0, 4)
+        comp_id, comp_ticket = self._new_id(), self._alloc_ticket(pid)
         dev_name_json = json.dumps({"name": mpn or value or designator, "uuid": dev_uuid, "source": ""}, separators=(",", ":"), ensure_ascii=False)
         comp_inner = {
-            "partId": "pid8a0e77bacb214e", "x": round(float(x), 4), "y": round(float(y), 4),
-            "rotation": 0.0, "isMirror": False,
+            "partId": "pid8a0e77bacb214e", "x": sx0, "y": sy0, "rotation": 0.0, "isMirror": False,
             "attrs": {"Footprints": "[]", "Devices": "[]", "DeviceName": dev_name_json, "FootprintName": None, "pinClass": {}, "differentialPairClass": {}, "Symbols": "[]"},
             "zIndex": 10,
         }
         self._queue_line(self._format_record("COMPONENT", comp_id, comp_ticket, comp_inner), pid)
 
         attr_pairs: list[tuple[str, str, float | None, float | None, bool]] = [
-            ("Symbol", sym_uuid, None, None, False),
-            ("Device", dev_uuid, None, None, False),
-            ("Unique ID", uid_val, None, None, False),
-            ("Designator", designator, round(float(x) - 20, 4), round(float(y) + half_h + 12, 4), True),
-            ("Name", mpn or value or designator, round(float(x) - 20, 4), round(float(y) - half_h - 16, 4), True),
+            ("Symbol", sym_uuid, None, None, False), ("Device", dev_uuid, None, None, False), ("Unique ID", uid_val, None, None, False),
+            ("Designator", designator, round(sx0 - 20.0, 4), round(sy0 + half_h + 15.0, 4), True),
+            ("Name", mpn or value or designator, round(sx0 - 20.0, 4), round(sy0 - half_h - 15.0, 4), True),
             ("Value", value, None, None, False),
         ]
         if embedded_fp:
@@ -1729,45 +1955,38 @@ class SafeEschPatcher:
             aid = self._new_id()
             ainner = self._make_attr_dict(comp_id, akey, str(aval), z_index=z_off, x=ax, y=ay, value_visible=vis)
             self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), ainner), pid)
-            child_attrs[akey] = (aid, str(aval), ainner)
-            merged_attrs[akey] = str(aval)
+            child_attrs[akey], merged_attrs[akey] = (aid, str(aval), ainner), str(aval)
 
         self._allocated_designators.add(designator.strip().upper())
-        sch_comp = SchComponent(
-            id=comp_id, ticket=comp_ticket, part_id="pid8a0e77bacb214e",
-            x=round(float(x), 4), y=round(float(y), 4), rotation=0.0, is_mirror=False,
-            attrs=merged_attrs, child_attrs=child_attrs, designator=designator,
-            name=mpn or value or designator, value=value, unique_id=uid_val,
-            symbol_uuid=sym_uuid, device_uuid=dev_uuid, page_uuid=pid, raw=comp_inner,
+        self.doc.components[comp_id] = SchComponent(
+            id=comp_id, ticket=comp_ticket, part_id="pid8a0e77bacb214e", x=sx0, y=sy0, rotation=0.0, is_mirror=False,
+            attrs=merged_attrs, child_attrs=child_attrs, designator=designator, name=mpn or value or designator,
+            value=value, unique_id=uid_val, symbol_uuid=sym_uuid, device_uuid=dev_uuid, page_uuid=pid, raw=comp_inner,
         )
-        self.doc.components[comp_id] = sch_comp
 
         wire_ids: list[str] = []
-        for pd in pin_defs:
-            pnum = str(pd.get("num") or "")
-            net_val = str(pd.get("net") or "").strip()
-            if not pnum or not net_val:
-                continue
-            pin_obj, tip = self.doc.get_component_pin_info(comp_id, pnum)
-            if pin_obj is None or tip is None:
-                continue
-            dx = -1.0 if pin_obj.x < 0 else 1.0
-            end_pt = (round(tip[0] + dx * 20.0, 4), round(tip[1], 4))
-            wire_ids.append(self.add_wire([tip, end_pt], net_name=net_val, page_uuid=pid))
+        if add_stubs:
+            for pd in pin_defs:
+                pnum, net_val = str(pd.get("num") or ""), str(pd.get("net") or "").strip()
+                if not pnum or not net_val:
+                    continue
+                pin_obj, tip = self.doc.get_component_pin_info(comp_id, pnum)
+                if pin_obj is not None and tip is not None:
+                    dx = -1.0 if pin_obj.x < 0 else 1.0
+                    wire_ids.append(self.add_wire([tip, (round(tip[0] + dx * 20.0, 4), round(tip[1], 4))], net_name=net_val, page_uuid=pid))
 
-        return {
-            "component_id": comp_id, "designator": designator, "unique_id": uid_val,
-            "symbol_uuid": sym_uuid, "device_uuid": dev_uuid, "wire_ids": wire_ids,
-        }
+        return {"component_id": comp_id, "designator": designator, "unique_id": uid_val, "symbol_uuid": sym_uuid, "device_uuid": dev_uuid, "wire_ids": wire_ids}
 
-    def update_component_attrs(self, comp_id_or_des: str, attr_updates: dict[str, Any]) -> str:
+    def update_component_attrs(
+        self, comp_id_or_des: str, attr_updates: dict[str, Any], *, clear_empty: bool = False
+    ) -> str:
         """Update/append schematic ATTR records for a component, reusing existing ATTR record IDs when key exists."""
         comp = self.doc.get_component(comp_id_or_des)
         if comp is None:
             raise KeyError(f"Schematic component not found: {comp_id_or_des}")
         pid = comp.page_uuid or self._default_page_uuid
         for k, v in attr_updates.items():
-            if v is None or str(v) == "":
+            if v is None or (str(v) == "" and not clear_empty):
                 continue
             sval = str(v)
             kstr = str(k)
@@ -1814,12 +2033,16 @@ class SafeEschPatcher:
                 updated_ids.append(wg.net_attr_id)
             else:
                 aid = self._new_id()
-                mx = wg.segments[0].start_x if wg.segments else 0.0
-                my = wg.segments[0].start_y if wg.segments else 0.0
-                new_inner = self._make_attr_dict(wg.id, "NET", new_net, z_index=16, x=mx, y=my, value_visible=True)
+                seg0 = wg.segments[0] if wg.segments else None
+                horiz = bool(seg0 and abs(seg0.end_x - seg0.start_x) >= abs(seg0.end_y - seg0.start_y))
+                mx = 0.5 * (seg0.start_x + seg0.end_x) if seg0 else 0.0
+                my = 0.5 * (seg0.start_y + seg0.end_y) if seg0 else 0.0
+                lx = round(round((mx - len(new_net) * 2.5 if horiz else mx + 10.0) / 5.0) * 5.0, 4)
+                ly = round(round((my - 12.0 if horiz else my - 5.0) / 5.0) * 5.0, 4)
+                new_inner = self._make_attr_dict(wg.id, "NET", new_net, z_index=16, x=lx, y=ly, value_visible=True)
+                new_inner["align"] = "LEFT_BOTTOM"
                 self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), new_inner), pid)
-                wg.net_attr_id = aid
-                wg.net_attr_raw = new_inner
+                wg.net_attr_id, wg.net_attr_raw = aid, new_inner
                 updated_ids.append(aid)
             # If the wire had empty net_name and inherited from an attached NetFlag, update attached NetFlags too
             if not wg.net_name:
@@ -1920,6 +2143,138 @@ class SafeEschPatcher:
                     hits.append((comp, None, (comp.x, comp.y)))
         return hits
 
+    def _pick_clean_stub_end(
+        self,
+        px: float,
+        py: float,
+        out_dx: float,
+        out_dy: float,
+        exclude_comp_id: str,
+        exclude_pin_id: str,
+        page_uuid: str,
+    ) -> tuple[float, float] | None:
+        """Choose a collision-free stub endpoint from `(px, py)` that never crosses other pins or wires."""
+        other_pins: list[tuple[float, float]] = []
+        for c in self.doc.components.values():
+            if c.is_drawing_frame:
+                continue
+            if page_uuid and c.page_uuid and c.page_uuid != page_uuid:
+                continue
+            sym_pins = self.doc.get_symbol_pins_for_component(c)
+            if sym_pins:
+                for pin in sym_pins.values():
+                    if c.id == exclude_comp_id and pin.pin_id == exclude_pin_id:
+                        continue
+                    ox, oy = transform_symbol_pin(pin, c.x, c.y, c.rotation, c.is_mirror, y_axis_up=c.y_axis_up)
+                    other_pins.append((ox, oy))
+            elif c.is_net_flag and c.id != exclude_comp_id:
+                other_pins.append((c.x, c.y))
+
+        other_segs: list[SchWireSegment] = [
+            seg
+            for wg in self.doc.wires.values()
+            if not page_uuid or not wg.page_uuid or wg.page_uuid == page_uuid
+            for seg in wg.segments
+        ]
+
+        body_boxes: list[tuple[float, float, float, float]] = []
+        for c in self.doc.components.values():
+            if c.is_drawing_frame or c.id == exclude_comp_id:
+                continue
+            if page_uuid and c.page_uuid and c.page_uuid != page_uuid:
+                continue
+            sbb = self.doc.symbol_body_bboxes.get(c.symbol_uuid)
+            if sbb is not None:
+                rad = math.radians(c.rotation if c.y_axis_up else -c.rotation)
+                ca, sa = math.cos(rad), math.sin(rad)
+                pts_b = [
+                    (
+                        c.x + (-(lx * ca - ly * sa) if c.is_mirror else (lx * ca - ly * sa)),
+                        c.y + (lx * sa + ly * ca),
+                    )
+                    for lx, ly in ((sbb[0], sbb[1]), (sbb[2], sbb[1]), (sbb[2], sbb[3]), (sbb[0], sbb[3]))
+                ]
+                body_boxes.append((
+                    min(p[0] for p in pts_b),
+                    min(p[1] for p in pts_b),
+                    max(p[0] for p in pts_b),
+                    max(p[1] for p in pts_b),
+                ))
+
+        def _pt_seg_dist(qx: float, qy: float, ax: float, ay: float, bx: float, by: float) -> float:
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-9:
+                return math.hypot(qx - ax, qy - ay)
+            t = max(0.0, min(1.0, ((qx - ax) * dx + (qy - ay) * dy) / l2))
+            return math.hypot(qx - (ax + t * dx), qy - (ay + t * dy))
+
+        def _segs_intersect(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> bool:
+            def _ccw(p1x: float, p1y: float, p2x: float, p2y: float, p3x: float, p3y: float) -> float:
+                return (p3y - p1y) * (p2x - p1x) - (p2y - p1y) * (p3x - p1x)
+            d1, d2 = _ccw(cx, cy, dx, dy, ax, ay), _ccw(cx, cy, dx, dy, bx, by)
+            d3, d4 = _ccw(ax, ay, bx, by, cx, cy), _ccw(ax, ay, bx, by, dx, dy)
+            if ((d1 > 1e-7 and d2 < -1e-7) or (d1 < -1e-7 and d2 > 1e-7)) and (
+                (d3 > 1e-7 and d4 < -1e-7) or (d3 < -1e-7 and d4 > 1e-7)
+            ):
+                return True
+            return (
+                _pt_seg_dist(ax, ay, cx, cy, dx, dy) < 1e-5
+                or _pt_seg_dist(bx, by, cx, cy, dx, dy) < 1e-5
+                or _pt_seg_dist(cx, cy, ax, ay, bx, by) < 1e-5
+                or _pt_seg_dist(dx, dy, ax, ay, bx, by) < 1e-5
+            )
+
+        def _seg_seg_dist(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> float:
+            if _segs_intersect(ax, ay, bx, by, cx, cy, dx, dy):
+                return 0.0
+            return min(
+                _pt_seg_dist(ax, ay, cx, cy, dx, dy),
+                _pt_seg_dist(bx, by, cx, cy, dx, dy),
+                _pt_seg_dist(cx, cy, ax, ay, bx, by),
+                _pt_seg_dist(dx, dy, ax, ay, bx, by),
+            )
+
+        def _is_stub_clean(ex: float, ey: float, *, min_clr: float = 5.0) -> bool:
+            if math.hypot(ex - px, ey - py) < 4.5:
+                return False
+            if any(_pt_seg_dist(ox, oy, px, py, ex, ey) < min_clr for ox, oy in other_pins):
+                return False
+            mx, my = 0.5 * (px + ex), 0.5 * (py + ey)
+            for bx0, by0, bx1, by1 in body_boxes:
+                if min(px, ex) <= bx1 and max(px, ex) >= bx0 and min(py, ey) <= by1 and max(py, ey) >= by0:
+                    if (bx0 <= ex <= bx1 and by0 <= ey <= by1) or (bx0 <= mx <= bx1 and by0 <= my <= by1):
+                        return False
+            for seg in other_segs:
+                touches_origin = _pt_seg_dist(px, py, seg.start_x, seg.start_y, seg.end_x, seg.end_y) <= 0.6
+                if not touches_origin:
+                    if _seg_seg_dist(px, py, ex, ey, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < min_clr:
+                        return False
+                else:
+                    if _pt_seg_dist(ex, ey, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < min_clr:
+                        return False
+                    if _pt_seg_dist(mx, my, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < 0.5 * min_clr:
+                        return False
+            return True
+
+        perp_dirs = [(0.0, 1.0), (0.0, -1.0)] if abs(out_dx) >= abs(out_dy) else [(1.0, 0.0), (-1.0, 0.0)]
+        is_ic = len(self.doc.get_component_pin_tips(exclude_comp_id)) >= 3
+        stub_lens = (35.0, 30.0, 20.0, 14.0, 10.0) if is_ic else (20.0, 14.0, 10.0)
+        fwd_cands = [(round(px + out_dx * ln, 4), round(py + out_dy * ln, 4)) for ln in stub_lens]
+        perp_cands = [
+            (round(px + dx * ln, 4), round(py + dy * ln, 4))
+            for ln in (15.0, 10.0, 6.0)
+            for dx, dy in perp_dirs
+        ]
+        back_cands = [(round(px - out_dx * ln, 4), round(py - out_dy * ln, 4)) for ln in (12.0, 8.0)]
+        fwd_clear = any(_is_stub_clean(ex, ey, min_clr=5.0) for ex, ey in fwd_cands[:3])
+        ordered_cands = (fwd_cands + perp_cands + back_cands) if fwd_clear else (perp_cands + fwd_cands + back_cands)
+        for min_clr in (5.0, 3.5):
+            for ex, ey in ordered_cands:
+                if _is_stub_clean(ex, ey, min_clr=min_clr):
+                    return (ex, ey)
+        return None
+
     def remap_pin_net(
         self,
         comp_designator: str,
@@ -1945,7 +2300,6 @@ class SafeEschPatcher:
 
         px, py = tip
         out_dx, out_dy = transform_pin_outward_dir(pin_obj, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up)
-        stub_end = (round(px + out_dx * 20.0, 4), round(py + out_dy * 20.0, 4))
 
         # Collect all WIRE segments touching (px, py)
         touching_wire_segs: list[tuple[SchWireGroup, SchWireSegment]] = []
@@ -1963,7 +2317,10 @@ class SafeEschPatcher:
 
         if touching_wire_segs:
             # Check whether this pin sits on a simple single-segment exclusive stub/NetFlag OR a multi-branch/shared wire
+            needs_new_stub = False
             for wg, seg in touching_wire_segs:
+                if wg.id not in self.doc.wires or not any(s.id == seg.id for s in wg.segments):
+                    continue
                 other_segs = [s for s in wg.segments if s.id != seg.id]
                 # Check if seg touches any other component pins or NetFlags (at endpoints OR along segment body)
                 other_hits_on_seg = self._find_other_pins_on_segment(
@@ -1989,15 +2346,42 @@ class SafeEschPatcher:
                     self.update_component_attrs(nf_comp.id, {"Global Net Name": new_net, "Name": new_net})
                     wg.resolved_net = new_net
                     updated_attr_ids.append(nf_comp.id)
-                    topology = "exclusive_netflag"
+                    if not needs_new_stub:
+                        topology = "exclusive_netflag"
                 elif is_exclusive_stub:
                     updated_attr_ids.extend(self.rename_wire_or_netflag(wg.id, new_net))
-                    topology = "exclusive_wire_stub"
+                    if not needs_new_stub:
+                        topology = "exclusive_wire_stub"
                 else:
                     # Multi-branch WIRE group or shared segment: detach ONLY this pin's stub LINE via `|||`
                     effective_old_net = (old_net or wg.resolved_net or wg.net_name).strip()
                     self.delete_wire_segment(seg.id, page_uuid=pid)
                     deleted_line_ids.append(seg.id)
+                    needs_new_stub = True
+                    # Prune any residual corner/stub segments in wg that now touch 0 pins at either open end
+                    pruned_any = True
+                    while pruned_any and wg.segments:
+                        pruned_any = False
+                        for rem_s in list(wg.segments):
+                            end_a_ok = bool(self._find_other_pins_at(rem_s.start_x, rem_s.start_y, comp.id, pin_obj.pin_id, pid, tol=0.5)) or any(
+                                o.id != rem_s.id and (
+                                    _point_on_segment(rem_s.start_x, rem_s.start_y, o.start_x, o.start_y, o.end_x, o.end_y, tol=0.5)
+                                )
+                                for o in wg.segments
+                            )
+                            end_b_ok = bool(self._find_other_pins_at(rem_s.end_x, rem_s.end_y, comp.id, pin_obj.pin_id, pid, tol=0.5)) or any(
+                                o.id != rem_s.id and (
+                                    _point_on_segment(rem_s.end_x, rem_s.end_y, o.start_x, o.start_y, o.end_x, o.end_y, tol=0.5)
+                                )
+                                for o in wg.segments
+                            )
+                            if (not end_a_ok and not end_b_ok) or (not wg.net_name and (not end_a_ok or not end_b_ok)):
+                                self.delete_wire_segment(rem_s.id, page_uuid=pid)
+                                deleted_line_ids.append(rem_s.id)
+                                pruned_any = True
+                    other_segs = list(wg.segments)
+                    if not other_segs:
+                        self.delete_wire(wg.id)
                     # If wg inherited its net from a NetFlag on the deleted segment, keep remaining segments on effective_old_net
                     if other_segs and not wg.net_name and effective_old_net:
                         still_has_nf = any(
@@ -2025,16 +2409,28 @@ class SafeEschPatcher:
                                     )
                                 else:
                                     sdx, sdy = -out_dx, -out_dy
-                                dist_to_target = math.hypot(sx - px, sy - py)
-                                stub_len = min(20.0, max(5.0, dist_to_target * 0.4)) if dist_to_target > 1.0 else 20.0
-                                sib_end = (round(sx + sdx * stub_len, 4), round(sy + sdy * stub_len, 4))
-                                if _point_on_segment(px, py, sx, sy, sib_end[0], sib_end[1], tol=0.5):
-                                    sib_end = (round(sx - sdx * stub_len, 4), round(sy - sdy * stub_len, 4))
-                                added_wire_ids.append(self.add_wire([(sx, sy), sib_end], net_name=effective_old_net, page_uuid=pid))
+                                sib_end = self._pick_clean_stub_end(
+                                    sx, sy, sdx, sdy, sib_comp.id, sib_pin.pin_id if sib_pin else "", pid
+                                )
+                                if sib_end is not None:
+                                    added_wire_ids.append(self.add_wire([(sx, sy), sib_end], net_name=effective_old_net, page_uuid=pid))
+                                elif sib_pin is not None:
+                                    updated_attr_ids.append(self._set_pin_net_override(sib_comp, sib_pin, effective_old_net, pid))
                     topology = "multi_branch_wire_split"
 
-            if topology == "multi_branch_wire_split":
-                added_wire_ids.append(self.add_wire([(px, py), stub_end], net_name=new_net, page_uuid=pid))
+            if old_net and old_net.strip().upper() != new_net.strip().upper():
+                from ..engine.sch_symbol_art import prune_orphaned_netflags
+
+                old_u = old_net.strip().upper()
+                nf_cands = [nf.id for nf in self.doc.components.values() if nf.is_net_flag and (nf.global_net_name or "").strip().upper() == old_u]
+                prune_orphaned_netflags(self, nf_cands, migrated_pts=[(px, py)], old_net_u=old_u)
+            cur_resolved = self.doc.resolve_net_at_point(px, py, page_uuid=pid).strip()
+            if topology == "multi_branch_wire_split" or (needs_new_stub and cur_resolved.upper() != new_net.strip().upper()):
+                stub_end = self._pick_clean_stub_end(px, py, out_dx, out_dy, comp.id, pin_obj.pin_id, pid)
+                if stub_end is not None:
+                    added_wire_ids.append(self.add_wire([(px, py), stub_end], net_name=new_net, page_uuid=pid))
+                else:
+                    updated_attr_ids.append(self._set_pin_net_override(comp, pin_obj, new_net, pid))
         else:
             # Check direct abutment at (px, py)
             direct_hits = self._find_other_pins_at(px, py, comp.id, pin_obj.pin_id, pid, tol=0.5)
@@ -2058,20 +2454,17 @@ class SafeEschPatcher:
                 topology = "direct_pin_abutment"
             else:
                 # Floating pin: attach new isolated WIRE stub with ATTR(NET=new_net)
-                added_wire_ids.append(self.add_wire([(px, py), stub_end], net_name=new_net, page_uuid=pid))
+                stub_end = self._pick_clean_stub_end(px, py, out_dx, out_dy, comp.id, pin_obj.pin_id, pid)
+                if stub_end is not None:
+                    added_wire_ids.append(self.add_wire([(px, py), stub_end], net_name=new_net, page_uuid=pid))
+                else:
+                    updated_attr_ids.append(self._set_pin_net_override(comp, pin_obj, new_net, pid))
                 topology = "floating_stub"
 
         return {
-            "component_id": comp.id,
-            "designator": comp.designator,
-            "pin_number": pin_number,
-            "pin_id": pin_obj.pin_id,
-            "old_net": old_net,
-            "new_net": new_net,
-            "topology": topology,
-            "deleted_line_ids": deleted_line_ids,
-            "added_wire_ids": added_wire_ids,
-            "updated_attr_ids": updated_attr_ids,
+            "component_id": comp.id, "designator": comp.designator, "pin_number": pin_number, "pin_id": pin_obj.pin_id,
+            "old_net": old_net, "new_net": new_net, "topology": topology,
+            "deleted_line_ids": deleted_line_ids, "added_wire_ids": added_wire_ids, "updated_attr_ids": updated_attr_ids,
         }
 
     def _netflag_used_by_other_wires(self, nf_comp: SchComponent, ignore_wire_id: str, page_uuid: str) -> bool:
@@ -2114,6 +2507,11 @@ class SafeEschPatcher:
         stroke_color: str = "#386796",
         title_color: str = "#1e3a5f",
         stroke_style: str = "DASH",
+        stroke_width: float = 1.0,
+        radius: float = 4.0,
+        prefix_slashes: bool = True,
+        title_position: str = "top_outside",
+        font_size: float = 12.0,
         page_uuid: str | None = None,
     ) -> dict[str, Any]:
         """Draw a clean EasyEDA Pro V3 schematic graphic bounding box (RECT) + readable module title (TEXT).
@@ -2131,7 +2529,7 @@ class SafeEschPatcher:
             y2 = round(y1 + 80.0, 4)
 
         raw_title = str(title or "").strip() or "MODULE"
-        label_text = raw_title if raw_title.startswith("//") else f"// {raw_title}"
+        label_text = raw_title if (not prefix_slashes or raw_title.startswith("//")) else f"// {raw_title}"
 
         rect_id = self._new_id()
         rect_inner = {
@@ -2142,20 +2540,26 @@ class SafeEschPatcher:
             "dotY1": y1,
             "dotX2": x2,
             "dotY2": y2,
-            "radiusX": 4,
-            "radiusY": 4,
+            "radiusX": radius,
+            "radiusY": radius,
             "rotation": 0,
             "strokeColor": stroke_color,
             "strokeStyle": stroke_style,
             "fillColor": None,
-            "strokeWidth": 1,
+            "strokeWidth": stroke_width,
             "fillStyle": "NONE",
         }
         self._queue_line(self._format_record("RECT", rect_id, self._alloc_ticket(pid), rect_inner), pid)
 
         title_id = self._new_id()
-        title_x = round(x1 + 8.0, 4)
-        title_y = round(y2 + 6.0, 4)
+        if title_position == "bottom_inside":
+            title_x = round(0.5 * (x1 + x2), 4)
+            title_y = round(max(y1, y2) - 22.0, 4)
+            align_val = "CENTER_BOTTOM"
+        else:
+            title_x = round(x1 + 8.0, 4)
+            title_y = round(y2 + 6.0, 4)
+            align_val = "LEFT_BOTTOM"
         text_inner = {
             "groupId": "",
             "locked": False,
@@ -2166,12 +2570,12 @@ class SafeEschPatcher:
             "color": title_color,
             "fillColor": None,
             "fontFamily": None,
-            "fontSize": 12,
+            "fontSize": font_size,
             "strikeout": False,
             "underline": False,
             "italic": False,
             "fontWeight": True,
-            "align": "LEFT_BOTTOM",
+            "align": align_val,
             "value": label_text,
         }
         self._queue_line(self._format_record("TEXT", title_id, self._alloc_ticket(pid), text_inner), pid)
@@ -2193,114 +2597,95 @@ class SafeEschPatcher:
         is_gnd: bool = False,
         *,
         page_uuid: str | None = None,
+        y_down: bool | None = None,
+        snap_to_grid: bool = True,
+        label_dir: str = "auto",
     ) -> dict[str, Any]:
-        """Draw an engineer-grade power rail T-bar (VCC/3V3) or inverted 3-bar GND graphic on a wire tip + NET label.
+        """Emit a native 1-pin EasyEDA NetFlag/GND COMPONENT (0 SHOWFLOATING) + readable flag bars & label."""
+        from ..engine.sch_symbol_art import build_netflag_symbol_and_device
 
-        Emits strictly schema-valid `WIRE` + `LINE` + `ATTR(NET)` + `POLY` graphic bar(s) so both
-        electrical connectivity (`resolve_net_at_point`) and `lceda-pro format validate` (= 0) pass cleanly.
-        """
         pid = self._target_page(page_uuid)
-        x0 = round(float(x), 4)
-        y0 = round(float(y), 4)
+        x0 = round(round(float(x) / 5.0) * 5.0, 4) if snap_to_grid else round(float(x), 4)
+        y0 = round(round(float(y) / 5.0) * 5.0, 4) if snap_to_grid else round(float(y), 4)
         net_clean = str(net_name or "").strip() or ("GND" if is_gnd else "VCC")
+        pinfo_pg = self.doc.pages.get(pid)
+        c_rec = pinfo_pg.compacted_records.get(("CANVAS", "CANVAS")) if pinfo_pg else None
+        page_y_up = bool(c_rec and isinstance(c_rec.data, dict) and str(c_rec.data.get("yAxisDirection") or "").strip().lower() == "up")
+        eff_y_down = ((not page_y_up) and y0 <= 0.0) if y_down is None else bool(y_down)
         stem_len = 10.0
-        tip_y = round(y0 - stem_len, 4) if is_gnd else round(y0 + stem_len, 4)
+        if eff_y_down:
+            tip_y = round(y0 + stem_len, 4) if is_gnd else round(y0 - stem_len, 4)
+            label_y = round(tip_y + 15.0, 4) if is_gnd else round(tip_y - 5.0, 4)
+            bar_step = 4.0
+        else:
+            tip_y = round(y0 - stem_len, 4) if is_gnd else round(y0 + stem_len, 4)
+            label_y = round(tip_y - 15.0, 4) if is_gnd else round(tip_y + 5.0, 4)
+            bar_step = -4.0
+        ldir = str(label_dir or "auto").strip().lower()
+        if ldir == "left":
+            lbl_x, lbl_y, lbl_align = round(x0 - 10.0, 4), round(y0 if is_gnd else tip_y, 4), "RIGHT_MIDDLE"
+        elif ldir == "right":
+            lbl_x, lbl_y, lbl_align = round(x0 + 10.0, 4), round(y0 if is_gnd else tip_y, 4), "LEFT_MIDDLE"
+        elif ldir == "top":
+            lbl_x, lbl_y, lbl_align = x0, round(min(y0, tip_y) - (15.0 if eff_y_down else 6.0), 4), "CENTER_MIDDLE"
+        elif ldir == "bottom":
+            lbl_x, lbl_y, lbl_align = x0, round(max(y0, tip_y) + (15.0 if is_gnd else 8.0), 4), "CENTER_MIDDLE"
+        else:
+            lbl_x, lbl_y, lbl_align = x0, label_y, "CENTER_MIDDLE"
         stroke_color = "#15803d" if is_gnd else "#cc0000"
 
-        wire_id = self._new_id()
-        w_ticket = self._alloc_ticket(pid)
-        w_inner = {"zIndex": 15}
-        self._queue_line(self._format_record("WIRE", wire_id, w_ticket, w_inner), pid)
+        nf_key = (bool(is_gnd), net_clean)
+        if nf_key not in self._netflag_uuids:
+            sym_uuid, dev_uuid = self._new_id(), self._new_id()
+            sym_lines, dev_lines, part_id, sym_meta, dev_meta = build_netflag_symbol_and_device(
+                sym_uuid, dev_uuid, net_clean, bool(is_gnd), client=self.doc.client or "rf_pilot",
+                fmt_dochead=self._format_dochead, fmt_rec=self._format_record, include_poly=False,
+            )
+            self._pending_lib_blocks.extend([("SYMBOL", sym_uuid, sym_lines), ("DEVICE", dev_uuid, dev_lines)])
+            self._added_lib_uuids.update({("SYMBOL", sym_uuid), ("DEVICE", dev_uuid)})
+            self.doc.symbol_meta[sym_uuid] = sym_meta
+            self.doc.device_meta[dev_uuid] = dev_meta
+            self.doc.symbol_pins[sym_uuid] = {
+                "e15": SchSymbolPin("e15", 0.0, 0.0, 10.0, 270.0 if is_gnd else 90.0, "1", "Pin1", "IN", part_id=part_id),
+            }
+            self._netflag_uuids[nf_key] = (sym_uuid, dev_uuid)
+        else:
+            sym_uuid, dev_uuid = self._netflag_uuids[nf_key]
+            part_id = "pid8a0e77bacb214e"
 
-        line_id = self._new_id()
-        l_ticket = self._alloc_ticket(pid)
-        l_inner = {
-            "fillColor": None,
-            "fillStyle": None,
-            "strokeColor": None,
-            "strokeStyle": None,
-            "strokeWidth": None,
-            "startX": x0,
-            "startY": y0,
-            "endX": x0,
-            "endY": tip_y,
-            "lineGroup": wire_id,
-        }
-        self._queue_line(self._format_record("LINE", line_id, l_ticket, l_inner), pid)
+        comp_id, comp_tk = self._new_id(), self._alloc_ticket(pid)
+        self._queue_line(self._format_record("COMPONENT", comp_id, comp_tk, {"partId": part_id, "x": x0, "y": y0, "rotation": 0, "isMirror": False, "attrs": {}, "zIndex": 15}), pid)
 
-        net_aid = self._new_id()
-        label_y = round(tip_y - 12.0, 4) if is_gnd else round(tip_y + 4.0, 4)
-        net_inner = {
-            "x": x0,
-            "y": label_y,
-            "rotation": 0,
-            "color": stroke_color,
-            "fontFamily": None,
-            "fontSize": None,
-            "fontWeight": None,
-            "italic": None,
-            "underline": None,
-            "align": "CENTER_TOP" if is_gnd else "CENTER_BOTTOM",
-            "value": net_clean,
-            "keyVisible": False,
-            "valueVisible": True,
-            "key": "NET",
-            "fillColor": None,
-            "parentId": wire_id,
-            "zIndex": 16,
-        }
-        self._queue_line(self._format_record("ATTR", net_aid, self._alloc_ticket(pid), net_inner), pid)
+        def _nf_attr(aid: str, key: str, val: str, ax: float | None, ay: float | None, vis: bool, zi: int, col: str | None = None, align_v: str = "CENTER_MIDDLE") -> dict[str, Any]:
+            d = {"x": ax, "y": ay, "rotation": 0 if ax is not None else None, "color": col, "fontFamily": None, "fontSize": 10.0 if ax is not None else None, "fontWeight": None, "italic": None, "underline": None, "align": align_v if ax is not None else None, "value": val, "keyVisible": False, "valueVisible": vis, "key": key, "fillColor": None, "parentId": comp_id, "zIndex": zi}
+            self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), d), pid)
+            return d
+
+        sym_aid, dev_aid, net_aid, gnn_aid = self._new_id(), self._new_id(), self._new_id(), self._new_id()
+        _nf_attr(sym_aid, "Symbol", sym_uuid, None, None, False, 5)
+        _nf_attr(dev_aid, "Device", dev_uuid, None, None, False, 8)
+        name_d = _nf_attr(net_aid, "Name", net_clean, lbl_x, lbl_y, True, 16, col=stroke_color, align_v=lbl_align)
+        gnn_d = _nf_attr(gnn_aid, "Global Net Name", net_clean, lbl_x, lbl_y, False, 7, align_v=lbl_align)
 
         graphic_ids: list[str] = []
-        if is_gnd:
-            # Inverted 3-bar GND symbol below wire tip
-            bars = [
-                (10.0, tip_y),
-                (6.0, round(tip_y - 4.0, 4)),
-                (2.5, round(tip_y - 8.0, 4)),
-            ]
-        else:
-            # Crisp horizontal T-bar at top of power rail stem
-            bars = [(8.0, tip_y)]
-
+        bars = [(10.0, tip_y), (6.0, round(tip_y + bar_step, 4)), (2.5, round(tip_y + 2.0 * bar_step, 4))] if is_gnd else [(8.0, tip_y)]
         for half_w, by in bars:
             gid = self._new_id()
-            poly_inner = {
-                "groupId": "",
-                "locked": False,
-                "zIndex": 17,
-                "points": [
-                    {"x": round(x0 - half_w, 4), "y": by},
-                    {"x": round(x0 + half_w, 4), "y": by},
-                ],
-                "closed": False,
-                "strokeColor": stroke_color,
-                "strokeStyle": "SOLID",
-                "fillColor": None,
-                "strokeWidth": 1.5,
-                "fillStyle": "NONE",
-                "startShape": None,
-                "endShape": None,
-            }
+            poly_inner = {"groupId": "", "locked": False, "zIndex": 17, "points": [{"x": round(x0 - half_w, 4), "y": by}, {"x": round(x0 + half_w, 4), "y": by}], "closed": False, "strokeColor": stroke_color, "strokeStyle": "SOLID", "fillColor": None, "strokeWidth": 1.5, "fillStyle": "NONE", "startShape": None, "endShape": None}
             self._queue_line(self._format_record("POLY", gid, self._alloc_ticket(pid), poly_inner), pid)
             graphic_ids.append(gid)
 
-        seg = SchWireSegment(line_id, l_ticket, wire_id, x0, y0, x0, tip_y, page_uuid=pid, raw=l_inner)
-        self.doc.wires[wire_id] = SchWireGroup(
-            id=wire_id,
-            ticket=w_ticket,
-            net_name=net_clean,
-            net_attr_id=net_aid,
-            net_attr_raw=net_inner,
-            segments=[seg],
-            resolved_net=net_clean,
-            page_uuid=pid,
-            raw=w_inner,
+        self.doc.components[comp_id] = SchComponent(
+            id=comp_id, ticket=comp_tk, x=x0, y=y0, rotation=0.0, is_mirror=False, symbol_uuid=sym_uuid, device_uuid=dev_uuid,
+            part_id=part_id, attrs={"Symbol": sym_uuid, "Device": dev_uuid, "Name": net_clean, "Global Net Name": net_clean},
+            child_attrs={"Name": (net_aid, net_clean, name_d), "Global Net Name": (gnn_aid, net_clean, gnn_d)},
+            is_net_flag=True, global_net_name=net_clean, page_uuid=pid, y_axis_up=page_y_up, raw={"_flag_graphic_ids": graphic_ids},
         )
 
         return {
-            "wire_id": wire_id,
-            "line_id": line_id,
+            "wire_id": "",
+            "component_id": comp_id,
+            "line_id": "",
             "net_attr_id": net_aid,
             "net_name": net_clean,
             "is_gnd": bool(is_gnd),
@@ -2310,20 +2695,205 @@ class SafeEschPatcher:
             "page_uuid": pid,
         }
 
+    def shift_drawing_symbol_geometry(
+        self, sym_uuid: str, *, dx: float = 0.0, dy: float = 0.0, new_w: float = 0.0, new_h: float = 0.0, is_neg_y: bool = True
+    ) -> None:
+        """Shift TABLE/PART/RECT/ATTRs inside an existing `Drawing-Symbol` block when enlarging sheet size."""
+        recs = self.doc.symbol_records.get(sym_uuid)
+        if not recs:
+            return
+        max_tk = max((r.ticket for r in recs.values()), default=1) + 1
+        out_lines = self._pending_symbol_updates.setdefault(sym_uuid, [])
+        for rkey, rec in list(recs.items()):
+            if rec.data is None or not isinstance(rec.data, dict):
+                continue
+            d = dict(rec.data)
+            changed = False
+            if rec.rec_type == "TABLE" and abs(dx) > 0.5:
+                d["startX"] = round(float(d.get("startX", 0.0)) + dx, 2)
+                d["startY"] = round(float(d.get("startY", 0.0)) + dy, 2)
+                changed = True
+            elif rec.rec_type == "PART" and isinstance(d.get("BBOX"), list) and len(d["BBOX"]) >= 4 and abs(dx) > 0.5:
+                bb = list(d["BBOX"])
+                bb[0], bb[2] = round(float(bb[0]) + dx, 2), round(float(bb[2]) + dx, 2)
+                d["BBOX"] = bb
+                changed = True
+            elif rec.rec_type == "ATTR" and d.get("x") is not None and abs(dx) > 0.5:
+                if float(d["x"]) >= 400.0:
+                    d["x"] = round(float(d["x"]) + dx, 2)
+                    changed = True
+            elif rec.rec_type == "RECT" and new_w >= 400.0 and new_h >= 300.0:
+                x0 = min(float(d.get("dotX1", 0.0)), float(d.get("dotX2", 0.0)))
+                y0 = min(float(d.get("dotY1", 0.0)), float(d.get("dotY2", 0.0)))
+                x1 = max(float(d.get("dotX1", 0.0)), float(d.get("dotX2", 0.0)))
+                y1 = max(float(d.get("dotY1", 0.0)), float(d.get("dotY2", 0.0)))
+                if (x1 - x0) >= 400.0 and (y1 - y0) >= 300.0:
+                    d["dotX2"] = round(x0 + new_w - 20.0, 2)
+                    if is_neg_y:
+                        d["dotY1"] = round(y1 - (new_h - 20.0), 2)
+                    else:
+                        d["dotY2"] = round(y0 + new_h - 20.0, 2)
+                    changed = True
+            if changed:
+                out_lines.append(self._format_record(rec.rec_type, rec.rec_id, max_tk, d))
+                rec.data = d
+                rec.ticket = max_tk
+                max_tk += 1
+
+    def nudge_component(self, comp_id_or_des: str, dx: float, dy: float) -> dict[str, Any]:
+        """Translate a schematic component and its visible child ATTRs by `(dx, dy)` (for OVERLAPPIN avoidance)."""
+        comp = self.doc.get_component(comp_id_or_des)
+        if comp is None:
+            raise KeyError(f"Schematic component not found: {comp_id_or_des}")
+        pid = comp.page_uuid or self._default_page_uuid
+        old_x, old_y = comp.x, comp.y
+        comp.x = round(round((comp.x + dx) / 5.0) * 5.0, 4)
+        comp.y = round(round(comp.y + dy, 4) / 5.0) * 5.0
+        comp.y = round(comp.y, 4)
+        adx, ady = comp.x - old_x, comp.y - old_y
+        new_raw = dict(comp.raw)
+        new_raw["x"] = comp.x
+        new_raw["y"] = comp.y
+        self._queue_line(self._format_record("COMPONENT", comp.id, self._alloc_ticket(pid), new_raw), pid)
+        comp.raw = new_raw
+        for k, (aid, sval, ainner) in list(comp.child_attrs.items()):
+            if ainner.get("x") is not None and ainner.get("y") is not None:
+                na = dict(ainner)
+                na["x"] = round(float(na["x"]) + adx, 4)
+                na["y"] = round(float(na["y"]) + ady, 4)
+                self._queue_line(self._format_record("ATTR", aid, self._alloc_ticket(pid), na), pid)
+                comp.child_attrs[k] = (aid, sval, na)
+        return {"component_id": comp.id, "designator": comp.designator, "x": comp.x, "y": comp.y}
+
+    def nudge_exclusive_pin_netflag(
+        self, comp_id: str, old_pt: tuple[float, float], new_pt: tuple[float, float], dx: float, dy: float
+    ) -> bool:
+        """Translate an exclusive GND/NetFlag (and add/shift a >=15 mil wire so OVERLAPPIN=0 & CHECKFLOATPIN=0)."""
+        from ..engine.sch_symbol_art import nudge_exclusive_pin_netflag_helper
+
+        return nudge_exclusive_pin_netflag_helper(self, comp_id, old_pt, new_pt, dx, dy)
+
+    def split_sch_net_pins(
+        self,
+        old_net: str,
+        branch_pin_groups: dict[str, set[tuple[str, str]]],
+        *,
+        upstream_net: str = "",
+    ) -> dict[str, Any]:
+        """Graph-aware batch schematic net split keeping same-net segments intact (`0` dangling pin dots)."""
+        from ..engine.sch_symbol_art import compute_sch_net_split_plan, prune_orphaned_netflags
+
+        plan = compute_sch_net_split_plan(self.doc, old_net, branch_pin_groups, upstream_net=upstream_net)
+        deleted_wires, added_wires, touched_nfs = [], [], []
+        for wp in plan["wire_plans"]:
+            wg_w = self.doc.wires.get(wp["wire_id"])
+            if wg_w is not None:
+                touched_nfs.extend(
+                    nf.id for nf in self.doc.components.values()
+                    if nf.is_net_flag and (not wg_w.page_uuid or not nf.page_uuid or wg_w.page_uuid == nf.page_uuid)
+                    and any(_point_on_segment(pt_n[0], pt_n[1], s.start_x, s.start_y, s.end_x, s.end_y, tol=1.5) for pt_n in (list(self.doc.get_component_pin_tips(nf.id).values()) or [(nf.x, nf.y)]) for s in wg_w.segments)
+                )
+            self.delete_wire(wp["wire_id"])
+            deleted_wires.append(wp["wire_id"])
+            added_wires.extend(self.add_wire([p0, p1], net_name=tnet, page_uuid=wp["page_uuid"]) for p0, p1, tnet in wp["kept_edges"])
+        prune_orphaned_netflags(self, touched_nfs, migrated_pts=[pt for _c, _p, pt, _tn in plan["stub_pins"]], old_net_u=old_net.strip().upper())
+        for comp, pin, pt, tnet in plan["stub_pins"]:
+            pid = comp.page_uuid or self._default_page_uuid
+            if self.doc.resolve_net_at_point(pt[0], pt[1], page_uuid=pid).strip().upper() == tnet.strip().upper():
+                continue
+            odx, ody = transform_pin_outward_dir(pin, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up)
+            end_pt = self._pick_clean_stub_end(pt[0], pt[1], odx, ody, comp.id, pin.pin_id, pid)
+            if end_pt is not None:
+                added_wires.append(self.add_wire([pt, end_pt], net_name=tnet, page_uuid=pid))
+                tclean = str(tnet or "").strip()
+                if tclean and not tclean.startswith("$") and not self._find_other_pins_at(end_pt[0], end_pt[1], comp.id, pin.pin_id, pid, tol=1.0):
+                    sdx, sdy = end_pt[0] - pt[0], end_pt[1] - pt[1]
+                    ldir = "left" if (abs(sdx) >= abs(sdy) and sdx < -1.0) else ("right" if (abs(sdx) >= abs(sdy) and sdx > 1.0) else "auto")
+                    self.add_power_rail_flag(
+                        end_pt[0], end_pt[1], tclean, is_gnd=is_ground_net_name(tclean), page_uuid=pid, snap_to_grid=False, label_dir=ldir,
+                    )
+            else:
+                self._set_pin_net_override(comp, pin, tnet, pid)
+        return {"deleted_wires": deleted_wires, "added_wires": added_wires}
+
+    def clear_pin_no_connect(
+        self, comp_id: str, pin_id: str, tip_xy: tuple[float, float] | None = None, page_uuid: str | None = None
+    ) -> list[str]:
+        """Delete/tombstone any `NO_CONNECT` (`X`) ATTR on a component pin or within 2 mil of `tip_xy`."""
+        pid = self._target_page(page_uuid)
+        removed: list[str] = []
+        comp = self.doc.components.get(comp_id)
+        if comp is not None:
+            nc = comp.pin_attrs.get(pin_id, {}).pop("NO_CONNECT", None)
+            if nc is not None:
+                self._queue_line(self._format_record("ATTR", nc[0], self._alloc_ticket(pid), None), pid)
+                removed.append(nc[0])
+        pinfo = self.doc.pages.get(pid)
+        if pinfo is not None:
+            valid_pids = {f"{comp_id}-{pin_id}", f"{comp_id}{pin_id}"}
+            for rkey, rec in list(pinfo.compacted_records.items()):
+                if rec.rec_type == "ATTR" and isinstance(rec.data, dict) and str(rec.data.get("key") or "") == "NO_CONNECT":
+                    par = str(rec.data.get("parentId") or "")
+                    near_tip = (
+                        tip_xy is not None and rec.data.get("x") is not None and rec.data.get("y") is not None
+                        and math.hypot(float(rec.data["x"]) - tip_xy[0], float(rec.data["y"]) - tip_xy[1]) <= 2.5
+                    )
+                    if par in valid_pids or near_tip:
+                        self._queue_line(self._format_record("ATTR", rec.rec_id, self._alloc_ticket(pid), None), pid)
+                        pinfo.compacted_records.pop(rkey, None)
+                        if rec.rec_id not in removed:
+                            removed.append(rec.rec_id)
+        return removed
+
+    def ensure_anon_core_wire_labeled(self, net_name: str, pin_pairs: list[tuple[str, str]]) -> list[str]:
+        """Ensure an existing anonymous (`$*`/unnamed) core WIRE touching `pin_pairs` carries a visible NET label."""
+        nclean = str(net_name or "").strip()
+        if not nclean or not pin_pairs:
+            return []
+        nu, touched_wids = nclean.upper(), []
+        for des, pnum in pin_pairs:
+            pobj, tip = self.doc.get_component_pin_info(des, str(pnum))
+            comp = self.doc.get_component(des)
+            if pobj is None or tip is None or comp is None:
+                continue
+            pid = comp.page_uuid or self._default_page_uuid
+            for wg in list(self.doc.wires.values()):
+                if pid and wg.page_uuid and wg.page_uuid != pid:
+                    continue
+                if any(_point_on_segment(tip[0], tip[1], s.start_x, s.start_y, s.end_x, s.end_y, tol=0.6) for s in wg.segments):
+                    if (wg.net_name or "").strip().upper() == nu and wg.net_attr_id:
+                        return []
+                    if not (wg.net_name or "").strip():
+                        touched_wids.extend(self.rename_wire_or_netflag(wg.id, nclean))
+                        return touched_wids
+        for des, pnum in pin_pairs:
+            pobj, tip = self.doc.get_component_pin_info(des, str(pnum))
+            comp = self.doc.get_component(des)
+            if pobj is not None and tip is not None and comp is not None:
+                pid = comp.page_uuid or self._default_page_uuid
+                odx, ody = transform_pin_outward_dir(pobj, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up)
+                end_pt = self._pick_clean_stub_end(tip[0], tip[1], odx, ody, comp.id, pobj.pin_id, pid)
+                if end_pt is not None:
+                    touched_wids.append(self.add_wire([tip, end_pt], net_name=nclean, page_uuid=pid))
+                    return touched_wids
+        return touched_wids
+
     @property
     def pending_count(self) -> int:
         lib_lines = sum(len(blk[2]) for blk in self._pending_lib_blocks)
+        sym_upd = sum(len(v) for v in self._pending_symbol_updates.values())
         page_lines = sum(len(v) for v in self._pending_by_page.values())
-        return lib_lines + page_lines
+        return lib_lines + sym_upd + page_lines
 
     def apply_to_lines(self, raw_lines: list[str]) -> list[str]:
         """Insert pending SYMBOL/DEVICE blocks and append SCH_PAGE records cleanly (closing `|` guard)."""
-        if not self._pending_lib_blocks and not self._pending_by_page:
+        if not self._pending_lib_blocks and not self._pending_symbol_updates and not self._pending_by_page:
             return list(raw_lines)
 
         # Discover existing (docType, uuid) blocks and SCH_PAGE ranges dynamically in raw_lines
         existing_lib_keys: set[tuple[str, str]] = set()
         page_ranges: list[tuple[str, int, int]] = []  # (uuid, start_idx, end_idx)
+        sym_end_map: dict[str, int] = {}
         cur_type = ""
         cur_uuid = ""
         cur_start: int | None = None
@@ -2335,17 +2905,23 @@ class SafeEschPatcher:
             outer, inner = parsed
             if str(outer.get("type", "")) == "DOCHEAD":
                 if cur_start is not None:
-                    page_ranges.append((cur_uuid, cur_start, idx))
+                    if cur_type in ("SCH_PAGE", "SCHEMATIC"):
+                        page_ranges.append((cur_uuid, cur_start, idx))
+                    elif cur_type == "SYMBOL" and cur_uuid:
+                        sym_end_map[cur_uuid] = idx
                     cur_start = None
                 if isinstance(inner, dict):
                     cur_type = str(inner.get("docType", ""))
                     cur_uuid = str(inner.get("uuid", ""))
                     if cur_type in ("SYMBOL", "DEVICE", "FOOTPRINT") and cur_uuid:
                         existing_lib_keys.add((cur_type, cur_uuid))
-                    if cur_type in ("SCH_PAGE", "SCHEMATIC"):
+                    if cur_type in ("SCH_PAGE", "SCHEMATIC", "SYMBOL"):
                         cur_start = idx
         if cur_start is not None:
-            page_ranges.append((cur_uuid, cur_start, len(raw_lines)))
+            if cur_type in ("SCH_PAGE", "SCHEMATIC"):
+                page_ranges.append((cur_uuid, cur_start, len(raw_lines)))
+            elif cur_type == "SYMBOL" and cur_uuid:
+                sym_end_map[cur_uuid] = len(raw_lines)
 
         lines_out = list(raw_lines)
 
@@ -2358,9 +2934,12 @@ class SafeEschPatcher:
                 lib_insert_lines.extend(blk_lines)
                 existing_lib_keys.add((dtype, duuid))
 
-        # 2) Append per-page records at each page's end_idx (or fallback to first SCH_PAGE)
+        # 2) Append per-page & per-symbol records at each block's end_idx
         page_end_map: dict[str, int] = {puuid: pend for puuid, _, pend in page_ranges}
         appends_by_idx: dict[int, list[str]] = {}
+        for suuid, sup_lines in self._pending_symbol_updates.items():
+            if sup_lines and suuid in sym_end_map:
+                appends_by_idx.setdefault(sym_end_map[suuid], []).extend(sup_lines)
         for puuid, pending in self._pending_by_page.items():
             if not pending:
                 continue
@@ -2371,11 +2950,11 @@ class SafeEschPatcher:
                 target_idx = len(lines_out)
             appends_by_idx.setdefault(target_idx, []).extend(pending)
 
-        # Apply from highest index to lowest so earlier indices stay valid
-        if first_sch_start not in appends_by_idx:
-            ops: list[tuple[int, list[str]]] = sorted(appends_by_idx.items(), key=lambda kv: kv[0], reverse=True)
-        else:
-            ops = sorted(appends_by_idx.items(), key=lambda kv: kv[0], reverse=True)
+        # Apply from highest index to lowest so earlier indices stay valid (adjusting first_sch_start if needed)
+        ops: list[tuple[int, list[str]]] = sorted(appends_by_idx.items(), key=lambda kv: kv[0], reverse=True)
+        for ins_idx, ins_lines in ops:
+            if ins_idx <= first_sch_start:
+                first_sch_start += len(ins_lines)
 
         for ins_idx, ins_lines in ops:
             if ins_idx > 0:
@@ -2385,7 +2964,7 @@ class SafeEschPatcher:
                     k -= 1
                 if k >= 0:
                     prev_ln = lines_out[k].rstrip()
-                    if prev_ln.endswith("||") or (prev_ln and not prev_ln.endswith("|")):
+                    if (prev_ln.endswith("||") and not prev_ln.endswith("|||")) or (prev_ln and not prev_ln.endswith("|")):
                         lines_out[k] = prev_ln + "|"
             lines_out = lines_out[:ins_idx] + ins_lines + lines_out[ins_idx:]
 
@@ -2396,7 +2975,7 @@ class SafeEschPatcher:
                     k -= 1
                 if k >= 0:
                     prev_ln = lines_out[k].rstrip()
-                    if prev_ln.endswith("||") or (prev_ln and not prev_ln.endswith("|")):
+                    if (prev_ln.endswith("||") and not prev_ln.endswith("|||")) or (prev_ln and not prev_ln.endswith("|")):
                         lines_out[k] = prev_ln + "|"
             lines_out = lines_out[:first_sch_start] + lib_insert_lines + lines_out[first_sch_start:]
 

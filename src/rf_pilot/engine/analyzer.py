@@ -160,6 +160,16 @@ def _reference_layer_for(doc: PcbDocument, sig_layer_id: int) -> int:
     return 15 if 15 != sig_layer_id else 2
 
 
+def resolve_net_track_pour_gap_mil(doc: PcbDocument, net_name: str, layer_id: int = 1) -> float | None:
+    """Resolve effective CopperRegion-to-Track (`track_pour`) spacing from custom/default SAFE RULE."""
+    from .cad_dfm_rules import _parse_safe_rules_and_selectors, _rule_sp
+
+    ri = _parse_safe_rules_and_selectors(doc)
+    nu = (net_name or "").strip().upper()
+    rname = ri["net_safe_bindings"].get(nu) or ri.get("default_rule") or ""
+    return _rule_sp(ri, rname, layer_id, "track_pour") if rname else None
+
+
 def measure_coplanar_gap_mil(
     prim: LinePrimitive | ArcPrimitive,
     same_layer_gnd_poly: Any,
@@ -956,10 +966,20 @@ def analyze_rf_pcb(
     ref_gnd_poly = _get_gnd_copper(ref_layer)
     same_layer_gnd_poly = _get_gnd_copper(primary_layer)
 
-    # Determine dominant coplanar gap from real same-layer copper (or fallback if no top pour exists)
+    # Determine dominant coplanar gap from real same-layer copper (or CopperRegion-to-Track RULE / fallback)
+    rule_gap_cache: dict[int, float | None] = {}
+
+    def _eff_fallback_gap(lid: int) -> float | None:
+        if coplanar_gap_mil is None:
+            return None
+        if lid not in rule_gap_cache:
+            rg = resolve_net_track_pour_gap_mil(doc, net_name, lid)
+            rule_gap_cache[lid] = rg if (rg is not None and rg > 0.5) else coplanar_gap_mil
+        return rule_gap_cache[lid]
+
     has_same_layer_gnd = not same_layer_gnd_poly.is_empty
     sample_gaps = [
-        measure_coplanar_gap_mil(pr, _get_gnd_copper(pr.layer_id), fallback_gap_mil=coplanar_gap_mil)
+        measure_coplanar_gap_mil(pr, _get_gnd_copper(pr.layer_id), fallback_gap_mil=_eff_fallback_gap(pr.layer_id))
         for pr in rf_prims
     ]
     valid_gaps = [g for g in sample_gaps if g is not None]
@@ -1044,7 +1064,7 @@ def analyze_rf_pcb(
             has_gnd_on_layer_fn=lambda lid: not _get_gnd_copper(lid).is_empty,
         )
         seg_ref_gnd = _get_gnd_copper(seg_ref_layer)
-        measured_g = measure_coplanar_gap_mil(ln, seg_same_gnd, fallback_gap_mil=coplanar_gap_mil)
+        measured_g = measure_coplanar_gap_mil(ln, seg_same_gnd, fallback_gap_mil=_eff_fallback_gap(ln.layer_id))
         use_gap = measured_g if (measured_g is not None and measured_g < 5.0 * seg_stackup.prepreg_h_mil) else None
 
         imp = evaluate_impedance_mil(ln.width, seg_stackup, coplanar_gap_mil=use_gap, freq_ghz=freq_ghz)

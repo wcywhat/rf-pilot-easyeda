@@ -49,6 +49,7 @@ __all__ = [
     "check_pad_geometry_compatibility",
     "precheck_bom_swap_pad_geometry",
     "derive_authorized_designators_from_reshape",
+    "derive_authorized_pin_nets_from_reshape",
     "evaluate_reshape_mutation_guard",
 ]
 
@@ -166,12 +167,18 @@ def verify_pad_net_blast_radius(
     after: PadNetSnapshot,
     *,
     authorized_designators: Iterable[str] | None = None,
+    authorized_pin_nets: Iterable[tuple[str, str]] | None = None,
     authorized_nets: Iterable[str] | None = None,
     allow_new_designators: bool = True,
     allow_removed_designators: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Compare full-board pad-to-net snapshots and flag any unauthorized collateral drift."""
     auth_des = {str(d).strip().upper() for d in (authorized_designators or ()) if str(d).strip()}
+    auth_pins = {
+        (str(d).strip().upper(), str(p).strip())
+        for d, p in (authorized_pin_nets or ())
+        if str(d).strip() and str(p).strip()
+    }
     auth_nets = {str(n).strip().upper() for n in (authorized_nets or ()) if str(n).strip()}
     allow_rm = {str(d).strip().upper() for d in (allow_removed_designators or ()) if str(d).strip()} | auth_des
 
@@ -189,6 +196,7 @@ def verify_pad_net_blast_radius(
             continue
         is_authorized = (
             (des in auth_des)
+            or ((des, pin) in auth_pins)
             or (allow_new_designators and des in added_des)
             or (des in allow_rm and des not in after.designators)
             or (
@@ -225,6 +233,7 @@ def verify_pad_net_blast_radius(
         "passed": passed,
         "checked_pad_count": len(all_keys),
         "authorized_designators": sorted(auth_des),
+        "authorized_pin_nets": [list(pair) for pair in sorted(auth_pins)],
         "authorized_changes_count": len(authorized_changes),
         "authorized_changes": authorized_changes[:40],
         "unauthorized_drift_count": len(unauthorized_drifts),
@@ -797,6 +806,49 @@ def derive_authorized_designators_from_reshape(
     return auth
 
 
+def derive_authorized_pin_nets_from_reshape(
+    executed_items: list[dict[str, Any]],
+    selected_items: list[dict[str, Any]],
+) -> set[tuple[str, str]]:
+    """Infer pin-level `(DESIGNATOR_UPPER, PIN_STR)` authorizations for surgical net-split & pot tie-off ops."""
+    auth_pins: set[tuple[str, str]] = set()
+    sel_by_id = {str(it.get("item_id")): it for it in selected_items}
+    for ex in executed_items:
+        src_it = sel_by_id.get(str(ex.get("item_id"))) or {}
+        params = dict(src_it.get("params") or {})
+        for source in (ex, params):
+            raw_pins = source.get("authorized_pin_nets") or source.get("downstream_pins")
+            if isinstance(raw_pins, (list, tuple)):
+                for item in raw_pins:
+                    if isinstance(item, dict):
+                        d, p = item.get("designator"), item.get("pin")
+                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                        d, p = item[0], item[1]
+                    else:
+                        continue
+                    if str(d or "").strip() and str(p or "").strip():
+                        auth_pins.add((str(d).strip().upper(), str(p).strip()))
+            for br in (source.get("branches") or []):
+                if isinstance(br, dict):
+                    for item in (br.get("downstream_pins") or []):
+                        if isinstance(item, dict):
+                            d, p = item.get("designator"), item.get("pin")
+                        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                            d, p = item[0], item[1]
+                        else:
+                            continue
+                        if str(d or "").strip() and str(p or "").strip():
+                            auth_pins.add((str(d).strip().upper(), str(p).strip()))
+        # Potentiometer floating terminal tie-off authorizes ONLY the targeted pin
+        op = str(ex.get("op") or params.get("op") or "").strip().lower()
+        if op == "tie_floating_pot_terminal":
+            des_p = str(ex.get("designator") or params.get("designator") or "").strip().upper()
+            pin_p = str(ex.get("floating_pin") or params.get("floating_pin") or "").strip()
+            if des_p and pin_p:
+                auth_pins.add((des_p, pin_p))
+    return auth_pins
+
+
 def evaluate_reshape_mutation_guard(
     before_snap: PadNetSnapshot,
     after_doc: PcbDocument,
@@ -811,11 +863,13 @@ def evaluate_reshape_mutation_guard(
 ) -> dict[str, Any]:
     """Run unified post-reshape blast-radius + preflight signature diff (and atomic rollback on violation)."""
     auth_des = derive_authorized_designators_from_reshape(executed_items, selected_items)
+    auth_pins = derive_authorized_pin_nets_from_reshape(executed_items, selected_items)
     after_snap = snapshot_pad_nets(after_doc)
     blast = verify_pad_net_blast_radius(
         before_snap,
         after_snap,
         authorized_designators=auth_des,
+        authorized_pin_nets=auth_pins,
         allow_new_designators=True,
     )
     pf_sig_diff = diff_diagnostic_signatures(

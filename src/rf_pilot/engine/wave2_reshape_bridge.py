@@ -349,28 +349,50 @@ def build_wave2_reshape_items(
             )
             continue
 
-        # 3c. Wave-4 Resistor 50% Power Derating -> Package Upscale Proposal
+        # 3c. Wave-4 Resistor 50% Power Derating -> Automatable Package+BOM Upgrade when 1206 LCSC match exists
         if f.code == "RESISTOR_POWER_DERATING_EXCEEDED":
             m = f.metrics or {}
             covered_keys.add(fkey)
-            rec_pkg = str(m.get("recommended_min_package") or m.get("recommended_package") or "0805")
-            items.append(
-                {
-                    "tier": "MANUAL_REVIEW",
-                    "domain": "power_upgrade",
-                    "title": f"贴片电阻功率降额超标 {des0} ({m.get('package', '')} → 建议 {rec_pkg})",
-                    "plain_summary": f"{f.message} 建议放大封装至 {rec_pkg}（满足 50% 功率降额红线）或增大阻值降低稳态耗散。",
-                    "finding_codes": [f.code],
-                    "designators": list(f.designators),
-                    "nets": [f.net_name] if f.net_name else [],
-                    "automatable": False,
-                    "selected_by_default": False,
-                    "execution_mode": "manual_only",
-                    "params": {**dict(m), "recommended_package": rec_pkg, "recommended_tool": "search_lcsc_part"},
-                    "adjustable_fields": [],
-                    "risk_note": "涉及封装焊盘变更，须人工替换封装后复查净距。",
-                }
-            )
+            rec_pkg = str(m.get("recommended_min_package") or m.get("recommended_package") or "1206")
+            from .bom_reconcile import build_power_resistor_upgrade_spec
+
+            up_spec = build_power_resistor_upgrade_spec(doc, m, des0) if des0 else None
+            if up_spec is not None:
+                extra_protected.add(des0.upper())
+                items.append(
+                    {
+                        "tier": "P1_RECOMMENDED",
+                        "domain": "power_upgrade",
+                        "title": f"功率降额电阻升级 {des0} ({up_spec['from_package']} → {up_spec['target_package']} / {up_spec['lcsc_id']})",
+                        "plain_summary": f"{f.message} 确认后将三端同步升级为 {up_spec['target_package']} ({up_spec['mpn']} / {up_spec['lcsc_id']}) 并重连走线。",
+                        "finding_codes": [f.code],
+                        "designators": list(f.designators),
+                        "nets": [f.net_name] if f.net_name else [],
+                        "automatable": True,
+                        "selected_by_default": True,
+                        "execution_mode": "sch_primitive_patch",
+                        "params": up_spec,
+                        "adjustable_fields": ["target_package", "lcsc_id", "mpn"],
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "tier": "MANUAL_REVIEW",
+                        "domain": "power_upgrade",
+                        "title": f"贴片电阻功率降额超标 {des0} ({m.get('package', '')} → 建议 {rec_pkg})",
+                        "plain_summary": f"{f.message} 建议放大封装至 {rec_pkg}（满足 50% 功率降额红线）或增大阻值降低稳态耗散。",
+                        "finding_codes": [f.code],
+                        "designators": list(f.designators),
+                        "nets": [f.net_name] if f.net_name else [],
+                        "automatable": False,
+                        "selected_by_default": False,
+                        "execution_mode": "manual_only",
+                        "params": {**dict(m), "recommended_package": rec_pkg, "recommended_tool": "search_lcsc_part"},
+                        "adjustable_fields": [],
+                        "risk_note": "涉及封装焊盘变更，须人工替换封装后复查净距。",
+                    }
+                )
             continue
 
         # 3d. Wave-4 Analog Hazards & DFM Beautifier Routing

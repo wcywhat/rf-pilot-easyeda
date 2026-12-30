@@ -289,6 +289,20 @@ def component_shape_polygon(doc: PcbDocument, comp: ComponentPrimitive) -> BaseG
     return affinity.translate(affinity.rotate(body, comp.angle, origin=(0, 0)), comp.x, comp.y)
 
 
+def component_silk_body_polygon(doc: PcbDocument, comp: ComponentPrimitive) -> BaseGeometry | None:
+    """World housing outline combining Layer 48 (`footprint_shape_bboxes`) and Layer 3/4/13/14 (`footprint_body_bboxes`)."""
+    fp_u = str(comp.attrs.get("Footprint") or "")
+    geoms: list[BaseGeometry] = []
+    for bbox in (doc.footprint_shape_bboxes.get(fp_u), doc.footprint_body_bboxes.get(fp_u)):
+        if bbox is None:
+            continue
+        body = box(*bbox)
+        if comp.layer_id == 2:
+            body = affinity.scale(body, yfact=-1.0, origin=(0, 0))
+        geoms.append(affinity.translate(affinity.rotate(body, comp.angle, origin=(0, 0)), comp.x, comp.y))
+    return unary_union(geoms) if geoms else None
+
+
 def component_body_box(doc: PcbDocument, comp: ComponentPrimitive) -> tuple[float, float, float, float]:
     """World bbox of the physical part: all its pads plus the footprint's component-shape (layer 48) outline.
 

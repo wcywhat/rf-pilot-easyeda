@@ -316,6 +316,23 @@ def _render_pcb_geometry_png(doc: PcbDocument, out_path: Path, *, region_mil: di
             rsub = sub.rotate(float(ad.get("angle") or 0.0), expand=True, resample=Image.Resampling.BICUBIC)
             px_c, py_c = tx(tpoly.centroid.x, tpoly.centroid.y)
             im.alpha_composite(rsub, (int(round(px_c - rsub.width / 2)), int(round(py_c - rsub.height / 2))))
+        elif rec.rec_type == "STRING" and isinstance(rec.data, dict) and int(rec.data.get("layerId") or 0) in (3, 4):
+            sd = rec.data
+            txt = str(sd.get("text") or "").strip()
+            if not txt or sd.get("x") is None or sd.get("y") is None:
+                continue
+            from .cad_dfm_rules import _string_text_polygon
+            spoly = _string_text_polygon(sd)
+            if spoly is None:
+                continue
+            fpx = max(11, int(round(max(18.0, float(sd.get("fontSize") or 40.0)) * scale * 0.92)))
+            tw_px, th_px = max(16, int(round(len(txt) * fpx * 0.75)) + 10), max(14, int(round(fpx * 1.35)) + 6)
+            sub = Image.new("RGBA", (tw_px, th_px), (0, 0, 0, 0))
+            scol = (250, 204, 21, 255) if int(sd.get("layerId") or 3) != 4 else (163, 230, 53, 255)
+            ImageDraw.Draw(sub).text((tw_px // 2, th_px // 2), txt, fill=scol, font=_load_font(fpx), anchor="mm")
+            rsub = sub.rotate(float(sd.get("angle") or 0.0), expand=True, resample=Image.Resampling.BICUBIC)
+            px_c, py_c = tx(spoly.centroid.x, spoly.centroid.y)
+            im.alpha_composite(rsub, (int(round(px_c - rsub.width / 2)), int(round(py_c - rsub.height / 2))))
     for ln in doc.board_outline:
         draw.line([tx(ln.start_x, ln.start_y), tx(ln.end_x, ln.end_y)], fill=(232, 121, 249, 255), width=2)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -487,11 +504,13 @@ def export_project_visual_pngs(
                           const tabPcb = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
                           if (tabPcb && eda.dmt_EditorControl.activateDocument) await eda.dmt_EditorControl.activateDocument(tabPcb);
                           await new Promise(r => setTimeout(r, 900));
-                          try {{ await eda.pcb_Layer?.setLayerVisible?.([1, 3]); }} catch (e) {{}}
+                          try {{ await eda.pcb_Layer?.setLayerVisible?.([1, 3, 11]); }} catch (e) {{}}
                           try {{ await eda.pcb_Layer?.selectLayer?.(1); }} catch (e) {{}}
                           if (req.repour && eda.pcb_PrimitivePour?.rebuildAllCopperRegions) {{
-                            try {{ await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); await new Promise(r => setTimeout(r, 650)); }} catch (e) {{}}
+                            try {{ await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); await new Promise(r => setTimeout(r, 1400)); }} catch (e) {{}}
+                            try {{ await eda.pcb_Layer?.setLayerVisible?.([1, 3, 11]); }} catch (e) {{}}
                             try {{ await eda.pcb_Layer?.selectLayer?.(1); }} catch (e) {{}}
+                            try {{ await eda.pcb_Document?.save?.(); }} catch (e) {{}}
                           }}
                           if (Array.isArray(req.silks) && req.silks.length > 0) {{
                             try {{
@@ -524,18 +543,25 @@ def export_project_visual_pngs(
                         return out;
                         """
                         pcb_timeout = max(90, min(180, 65 + 15 * len(regions) + len(silks_for_js)))
-                        pval = cli.invoke(sid, pcb_js, timeout=pcb_timeout).get("value") or {}
-                        lceda_notes.extend([str(e) for e in (pval.get("errors") or [])])
-                        if pval.get("pcbFull"):
-                            pdec = _decode_js_blob_to_pngs(pval.get("pcbFull"))
-                            tp_f = out_dir / f"{pfx}pcb_full.png"
-                            if _save_verified_png([pdec[0][1] if pdec else None], tp_f, quality_metrics):
-                                pcb_full_png, pcb_ok = str(tp_f), True
-                            for zi in pval.get("pcbZooms") or []:
-                                zdec = _decode_js_blob_to_pngs(zi.get("img"))
-                                zp = out_dir / f"{pfx}pcb_zoom_{_safe_slug(zi.get('name'), 'region')}.png"
-                                if _save_verified_png([zdec[0][1] if zdec else None], zp, quality_metrics):
-                                    pcb_zoom_pngs[str(zi.get("name") or "region")] = str(zp)
+                        for _pcb_try in range(2):
+                            try:
+                                pval = cli.invoke(sid, pcb_js, timeout=pcb_timeout + _pcb_try * 30).get("value") or {}
+                            except Exception as exc:
+                                lceda_notes.append(f"pcbInvokeTry{_pcb_try}:{exc}")
+                                pval = {}
+                            lceda_notes.extend([str(e) for e in (pval.get("errors") or [])])
+                            if pval.get("pcbFull"):
+                                pdec = _decode_js_blob_to_pngs(pval.get("pcbFull"))
+                                tp_f = out_dir / f"{pfx}pcb_full.png"
+                                if _save_verified_png([pdec[0][1] if pdec else None], tp_f, quality_metrics):
+                                    pcb_full_png, pcb_ok = str(tp_f), True
+                                    for zi in pval.get("pcbZooms") or []:
+                                        zdec = _decode_js_blob_to_pngs(zi.get("img"))
+                                        zp = out_dir / f"{pfx}pcb_zoom_{_safe_slug(zi.get('name'), 'region')}.png"
+                                        if _save_verified_png([zdec[0][1] if zdec else None], zp, quality_metrics):
+                                            pcb_zoom_pngs[str(zi.get("name") or "region")] = str(zp)
+                                    break
+                            time.sleep(1.5)
 
                     # 2) Export Schematic pages in lightweight separate calls so multi-page schematics never stall PCB WebGL
                     if expected_sch_slots:
@@ -934,9 +960,20 @@ def _refine_sch_label_aesthetics(sch_files: list[Path]) -> list[dict[str, Any]]:
                     sp._queue_line(sp._format_record("ATTR", aid, sp._alloc_ticket(tpid), dict(ad, x=nx, y=ny, rotation=0, align="LEFT_BOTTOM")), tpid)
                     placed.append(npoly)
                     actions.append({"domain": "SCH", "file": sf.name, "designator": comp.designator or comp.id, "key": key, "value": aval, "from": [round(old_poly.centroid.x, 2), round(old_poly.centroid.y, 2)], "to": [nx, ny]})
+        from .sch_functional_frames import _collect_existing_frame_boxes, frame_original_core_circuit
+
+        if not _collect_existing_frame_boxes(sdoc):
+            core_fr = frame_original_core_circuit(sp)
+            if core_fr:
+                actions.append({"domain": "SCH", "file": sf.name, "designator": "原有核心电路", "key": "FRAME", "value": "原有核心电路", "from": None, "to": core_fr.get("bbox")})
         if sp.pending_count > 0:
             sp.write_to_file(sf)
             sanitize_v3_schema_files(sf, None)
+        from .sch_label_layout import optimize_schematic_labels_file
+
+        opt_res = optimize_schematic_labels_file(sf, deduplicate_net_attrs=True)
+        for mv in opt_res.get("moved_labels") or []:
+            actions.append({"domain": "SCH", "file": sf.name, "designator": mv.get("text"), "key": mv.get("key"), "value": mv.get("text"), "from": mv.get("from"), "to": mv.get("to")})
     return actions
 
 def _refine_pcb_silkscreen_aesthetics(pcb_file: Path, *, max_silk_drift_mil: float = 115.0) -> list[dict[str, Any]]:
@@ -983,6 +1020,22 @@ def _refine_pcb_silkscreen_aesthetics(pcb_file: Path, *, max_silk_drift_mil: flo
                 cluster_pref[c.id] = pref
 
     placed_polys: dict[int, list[Polygon]] = {3: [], 4: []}
+    for rec in doc.compacted_records.values():
+        if rec.rec_type == "STRING" and isinstance(rec.data, dict):
+            side_s = int(rec.data.get("layerId") or 0)
+            if side_s in (3, 4) and str(rec.data.get("text") or rec.data.get("value") or "").strip():
+                spoly = designator_text_polygon(
+                    {
+                        "x": rec.data.get("x", 0.0),
+                        "y": rec.data.get("y", 0.0),
+                        "value": rec.data.get("text") or rec.data.get("value") or "",
+                        "fontSize": rec.data.get("fontSize") or 36.0,
+                        "angle": rec.data.get("angle") or 0.0,
+                        "origin": rec.data.get("origin") or "LEFT_BOTTOM",
+                    }
+                )
+                if spoly is not None and not spoly.is_empty:
+                    placed_polys[side_s].append(spoly)
     to_reloc = []
     for rec in doc.compacted_records.values():
         if rec.rec_type == "ATTR" and isinstance(rec.data, dict) and str(rec.data.get("key") or "") == "Designator" and rec.data.get("valueVisible") is not False:
@@ -1145,6 +1198,12 @@ def _refine_pcb_silkscreen_aesthetics(pcb_file: Path, *, max_silk_drift_mil: flo
                 placed_polys[side].append(old_poly)
         elif old_poly is not None:
             placed_polys[side].append(old_poly)
+
+    from .router_silkscreen import auto_place_clean_silkscreen
+
+    glob_silk = auto_place_clean_silkscreen(doc, patcher, board_margin_mil=12.0, pad_margin_mil=5.5, label_gap_mil=8.5)
+    for rel_it in glob_silk.get("relocated") or []:
+        actions.append({"domain": "PCB", "designator": rel_it.get("designator"), "from": rel_it.get("from"), "to": rel_it.get("to"), "to_angle": rel_it.get("angle")})
 
     if patcher.pending_count > 0:
         raw_lines = pcb_file.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1470,6 +1529,15 @@ def visual_board_review(
     refined_schs: list[Path] = []
     all_repairs: list[dict[str, Any]] = []
     zoom_list: list[dict[str, Any]] = []
+    before_sch_overlap = 0
+    try:
+        from .sch_label_layout import compute_sch_overlap_count
+
+        _, src_schs_cnt = _find_project_pcb_and_sch(src_path)
+        before_sch_overlap = sum(compute_sch_overlap_count(parse_esch2(sf_c)) for sf_c in src_schs_cnt)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        before_sch_overlap = 0
+
     if is_confirmed and auto_refine:
         _, refined_pcb, refined_schs = _clone_or_stage_project(src_path, refined_dir)
         sch_repairs = _refine_sch_label_aesthetics(refined_schs) if refined_schs else []
@@ -1539,6 +1607,14 @@ def visual_board_review(
 
     after_dicts = [f.to_dict() for f in inspect_visual_aesthetics(refined_dir, max_silk_drift_mil=max_silk_drift_mil)]
     after_export = export_project_visual_pngs(refined_dir, output_dir=out_dir, prefix="after", zoom_regions=zoom_list)
+    if refined_pcb is not None:
+        try:
+            from .rf_board_polish import retune_rf_nets_post_repour
+
+            if retune_rf_nets_post_repour(refined_pcb):
+                after_export = export_project_visual_pngs(refined_dir, output_dir=out_dir, prefix="after", zoom_regions=zoom_list)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning("Post-repour RF impedance check failed: %s", exc)
     before_zoom, after_zoom = before_export["pcb_zoom_pngs"].get("closeup"), after_export["pcb_zoom_pngs"].get("closeup")
     left_src = before_zoom or before_export.get("pcb_full_png") or (before_export["sch_pngs"][0] if before_export["sch_pngs"] else None)
     right_src = after_zoom or after_export.get("pcb_full_png") or (after_export["sch_pngs"][0] if after_export["sch_pngs"] else None)
@@ -1571,6 +1647,21 @@ def visual_board_review(
         logging.getLogger(__name__).warning("After-review pixel/aesthetic scoring failed: %s", exc)
     r_html = _write_visual_review_html(out_dir / "report_visual_review.html", project_name=proj_name, status="REFINED", vision_mode=vision_mode, vision_note=vision_note, before_findings=before_dicts, after_findings=after_dicts, repairs=all_repairs, preflight_summary=preflight_summary, image_paths={"before_vs_after_closeup": stitched_closeup, "before_pcb_full": before_export.get("pcb_full_png"), "after_pcb_full": after_export.get("pcb_full_png"), "before_sch": before_export.get("sch_pngs"), "after_sch": after_export.get("sch_pngs")})
 
+    after_sch_overlap = before_sch_overlap
+    try:
+        from .sch_label_layout import compute_sch_overlap_count
+
+        after_sch_overlap = sum(compute_sch_overlap_count(parse_esch2(rsf_c)) for rsf_c in refined_schs) if refined_schs else 0
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        after_sch_overlap = before_sch_overlap
+    pcb_col_after = 0
+    if refined_pcb is not None:
+        _ap_doc = parse_epcb2(refined_pcb)
+        from .router_silkscreen import auto_place_clean_silkscreen as _audit_silk
+
+        _audit_p = SafeEpcb2Patcher(_ap_doc)
+        _audit_r = _audit_silk(_ap_doc, _audit_p, board_margin_mil=12.0, pad_margin_mil=5.5, label_gap_mil=8.5)
+        pcb_col_after = int(_audit_r.get("pcb_silkscreen_collisions_before", 0))
     return {
         "ok": True, "status": "REFINED", "project_mutated": False, "refined_project_dir": str(refined_dir),
         "vision_mode": vision_mode, "pixel_vision_mode": "pixel_raster_active", "vision_status_note": vision_note, "renderer": after_export["renderer"],
@@ -1579,6 +1670,8 @@ def visual_board_review(
         "before_vs_after_closeup_png": stitched_closeup, "report_html_path": str(r_html),
         "before_visual_issue_count": len(before_dicts), "before_visual_findings": before_dicts,
         "after_visual_issue_count": len(after_dicts), "after_visual_findings": after_dicts,
+        "sch_overlap_before": before_sch_overlap, "sch_overlap_after": after_sch_overlap,
+        "pcb_silkscreen_collisions_after": pcb_col_after,
         "before_pixel_findings": before_pixel_findings, "after_pixel_findings": after_pixel_findings,
         "before_aesthetic_score": before_aesthetic_score, "after_aesthetic_score": after_aesthetic_score,
         "repairs_applied": all_repairs, "preflight_summary": preflight_summary, "validation": validation,

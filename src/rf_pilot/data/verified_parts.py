@@ -42,6 +42,23 @@ def get_verified_ic_xref_catalog() -> tuple[Any, ...]:
     return _VERIFIED_XREF_DB
 
 
+def get_verified_pinout(lcsc_id_or_mpn: str) -> dict[str, str] | None:
+    """Return `{pin_number: pin_role}` for a verified LCSC discrete/IC part (e.g., C72043 -> {'1': 'K', '2': 'A'})."""
+    key = (lcsc_id_or_mpn or "").strip().upper()
+    if not key:
+        return None
+    for item in _OFFLINE_VERIFIED_JLCPCB_CATALOG:
+        if str(item.get("lcsc_id", "")).upper() == key or str(item.get("mpn", "")).upper() == key:
+            pins = item.get("pins")
+            if isinstance(pins, (list, tuple)) and pins:
+                return {str(p[0]).strip(): str(p[1]).strip() for p in pins}
+    for ic in _VERIFIED_XREF_DB:
+        if str(ic.lcsc_id or "").upper() == key or str(ic.mpn or "").upper() == key:
+            if ic.pins:
+                return {str(p[0]).strip(): str(p[1]).strip() for p in ic.pins}
+    return None
+
+
 def _norm_pin_role(role: str) -> str:
     r = (role or "").strip().upper()
     return "BST" if r == "BOOT" else r
@@ -183,6 +200,16 @@ def audit_parts_catalog_integrity() -> list[str]:
             errors.append(f"main_catalog[{lid}]: non-positive price_usd")
         if int(item.get("stock", 0) or 0) <= 0:
             errors.append(f"main_catalog[{lid}]: non-positive stock")
+        raw_pins = item.get("pins")
+        if raw_pins is not None:
+            if not isinstance(raw_pins, (list, tuple)) or not raw_pins:
+                errors.append(f"main_catalog[{lid}]: invalid pins metadata")
+            else:
+                p_nums = [str(p[0]).strip() for p in raw_pins]
+                if len(p_nums) != len(set(p_nums)) or any(not pn for pn in p_nums):
+                    errors.append(f"main_catalog[{lid}]: duplicate/blank pin numbers {p_nums}")
+                if any(not str(p[1]).strip() for p in raw_pins):
+                    errors.append(f"main_catalog[{lid}]: blank pin role in {raw_pins}")
 
     # 2. PDN decoupling catalog cross-checked against main catalog
     seen_pdn: set[str] = set()

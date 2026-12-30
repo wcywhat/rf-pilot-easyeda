@@ -139,6 +139,91 @@ class _LcedaLcscMixin:
             "candidates": candidates[: max(1, limit)],
         }
 
+    def fetch_lcsc_catalog_metadata(
+        self,
+        lcsc_ids: list[str],
+        *,
+        session_id: str | None = None,
+        fallback_project: str | Path | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch official LCSC System Library `source` and `otherProperty` metadata (read-only)."""
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for cid in lcsc_ids:
+            u = str(cid or "").strip().upper()
+            if re.fullmatch(r"C\d{3,10}", u) and u not in seen:
+                seen.add(u)
+                clean_ids.append(u)
+        if not clean_ids:
+            return {}
+
+        chosen = self._pick_alive_session(session_id)
+        opened_headless = False
+        sid = str(chosen["sessionId"]) if chosen is not None else ""
+        if not sid and fallback_project is not None:
+            sid = self.open_project(fallback_project, headless=True)
+            opened_headless = True
+        if not sid:
+            return {}
+
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            for i in range(0, len(clean_ids), 10):
+                batch = clean_ids[i : i + 10]
+                js = f"""
+                const ids = {json.dumps(batch)};
+                let items = [];
+                try {{
+                  if (eda.lib_Device && eda.lib_Device.getByLcscIds) {{
+                    const res = await Promise.race([
+                      eda.lib_Device.getByLcscIds(ids),
+                      new Promise(r => setTimeout(() => r([]), 15000)),
+                    ]);
+                    if (Array.isArray(res)) items = res;
+                  }}
+                }} catch (e) {{ items = []; }}
+                const got = new Set(items.map(d => String((d && (d.supplierId || (d.otherProperty && d.otherProperty['Supplier Part']))) || '').toUpperCase()));
+                for (const id of ids) {{
+                  if (got.has(id.toUpperCase())) continue;
+                  try {{
+                    if (eda.lib_Device && eda.lib_Device.getByLcscIds) {{
+                      const r1 = await Promise.race([eda.lib_Device.getByLcscIds([id]), new Promise(r => setTimeout(() => r([]), 8000))]);
+                      if (Array.isArray(r1) && r1.length) items.push(...r1);
+                    }}
+                  }} catch (e) {{}}
+                }}
+                return items.map(d => ({{
+                  uuid: d && d.uuid ? String(d.uuid) : '',
+                  libraryUuid: d && d.libraryUuid ? String(d.libraryUuid) : '',
+                  name: d && d.name ? String(d.name) : '',
+                  supplierId: d && d.supplierId ? String(d.supplierId) : '',
+                  description: d && d.description ? String(d.description) : '',
+                  otherProperty: (d && d.otherProperty && typeof d.otherProperty === 'object') ? d.otherProperty : {{}},
+                }}));
+                """
+                inv = self.invoke(sid, js, timeout=20)
+                for row in (inv.get("value") or []):
+                    if not isinstance(row, dict):
+                        continue
+                    op = row.get("otherProperty") if isinstance(row.get("otherProperty"), dict) else {}
+                    cid = str(row.get("supplierId") or op.get("Supplier Part") or "").strip().upper()
+                    if not cid:
+                        continue
+                    duuid = str(row.get("uuid") or "").strip()
+                    luuid = str(row.get("libraryUuid") or "").strip()
+                    src = f"{duuid}|{luuid}" if (duuid and luuid) else ""
+                    out[cid] = {
+                        "lcsc_id": cid,
+                        "source": src,
+                        "title": str(row.get("name") or op.get("Manufacturer Part") or "").strip(),
+                        "description": str(row.get("description") or "").strip(),
+                        "otherProperty": dict(op),
+                    }
+        finally:
+            if opened_headless and sid:
+                self.close_session(sid, destroy=True)
+        return out
+
     def fetch_lcsc_device_and_datasheet(
         self,
         query_or_lcsc_id: str,
@@ -413,6 +498,15 @@ _OFFLINE_VERIFIED_JLCPCB_CATALOG: tuple[dict[str, Any], ...] = (
     {"lcsc_id": "C25819", "mpn": "0603WAF4702T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "47kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 580000, "price_usd": 0.0009, "description": "0603 47kΩ ±1% 偏置/上拉电阻 (SMT基础库)"},
     {"lcsc_id": "C25803", "mpn": "0603WAF1003T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "100kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 1240000, "price_usd": 0.0009, "description": "0603 100kΩ ±1% 使能/弱下拉电阻 (SMT基础库)"},
     {"lcsc_id": "C22935", "mpn": "0603WAF1004T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "1MΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 430000, "price_usd": 0.0010, "description": "0603 1MΩ ±1% 晶振并联/高阻偏置电阻 (SMT基础库)"},
+    # --- Verified 0603 ±1% E96 Precision Resistors ---
+    {"lcsc_id": "C22844", "mpn": "0603WAF1621T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "1.62kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 190000, "price_usd": 0.0011, "description": "0603 1.62kΩ ±1% 100mW E96精密分压电阻"},
+    {"lcsc_id": "C23041", "mpn": "0603WAF4121T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "4.12kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 210000, "price_usd": 0.0011, "description": "0603 4.12kΩ ±1% 100mW E96精密分压电阻"},
+    {"lcsc_id": "C862285", "mpn": "RT0603BRE077K15L", "manufacturer": "YAGEO", "package": "0603", "value": "7.15kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 85000, "price_usd": 0.0038, "description": "0603 7.15kΩ ±0.1% 100mW E96精密薄膜电阻"},
+    {"lcsc_id": "C14892", "mpn": "0603WAF8451T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "8.45kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 160000, "price_usd": 0.0011, "description": "0603 8.45kΩ ±1% 100mW E96精密分压电阻"},
+    {"lcsc_id": "C123417", "mpn": "RC0603FR-0712K1L", "manufacturer": "YAGEO", "package": "0603", "value": "12.1kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 140000, "price_usd": 0.0022, "description": "0603 12.1kΩ ±1% 100mW E96精密厚膜电阻"},
+    {"lcsc_id": "C22819", "mpn": "0603WAF1742T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "17.4kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 175000, "price_usd": 0.0011, "description": "0603 17.4kΩ ±1% 100mW E96精密分压电阻"},
+    {"lcsc_id": "C22989", "mpn": "0603WAF2802T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "28kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 185000, "price_usd": 0.0011, "description": "0603 28kΩ ±1% 100mW E96精密分压电阻"},
+    {"lcsc_id": "C861068", "mpn": "RT0603BRD07102KL", "manufacturer": "YAGEO", "package": "0603", "value": "102kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 75000, "price_usd": 0.0038, "description": "0603 102kΩ ±0.1% 100mW E96精密薄膜电阻"},
     {"lcsc_id": "C17477", "mpn": "0805W8F0000T5E", "manufacturer": "UNI-ROYAL", "package": "0805", "value": "0Ω", "voltage_rating": "150V", "voltage_v": 150.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 620000, "price_usd": 0.0014, "description": "0805 0Ω ±1% 大电流跨接电阻 (SMT基础库)"},
     {"lcsc_id": "C17513", "mpn": "0805W8F1001T5E", "manufacturer": "UNI-ROYAL", "package": "0805", "value": "1kΩ", "voltage_rating": "150V", "voltage_v": 150.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 480000, "price_usd": 0.0014, "description": "0805 1kΩ ±1% 功率限流电阻 (SMT基础库)"},
     {"lcsc_id": "C17414", "mpn": "0805W8F1002T5E", "manufacturer": "UNI-ROYAL", "package": "0805", "value": "10kΩ", "voltage_rating": "150V", "voltage_v": 150.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 690000, "price_usd": 0.0014, "description": "0805 10kΩ ±1% 通用大功率电阻 (SMT基础库)"},
@@ -422,6 +516,62 @@ _OFFLINE_VERIFIED_JLCPCB_CATALOG: tuple[dict[str, Any], ...] = (
     {"lcsc_id": "C3038124", "mpn": "CM105X5R106M25AT", "manufacturer": "KYOCERA AVX", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 45000, "price_usd": 0.0280, "description": "0603 10uF 25V X5R ±20% MLCC (扩展库备选)"},
     {"lcsc_id": "C5360828", "mpn": "TCC0603X5R106M250CT", "manufacturer": "CCTC", "package": "0603", "value": "10uF", "voltage_rating": "25V", "voltage_v": 25.0, "dielectric": "X5R", "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 32000, "price_usd": 0.0210, "description": "0603 10uF 25V X5R ±20% MLCC (扩展库备选)"},
     {"lcsc_id": "C8598", "mpn": "TPS54302DDCR", "manufacturer": "TI", "package": "SOT-23-6", "value": "4.5V~28V 3A", "voltage_rating": "28V", "voltage_v": 28.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 18000, "price_usd": 0.4200, "description": "SOT-23-6 28V 3A 同步降压 DC-DC (替代高压差发热 LDO)"},
+    # --- Verified M1 Power Protection, LED, Zener, Ferrite Bead, Potentiometer, E24 0603 & MLCCs ---
+    {"lcsc_id": "C1002", "mpn": "GZ1608D601TF", "manufacturer": "Sunlord", "package": "0603", "value": "600Ω@100MHz", "voltage_rating": "", "voltage_v": None, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 450000, "price_usd": 0.0042, "pins": [("1", "1"), ("2", "2")], "description": "0603 600Ω@100MHz ±25% DCR=0.45Ω 磁珠 (SMT基础库)"},
+    {"lcsc_id": "C74335", "mpn": "UPZ1608U471-1R5TF", "manufacturer": "Sunlord", "package": "0603", "value": "470Ω@100MHz", "voltage_rating": "", "voltage_v": None, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 180000, "price_usd": 0.0095, "pins": [("1", "1"), ("2", "2")], "description": "0603 470Ω@100MHz ±25% 1.5A DCR=120mΩ 大电流电源磁珠"},
+    {"lcsc_id": "C525334", "mpn": "FS18X105K500PBG", "manufacturer": "PSA", "package": "0603", "value": "1uF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X7R", "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 150000, "price_usd": 0.0085, "description": "0603 1uF 50V X7R ±10% 宽压输入滤波电容"},
+    {"lcsc_id": "C15127", "mpn": "AO3401A", "manufacturer": "Alpha & Omega", "package": "SOT-23", "value": "-30V -4A PMOS", "voltage_rating": "30V", "voltage_v": 30.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 720000, "price_usd": 0.0420, "pins": [("1", "G"), ("2", "S"), ("3", "D")], "description": "SOT-23 -30V -4A P-MOSFET 防反接保护管 (SMT基础库 1=G,2=S,3=D)"},
+    {"lcsc_id": "C72043", "mpn": "19-217/GHC-YR1S2/3T", "manufacturer": "EVERLIGHT", "package": "0603", "value": "Green LED", "voltage_rating": "3.3V", "voltage_v": 3.3, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 380000, "price_usd": 0.0110, "pins": [("1", "K"), ("2", "A")], "description": "0603 翠绿色 LED Vf=3.3V (EasyEDA System Library Pin1=C/K, Pin2=A)"},
+    {"lcsc_id": "C12624", "mpn": "KT-0603G", "manufacturer": "KENTO", "package": "0603", "value": "Green LED", "voltage_rating": "2.8V", "voltage_v": 2.8, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 220000, "price_usd": 0.0085, "pins": [("1", "K"), ("2", "A")], "description": "0603 翠绿色 LED Vf=2.5~3.0V 低压轨适用 (Pin1=K, Pin2=A)"},
+    {"lcsc_id": "C213123", "mpn": "BZT52C10", "manufacturer": "FMS", "package": "SOD-123", "value": "10V", "voltage_rating": "10V", "voltage_v": 10.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 95000, "price_usd": 0.0120, "pins": [("1", "K"), ("2", "A")], "description": "SOD-123 10V 350mW 稳压二极管 PMOS 栅极钳位 (Pin1=K, Pin2=A)"},
+    {"lcsc_id": "C707140", "mpn": "BZT52C10", "manufacturer": "Slkor", "package": "SOD-123", "value": "10V", "voltage_rating": "10V", "voltage_v": 10.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 140000, "price_usd": 0.0100, "pins": [("1", "K"), ("2", "A")], "description": "SOD-123 10V 500mW 稳压二极管 PMOS 栅极钳位 (Pin1=K, Pin2=A)"},
+    {"lcsc_id": "C34845", "mpn": "3296W-1-203LF", "manufacturer": "BOURNS", "package": "3296W", "value": "20kΩ", "voltage_rating": "300V", "voltage_v": 300.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 28000, "price_usd": 0.2400, "pins": [("1", "1"), ("2", "W"), ("3", "3")], "description": "SIP-3P 20kΩ ±10% 500mW 多圈精密电位器 (Pin1=1, Pin2=Wiper, Pin3=3)"},
+    {"lcsc_id": "C14858", "mpn": "CL10C101JB8NNNC", "manufacturer": "Samsung", "package": "0603", "value": "100pF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "C0G", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 610000, "price_usd": 0.0022, "description": "0603 100pF 50V C0G ±5% 高频射频旁路电容 (SMT基础库)"},
+    {"lcsc_id": "C1588", "mpn": "CL10B102KB8NNNC", "manufacturer": "Samsung", "package": "0603", "value": "1nF", "voltage_rating": "50V", "voltage_v": 50.0, "dielectric": "X7R", "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 920000, "price_usd": 0.0018, "description": "0603 1nF 50V X7R ±10% 射频退耦电容 (SMT基础库)"},
+    {"lcsc_id": "C22810", "mpn": "0603WAF150JT5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "15Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 210000, "price_usd": 0.0011, "description": "0603 15Ω ±5% 运放环外隔离电阻"},
+    {"lcsc_id": "C22808", "mpn": "0603WAF1500T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "150Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 380000, "price_usd": 0.0009, "description": "0603 150Ω ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23204", "mpn": "0603WAF5600T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "560Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 420000, "price_usd": 0.0009, "description": "0603 560Ω ±1% LED限流/分压电阻 (SMT基础库)"},
+    {"lcsc_id": "C23228", "mpn": "0603WAF6800T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "680Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 390000, "price_usd": 0.0009, "description": "0603 680Ω ±1% LED限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C23241", "mpn": "0603WAF7500T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "750Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 260000, "price_usd": 0.0011, "description": "0603 750Ω ±1% 100mW 精密钳位/分压电阻"},
+    {"lcsc_id": "C23108", "mpn": "0603WAF7680T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "768Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 240000, "price_usd": 0.0011, "description": "0603 768Ω ±1% 100mW 精密钳位/分压电阻"},
+    {"lcsc_id": "C23111", "mpn": "0603WAF7870T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "787Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 210000, "price_usd": 0.0011, "description": "0603 787Ω ±1% 100mW 精密钳位/分压电阻"},
+    {"lcsc_id": "C23253", "mpn": "0603WAF8200T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "820Ω", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 350000, "price_usd": 0.0009, "description": "0603 820Ω ±1% LED限流电阻 (SMT基础库)"},
+    {"lcsc_id": "C22765", "mpn": "0603WAF1201T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "1.2kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 410000, "price_usd": 0.0009, "description": "0603 1.2kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C22843", "mpn": "0603WAF1501T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "1.5kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 490000, "price_usd": 0.0009, "description": "0603 1.5kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C4177", "mpn": "0603WAF1801T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "1.8kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 430000, "price_usd": 0.0009, "description": "0603 1.8kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C22975", "mpn": "0603WAF2001T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "2kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 520000, "price_usd": 0.0009, "description": "0603 2kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C13167", "mpn": "0603WAF2701T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "2.7kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 440000, "price_usd": 0.0009, "description": "0603 2.7kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23018", "mpn": "0603WAF3901T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "3.9kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 380000, "price_usd": 0.0009, "description": "0603 3.9kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23212", "mpn": "0603WAF6801T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "6.8kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 470000, "price_usd": 0.0009, "description": "0603 6.8kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23254", "mpn": "0603WAF8201T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "8.2kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 430000, "price_usd": 0.0009, "description": "0603 8.2kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C22790", "mpn": "0603WAF1202T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "12kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 460000, "price_usd": 0.0009, "description": "0603 12kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C22809", "mpn": "0603WAF1502T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "15kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 510000, "price_usd": 0.0009, "description": "0603 15kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C25809", "mpn": "0603WAF1802T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "18kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 440000, "price_usd": 0.0009, "description": "0603 18kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C4184", "mpn": "0603WAF2002T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "20kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 590000, "price_usd": 0.0009, "description": "0603 20kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C22894", "mpn": "0603WAF2402T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "24kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 390000, "price_usd": 0.0009, "description": "0603 24kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C22967", "mpn": "0603WAF2702T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "27kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 420000, "price_usd": 0.0009, "description": "0603 27kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C22984", "mpn": "0603WAF3002T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "30kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 450000, "price_usd": 0.0009, "description": "0603 30kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C4216", "mpn": "0603WAF3302T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "33kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 530000, "price_usd": 0.0009, "description": "0603 33kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C22995", "mpn": "0603WAF3602T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "36kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 370000, "price_usd": 0.0009, "description": "0603 36kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23026", "mpn": "0603WAF3902T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "39kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 410000, "price_usd": 0.0009, "description": "0603 39kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23050", "mpn": "0603WAF4302T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "43kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 360000, "price_usd": 0.0009, "description": "0603 43kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23196", "mpn": "0603WAF5102T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "51kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 510000, "price_usd": 0.0009, "description": "0603 51kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23206", "mpn": "0603WAF5602T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "56kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 420000, "price_usd": 0.0009, "description": "0603 56kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23216", "mpn": "0603WAF6202T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "62kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 350000, "price_usd": 0.0009, "description": "0603 62kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23231", "mpn": "0603WAF6802T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "68kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 440000, "price_usd": 0.0009, "description": "0603 68kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23244", "mpn": "0603WAF7502T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "75kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 380000, "price_usd": 0.0009, "description": "0603 75kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23257", "mpn": "0603WAF8202T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "82kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 390000, "price_usd": 0.0009, "description": "0603 82kΩ ±1% 电阻 (SMT基础库)"},
+    {"lcsc_id": "C23266", "mpn": "0603WAF9102T5E", "manufacturer": "UNI-ROYAL", "package": "0603", "value": "91kΩ", "voltage_rating": "75V", "voltage_v": 75.0, "jlcpcb_part_class": "Basic Part", "part_class": "Basic Part", "is_basic_part": True, "stock": 360000, "price_usd": 0.0009, "description": "0603 91kΩ ±1% 电阻 (SMT基础库)"},
+    # --- Verified M3 1206 250mW High-Power Resistors (for RESISTOR_POWER_DERATING_EXCEEDED upgrades) ---
+    {"lcsc_id": "C17965", "mpn": "1206W4F470JT5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "47Ω", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 220000, "price_usd": 0.0032, "description": "1206 47Ω ±1% 250mW 功率电阻"},
+    {"lcsc_id": "C17989", "mpn": "1206W4F511JT5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "51.1Ω", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 180000, "price_usd": 0.0035, "description": "1206 51.1Ω ±1% 250mW 功率电阻"},
+    {"lcsc_id": "C17946", "mpn": "1206W4F1000T5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "100Ω", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 350000, "price_usd": 0.0032, "description": "1206 100Ω ±1% 250mW 功率电阻"},
+    {"lcsc_id": "C17954", "mpn": "1206W4F1500T5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "150Ω", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 240000, "price_usd": 0.0032, "description": "1206 150Ω ±1% 250mW 功率电阻"},
+    {"lcsc_id": "C17959", "mpn": "1206W4F2000T5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "200Ω", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 210000, "price_usd": 0.0032, "description": "1206 200Ω ±1% 250mW 功率电阻"},
+    {"lcsc_id": "C17964", "mpn": "1206W4F3300T5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "330Ω", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 260000, "price_usd": 0.0032, "description": "1206 330Ω ±1% 250mW 功率电阻"},
+    {"lcsc_id": "C17967", "mpn": "1206W4F4700T5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "470Ω", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 290000, "price_usd": 0.0032, "description": "1206 470Ω ±1% 250mW 功率电阻"},
+    {"lcsc_id": "C17970", "mpn": "1206W4F5100T5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "510Ω", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 230000, "price_usd": 0.0032, "description": "1206 510Ω ±1% 250mW 功率电阻"},
+    {"lcsc_id": "C17941", "mpn": "1206W4F1001T5E", "manufacturer": "UNI-ROYAL", "package": "1206", "value": "1kΩ", "voltage_rating": "200V", "voltage_v": 200.0, "jlcpcb_part_class": "Extended Part", "part_class": "Extended Part", "is_basic_part": False, "stock": 390000, "price_usd": 0.0032, "description": "1206 1kΩ ±1% 250mW 功率电阻"},
 )
 
 

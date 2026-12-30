@@ -574,6 +574,27 @@ def _build_layer_spatial_index(
             fg = parse_complex_polygon(fl.path)
             if fg is not None and not fg.is_empty:
                 items.append((fg, "", "slot", fl.id))
+        elif fl.layer_id == layer_id and (fl.net_name or "").strip():
+            fg = fill_to_geometry(fl)
+            if fg is not None and not fg.is_empty:
+                items.append((fg, fl.net_name.strip().upper(), "line", fl.id))
+    for (rtype, rid), rec in doc.compacted_records.items():
+        if rtype == "POLY" and isinstance(rec.data, dict) and int(rec.data.get("layerId", 0) or 0) == layer_id:
+            pnet = str(rec.data.get("netName") or "").strip().upper()
+            if not pnet:
+                continue
+            pts_p: list[tuple[float, float]] = []
+            raw_p = rec.data.get("path") or []
+            i_p = 0
+            while i_p < len(raw_p):
+                if isinstance(raw_p[i_p], (int, float)) and i_p + 1 < len(raw_p) and isinstance(raw_p[i_p + 1], (int, float)):
+                    pts_p.append((float(raw_p[i_p]), float(raw_p[i_p + 1])))
+                    i_p += 2
+                else:
+                    i_p += 1
+            if len(pts_p) >= 2:
+                pw = max(float(rec.data.get("width") or 6.0), 1.0)
+                items.append((LineString(pts_p).buffer(0.5 * pw, cap_style="round", join_style="round"), pnet, "line", rid))
     for rg in doc.regions.values():
         if rg.prohibits_tracks and rg.layer_id in (layer_id, 0, 12):
             gp = parse_complex_polygon(rg.path)
@@ -601,6 +622,7 @@ class _AStarCoreRouter:
         via_dia_mil: float = 23.622,
         roi_bbox: tuple[float, float, float, float] | None = None,
         locked_zones: list[Polygon] | None = None,
+        outline_clearance_mil: float = 15.0,
     ):
         self.doc = doc
         bpoly = _board_bounds_polygon(doc)
@@ -615,6 +637,7 @@ class _AStarCoreRouter:
         self.min_clearance_mil = float(min_clearance_mil)
         self.via_hole_mil = float(via_hole_mil)
         self.via_dia_mil = float(via_dia_mil)
+        self.outline_clearance_mil = max(15.0, float(outline_clearance_mil))
         self.locked_zones: list[Polygon] = [z for z in (locked_zones or []) if z is not None and not z.is_empty]
         self.locked_union: Any = unary_union(self.locked_zones) if self.locked_zones else Polygon()
 
@@ -644,8 +667,12 @@ class _AStarCoreRouter:
         self.xs = self.minx + np.arange(self.nx) * self.grid_mil
         self.ys = self.miny + np.arange(self.ny) * self.grid_mil
         xx, yy = np.meshgrid(self.xs, self.ys)
-        in_b = bpoly.buffer(-12.0)
-        via_b = bpoly.buffer(-20.0)
+        in_b = bpoly.buffer(-(self.outline_clearance_mil + 5.0))
+        via_b = bpoly.buffer(-(self.outline_clearance_mil + self.via_dia_mil * 0.5))
+        if in_b.is_empty:
+            in_b = bpoly.buffer(-15.0)
+        if via_b.is_empty:
+            via_b = bpoly.buffer(-20.0)
         self.in_board = contains_xy(in_b if not in_b.is_empty else bpoly, xx, yy)
         self.via_in_board = contains_xy(via_b if not via_b.is_empty else bpoly, xx, yy)
 
@@ -865,6 +892,12 @@ class _AStarCoreRouter:
                 dx, dy = abs(bx - ax), abs(by - ay)
                 if not ((dx < 0.05) or (dy < 0.05) or (abs(dx - dy) < 0.15)):
                     continue
+                if len(out) >= 2:
+                    px_v, py_v = out[-1][0] - out[-2][0], out[-1][1] - out[-2][1]
+                    n_prev = math.hypot(px_v, py_v)
+                    n_cur = math.hypot(bx - ax, by - ay)
+                    if n_prev > 1e-3 and n_cur > 1e-3 and (px_v * (bx - ax) + py_v * (by - ay)) / (n_prev * n_cur) <= 0.10:
+                        continue
                 seg = LineString([(ax, ay), (bx, by)])
                 seg_buf = seg.buffer(clr)
                 if is_tree:
@@ -904,6 +937,7 @@ class _AStarCoreRouter:
         ignore_nets: set[str] | None = None,
         start_dir: tuple[float, float] | None = None,
         end_dir: tuple[float, float] | None = None,
+        relax_l2_gnd_penalty: bool = False,
     ) -> dict[str, Any]:
         """Run 8-direction (45°) multi-layer A* from `(start_xy, start_layer)` to `(end_xy, end_layer)`."""
         t0 = time.perf_counter()
@@ -972,10 +1006,16 @@ class _AStarCoreRouter:
             best_g[start_state] = 0.0
             parent[start_state] = None
 
-        bend_penalty = 14.0
-        via_penalty = 200.0 if not high_speed else 280.0
-        split_penalty = 140.0 if (high_speed and self.has_solid_gnd_plane) else 0.0
-        xtalk_penalty = 22.0 if high_speed else 0.0
+        has_bot_gnd_pour = len(self.routing_layers) == 2 and any(p.layer_id == 2 and is_ground_net_name(p.net_name) for p in self.doc.pours.values())
+        if has_bot_gnd_pour and not is_ground_net_name(net_name):
+            l2_gnd_cut_pen = 12.0 if relax_l2_gnd_penalty else 45.0
+            via_penalty = 90.0 if relax_l2_gnd_penalty else 450.0
+        else:
+            l2_gnd_cut_pen, via_penalty = 0.0, (200.0 if not high_speed else 280.0)
+        bend_penalty, split_penalty, xtalk_penalty = 14.0, (140.0 if (high_speed and self.has_solid_gnd_plane) else 0.0), (22.0 if high_speed else 0.0)
+
+        start_end_ign_nets = {net_name.strip().upper()} | {n.strip().upper() for n in (ignore_nets or set()) if n}
+        f_idx_by_layer = {lid_i: self._get_spatial_index(lid_i) for lid_i in self.routing_layers}
 
         found_state: tuple[int, int, int] | None = None
         expansions = 0
@@ -993,8 +1033,14 @@ class _AStarCoreRouter:
             bmask = blocked[lid]
             xmask = xtalk[lid]
             rmask = self.ref_solid_by_layer.get(lid, self.gnd_solid)
+            sidx_cur = f_idx_by_layer[lid]
+            near_port = (abs(ix - sx) <= 2 and abs(iy - sy) <= 2) or (abs(ix - ex) <= 2 and abs(iy - ey) <= 2)
 
             for d_i, (ddx, ddy, dmult) in enumerate(_DIRS_8):
+                if d_prev != -1:
+                    px_d, py_d, _ = _DIRS_8[d_prev]
+                    if px_d * ddx + py_d * ddy <= 0:
+                        continue
                 nx, ny = ix + ddx, iy + ddy
                 if not (0 <= nx < self.nx and 0 <= ny < self.ny) or bmask[ny, nx]:
                     continue
@@ -1007,7 +1053,11 @@ class _AStarCoreRouter:
                         continue
                 if ddx != 0 and ddy != 0 and (bmask[iy, nx] or bmask[ny, ix]):
                     continue
-                step_c = dmult * self.grid_mil
+                if near_port or (ddx != 0 and ddy != 0):
+                    p_step = LineString([self._grid_to_xy(ix, iy), self._grid_to_xy(nx, ny)]).buffer(0.5 * trace_width_mil + 1.0)
+                    if sidx_cur.intersects_foreign(p_step, ignore_nets_upper=start_end_ign_nets):
+                        continue
+                step_c = dmult * self.grid_mil + (l2_gnd_cut_pen if lid == 2 else 0.0)
                 if d_prev != -1 and d_prev != d_i:
                     step_c += bend_penalty
                 if split_penalty > 0.0 and not rmask[ny, nx]:
@@ -1242,23 +1292,21 @@ class _AStarCoreRouter:
             (sx, sy, sla), pb, _ = best
             lb = pb.layer_id
             res = self.route_two_points(
-                net_name,
-                (sx, sy),
-                sla,
-                (pb.center_x, pb.center_y),
-                lb,
-                trace_width_mil=trace_width_mil,
-                high_speed=high_speed,
-                allow_vias=True,
-                max_expansions=max_expansions,
+                net_name, (sx, sy), sla, (pb.center_x, pb.center_y), lb,
+                trace_width_mil=trace_width_mil, high_speed=high_speed, allow_vias=True, max_expansions=max_expansions,
             )
+            if not res["routed"] and len(self.routing_layers) == 2 and not is_ground_net_name(net_name):
+                res = self.route_two_points(
+                    net_name, (sx, sy), sla, (pb.center_x, pb.center_y), lb,
+                    trace_width_mil=trace_width_mil, high_speed=high_speed, allow_vias=True, max_expansions=max_expansions, relax_l2_gnd_penalty=True,
+                )
             tot_t += res.get("elapsed_s", 0.0)
             tot_exp += res.get("expansions", 0)
             if not res["routed"]:
                 ok_all = False
                 failed_pairs.append(((sx, sy), (pb.center_x, pb.center_y)))
             else:
-                lids, vids = commit_route_to_doc_and_patcher(self.doc, patcher, res)
+                lids, vids = commit_route_to_doc_and_patcher(self.doc, patcher, res, chamfer_90=True)
                 line_ids.extend(lids)
                 via_ids.extend(vids)
                 all_segs.extend(res["segments"])
@@ -1309,10 +1357,166 @@ class _AStarCoreRouter:
         }
 
 
+def _count_90deg_bends(lines: list[LinePrimitive]) -> int:
+    by_grp: dict[tuple[int, str], list[LinePrimitive]] = {}
+    for ln in lines:
+        if math.hypot(ln.end_x - ln.start_x, ln.end_y - ln.start_y) > 0.5:
+            by_grp.setdefault((ln.layer_id, (ln.net_name or "").strip().upper()), []).append(ln)
+    bends = 0
+    for grp in by_grp.values():
+        vtx: dict[tuple[float, float], list[LinePrimitive]] = {}
+        for ln in grp:
+            vtx.setdefault((round(ln.start_x, 2), round(ln.start_y, 2)), []).append(ln)
+            vtx.setdefault((round(ln.end_x, 2), round(ln.end_y, 2)), []).append(ln)
+        for pt, segs in vtx.items():
+            if len(segs) < 2:
+                continue
+            for idx_a in range(len(segs)):
+                l1 = segs[idx_a]
+                p1 = (l1.end_x, l1.end_y) if (round(l1.start_x, 2), round(l1.start_y, 2)) == pt else (l1.start_x, l1.start_y)
+                v1x, v1y = p1[0] - pt[0], p1[1] - pt[1]
+                n1 = math.hypot(v1x, v1y)
+                if n1 <= 1.0:
+                    continue
+                for idx_b in range(idx_a + 1, len(segs)):
+                    l2 = segs[idx_b]
+                    p2 = (l2.end_x, l2.end_y) if (round(l2.start_x, 2), round(l2.start_y, 2)) == pt else (l2.start_x, l2.start_y)
+                    v2x, v2y = p2[0] - pt[0], p2[1] - pt[1]
+                    n2 = math.hypot(v2x, v2y)
+                    if n2 > 1.0 and (v1x * v2x + v1y * v2y) / (n1 * n2) >= -0.10:
+                        bends += 1
+    return bends
+
+
+def chamfer_90deg_bends(
+    doc: PcbDocument,
+    patcher: SafeEpcb2Patcher,
+    routed_line_ids: set[str] | list[str] | None = None,
+    *,
+    min_leg_mil: float = 12.0,
+    min_clearance_mil: float = 6.5,
+) -> dict[str, Any]:
+    """Replace sharp <=95° open-space trace bends & junctions outside pad/via copper with DRC-safe 45° chamfers."""
+    id_filter = set(routed_line_ids) if routed_line_ids is not None else None
+    cu_layers = set(doc.copper_layer_ids() or [1, 2])
+    sidx_cache: dict[int, _LayerSpatialIndex] = {}
+    anchor_geoms = [pad_to_geometry(p).buffer(2.0) for p in doc.pads.values()] + [
+        via_to_geometry(v).buffer(2.0) for v in doc.vias.values()
+    ]
+    anchor_tree = STRtree(anchor_geoms) if anchor_geoms else None
+    bpoly = _board_bounds_polygon(doc)
+    safe_b = bpoly.buffer(-15.0) if (bpoly is not None and not bpoly.is_empty) else None
+    chamfered = 0
+    added_ids: list[str] = []
+    deleted_ids: list[str] = []
+    seen_t_pts: set[tuple[int, str, tuple[float, float]]] = set()
+
+    for _pass in range(3):
+        target_lines = [
+            ln for ln in doc.lines.values()
+            if ln.layer_id in cu_layers and not ln.locked and (id_filter is None or ln.id in id_filter)
+        ]
+        by_grp: dict[tuple[int, str], list[LinePrimitive]] = {}
+        for ln in target_lines:
+            if math.hypot(ln.end_x - ln.start_x, ln.end_y - ln.start_y) > 1.0:
+                by_grp.setdefault((ln.layer_id, (ln.net_name or "").strip().upper()), []).append(ln)
+        did_any = False
+        for (lid, nu), grp in by_grp.items():
+            vtx: dict[tuple[float, float], list[LinePrimitive]] = {}
+            for ln in grp:
+                vtx.setdefault((round(ln.start_x, 2), round(ln.start_y, 2)), []).append(ln)
+                vtx.setdefault((round(ln.end_x, 2), round(ln.end_y, 2)), []).append(ln)
+            sidx = sidx_cache.setdefault(lid, _build_layer_spatial_index(doc, lid))
+            for pt, segs in vtx.items():
+                if len(segs) < 2 or (lid, nu, pt) in seen_t_pts:
+                    continue
+                if anchor_tree is not None and len(anchor_tree.query(Point(pt), predicate="intersects")) > 0:
+                    continue
+                # Find any pair of segments meeting at <= 95.7 deg (cos(angle) >= -0.10)
+                sharp_pair: tuple[LinePrimitive, LinePrimitive, tuple[float, float], tuple[float, float], float, float, float, float, float, float] | None = None
+                for ia in range(len(segs)):
+                    la = segs[ia]
+                    if la.id not in doc.lines:
+                        continue
+                    pa = (la.end_x, la.end_y) if (round(la.start_x, 2), round(la.start_y, 2)) == pt else (la.start_x, la.start_y)
+                    v1x, v1y = pa[0] - pt[0], pa[1] - pt[1]
+                    n1 = math.hypot(v1x, v1y)
+                    if n1 <= 4.0:
+                        continue
+                    for ib in range(ia + 1, len(segs)):
+                        lb = segs[ib]
+                        if lb.id not in doc.lines:
+                            continue
+                        pb = (lb.end_x, lb.end_y) if (round(lb.start_x, 2), round(lb.start_y, 2)) == pt else (lb.start_x, lb.start_y)
+                        v2x, v2y = pb[0] - pt[0], pb[1] - pt[1]
+                        n2 = math.hypot(v2x, v2y)
+                        if n2 > 4.0 and (v1x * v2x + v1y * v2y) / (n1 * n2) >= -0.10:
+                            sharp_pair = (la, lb, pa, pb, v1x, v1y, n1, v2x, v2y, n2)
+                            break
+                    if sharp_pair is not None:
+                        break
+                if sharp_pair is None:
+                    continue
+                l1, l2, p1, p2, v1x, v1y, n1, v2x, v2y, n2 = sharp_pair
+                max_leg = 0.42 * min(n1, n2)
+                leg = min(18.0, max(min(min_leg_mil, max_leg), min(max_leg, 0.32 * min(n1, n2))))
+                if leg < 2.5:
+                    continue
+                c1 = (round(pt[0] + leg * v1x / n1, 3), round(pt[1] + leg * v1y / n1, 3))
+                c2 = (round(pt[0] + leg * v2x / n2, 3), round(pt[1] + leg * v2y / n2, 3))
+                w_use = max(l1.width, l2.width)
+                diag_ls = LineString([c1, c2])
+                if safe_b is not None and not safe_b.is_empty and not safe_b.contains(diag_ls):
+                    continue
+                diag_buf = diag_ls.buffer(0.5 * w_use + min_clearance_mil)
+                if sidx.intersects_foreign(diag_buf, ignore_nets_upper={nu}):
+                    continue
+                net_disp = l1.net_name or l2.net_name
+                if len(segs) == 2:
+                    patcher.delete_line(l1.id)
+                    patcher.delete_line(l2.id)
+                    doc.lines.pop(l1.id, None)
+                    doc.lines.pop(l2.id, None)
+                    deleted_ids.extend([l1.id, l2.id])
+                    new_segs = ((p1, c1, l1.width), (c1, c2, w_use), (c2, p2, l2.width))
+                else:
+                    # 3+ way junction: add a 45° gusset brace between c1 and c2 without breaking branch connectivity
+                    seen_t_pts.add((lid, nu, pt))
+                    new_segs = ((c1, c2, w_use),)
+                for sa, sb, sw in new_segs:
+                    if math.hypot(sb[0] - sa[0], sb[1] - sa[1]) > 0.5:
+                        nid = patcher.add_line(net_disp, lid, sa[0], sa[1], sb[0], sb[1], sw)
+                        doc.lines[nid] = LinePrimitive(nid, patcher._next_ticket, net_disp, lid, sa[0], sa[1], sb[0], sb[1], sw)
+                        added_ids.append(nid)
+                        if id_filter is not None:
+                            id_filter.add(nid)
+                sidx_cache.pop(lid, None)
+                chamfered += 1
+                did_any = True
+                break
+            if did_any:
+                break
+        if not did_any:
+            break
+
+    rem_lines = [
+        ln for ln in doc.lines.values()
+        if ln.layer_id in cu_layers and not ln.locked and (id_filter is None or ln.id in id_filter)
+    ]
+    return {
+        "routed_90deg_bends": _count_90deg_bends(rem_lines),
+        "chamfered_count": chamfered,
+        "added_line_ids": added_ids,
+        "deleted_line_ids": deleted_ids,
+    }
+
+
 def commit_route_to_doc_and_patcher(
     doc: PcbDocument,
     patcher: SafeEpcb2Patcher,
     route_res: dict[str, Any],
+    *,
+    chamfer_90: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Commit segments & NORMAL vias to both `SafeEpcb2Patcher` and in-memory `doc`."""
     lids: list[str] = []
@@ -1340,6 +1544,10 @@ def commit_route_to_doc_and_patcher(
                 end_y=float(seg["end_y"]),
                 width=float(seg["width_mil"]),
             )
+    if chamfer_90 and len(lids) >= 2:
+        ch_res = chamfer_90deg_bends(doc, patcher, routed_line_ids=set(lids))
+        deleted_set = set(ch_res["deleted_line_ids"])
+        lids = [x for x in lids if x not in deleted_set] + list(ch_res["added_line_ids"])
     for v in route_res.get("vias") or []:
         vid = patcher.add_via(
             float(v["x"]),
@@ -1393,7 +1601,9 @@ def _connect_orphaned_gnd_pads(
     unconnected: list[dict[str, Any]] = []
 
     obs_layers = sorted(set(router.routing_layers) | {router.ref_gnd_layer, 17})
-    safe_b = router.board_poly.buffer(-18.0)
+    safe_b = router.board_poly.buffer(-max(22.0, router.outline_clearance_mil + router.via_dia_mil * 0.5))
+    if safe_b.is_empty:
+        safe_b = router.board_poly.buffer(-18.0)
 
     for des, pad in orphan_pads:
         gxy = (pad.center_x, pad.center_y)
@@ -1414,6 +1624,8 @@ def _connect_orphaned_gnd_pads(
                     if not router.gnd_solid[gy, gx]:
                         continue
                     vdisc = pt.buffer(router.via_dia_mil / 2.0 + router.min_clearance_mil + 0.5)
+                    if any(pad_to_geometry(op).buffer(router.via_dia_mil / 2.0 + 4.0).contains(pt) for op in doc.pads.values()):
+                        continue
                     stub = LineString([gxy, (vx, vy)]).buffer(6.0 + router.min_clearance_mil)
                     if not f_obs_pad.is_empty and stub.intersects(f_obs_pad):
                         continue

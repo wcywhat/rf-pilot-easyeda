@@ -934,7 +934,11 @@ def _parse_single_text_si(role: str, raw: str, *, explicit_value_field: bool = F
                     return float(num_s)
                 continue
             if not ohm_sym and not explicit_value_field:
-                continue
+                if prefix_s not in ("k", "K", "M", "meg"):
+                    continue
+                tail_s = s_clean[m.end() : m.end() + 4].upper()
+                if tail_s.startswith(("HZ", "BPS", "V", "A", "W", "F", "H", "B")):
+                    continue
             val = float(num_s)
             if prefix_s == "M" or prefix_s.lower() == "meg":
                 mult = 1e6
@@ -1876,9 +1880,14 @@ def run_rlc_parameter_audit(
                         if rv > 0 and (_is_gnd_net(onet) if target_is_gnd else _is_power_net(onet))
                     ]
                     if direct_entries:
-                        # Direct leg (if single element, or series with intermediate leg below)
-                        rc, rv, onet, ip = direct_entries[0]
-                        return (0.0 if ip else rv, rv, [rc] if ip else [], [rc], onet)
+                        # Parallel equivalent across all direct resistors between fb_net and target (e.g. R_pot || R_clamp)
+                        inv_max = sum(1.0 / rv for _, rv, _, _ in direct_entries if rv > 0.0)
+                        r_max_eff = (1.0 / inv_max) if inv_max > 0.0 else 0.0
+                        has_pot = any(ip for _, _, _, ip in direct_entries)
+                        r_min_eff = 0.0 if has_pot else r_max_eff
+                        pot_cids = [rc for rc, _, _, ip in direct_entries if ip]
+                        all_cids = [rc for rc, _, _, _ in direct_entries]
+                        return (r_min_eff, r_max_eff, pot_cids, all_cids, direct_entries[0][2])
                     # Check 2-hop series chain: fb_net -> r_a -> mid_net -> r_b -> target (e.g. trimmer + clamp resistor)
                     for rc_a, rv_a, mid_net, ip_a in fb_resistors_by_unet.get(fb_net.upper(), []):
                         if rv_a <= 0 or _is_gnd_net(mid_net) or _is_power_net(mid_net):
@@ -2268,8 +2277,25 @@ def run_rlc_parameter_audit(
         loc = (round(comp.x, 1), round(comp.y, 1))
 
         # Direct Power-to-GND across a 2-pin passive LED without any series resistor!
-        if (_is_power_net(n0) and _is_gnd_net(n1)) or (_is_power_net(n1) and _is_gnd_net(n0)):
-            p_rail = n0 if _is_power_net(n0) else n1
+        # Exclude intermediate LED anode/cathode series-resistor nodes (either by LED_A_/LED_K_ prefix
+        # OR topologically when the net connects ONLY LED/resistor pins and >= 1 resistor).
+        def _is_led_series_node(net_s: str) -> bool:
+            nu_s = net_s.strip().upper()
+            if nu_s.startswith(("LED_A_", "LED_K_")):
+                return True
+            if not resistors_by_unet.get(nu_s):
+                return False
+            other_roles = [
+                roles[ocid]
+                for ocid, opins in comp_pins.items()
+                if any((pn or "").strip().upper() == nu_s for pn in opins.values())
+            ]
+            return bool(other_roles) and all(r in ("led", "resistor") for r in other_roles)
+
+        is_p0 = _is_power_net(n0) and not _is_led_series_node(n0)
+        is_p1 = _is_power_net(n1) and not _is_led_series_node(n1)
+        if (is_p0 and _is_gnd_net(n1)) or (is_p1 and _is_gnd_net(n0)):
+            p_rail = n0 if is_p0 else n1
             findings.append(
                 RlcFinding(
                     code="LED_MISSING_SERIES_RESISTOR",
@@ -2285,7 +2311,7 @@ def run_rlc_parameter_audit(
             continue
 
         # Find series current-limiting resistor attached to the non-power/non-GND intermediate node
-        mid_net = n1 if (_is_power_net(n0) or _is_gnd_net(n0)) else (n0 if (_is_power_net(n1) or _is_gnd_net(n1)) else "")
+        mid_net = n1 if (is_p0 or _is_gnd_net(n0)) else (n0 if (is_p1 or _is_gnd_net(n1)) else "")
         fixed_rail = n0 if mid_net == n1 else (n1 if mid_net == n0 else "")
         if not mid_net:
             continue
@@ -2556,6 +2582,8 @@ def run_rlc_parameter_audit(
     role_spec_attr = {"resistor": "Resistance", "capacitor": "Capacitance", "inductor": "Inductance"}
     for cid, comp in sorted(doc.components.items(), key=lambda kv: kv[1].designator or kv[0]):
         role = roles.get(cid, "")
+        if role not in role_spec_attr and _is_potentiometer_or_trimmer(comp):
+            role = "resistor"
         if role not in role_spec_attr or is_component_dnp(comp):
             continue
         des = comp.designator or cid
@@ -2564,6 +2592,10 @@ def run_rlc_parameter_audit(
         val_raw = str(comp.attrs.get("Value") or "").strip()
         if not val_raw or val_raw.startswith("={"):
             val_raw = str(comp.attrs.get(role_spec_attr[role]) or "").strip()
+        if (not val_raw or val_raw.startswith("={")):
+            nm_cand = str(comp.attrs.get("Name") or "").strip()
+            if nm_cand and not nm_cand.startswith("={") and nm_cand.upper() != des.upper():
+                val_raw = nm_cand
         val_explicit = _parse_single_text_si(role, val_raw, explicit_value_field=True) if val_raw else None
 
         identity_sources: list[tuple[str, str, float]] = []
