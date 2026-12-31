@@ -19,7 +19,11 @@
 
 ---
 
-## 二、当前已完成的核心架构与功能（42 个 MCP/Agent/CLI 100% 对称工具 + 8 个中小模型紧凑门面；154+ 项确定性工程规则；全仓 `pyflakes = 0`）
+## 二、当前已完成的核心架构与功能（42 个 MCP/Agent/CLI 100% 对称工具 + 8 个中小模型紧凑门面；165+ 项确定性工程规则；全仓 `pyflakes = 0`）
+
+> **Wave-4.5（`wip/v45-full-upgrade`，全仓 893 项回归全覆盖通过 / Phase A & Phase B 双独立 `Gemini Neon XHigh` 红军 `VERDICT: APPROVED (P0=0, P1=0)`）**：
+> - **Phase A（Commit `6617c6c`）**：电力电子/隔离审板硬化（`power_isolation_audit.py`：隔离地 `GND`/`PGND` 白名单、二极管 `SMA DO-214AC` 排除射频、同母线电容耐压断崖、功率 MOSFET/IGBT 热评估、同导线多标签 `SCH_MULTI_LABEL_SAME_WIRE`）、4 大高频外科手术执行器（`pin_rewire_surgery.py` 授权换网重连、`neg_rail_protection.py` 负轨防反接、`mounting_hole_fixer.py` 破孔修复/NPTH、0 地孔全局缝合网格）、`reshape_recommendations.py` 自动推荐整合，以及 `audit_board` 默认留档未过滤底稿并直接交付三栏正式报告。
+> - **Phase B（12 个 `<=900` 行短模块 + 薄接线）**：① 纯 Python CAM RS-274X（含 `%AM` 宏求值与双 `.DRL` 去重）实铜细颈/阻焊撞丝印/底层翻面装配图审计（`cam_gerber_parser.py` / `cam_gerber_audit.py`）；② 原生 V3 `ARC` 切线圆弧与连续圆弧波浪等长（`router_arc_geom.py` / `router_arc_tune.py`）+ 4 项 PCB 工艺美学规则（`layout_quality_geom.py` / `layout_quality_rules.py`，H610 `0.889s < 1.0s`）；③ 布线前 BGA 通道/内层残铜预算与贴盘合法换层门禁（`channel_budget.py` / `channel_fanout_gate.py`）；④ 双轨声明式局部布线草图与实机画布事务盾（`declarative_sketch.py` / `live_tx_guard.py`）；⑤ 中文功能框原理图引脚扇出生成器（`sch_fanout_symbols.py` / `sch_fanout_builder.py`，实机 `format=0 / ERC=0`）。
 
 > **Wave-4.4（已合入 `main`，全仓 `712` 离线测试全绿 / `ProDoc_if_codex` `766.6 ms` / 代码与硬件红军双 `APPROVED`）**：
 > - **Part 1 通用无硬编码自动改版引擎**：模块化中文原理图功能框 (`sch_functional_frames.py`)、IEEE 标准 PMOS/稳压管/`NetFlag` 符号图元 (`sch_symbol_art.py`)、图感知共线批量拆网 (`net_split_surgery.py`)、板边连接器保护智能扩板 (`board_expansion.py`)、跨端 BOM-SCH-PCB 同步 (`bom_reconcile.py`)、`45°` 无直角 A* 布线与 RF `LINE ↔ POLY` 50Ω 统一及 `0°` 绝对正向丝印全局防碰撞 (`rf_board_polish.py` / `router_silkscreen.py`)。

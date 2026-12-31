@@ -651,6 +651,7 @@ def bridge_ref_gnd_splits(
     net_name: str,
     *,
     min_clearance_mil: float = 6.5,
+    extra_via_pts: list[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Bridge L2 `REF_GND_SPLIT` discontinuities beneath RF traces using collision-safe paired GND vias + strap."""
     rep = analyze_rf_pcb(doc, net_name=net_name)
@@ -669,6 +670,11 @@ def bridge_ref_gnd_splits(
     vias_added = 0
     lines_added = 0
     existing_vpts = [(v.center_x, v.center_y) for v in doc.vias.values()]
+    if extra_via_pts:
+        existing_vpts.extend((float(px), float(py)) for px, py in extra_via_pts)
+    for p in doc.pads.values():
+        if p.hole:
+            existing_vpts.append((p.center_x, p.center_y))
 
     for sp in splits:
         sx, sy = sp.location_mil

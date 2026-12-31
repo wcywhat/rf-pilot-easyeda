@@ -587,8 +587,17 @@ class _LcedaLiveCanvasMixin:
         run_drc: bool = True,
         highlight_after: bool = True,
         save_after: bool = False,
+        use_command_group: bool = True,
+        enforce_optimistic_lock: bool = True,
+        verify_centerline_readback: bool = False,
     ) -> dict[str, Any]:
-        """Execute collision-checked PCB surgeries directly on the active EasyEDA canvas (with backup & Ctrl+Z support)."""
+        """Execute collision-checked PCB surgeries directly on the active EasyEDA canvas (with backup, dual-hash lock & CommandGroup rollback)."""
+        from ..engine.live_tx_guard import (
+            compute_pcb_source_double_hash,
+            verify_centerline_readback_consistency,
+            wrap_live_js_command_group,
+        )
+
         explicit_sid = bool(session_id is not None and str(session_id).strip())
         if explicit_sid:
             sid = str(session_id).strip()
@@ -610,6 +619,12 @@ class _LcedaLiveCanvasMixin:
         if not title:
             title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
 
+        backup_hashes: dict[str, str] | None = None
+        if enforce_optimistic_lock and backup_snap.snapshot_path:
+            snap_p = Path(backup_snap.snapshot_path)
+            if snap_p.is_file() and snap_p.suffix.lower() == ".epcb2":
+                backup_hashes = compute_pcb_source_double_hash(snap_p)
+
         payload = {
             "componentMoves": operations.get("component_moves") or [],
             "lineWidthUpdates": operations.get("line_width_updates") or [],
@@ -622,6 +637,7 @@ class _LcedaLiveCanvasMixin:
             "runDrc": bool(run_drc),
             "highlightAfter": bool(highlight_after),
             "saveAfter": bool(save_after),
+            "captureReadback": bool(verify_centerline_readback and (operations.get("create_lines") or [])),
             "toastMessage": str(operations.get("toast_message") or ""),
         }
         js = f"""
@@ -928,6 +944,7 @@ class _LcedaLiveCanvasMixin:
         if (errors.length > 0) {{
           return {{
             ok: false,
+            rollback: true,
             abortedWithoutSave: true,
             saved: false,
             errors,
@@ -1004,6 +1021,11 @@ class _LcedaLiveCanvasMixin:
           }} catch (e) {{}}
         }}
 
+        let readbackSource = '';
+        if (ops.captureReadback && eda.sys_FileManager && eda.sys_FileManager.getDocumentSource) {{
+          try {{ readbackSource = (await eda.sys_FileManager.getDocumentSource()) || ''; }} catch (e) {{}}
+        }}
+
         return {{
           ok: true,
           saved: savedOk,
@@ -1016,9 +1038,17 @@ class _LcedaLiveCanvasMixin:
           createdRegions,
           repourOk,
           drcOk,
-          drcDetail
+          drcDetail,
+          readbackSource
         }};
         """
+        if use_command_group or backup_hashes is not None:
+            js = wrap_live_js_command_group(
+                js,
+                group_name="rf_pilot_live_ops",
+                expected_full_hash=(backup_hashes or {}).get("full_sha256"),
+                expected_copper_hash=(backup_hashes or {}).get("copper_sha256"),
+            )
         try:
             sid, inv_title, res, _ = self._invoke_session_fast(sid, js, timeout=90)
         finally:
@@ -1027,12 +1057,26 @@ class _LcedaLiveCanvasMixin:
             title = inv_title
         val = res.get("value") or {}
         if not res.get("ok") or not val.get("ok"):
+            if val.get("conflict") == "OPTIMISTIC_LOCK_CONFLICT":
+                raise RuntimeError(
+                    f"嘉立创EDA 画布并发乐观锁冲突（备份后画布铜层已变化，已自动中止防覆盖）: {val}"
+                )
             raise RuntimeError(f"嘉立创EDA 画布实时修改失败: {val.get('errors') or val.get('error') or res}")
 
         drc_passed, by_cat, total_leaf = _derive_drc_passed(
             val.get("drcDetail"),
             explicit_drc_ok=val.get("drcOk"),
         )
+        readback_report: dict[str, Any] | None = None
+        if verify_centerline_readback and operations.get("create_lines") and val.get("readbackSource"):
+            from ..eprj3.parser import parse_epcb2
+
+            rb_file = bdir / "_live_readback_verify.epcb2"
+            rb_file.write_text(str(val["readbackSource"]), encoding="utf-8")
+            readback_report = verify_centerline_readback_consistency(
+                list(operations.get("create_lines") or []),
+                parse_epcb2(rb_file),
+            )
         return {
             "ok": True,
             "saved": bool(val.get("saved", False)),
@@ -1040,7 +1084,10 @@ class _LcedaLiveCanvasMixin:
             "window_title": title,
             "pcb_name": val.get("pcbName"),
             "backup_snapshot_path": backup_snap.snapshot_path,
-            "undo_hint": "修改前快照已自动备份，且可在嘉立创EDA窗口中直接按 Ctrl+Z 逐步撤销。",
+            "backup_hashes": backup_hashes,
+            "command_group_wrapped": bool(use_command_group or backup_hashes is not None),
+            "centerline_readback": readback_report,
+            "undo_hint": "修改前快照已自动备份，且已包裹 CommandGroup 原子事务（可一键 Ctrl+Z 撤销）。",
             "applied_counts": {
                 "moved_components": int(val.get("movedComponents") or 0),
                 "modified_lines": int(val.get("modifiedLines") or 0),
@@ -1057,6 +1104,32 @@ class _LcedaLiveCanvasMixin:
                 "total_leaf_errors": total_leaf,
                 "by_category": by_cat,
             },
+        }
+
+    def sync_native_rules_to_live_canvas(
+        self,
+        doc: Any,
+        *,
+        constraint_set: Any = None,
+        rules_yaml_path: str | Path | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Push BoardConstraintSet + optional rfpilot.rules.yaml into active EasyEDA native rules & verify readback."""
+        from ..engine.live_tx_guard import build_native_rules_sync_payload, verify_native_rules_readback
+
+        payload = build_native_rules_sync_payload(doc, constraint_set=constraint_set, rules_yaml_path=rules_yaml_path)
+        sid, title, res, _ = self._invoke_session_fast(session_id, payload["js_apply_rules"], timeout=45)
+        val = res.get("value") or {}
+        if not res.get("ok") or not isinstance(val, dict):
+            raise RuntimeError(f"嘉立创EDA 原生规则同步失败: {res}")
+        rb_check = verify_native_rules_readback(payload, val.get("readback") or {})
+        return {
+            "ok": bool(val.get("ok")) and bool(rb_check.get("passed")),
+            "session_id": sid,
+            "window_title": title,
+            "applied": val.get("applied") or {},
+            "errors": val.get("errors") or [],
+            "readback_verification": rb_check,
         }
 
     def sync_live_components_and_verify(

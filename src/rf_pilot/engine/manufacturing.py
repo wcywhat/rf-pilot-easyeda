@@ -1084,11 +1084,14 @@ def export_manufacturing_pack(
     force: bool = False,
     run_lceda_export: bool = True,
     include_3d_step: bool = False,
+    run_cam_audit: bool = True,
 ) -> dict[str, Any]:
     """Run Pre-Fab Safety Gate and export a complete JLCPCB manufacturing pack.
 
     EasyEDA works on a temporary copy whose copper pours are rebuilt first: a project saved with unfilled pours
     would otherwise yield Gerbers WITHOUT its ground planes. The source project is never modified.
+    When `run_cam_audit=True`, the exported Gerber/Excellon pack (or an `.epcb2` CAM projection when no Gerber
+    was produced) is audited for post-drill copper necks, mask-vs-silk collisions and a flipped bottom view.
     """
     resolved = _resolve_project_paths(project_path)
     live = resolved
@@ -1106,9 +1109,14 @@ def export_manufacturing_pack(
             sanitize_v3_schema_files(None, live.pcb_file)
             for sf in live.sch_files:
                 sanitize_v3_schema_files(sf, None)
-        return _export_pack(
+        res = _export_pack(
             project_path, resolved, live, Path(output_dir), force=force, run_lceda_export=run_lceda_export, include_3d_step=include_3d_step
         )
+    if run_cam_audit and isinstance(res, dict) and res.get("ok"):
+        from .cam_gerber_audit import attach_cam_audit_to_pack_result
+
+        attach_cam_audit_to_pack_result(res, project_path, Path(output_dir))
+    return res
 
 
 def _export_pack(

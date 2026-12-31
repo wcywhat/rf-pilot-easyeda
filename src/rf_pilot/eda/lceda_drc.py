@@ -185,13 +185,15 @@ class _LcedaDrcMixin:
                             if c.designator
                         }
                         changed_fps = sorted(d for d in (set(fp_b) & set(fp_a)) if fp_b[d] != fp_a[d])
+                        changed_des = sorted(set(fp_b) ^ set(fp_a))
                         val["sync_pad_net_diff"] = blast
                         val["changed_footprints"] = changed_fps
-                        if not blast["passed"] or changed_fps:
+                        val["changed_designators"] = changed_des
+                        if not blast["passed"] or changed_fps or changed_des:
                             passed = False
                             sync_note += (
                                 f" [SYNC PAD/FP DRIFT: padDrifts={blast['unauthorized_drift_count']}, "
-                                f"changedFootprints={changed_fps[:8]}]"
+                                f"changedFootprints={changed_fps[:8]}, changedDesignators={changed_des[:8]}]"
                             )
             if unrouted_errs > 0:
                 sync_note += f" [UNROUTED NETS: {unrouted_errs}]"

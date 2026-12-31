@@ -501,7 +501,7 @@ def test_expanded_offline_jlcpcb_basic_catalog_coverage(monkeypatch):
     for item in basic_parts:
         assert re.match(r"^C\d+$", item["lcsc_id"]), f"Invalid LCSC ID: {item}"
         assert item["mpn"]
-        assert item["package"] in ("0402", "0603", "0805", "1206")
+        assert item["package"] in ("0402", "0603", "0805", "1206", "SOT-23", "SMA", "SOD-123", "SOD-323")
         assert item["value"]
         assert item["part_class"] == "Basic Part"
         assert item["jlcpcb_part_class"] == "Basic Part"

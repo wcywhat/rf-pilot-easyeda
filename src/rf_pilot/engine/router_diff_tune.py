@@ -963,7 +963,7 @@ th,td{{padding:8px 12px;border-bottom:1px solid #1e293b;text-align:left}}
 th{{background:#1e293b;color:#cbd5e1}}
 </style></head><body>
 <h1>RF-Pilot 8L 高速总线皮秒级（ps）局部蛇形等长调优报告</h1>
-<div class="meta">总线组: <b>{html.escape(group_name)}</b> ({html.escape(bus_type)}) | 核心锁定区保护: <b>{len(locked_zones_meta)}</b> 个 (0 触碰) | 新增 45° 蛇形波: <b>{summary.get('total_waves_added', 0)}</b></div>
+<div class="meta">总线组: <b>{html.escape(group_name)}</b> ({html.escape(bus_type)}) | 核心锁定区保护: <b>{len(locked_zones_meta)}</b> 个 (0 触碰) | 新增 {html.escape(str(summary.get('wave_style_label') or '45°'))} 蛇形波: <b>{summary.get('total_waves_added', 0)}</b></div>
 <div class="cards">
   <div class="card"><div class="lbl">调优前皮秒偏斜 (Before)</div><div class="val">{summary.get('skew_before_ps', 0):.2f} ps</div></div>
   <div class="card"><div class="lbl">调优后皮秒偏斜 (After)</div><div class="val" style="color:#34d399">{summary.get('skew_after_ps', 0):.2f} ps</div></div>
@@ -994,7 +994,7 @@ def _render_bus_tune_eco(
         f"- **总线组**: `{group_name}` (`{bus_type}`)",
         f"- **目标偏斜上限**: `{summary.get('target_max_skew_ps')} ps`",
         f"- **调优前偏斜**: `{summary.get('skew_before_ps')} ps` → **调优后偏斜**: `{summary.get('skew_after_ps')} ps`（改善 `{summary.get('skew_reduction_ps')} ps` / `{summary.get('skew_reduction_pct')}%`）",
-        f"- **新增 45° 蛇形波**: `{summary.get('total_waves_added')}` 波，累计补偿 `{summary.get('total_added_length_mil')} mil`（`+{summary.get('total_added_delay_ps')} ps`）",
+        f"- **新增 {summary.get('wave_style_label') or '45°'} 蛇形波**: `{summary.get('total_waves_added')}` 波，累计补偿 `{summary.get('total_added_length_mil')} mil`（`+{summary.get('total_added_delay_ps')} ps`）",
         f"- **核心锁定区保护**: `{len(locked_zones_meta)}` 个（BGA/DDR/PMIC/eMMC 零触碰）",
         f"- **Shapely 零碰撞复验**: `zero_collisions={summary.get('zero_collisions')}`（min_clearance=`{summary.get('min_observed_clearance_mil')} mil`）",
         "",
@@ -1029,6 +1029,7 @@ def tune_bus_group_delay(
     roi_bbox: tuple[float, float, float, float] | list[float] | None = None,
     max_waves_per_segment: int = 8,
     max_amplitude_mil: float = 75.0,
+    corner_style: str = "45",
     output_dir: str | Path | None = None,
     confirmed: bool = False,
     validate_erc_drc: bool = False,
@@ -1295,6 +1296,56 @@ def tune_bus_group_delay(
             sides = (1.0, -1.0) if (not left_occ or right_occ) else (-1.0, 1.0)
 
             need_mil_here = min(need_ps, max(0.0, max_safe_add_ps - net_added_ps)) / tpd
+            if str(corner_style).strip().lower() == "arc":
+                from .router_arc_geom import _prim_centerline
+                from .router_arc_tune import tune_trace_arc_wave
+
+                arc_preview = tune_trace_arc_wave(
+                    doc, None, seg.net_name, lid, (ax, ay), (bx, by), seg.width,
+                    target_extra_length_mil=need_mil_here, amplitude_mil=max_amplitude_mil,
+                    clearance_mil=effective_clr, dry_run=True,
+                )
+                arc_prims = list(arc_preview.get("primitives") or [])
+                arc_ok = bool(arc_preview.get("applied") and arc_prims and arc_preview.get("collision_free"))
+                if arc_ok and (not locked_union.is_empty or roi_poly is not None):
+                    for ap in arc_prims:
+                        pls = _prim_centerline(ap, arc_segments=16)
+                        if (not locked_union.is_empty and pls.buffer(clr_buf).intersects(locked_union)) or (
+                            roi_poly is not None and not roi_poly.contains(pls)
+                        ):
+                            arc_ok = False
+                            break
+                if arc_ok:
+                    arc_res = tune_trace_arc_wave(
+                        doc, patcher, seg.net_name, lid, (ax, ay), (bx, by), seg.width,
+                        target_extra_length_mil=need_mil_here, amplitude_mil=max_amplitude_mil,
+                        clearance_mil=effective_clr, dry_run=False,
+                    )
+                    if arc_res.get("applied"):
+                        layer_idx_cache.pop(lid, None)
+                        prim_list = list(arc_res.get("primitives") or [])
+                        for idx_ap, ap in enumerate(prim_list):
+                            pls = _prim_centerline(ap, arc_segments=12)
+                            coords = list(pls.coords)
+                            is_lead = idx_ap == 0 or idx_ap == len(prim_list) - 1
+                            for (px0, py0), (px1, py1) in zip(coords, coords[1:]):
+                                if math.hypot(px1 - px0, py1 - py0) > 0.15:
+                                    all_added_segments.append(
+                                        {
+                                            "net": seg.net_name, "layer": lid,
+                                            "start_x": px0, "start_y": py0, "end_x": px1, "end_y": py1,
+                                            "width_mil": seg.width, "is_baseline_lead": is_lead,
+                                        }
+                                    )
+                        added_mil_a = float(arc_res.get("achieved_extra_mil") or 0.0)
+                        added_ps_a = added_mil_a * tpd
+                        net_added_len += added_mil_a
+                        net_added_ps += added_ps_a
+                        net_waves += int(arc_res.get("lobe_count") or 1)
+                        if lid not in layers_tuned:
+                            layers_tuned.append(lid)
+                        need_ps = max(0.0, need_ps - added_ps_a)
+                        continue
             placed_pts: list[tuple[float, float]] | None = None
             placed_added_mil = 0.0
             placed_nw = 0
@@ -1448,10 +1499,22 @@ def tune_bus_group_delay(
             after_lines_by_net.setdefault(canon, []).append(
                 (ln.layer_id, ln.start_x, ln.start_y, ln.end_x, ln.end_y, ln.width)
             )
+    for ac in doc.arcs.values():
+        nu = ac.net_name.strip().upper()
+        if nu in target_net_set_u:
+            canon = next((n for n in custom_net_list if n.upper() == nu), ac.net_name)
+            als = arc_to_linestring(ac, segments=12)
+            if als is not None:
+                pts_a = list(als.coords)
+                for (px0, py0), (px1, py1) in zip(pts_a, pts_a[1:]):
+                    after_lines_by_net.setdefault(canon, []).append((ac.layer_id, px0, py0, px1, py1, ac.width))
 
+    wave_label = "圆弧 (ARC)" if str(corner_style).strip().lower() == "arc" else "45°"
     summary = {
         "group_name": grp_label,
         "bus_type": bus_type,
+        "corner_style": str(corner_style).strip().lower() or "45",
+        "wave_style_label": wave_label,
         "net_count": len(custom_net_list),
         "target_max_skew_ps": round(tol_ps, 2),
         "skew_before_ps": round(skew_before_ps, 2),
@@ -1487,7 +1550,7 @@ def tune_bus_group_delay(
                 f"已完成高速总线组 `{grp_label}` 的皮秒级（ps）局部蛇形等长内存预演（未修改任何文件，"
                 f"已硬锁定 {len(locked_zones_public)} 个核心区）："
                 f"偏斜 {summary['skew_before_ps']} ps → {summary['skew_after_ps']} ps"
-                f"（新增 {total_waves_added} 个 45° 蛇形波，零碰撞={collision_audit['zero_collisions']}）。"
+                f"（新增 {total_waves_added} 个 {wave_label} 蛇形波，零碰撞={collision_audit['zero_collisions']}）。"
                 "请确认后携带 confirmed=True 执行落盘。"
             ),
             "source_epcb2": str(epcb2_path),

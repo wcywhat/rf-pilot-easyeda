@@ -1,6 +1,40 @@
 # RF-Pilot for EasyEDA — 工程演进与版本变更日志 (CHANGELOG)
 
-本文档归档 **RF-Pilot for EasyEDA** 自立项以来各阶段（Wave-0 至 Wave-4.4）的详细研发里程碑、架构重构数据、双盲对照评测、野生开源真板压测记录与独立红军对抗终审签收日志。产品概览与 30 秒离线开箱指南请返回 [README.md](../README.md)。
+本文档归档 **RF-Pilot for EasyEDA** 自立项以来各阶段（Wave-0 至 Wave-4.5）的详细研发里程碑、架构重构数据、双盲对照评测、野生开源真板压测记录与独立红军对抗终审签收日志。产品概览与 30 秒离线开箱指南请返回 [README.md](../README.md)。
+
+---
+
+## Wave-4.5 — 电力电子/隔离审板硬化 + 4 大高频外科手术 + CAM/ARC/通道预算/双轨草图/中文模块原理图全栈升级 (`wip/v45-full-upgrade`)
+
+> 严守 **`42/42` 规范工具 + `8/8` 精简门面零漂移**，新增 **17 个短模块（均 `<= 900` 行）** 零反屎山膨胀；全仓 **893 项回归全覆盖通过**（`pyflakes = 0`、`git diff --check = 0`、`test_code_health_guards` 7/7 全绿），Phase A 与 Phase B 均通过独立 **`Gemini Neon (XHigh)`** 红军对抗终审并签发 **`VERDICT: APPROVED (P0=0, P1=0)`**。
+
+### 1. Phase A：电力电子/隔离审板精度升级 + 4 大通用外科手术 + 自动推荐与默认三栏报告（Commit `6617c6c`）
+- **A1 电力电子/隔离板审板排雷 (`power_isolation_audit.py`, `thermal_mcad.py`, `sch_pcb_parity.py`, `rf_chain.py`)**：
+  - **电气隔离地分割白名单 (`ISOLATED_GROUND_BOUNDARY`, `INFO`)**：识别隔离驱动（`UCC21520`/`SI823x`）、光耦（`PC817`/`TLP*`）、数字隔离器（`ADuM*`/`ISO*`）、隔离电源（`B0505S`/`B1515S`）及变压器分隔的 `GND`/`PGND`，彻底杜绝误报 `CRITICAL` 与危险 `0Ω` 短接建议；
+  - **二极管 `SMA (DO-214AC)` 与射频 SMA 同轴座解耦**：排除 `D*`/`TVS*` 及 `DO-214AC/AB/AA`，避免工频功率板被误判为 `2.45 GHz` 射频板；
+  - **同母线电容耐压断崖检查 (`CAP_SAME_RAIL_VOLTAGE_CLIFF`)**（且不与已报 `CRITICAL CAP_VOLTAGE_OVERSTRESS` 重复计数）、**功率 MOSFET/IGBT（`TO-220`/`TO-252`/`DFN5x6`）纳入热评估**、**同导线多重网络标签识别 (`SCH_MULTI_LABEL_SAME_WIRE`)** 消除伪 `SCH_PCB_NETLIST_MISMATCH`。
+- **A2 四大高频自动改版外科手术执行器 (`pin_rewire_surgery.py`, `neg_rail_protection.py`, `mounting_hole_fixer.py`, `dfm_thermal_fixer.py`)**：
+  - `rewire_component_pins`（白名单引脚安全换网重连，SCH+PCB 拆残线重布 + `mutation_guard` 锁死防误伤）；
+  - 负电源轨（`-12V`/`-5V`/`VEE`）防反接与保护拓扑（自动切换 NMOS `AO3400A`+稳压管 或 肖特基 `SS14`/`SS34` + 磁珠 + `0Ω` 分段调试 + 退耦）；
+  - 破孔安装孔自动修复（接管 `PTH_PAD_ANNULAR_RING_VIOLATION`，有净空自动扩盘，无净空或纯机械孔转标准 NPTH）；
+  - 双面/多层大铺铜板自动打 GND 缝合过孔网格（接管 `GND_PLANES_NO_STITCHING_VIAS`，避障批量打 0.3/0.5 mm 过孔阵列）。
+- **A3 `plan_board_reshape` 自动推荐整合与默认过滤后三栏正式报告 (`reshape_recommendations.py`, `audit_board.py`, `SKILL.md`)**：
+  - `plan_board_reshape` 一次扫描即可自动推荐防反接（正/负轨）、指示灯、磁珠、`0Ω` 分段、运放 `R_iso`、修破孔安装孔与 0 地孔缝合网格；`audit_board` 自动将未过滤 Track-1 底稿留档至临时路径并默认直接交付过滤后的三栏正式报告。
+- **真板验收**：《三相全桥》`0 CRITICAL`、`GND`/`PGND` 正确降级 `INFO` 隔离边界、二极管 `SMA` 0 误射频检出；《二阶低通滤波》全自动改版（双轨正负电源防护 + `C1`/`C2` 换网 + 4 破孔转 NPTH + GND 网格）官方 `lceda-pro` **`format=0 / ERC=0 / DRC=0`**。
+
+### 2. Phase B：CAM Gerber 实铜质检 + 原生圆弧布线 + 通道预算 + 双轨声明式草图 + 中文功能框原理图
+- **B1 纯 Python RS-274X Gerber & Excellon 视觉/几何质检 (`cam_gerber_parser.py`, `cam_gerber_audit.py`)**：
+  - AST 安全 `%AM` 宏光圈求值器（完整支持 `%AMRoundRect`、`$N` 变量运算、极性 `1/0`）、嘉立创双 `.DRL` 文件去重（`93 -> 55` 精确钻孔）、钻后实铜细颈剥蚀检查、阻焊开窗撞丝印检测、底层水平翻转装配图与 CJK 中文字体渲染；薄接入 `export_manufacturing_pack(run_cam_audit=True)`（DRC 拦截零落盘）与 `visual_board_review(include_cam_views=True)`。
+- **B2 原生 EasyEDA V3 `ARC` 切线圆弧/波浪等长与 4 项工艺美学规则 (`router_arc_geom.py`, `router_arc_tune.py`, `layout_quality_geom.py`, `layout_quality_rules.py`)**：
+  - `relocate_and_route_pcb` 与 `tune_bus_group_delay` 新增 `corner_style="arc"`，输出原生 V3 相切 `ARC` 与连续圆弧波浪等长（含碰撞校验与 SVG 预览）；
+  - 新增 `COPPER_ACUTE_OR_RIGHT_ANGLE_CORNER`（8-mil 对称边界幽灵哈希精确消除 `.5 mil` 跨格漏检）、`SAME_LAYER_ACUTE_PAD_EXIT_OR_BRIDGE`、`HS_GROUP_LAYER_SYNC_VIOLATION`（剔除低速异步 UART）、`KELVIN_FOUR_WIRE_ASYMMETRY`，并将 `H610` 1,060 器件 `cad_dfm` 审计压至 **`0.889s < 1.0s`**（含 `_build_pad_to_comp` O(1) 提速）。
+- **B3 布线前 BGA 通道截面/内层残铜预算与贴盘合法换层门禁 (`channel_budget.py`, `channel_fanout_gate.py`)**：
+  - 接入 `audit_highspeed_bus_and_pmic` 输出 `plane_web_budget`（含紧凑内电层 `sig_area` 切断检测）并在布线前强制核验贴盘最短合法扇出过孔。
+- **B4 双轨声明式局部布线草图与实机画布事务安全盾 (`declarative_sketch.py`, `live_tx_guard.py`, `lceda_live_canvas.py`)**：
+  - 为旗舰多模态模型开放受物理规则、`fanout_gate`、`mutation_guard` 与破坏性目录拦截（绝不误删源 `.epro2`/祖先目录）护航的 `declarative_plan` 通道；为实机画布补齐原生规则同步回读、双哈希乐观锁、原子 `CommandGroup` 回滚与中心线回读一致性校验。
+- **B5 中文功能框原理图引脚扇出生成器 (`sch_fanout_symbols.py`, `sch_fanout_builder.py`)**：
+  - 接入 `execute_interface_expansion`（`modular_fanout_schematic` / `add_subcircuit(layout_style="modular_fanout")`），支持按封装区分 MOSFET 脚序（`TO-220/TO-252` vs `SOT-23`）、IEEE 上正下负电源排布与完整内嵌封装，实测 3 模块中文原理图官方 `lceda-pro` **`format=0 / 原生 ERC=0 errors`**。
+- **全仓实机收口修复**：补齐 `parse_esch2` 伴随原版 `FOOTPRINT` 块逐字复用（根治 Case 5 双向电源替换 `REF_DANGLING` 与叠焊盘）、`bridge_ref_gnd_splits` 感知新增缝合孔防 `Hole to Hole`、`router_astar` 首轮严格 45° + 密间距 QFN/LQFP 1 格通道高罚分 90° 自动脱困回退、以及 `self_heal.py` `sync_from_sch=True` 原子字节快照防误写回滚。
 
 ---
 

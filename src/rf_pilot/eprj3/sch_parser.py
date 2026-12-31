@@ -235,6 +235,7 @@ class SchematicDocument:
     symbol_records: dict[str, dict[tuple[str, str], RawRecord]] = field(default_factory=dict)
     device_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
     footprint_uuids: set[str] = field(default_factory=set)
+    companion_footprint_blocks: dict[str, list[str]] = field(default_factory=dict)
     compacted_records: dict[tuple[str, str], RawRecord] = field(default_factory=dict)
     sheet_bounds: tuple[float, float, float, float] | None = None
     title_block_boxes: list[tuple[float, float, float, float]] = field(default_factory=list)
@@ -503,6 +504,7 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
     symbol_meta: dict[str, dict[str, Any]] = {}
     device_meta: dict[str, dict[str, Any]] = {}
     footprint_uuids: set[str] = set()
+    companion_footprint_blocks: dict[str, list[str]] = {}
 
     def _ingest_lib_lines(lines_src: list[str], scan_sch: bool) -> list[tuple[int, int, str, str, dict[tuple[str, str], RawRecord], int]]:
         cur_type = ""
@@ -513,6 +515,8 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
         sch_start = 0
         sch_records: dict[tuple[str, str], RawRecord] = {}
         sch_max_ticket = 0
+        cur_fp_lines: list[str] | None = None
+        cur_fp_uuid = ""
 
         for idx, raw_line in enumerate(lines_src):
             parsed = parse_epcb2_line(raw_line)
@@ -521,6 +525,10 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
             outer, inner = parsed
             rtype = str(outer.get("type", ""))
             if rtype == "DOCHEAD":
+                if cur_fp_lines is not None and cur_fp_uuid and cur_fp_uuid not in companion_footprint_blocks:
+                    companion_footprint_blocks[cur_fp_uuid] = cur_fp_lines
+                cur_fp_lines = None
+                cur_fp_uuid = ""
                 if in_sch:
                     sch_blocks.append((sch_start, idx, cur_uuid, cur_client, sch_records, sch_max_ticket))
                     in_sch = False
@@ -528,14 +536,19 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
                     cur_type = str(inner.get("docType", ""))
                     cur_uuid = str(inner.get("uuid", ""))
                     cur_client = str(inner.get("client", ""))
-                    if cur_type == "FOOTPRINT" and cur_uuid:
+                    if scan_sch and cur_type == "FOOTPRINT" and cur_uuid:
                         footprint_uuids.add(cur_uuid)
+                    elif (not scan_sch) and cur_type == "FOOTPRINT" and cur_uuid and cur_uuid not in companion_footprint_blocks:
+                        cur_fp_uuid = cur_uuid
+                        cur_fp_lines = [raw_line]
                     if scan_sch and cur_type in ("SCH_PAGE", "SCHEMATIC"):
                         in_sch = True
                         sch_start = idx
                         sch_records = {}
                         sch_max_ticket = 0
                 continue
+            if cur_fp_lines is not None:
+                cur_fp_lines.append(raw_line)
 
             ticket = int(outer.get("ticket", 0) or 0)
             rec_id = str(outer.get("id", rtype))
@@ -565,6 +578,8 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
             elif cur_type == "DEVICE" and cur_uuid and rtype == "META" and isinstance(inner, dict):
                 device_meta[cur_uuid] = dict(inner)
 
+        if cur_fp_lines is not None and cur_fp_uuid and cur_fp_uuid not in companion_footprint_blocks:
+            companion_footprint_blocks[cur_fp_uuid] = cur_fp_lines
         if in_sch:
             sch_blocks.append((sch_start, len(lines_src), cur_uuid, cur_client, sch_records, sch_max_ticket))
         return sch_blocks
@@ -625,6 +640,7 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
             symbol_records=symbol_records,
             device_meta=device_meta,
             footprint_uuids=footprint_uuids,
+            companion_footprint_blocks=companion_footprint_blocks,
         )
 
     first_start, first_end, first_uuid, first_client, _, first_max_t = sch_blocks[0]
@@ -641,6 +657,7 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
         symbol_records=symbol_records,
         device_meta=device_meta,
         footprint_uuids=footprint_uuids,
+        companion_footprint_blocks=companion_footprint_blocks,
     )
 
     for b_start, b_end, p_uuid, p_client, p_records, p_max_t in sch_blocks:
@@ -1635,6 +1652,8 @@ class SafeEschPatcher:
 
         if fp_lines:
             blk = list(fp_lines)
+        elif fpu in (getattr(self.doc, "companion_footprint_blocks", None) or {}):
+            blk = list(self.doc.companion_footprint_blocks[fpu])
         else:
             fp_title = title or package or f"FP_{fpu[:6]}"
             pnums = list(pin_nums or ["1", "2"])
@@ -1649,7 +1668,7 @@ class SafeEschPatcher:
             tk = 6
             for idx_p, pn in enumerate(pnums, start=1):
                 cx = round((idx_p - (len(pnums) + 1) / 2.0) * 50.0, 2)
-                blk.append(self._format_record("PAD", f"e{idx_p}", tk, {"groupId": 0, "netName": "", "layerId": 1, "num": str(pn), "centerX": cx, "centerY": 0, "padAngle": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": 31.5, "height": 35.4, "radius": 0}, "specialPad": [], "padOffsetX": 0, "padOffsetY": 0, "relativeAngle": 0, "plated": True, "padType": "NORMAL", "topSolderExpansion": 2, "bottomSolderExpansion": 2, "locked": False, "zIndex": tk}))
+                blk.append(self._format_record("PAD", f"e{idx_p}", tk, {"groupId": 0, "netName": "", "layerId": 1, "num": str(pn), "centerX": cx, "centerY": 0, "padAngle": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": 31.5, "height": 35.4, "radius": 0}, "specialPad": [], "padOffsetX": 0, "padOffsetY": 0, "relativeAngle": 0, "plated": True, "padType": "NORMAL", "topSolderExpansion": 2, "bottomSolderExpansion": 2, "topPasteExpansion": 0, "bottomPasteExpansion": 0, "connectMode": "DIVERGENCE", "spokeSpace": 8, "spokeWidth": 8, "spokeAngle": 45, "padLen": 0, "locked": False, "zIndex": tk}))
                 tk += 1
             blk.append(self._format_record("NET", '["NET",""]', tk, {"netType": None, "specialColor": None, "retLine": True, "differentialName": None, "isPositiveNet": False, "equalLengthGroupName": None}))
 

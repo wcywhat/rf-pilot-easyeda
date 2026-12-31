@@ -836,6 +836,64 @@ def plan_interface_expansion(
     }
 
 
+def _execute_modular_fanout_actions(
+    project_path: str | Path, output_dir: str | Path, actions: list[dict[str, Any]], *, confirmed: bool, validate: bool
+) -> dict[str, Any]:
+    """Schematic-first modular fanout lane (B5): preview when unconfirmed; otherwise write into an isolated copy."""
+    from .sch_fanout_builder import build_modular_fanout_schematic
+
+    modules = [m for a in actions for m in (a.get("modules") or []) if isinstance(m, dict)]
+    n_comp = sum(len(m.get("components") or []) for m in modules)
+    if confirmed is not True:
+        return {
+            "ok": True, "status": "CONFIRMATION_REQUIRED", "applied": False, "needs_confirmation": True,
+            "mode": "modular_fanout_schematic", "planned_module_count": len(modules), "planned_component_count": n_comp,
+            "message": f"已规划 {len(modules)} 个功能模块 / {n_comp} 个器件的模块化原理图建图（只读预演，未改文件），确认后请传入 confirmed=True。",
+        }
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    src = Path(project_path) if str(project_path or "").strip() else None
+    if src is not None and src.exists():
+        sfx = src.suffix.lower() if src.is_file() else ""
+        if src.is_file() and sfx in (".epro2", ".epru", ".esch2"):
+            patched = out_root / "patched_project"
+            if patched.exists():
+                shutil.rmtree(patched)
+            patched.mkdir(parents=True, exist_ok=True)
+            res = build_modular_fanout_schematic(
+                modules, project_path=src, output_dir=patched,
+                project_name=src.stem, run_electrical_audit=True, run_lceda_format_validate=validate,
+            )
+            res["patched_project"] = str(patched)
+        else:
+            src_dir = src if src.is_dir() else (src.parent.parent if src.parent.name.lower() in ("pcb", "sch") else src.parent)
+            patched = out_root / "patched_project"
+            if patched.resolve().is_relative_to(src_dir.resolve()):
+                raise ValueError(f"output_dir ({patched}) cannot reside inside source project directory ({src_dir}).")
+            if patched.exists():
+                shutil.rmtree(patched)
+            shutil.copytree(src_dir, patched)
+            target_esch = next(iter(sorted(patched.rglob("*.esch2"))), None)
+            res = build_modular_fanout_schematic(
+                modules, project_path=(target_esch if target_esch else None),
+                output_dir=(target_esch.parent if target_esch else patched),
+                run_electrical_audit=True, run_lceda_format_validate=validate,
+            )
+            res["patched_project"] = str(patched)
+    else:
+        res = build_modular_fanout_schematic(modules, output_dir=out_root, run_electrical_audit=True, run_lceda_format_validate=validate)
+    return {"status": "APPLIED" if res.get("ok") else "NOT_APPLIED", "applied": bool(res.get("ok")),
+            "needs_confirmation": False, "mode": "modular_fanout_schematic", **res}
+
+
+def _is_modular_fanout_action(act: dict[str, Any]) -> bool:
+    atype = str(act.get("type") or act.get("action") or "").strip().lower()
+    lstyle = str(act.get("layout_style") or "").strip().lower()
+    return atype == "modular_fanout_schematic" or (
+        atype == "add_subcircuit" and lstyle == "modular_fanout" and isinstance(act.get("modules"), list)
+    )
+
+
 def execute_interface_expansion(
     project_path: str | Path,
     output_dir: str | Path = "output/interface_expansion",
@@ -845,7 +903,13 @@ def execute_interface_expansion(
     validate_erc_drc: bool = True,
 ) -> dict[str, Any]:
     """HITL confirmation-gated executor for universal `add_subcircuit`, inline ESD/TVS, CAN/RS485,
-    and approved surgeries — closed by the global 81-rule + native DRC self-healing gate."""
+    and approved surgeries — closed by the global 81-rule + native DRC self-healing gate.
+
+    v4.5: actions of type `modular_fanout_schematic` (or `add_subcircuit` with `layout_style="modular_fanout"`)
+    build a schematic-first Chinese function-frame sheet with outward pin-stub fanout and electrical sign-off.
+    """
+    if actions and all(_is_modular_fanout_action(a) for a in actions):
+        return _execute_modular_fanout_actions(project_path, output_dir, actions, confirmed=confirmed, validate=validate_erc_drc)
     plan_res = plan_interface_expansion(project_path, actions=actions)
     if confirmed is not True:
         return {

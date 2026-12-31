@@ -28,7 +28,7 @@ from shapely.prepared import prep
 from shapely.strtree import STRtree
 
 from rf_pilot.eprj3.geometry import build_layer_copper_geometry, fill_to_geometry, is_ground_net_name, pad_to_geometry
-from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
+from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument
 from .ir_drop import infer_rail_nominal_voltage, is_positive_power_rail
 from .power_isolation_audit import is_diode_not_rf_sma
 from .rf_chain import _build_comp_net_maps, _extract_device_name, _is_rf_connector, discover_rf_chains
@@ -164,15 +164,15 @@ def _build_pad_to_comp(doc: PcbDocument) -> tuple[dict[str, str], dict[str, list
     if not doc.pads or not doc.components:
         return pad_to_comp, comp_pads
 
-    by_p2: dict[str, list[str]] = {}
-    short: list[str] = []
-    for cid in sorted(doc.components.keys(), key=len, reverse=True):
-        (by_p2.setdefault(cid[:2], []) if len(cid) >= 2 else short).append(cid)
-
+    comp_set = set(doc.components.keys())
+    comp_lens = sorted({len(cid) for cid in comp_set if cid}, reverse=True)
     grid: dict[tuple[int, int], list[tuple[str, float, float]]] | None = None
     for pid, pad in doc.pads.items():
-        cands = (by_p2.get(pid[:2], []) if len(pid) > 2 else []) + short
-        matched = next((cid for cid in cands if pad_belongs_to_comp_id(pid, cid)), None)
+        matched, plen = None, len(pid)
+        for clen in comp_lens:
+            if plen > clen and (cand := pid[:clen]) in comp_set and not (cand[-1].isdigit() and pid[clen].isdigit()):
+                matched = cand
+                break
         if matched is None:
             if grid is None:
                 grid = {}

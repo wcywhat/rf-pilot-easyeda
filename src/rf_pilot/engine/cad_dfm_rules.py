@@ -980,4 +980,12 @@ def run_cad_dfm_and_analog_interface_audit(doc: PcbDocument) -> list[CadDfmIssue
         + check_sparse_gnd_stitching_vias(doc, board_poly, pad_to_comp, roles)
         + check_port_label_silkscreen_and_bom_footprint(doc, board_poly, comp_pins, comp_pads_map, pad_geom_cache, roles)
         + check_jlcpcb_via_and_pth_annular_rings(doc, pad_to_comp)
+        + _v45_layout_quality(doc, pad_to_comp, board_poly)
     )
+
+
+def _v45_layout_quality(doc: PcbDocument, pad_to_comp: dict[str, str], board_poly: Any) -> list[CadDfmIssue]:
+    """v4.5 craftsmanship rules (acute copper, pad-exit/bridge, HS layer sync, Kelvin) — thin delegate."""
+    from .layout_quality_rules import run_v45_layout_quality_audit
+
+    return run_v45_layout_quality_audit(doc, pad_to_comp, board_poly)

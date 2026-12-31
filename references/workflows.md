@@ -87,3 +87,15 @@
 1. **Preview (`confirmed=False`)**: Call `apply_dfm_and_thermal_fix(project_path, actions=["antipad", "thermal_vias", "thermal_relief", "polarity_silkscreen"], confirmed=False)` to preview antipad capacitance reduction, per-domain (`GND`/`PGND`/`AGND`) thermal via `ΔT_J`, SMD `DIVERGENCE` relief, and polarity silkscreen labels.
 2. **Execute (`confirmed=True`)**: Runs collision-safe V3 patching (respecting circular/L/U/concave outlines via `outline_geom.py`), unified `self_heal.py`, optional `lceda-pro` repour + native DRC, and dual-column Before/After SVG HTML report.
 3. **L1 Analog Quick-Patch Macros**: Use `plan_interface_expansion` / `execute_interface_expansion` with `virtual_gnd_dummy_load` or `power_input_protection`, or `apply_dfm_and_thermal_fix(actions=["unused_opamp_follower"])` (note: PCB-only mutation — always sync `.esch2` before Update-PCB-from-Schematic).
+
+## Playbook 9: Wave-4.5 CAM Visual Sign-Off, Native ARC Routing, Declarative Sketch & Modular Schematic Fanout
+
+1. **Post-Export CAM Gerber/Excellon Visual Sign-Off (B1)**:
+   - `export_manufacturing_pack(..., run_cam_audit=True)` automatically audits the exported JLCPCB Gerber ZIP (or falls back to `.epcb2` projection via `visual_board_review(..., include_cam_views=True)`) for post-drill copper-neck erosion, `%AMRoundRect` solder-mask vs silkscreen collisions, and horizontally mirrored bottom assembly (`cam_bottom_assembly_flipped.png`).
+2. **Native V3 `ARC` Routing & Continuous Circular-Arc Length Tuning (B2)**:
+   - Pass `corner_style="arc"` to `relocate_and_route_pcb` or `tune_bus_group_delay` to replace sharp corners with collision-verified native V3 tangent `ARC` primitives and continuous circular-arc wave meanders (zero acid traps, `lceda-pro` `format=0 / DRC=0`).
+3. **Pre-Route Channel/Plane-Web Budget & Dual-Track Declarative Sketch (B3/B4)**:
+   - Run `audit_highspeed_bus_and_pmic` to inspect `plane_web_budget` (BGA escape channel capacity & inner plane severance) before routing.
+   - Flagship multimodal models can submit a localized `declarative_plan` to `relocate_and_route_pcb(project_path, declarative_plan=..., output_dir=<isolated>, confirmed=True)`: dry-run first (`confirmed=False`, writes zero files), enforce `fanout_gate` + `mutation_guard` atomic rollback, and leverage `live_tx_guard` (dual-hash OCC + `CommandGroup` + centerline readback) on live canvas sync.
+4. **Modular Chinese Function-Frame Schematic Fanout (B5)**:
+   - Call `execute_interface_expansion("", output_dir=..., actions=[{"type": "modular_fanout_schematic", "modules": [...]}], confirmed=True)` (or `add_subcircuit` with `layout_style="modular_fanout"`) to synthesize grouped Chinese function-frame schematics with non-overlapping labels, IEEE top/bottom power rails, and `lceda-pro` `format=0 / ERC=0`.

@@ -1053,8 +1053,10 @@ def relocate_and_route_pcb_json(
     apply_to_live_easyeda: bool = False,
     live_session_id: str | None = None,
     save_live_after: bool = False,
+    corner_style: str = "45",
+    declarative_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Relocate/rotate PCB components with collision & neighbor-push guards, then re-route affected nets using our custom physics-aware 45° multi-layer A* Steiner router (NOT EasyEDA's built-in Beta autorouter)."""
+    """Relocate/rotate PCB components with collision & neighbor-push guards, then re-route affected nets using our custom physics-aware 45° multi-layer A* Steiner router (NOT EasyEDA's built-in Beta autorouter). `corner_style="arc"` emits native tangent ARC corners; `declarative_plan` runs the physics-gated declarative local sketch lane (pad refs like "U1.3", atomic rollback on any conflict)."""
     try:
         rl_arg: tuple[int, ...] | str = (
             routing_layers
@@ -1082,6 +1084,8 @@ def relocate_and_route_pcb_json(
             apply_to_live_easyeda=apply_to_live_easyeda,
             live_session_id=live_session_id,
             save_live_after=save_live_after,
+            corner_style=corner_style,
+            declarative_plan=declarative_plan,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -1260,8 +1264,9 @@ def export_manufacturing_pack_json(
     force: bool = False,
     run_lceda_export: bool = True,
     include_3d_step: bool = False,
+    run_cam_audit: bool = True,
 ) -> dict[str, Any]:
-    """DRC-gated one-click JLCPCB manufacturing pack exporter."""
+    """DRC-gated one-click JLCPCB manufacturing pack exporter (+ pure-Python Gerber/Excellon post-drill copper, mask-vs-silk and flipped bottom-assembly CAM audit)."""
     try:
         return engine_export_manufacturing_pack(
             project_path=project_path,
@@ -1269,6 +1274,7 @@ def export_manufacturing_pack_json(
             force=force,
             run_lceda_export=run_lceda_export,
             include_3d_step=include_3d_step,
+            run_cam_audit=run_cam_audit,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -1285,6 +1291,9 @@ def audit_highspeed_bus_and_pmic_json(
         doc = parse_epcb2(epcb2_path)
         bus_rep = audit_highspeed_bus_timing(doc, max_skew_overrides=max_skew_overrides)
         pmic_rep = audit_pmic_and_bga_power(doc, rail_currents_a=rail_currents_a)
+        from rf_pilot.engine.channel_fanout_gate import audit_bga_plane_web_budget
+
+        plane_web = audit_bga_plane_web_budget(doc)
         return {
             "ok": True,
             "source_epcb2": str(epcb2_path),
@@ -1306,6 +1315,7 @@ def audit_highspeed_bus_and_pmic_json(
             },
             "bus_timing": bus_rep.to_dict(),
             "pmic_power": pmic_rep.to_dict(),
+            "plane_web_budget": plane_web,
         }
     except (FileNotFoundError, OSError, zipfile.BadZipFile, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -1319,11 +1329,12 @@ def tune_bus_group_delay_json(
     min_clearance_mil: float = 5.0,
     lock_core_zones: bool = True,
     roi_bbox: list[float] | None = None,
+    corner_style: str = "45",
     output_dir: str = "",
     confirmed: bool = False,
     validate_erc_drc: bool = False,
 ) -> dict[str, Any]:
-    """Core-locked picosecond-domain 45° serpentine delay tuning for high-speed bus groups on 4–8+ layer PCBs."""
+    """Core-locked picosecond-domain 45° or circular-ARC serpentine delay tuning for high-speed bus groups on 4–8+ layer PCBs."""
     try:
         res = engine_tune_bus_group_delay(
             project_path,
@@ -1333,6 +1344,7 @@ def tune_bus_group_delay_json(
             min_clearance_mil=min_clearance_mil,
             lock_core_zones=lock_core_zones,
             roi_bbox=roi_bbox,
+            corner_style=corner_style,
             output_dir=(output_dir or None),
             confirmed=confirmed,
             validate_erc_drc=validate_erc_drc,
@@ -1354,8 +1366,9 @@ def visual_board_review_json(
     confirmed: bool = False,
     vision_provider: str = "auto",
     max_silk_drift_mil: float = 115.0,
+    include_cam_views: bool = False,
 ) -> dict[str, Any]:
-    """Multimodal human-eye visual review + confirmation-gated 1-pass schematic/PCB aesthetic refinement."""
+    """Multimodal human-eye visual review + confirmation-gated 1-pass schematic/PCB aesthetic refinement (optional CAM mask-vs-silk overlay + flipped bottom assembly views)."""
     try:
         from rf_pilot.engine.visual_review import visual_board_review as engine_visual_board_review
 
@@ -1367,8 +1380,16 @@ def visual_board_review_json(
             vision_provider=vision_provider,
             max_silk_drift_mil=max_silk_drift_mil,
         )
+        if include_cam_views and isinstance(res, dict) and res.get("ok"):
+            from pathlib import Path as _P
+
+            from rf_pilot.engine.cam_gerber_audit import audit_cam_gerber_pack
+
+            cam_base = _P(output_dir) if str(output_dir or "").strip() else _P("output/visual_review")
+            cam = audit_cam_gerber_pack(project_path, output_dir=cam_base / "cam_views", render_images=True)
+            res["cam_views"] = {k: cam.get(k) for k in ("ok", "source_mode", "summary", "rendered_images", "silk_mask_summary", "copper_neck_summary")}
         return enrich_tool_response_with_recovery("visual_board_review", res)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
         return enrich_tool_response_with_recovery("visual_board_review", {"ok": False, "error": str(exc)})
 
 

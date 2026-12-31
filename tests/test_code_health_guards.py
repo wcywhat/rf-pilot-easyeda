@@ -68,6 +68,27 @@ _WAVE4_MODULAR_ENGINES = (
     "agent/tool_router.py",
 )
 
+# v4.5: every new rule / executor / algorithm lives in its own short module (<= 900 lines)
+_V45_SHORT_MODULES = (
+    "engine/power_isolation_audit.py",
+    "engine/pin_rewire_surgery.py",
+    "engine/neg_rail_protection.py",
+    "engine/mounting_hole_fixer.py",
+    "engine/reshape_recommendations.py",
+    "engine/cam_gerber_parser.py",
+    "engine/cam_gerber_audit.py",
+    "engine/router_arc_geom.py",
+    "engine/router_arc_tune.py",
+    "engine/layout_quality_geom.py",
+    "engine/layout_quality_rules.py",
+    "engine/channel_budget.py",
+    "engine/channel_fanout_gate.py",
+    "engine/declarative_sketch.py",
+    "engine/live_tx_guard.py",
+    "engine/sch_fanout_symbols.py",
+    "engine/sch_fanout_builder.py",
+)
+
 
 def _is_silent_body(body: list[ast.stmt]) -> bool:
     if len(body) != 1:
@@ -116,6 +137,12 @@ def test_zero_silent_broad_except_in_src_rf_pilot() -> None:
 
 def test_anti_bloat_line_count_ceilings() -> None:
     """Prevent the 4 split facades, their submodules, or any module from re-bloating."""
+    for rel in _V45_SHORT_MODULES:
+        p = SRC_ROOT / rel
+        assert p.is_file(), f"Missing v4.5 module: {rel}"
+        n_lines = len(p.read_text(encoding="utf-8").splitlines())
+        assert n_lines <= 900, f"v4.5 short module {rel} bloated to {n_lines} lines (limit <= 900)"
+
     for rel in _REFACTORED_FACADES:
         p = SRC_ROOT / rel
         assert p.is_file(), f"Missing facade: {rel}"

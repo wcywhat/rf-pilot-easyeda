@@ -2,7 +2,7 @@
 
 ## 1. Deterministic Rule Coverage Overview
 
-RF-Pilot enforces **154 distinct deterministic rule codes** across `preflight_check`, RF/differential analyzers, PDN, thermal/MCAD, cross-page schematic semantics, team charters (`rfpilot.rules.yaml`), and firmware pinmux verification.
+RF-Pilot enforces **165+ distinct deterministic rule codes** across `preflight_check`, RF/differential analyzers, PDN, thermal/MCAD, CAM Gerber/Excellon, pre-route channel/plane-web budgets, cross-page schematic semantics, team charters (`rfpilot.rules.yaml`), and firmware pinmux verification.
 
 ### Core Bring-Up, Connectivity, R/L/C & Grounding (Rules #1–#79)
 - **Connectivity & Power Bring-Up**: `COMPONENT_OUTSIDE_BOARD_OUTLINE`, `UNROUTED_NET` (FILL thermal-copper aware), power rail shorts/opens, decoupling cap proximity, crystal trace length & under-crystal routing, `EN`/`NRST` RC lockup (`τ = R·C`), USB `D+/D-` polarity swap, Type-C shared `CC1/CC2` pulldown, UART `TX-TX` collision, wireless module onboard PCB antenna keepout intrusion.
@@ -57,6 +57,27 @@ Auto-discovered from the project directory or parent folders and injected into b
 - **4-Tier Passive Value Parser & Word-Boundary DNP Exclusion (`passive_value_parser.py`)**: Extracts passive values via `Value/Resistance/Capacitance/Inductance/阻值/容值/感值` → `Comment` → `Name` (strictly rejecting bare SMD package codes `01005`..`2512`) → `DeviceName`/`LCSC Part Name`/`Manufacturer Part` (4-digit EIA & resistor codes), plus word-boundary `is_component_dnp` (`\b(DNP|DNI|NC|NM|NF|DO NOT POPULATE)\b` + `不焊|空贴` or `Add into BOM=no`, immune to `LM358NC`/`NTC`/`INDUCTOR`), excluding DNP parts from PDN and Bode simulation.
 - **Official JLCPCB `2L/4L/6L+` Process Truth Table (`jlcpcb_capabilities.yaml`, `jlcpcb_capabilities.py`, `cad_dfm_rules.py`)**: Strictly separates **Via** vs **PTH Pad** capabilities; classifies 4L `0.30/0.40 mm` (`0.05 mm` annular ring), `0.25/0.35 mm`, `0.20/0.30 mm`, and `0.15/0.25 mm` legally and reports `CRITICAL` only on via annular ring `< 0.048 mm` or `OD <= ID` breakout.
 - **`review_packet` Physical Vitals, Raw Anomaly Radar, Engineering Profile & Dual Report Export (`review_packet_vitals.py`, `audit_report_export.py`, `audit_board.py`)**: Injects compact `board_physical_vitals` (dimensions, layers, via buckets & JLCPCB tier, per-layer copper % + empty-layer hints, connector pin tables, SCH↔PCB parity), `raw_anomaly_radar` (non-standard layers, custom `RULE`s, orphans, missing connector/SMA silkscreens), and `board_engineering_profile`; exports formal Markdown + dark-theme HTML audit reports via `report_output_path` and unified `audit_board`.
+
+### Wave-4.5 — Power/Isolation Hardening, Universal Surgery, CAM Gerber Audit, Native ARC & Modular Schematic Fanout (`wip/v45-full-upgrade`)
+- **Power Electronics & Galvanic Isolation Audit Precision (`power_isolation_audit.py`, `thermal_mcad.py`, `sch_pcb_parity.py`, `rf_chain.py`)**:
+  - **Galvanic Isolation Ground Whitelist (`ISOLATED_GROUND_BOUNDARY`, `INFO`)**: Recognizes isolated gate drivers (`UCC21520`/`SI823x`), optocouplers (`PC817`/`TLP*`), digital isolators (`ADuM*`/`ISO*`), isolated DC-DC bricks (`B0505S`/`B1515S`), and transformers bridging two ground domains (`GND` vs `PGND`); suppresses hazardous `0Ω` shorting advice and downgrades to `INFO` creepage reminder.
+  - **Diode `SMA (DO-214AC)` RF Exclusion**: Excludes diodes/TVS (`D*`/`TVS*`, `DO-214AC/AB/AA`) from coaxial RF SMA connector matching so motor-inverter/power boards are never misclassified as `2.45 GHz` RF boards.
+  - **`CAP_SAME_RAIL_VOLTAGE_CLIFF`**: Highlights low-voltage weak-link capacitors co-existing with higher-voltage capacitors on the same power bus (without double-counting caps already flagged `CRITICAL CAP_VOLTAGE_OVERSTRESS`).
+  - **Power MOSFET / IGBT Thermal Evaluation**: Extends `thermal_mcad.py` steady-state `T_J` audit to `TO-220` / `TO-252` / `DFN5x6` power switching transistors.
+  - **`SCH_MULTI_LABEL_SAME_WIRE`**: Classifies multiple net labels on a single schematic wire (e.g., `VSSA1` + `SW1`) separately instead of false `SCH_PCB_NETLIST_MISMATCH`.
+- **4 High-Speed & PCB Layout Craftsmanship Rules (`layout_quality_geom.py`, `layout_quality_rules.py`)**:
+  - `COPPER_ACUTE_OR_RIGHT_ANGLE_CORNER`: Exact 8-mil symmetric boundary-ghost hashing detecting trace/pour/fill acute acid traps (`< 85°`, `WARNING`) and RF/HS 90° bends (`88°..92°`, `INFO`), exempting collinear T-junctions & pad/via-buried vertices.
+  - `SAME_LAYER_ACUTE_PAD_EXIT_OR_BRIDGE`: Rotated-pad oblique acute exits (`< 38°`, allowing standard `45°/90°` exits) and fine-pitch (`<= 35 mil`) long-edge solder-bridge ties.
+  - `HS_GROUP_LAYER_SYNC_VIOLATION`: Differential-pair & synchronous SPI/QSPI layer split (`> 25%`) or unsynchronized vias (`> 150 mil`, exempting Type-C escape `<= 120 mil` and excluding low-speed async UART).
+  - `KELVIN_FOUR_WIRE_ASYMMETRY`: Current-sense shunt (`0 < R <= 0.5Ω`) downstream power-bus tapping (`> 40 mil`) or Kelvin length asymmetry (`> 2.5×`).
+- **Pure-Python CAM RS-274X Gerber & Excellon Visual Audit (`cam_gerber_parser.py`, `cam_gerber_audit.py`)**:
+  - AST-safe RS-274X `%AM` macro evaluator (`1,4,5,20,21,22`, `$N` expressions, exposure polarity `1/0`), dual-`.DRL` coordinate+plated drill deduplication, post-drill real-copper neck erosion audit (`CAM_POST_DRILL_COPPER_NECK_VIOLATION`), solder-mask vs silkscreen collision audit (`CAM_SILK_OVER_MASK_OPENING`), and horizontally mirrored bottom assembly PNGs (`cam_bottom_assembly_flipped.png`) with CJK font rendering.
+- **Pre-Route BGA Channel Capacity, Inner Plane-Web Budget & Shortest-Legal-Fanout Gate (`channel_budget.py`, `channel_fanout_gate.py`)**:
+  - Computes pre-route BGA/QFP escape channel capacity, inner-plane via-perforation web severance (`plane_web_budget`), and enforces shortest-legal-fanout pad-adjacent via placement before routing.
+- **Dual-Track Native `ARC` Routing, Declarative Sketch & Live Transaction Guard (`router_arc_geom.py`, `router_arc_tune.py`, `declarative_sketch.py`, `live_tx_guard.py`)**:
+  - Emits native EasyEDA V3 tangent `ARC` corners & continuous circular-arc wave length tuning (`corner_style="arc"`); backs `declarative_plan` with upfront destructive-`output_dir` protection, `mutation_guard` pad-net rollback, and `live_tx_guard` (native rule sync/readback, dual-hash optimistic concurrency lock, atomic `CommandGroup`, centerline readback consistency).
+- **Modular Chinese Function-Frame Schematic Pin-Fanout Builder (`sch_fanout_symbols.py`, `sch_fanout_builder.py`)**:
+  - Generates clean grouped Chinese-title schematic frames with package-aware MOSFET pinouts (`TO-220/TO-252` `1=G/2=D/3=S` vs `SOT-23` `1=G/2=S/3=D`), IEEE top-positive / bottom-negative power placement, embedded footprints, and native `lceda-pro` `format=0 / ERC=0` compliance.
 
 ## 2. Core Physics Equations & Boundaries
 

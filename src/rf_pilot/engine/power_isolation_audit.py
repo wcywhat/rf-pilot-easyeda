@@ -415,14 +415,18 @@ def check_same_net_cap_voltage_cliff(doc: PcbDocument, pad_to_comp: dict[str, st
         if len(entries) < 2:
             continue
         rail_disp = disp_net[gkey]
-        max_v, min_v = max(v for _, v in entries), min(v for _, v in entries)
         v_nom = (_explicit_numeric_rail_voltage(rail_disp) or infer_rail_nominal_voltage(rail_disp)) if gkey[0] == "SHUNT" else None
+        # Exclude caps already <= v_nom (already reported as CRITICAL CAP_VOLTAGE_OVERSTRESS) to avoid double-counting
+        eff_entries = [(c, v) for c, v in entries if v_nom is None or v > v_nom]
+        if len(eff_entries) < 2:
+            continue
+        max_v, min_v = max(v for _, v in eff_entries), min(v for _, v in eff_entries)
         if v_nom is not None and min_v >= max(2.0 * v_nom, v_nom + 5.0):
             continue
         if not ((max_v >= 80.0 and min_v <= 50.0) or (max_v >= 2.0 * min_v and (max_v >= 63.0 or (v_nom is not None and min_v < 1.5 * v_nom)))):
             continue
-        weak = sorted([(c, v) for c, v in entries if v <= max_v / 2.0 or (max_v >= 80.0 and v <= 50.0)], key=lambda it: _natural_des_key(it[0].designator or it[0].id))
-        high = sorted([(c, v) for c, v in entries if v >= max_v * 0.8], key=lambda it: _natural_des_key(it[0].designator or it[0].id))
+        weak = sorted([(c, v) for c, v in eff_entries if v <= max_v / 2.0 or (max_v >= 80.0 and v <= 50.0)], key=lambda it: _natural_des_key(it[0].designator or it[0].id))
+        high = sorted([(c, v) for c, v in eff_entries if v >= max_v * 0.8], key=lambda it: _natural_des_key(it[0].designator or it[0].id))
         if not weak or not high:
             continue
         weak_txt = ", ".join(f"{c.designator or c.id}({v:g}V)" for c, v in weak)

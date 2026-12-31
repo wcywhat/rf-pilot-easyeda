@@ -381,8 +381,13 @@ def relocate_and_route_pcb(
     apply_to_live_easyeda: bool = False,
     live_session_id: str | None = None,
     save_live_after: bool = False,
+    corner_style: str = "45",
+    declarative_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute (or dry-run preview) constraint-aware PCB layout relocation + custom 45° multi-layer A* routing.
+
+    v4.5 dual track: `declarative_plan` switches to the physics-gated declarative local sketch lane
+    (`declarative_sketch.execute_declarative_plan`); `corner_style="arc"` smooths routed corners into native V3 ARCs.
 
     Safety contract:
     - When `confirmed=False` (default): runs full physics placement & routing simulation purely in memory,
@@ -391,6 +396,17 @@ def relocate_and_route_pcb(
     - When `confirmed=True`: writes patched `.eprj3` project to `output_dir`, emits `report_layout_route.html`
       and `ECO.md`, and optionally runs official `lceda-pro` format validate + native DRC or live canvas sync.
     """
+    if declarative_plan:
+        from .declarative_sketch import execute_declarative_plan
+
+        epcb2_decl, _ = _resolve_epcb2_path(project_or_epcb2)
+        if output_dir:
+            eff_out: Path = Path(output_dir)
+        else:
+            base_parent = epcb2_decl.parent.parent if epcb2_decl.parent.name.lower() == "pcb" else epcb2_decl.parent
+            eff_out = base_parent / "output" / "layout_route"
+        return execute_declarative_plan(project_or_epcb2, declarative_plan, output_dir=eff_out, confirmed=confirmed)
+
     epcb2_path, _ = _resolve_epcb2_path(project_or_epcb2)
     doc = parse_epcb2(epcb2_path)
     patcher = SafeEpcb2Patcher(doc)
@@ -854,6 +870,14 @@ def relocate_and_route_pcb(
         from .router_silkscreen import auto_place_clean_silkscreen
 
         auto_place_clean_silkscreen(doc, patcher, board_margin_mil=12.0, pad_margin_mil=5.5, label_gap_mil=8.5)
+    arc_smoothing: list[dict[str, Any]] = []
+    if str(corner_style).strip().lower() == "arc":
+        from .router_arc_tune import smooth_existing_net_corners_in_doc
+
+        for r in ordered_results:
+            if r.get("routed"):
+                arc_smoothing.append({"net": r["net"], **smooth_existing_net_corners_in_doc(doc, patcher, r["net"], clearance_mil=min_clearance_mil)})
+        summary["arc_corners_smoothed"] = sum(int(a.get("corners_smoothed") or 0) for a in arc_smoothing)
     out_root = Path(output_dir) if output_dir else (epcb2_path.parent.parent / "output" / "layout_route")
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj_dir = out_root / "routed_project"

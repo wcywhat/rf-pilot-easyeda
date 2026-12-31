@@ -997,90 +997,83 @@ class _AStarCoreRouter:
             dx, dy = abs(ix - ex), abs(iy - ey)
             return (max(dx, dy) + 0.41421356 * min(dx, dy)) * self.grid_mil + (0.0 if li in end_lis else 160.0)
 
-        pq: list[tuple[float, float, int, int, int, int]] = []
-        best_g: dict[tuple[int, int, int], float] = {}
-        parent: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
-        for s_li_it in sorted(start_lis):
-            start_state = (s_li_it, sx, sy)
-            heapq.heappush(pq, (_heur(sx, sy, s_li_it), 0.0, s_li_it, sx, sy, -1))
-            best_g[start_state] = 0.0
-            parent[start_state] = None
-
         has_bot_gnd_pour = len(self.routing_layers) == 2 and any(p.layer_id == 2 and is_ground_net_name(p.net_name) for p in self.doc.pours.values())
         if has_bot_gnd_pour and not is_ground_net_name(net_name):
-            l2_gnd_cut_pen = 12.0 if relax_l2_gnd_penalty else 45.0
-            via_penalty = 90.0 if relax_l2_gnd_penalty else 450.0
+            l2_gnd_cut_pen, via_penalty = (12.0, 90.0) if relax_l2_gnd_penalty else (45.0, 450.0)
         else:
             l2_gnd_cut_pen, via_penalty = 0.0, (200.0 if not high_speed else 280.0)
         bend_penalty, split_penalty, xtalk_penalty = 14.0, (140.0 if (high_speed and self.has_solid_gnd_plane) else 0.0), (22.0 if high_speed else 0.0)
-
         start_end_ign_nets = {net_name.strip().upper()} | {n.strip().upper() for n in (ignore_nets or set()) if n}
         f_idx_by_layer = {lid_i: self._get_spatial_index(lid_i) for lid_i in self.routing_layers}
 
         found_state: tuple[int, int, int] | None = None
         expansions = 0
-        while pq and expansions < max_expansions:
-            _, g_cur, li, ix, iy, d_prev = heapq.heappop(pq)
-            st = (li, ix, iy)
-            if g_cur > best_g.get(st, 1e18) + 1e-6:
-                continue
-            expansions += 1
-            if (li in end_lis) and ix == ex and iy == ey:
-                found_state = st
-                break
-
-            lid = self.routing_layers[li]
-            bmask = blocked[lid]
-            xmask = xtalk[lid]
-            rmask = self.ref_solid_by_layer.get(lid, self.gnd_solid)
-            sidx_cur = f_idx_by_layer[lid]
-            near_port = (abs(ix - sx) <= 2 and abs(iy - sy) <= 2) or (abs(ix - ex) <= 2 and abs(iy - ey) <= 2)
-
-            for d_i, (ddx, ddy, dmult) in enumerate(_DIRS_8):
-                if d_prev != -1:
-                    px_d, py_d, _ = _DIRS_8[d_prev]
-                    if px_d * ddx + py_d * ddy <= 0:
-                        continue
-                nx, ny = ix + ddx, iy + ddy
-                if not (0 <= nx < self.nx and 0 <= ny < self.ny) or bmask[ny, nx]:
+        parent: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
+        # Pass 1: strict 45° routing; Pass 2 (only if Pass 1 trapped in 1-cell fine-pitch QFN/LQFP channel): penalized 90° escape (still banning acute <90°)
+        for allow_90 in (False, True):
+            pq: list[tuple[float, float, int, int, int, int]] = []
+            best_g: dict[tuple[int, int, int], float] = {}
+            parent = {}
+            for s_li_it in sorted(start_lis):
+                start_state = (s_li_it, sx, sy)
+                heapq.heappush(pq, (_heur(sx, sy, s_li_it), 0.0, s_li_it, sx, sy, -1))
+                best_g[start_state], parent[start_state] = 0.0, None
+            pass_exp = 0
+            while pq and pass_exp < max_expansions:
+                _, g_cur, li, ix, iy, d_prev = heapq.heappop(pq)
+                st = (li, ix, iy)
+                if g_cur > best_g.get(st, 1e18) + 1e-6:
                     continue
-                if start_dir is not None and (li in start_lis) and ix == sx and iy == sy:
-                    if ddx * start_dir[0] + ddy * start_dir[1] < -1e-6:
+                pass_exp += 1
+                if (li in end_lis) and ix == ex and iy == ey:
+                    found_state = st
+                    break
+                lid = self.routing_layers[li]
+                bmask, xmask = blocked[lid], xtalk[lid]
+                rmask, sidx_cur = self.ref_solid_by_layer.get(lid, self.gnd_solid), f_idx_by_layer[lid]
+                near_port = (abs(ix - sx) <= 2 and abs(iy - sy) <= 2) or (abs(ix - ex) <= 2 and abs(iy - ey) <= 2)
+                for d_i, (ddx, ddy, dmult) in enumerate(_DIRS_8):
+                    dot_prev = 1
+                    if d_prev != -1:
+                        px_d, py_d, _ = _DIRS_8[d_prev]
+                        dot_prev = px_d * ddx + py_d * ddy
+                        if dot_prev < 0 or (not allow_90 and dot_prev == 0):
+                            continue
+                    nx, ny = ix + ddx, iy + ddy
+                    if not (0 <= nx < self.nx and 0 <= ny < self.ny) or bmask[ny, nx]:
                         continue
-                if end_dir is not None and (li in end_lis) and nx == ex and ny == ey:
-                    # Entering end_xy toward pads moves along `-end_dir`
-                    if ddx * (-end_dir[0]) + ddy * (-end_dir[1]) < -1e-6:
+                    if start_dir is not None and (li in start_lis) and ix == sx and iy == sy and ddx * start_dir[0] + ddy * start_dir[1] < -1e-6:
                         continue
-                if ddx != 0 and ddy != 0 and (bmask[iy, nx] or bmask[ny, ix]):
-                    continue
-                if near_port or (ddx != 0 and ddy != 0):
-                    p_step = LineString([self._grid_to_xy(ix, iy), self._grid_to_xy(nx, ny)]).buffer(0.5 * trace_width_mil + 1.0)
-                    if sidx_cur.intersects_foreign(p_step, ignore_nets_upper=start_end_ign_nets):
+                    if end_dir is not None and (li in end_lis) and nx == ex and ny == ey and ddx * (-end_dir[0]) + ddy * (-end_dir[1]) < -1e-6:
                         continue
-                step_c = dmult * self.grid_mil + (l2_gnd_cut_pen if lid == 2 else 0.0)
-                if d_prev != -1 and d_prev != d_i:
-                    step_c += bend_penalty
-                if split_penalty > 0.0 and not rmask[ny, nx]:
-                    step_c += split_penalty
-                if xtalk_penalty > 0.0 and xmask[ny, nx]:
-                    step_c += xtalk_penalty
-                ng = g_cur + step_c
-                nst = (li, nx, ny)
-                if ng < best_g.get(nst, 1e18):
-                    best_g[nst] = ng
-                    parent[nst] = st
-                    heapq.heappush(pq, (ng + _heur(nx, ny, li), ng, li, nx, ny, d_i))
-
-            if allow_vias and not via_blocked[iy, ix]:
-                for nli, nlid in enumerate(self.routing_layers):
-                    if nli == li or blocked[nlid][iy, ix]:
+                    if ddx != 0 and ddy != 0 and (bmask[iy, nx] or bmask[ny, ix]):
                         continue
-                    ng = g_cur + via_penalty
-                    nst = (nli, ix, iy)
+                    if near_port or (ddx != 0 and ddy != 0):
+                        p_step = LineString([self._grid_to_xy(ix, iy), self._grid_to_xy(nx, ny)]).buffer(0.5 * trace_width_mil + 1.0)
+                        if sidx_cur.intersects_foreign(p_step, ignore_nets_upper=start_end_ign_nets):
+                            continue
+                    step_c = dmult * self.grid_mil + (l2_gnd_cut_pen if lid == 2 else 0.0)
+                    if d_prev != -1 and d_prev != d_i:
+                        step_c += bend_penalty * (3.0 if dot_prev == 0 else 1.0)
+                    if split_penalty > 0.0 and not rmask[ny, nx]:
+                        step_c += split_penalty
+                    if xtalk_penalty > 0.0 and xmask[ny, nx]:
+                        step_c += xtalk_penalty
+                    ng, nst = g_cur + step_c, (li, nx, ny)
                     if ng < best_g.get(nst, 1e18):
-                        best_g[nst] = ng
-                        parent[nst] = st
-                        heapq.heappush(pq, (ng + _heur(ix, iy, nli), ng, nli, ix, iy, -1))
+                        best_g[nst], parent[nst] = ng, st
+                        heapq.heappush(pq, (ng + _heur(nx, ny, li), ng, li, nx, ny, d_i))
+                if allow_vias and not via_blocked[iy, ix]:
+                    for nli, nlid in enumerate(self.routing_layers):
+                        if nli == li or blocked[nlid][iy, ix]:
+                            continue
+                        ng, nst = g_cur + via_penalty, (nli, ix, iy)
+                        if ng < best_g.get(nst, 1e18):
+                            best_g[nst], parent[nst] = ng, st
+                            heapq.heappush(pq, (ng + _heur(ix, iy, nli), ng, nli, ix, iy, -1))
+            expansions += pass_exp
+            if found_state is not None:
+                break
 
         elapsed = round(time.perf_counter() - t0, 4)
         if found_state is None:

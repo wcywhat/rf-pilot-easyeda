@@ -1011,6 +1011,18 @@ def verify_and_self_heal_pcb(
                     import time as _t_drc
                     _t_drc.sleep(2.5)
                     drc = cli.run_native_drc(eprj3_path, headless=True, rebuild_copper=True, save_after_rebuild=True)
+                # EasyEDA Pro v4.1.140+ flags benign SCH->PCB attr diffs (e.g. LCSC Part Name) as `Netlist Error: 1`.
+                # Re-run once with `sync_from_sch=True` transactionally: if importChanges fails DRC or drifts ANY
+                # component/designator/footprint/pad-net, atomically restore the original PCB bytes and keep `drc`.
+                if drc.ran and not drc.passed and set((drc.by_category or {}).keys()) == {"Netlist Error"}:
+                    _orig_pcb_bytes = pcb_file.read_bytes()
+                    drc_sync = cli.run_native_drc(
+                        eprj3_path, headless=True, rebuild_copper=True, save_after_rebuild=True, sync_from_sch=True
+                    )
+                    if drc_sync.ran and drc_sync.passed:
+                        drc = drc_sync
+                    else:
+                        pcb_file.write_bytes(_orig_pcb_bytes)
                 sanitize_v3_schema_files(sch_file, pcb_file)
                 drc_raw_dict = drc.raw if isinstance(drc.raw, dict) else None
                 if drc.ran:

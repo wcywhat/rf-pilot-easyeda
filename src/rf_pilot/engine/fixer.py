@@ -841,8 +841,8 @@ def apply_rf_optimization(
             )
         )
 
-    # 4b. Bridge L2 REF_GND_SPLIT discontinuities beneath RF trace
-    br_res = bridge_ref_gnd_splits(doc, patcher, net_name, min_clearance_mil=min_clearance_mil)
+    # 4b. Bridge L2 REF_GND_SPLIT discontinuities beneath RF trace (respecting newly added stitching/shunt vias!)
+    br_res = bridge_ref_gnd_splits(doc, patcher, net_name, min_clearance_mil=min_clearance_mil, extra_via_pts=added_via_coords)
     if br_res.get("bridged_count"):
         actions.append(FixActionLog(action="BRIDGE_REF_GND_SPLIT", detail=f"桥接 {br_res['bridged_count']} 处 L2 地平面跨分割缝", metrics=br_res))
 
