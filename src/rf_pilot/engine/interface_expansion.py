@@ -1119,6 +1119,18 @@ def execute_interface_expansion(
                 s0, s1, s2, s3 = component_body_box(doc, c_imp)
                 real_whs.append((max(35.0, round(2 * max(bcx - s0, s2 - bcx), 1)), max(25.0, round(2 * max(bcy - s1, s3 - bcy), 1))))
 
+            if not anchor_pts:
+                sub_nets_u = {
+                    str(n).strip().upper()
+                    for n in new_signal_nets
+                    if str(n).strip() and not is_ground_net_name(str(n))
+                }
+                anchor_pts = [
+                    (p.center_x, p.center_y)
+                    for p in doc.pads.values()
+                    if (p.net_name or "").strip().upper() in sub_nets_u
+                    and not any(pad_belongs_to_comp_id(p.id, cid) for cid in all_imported_cids)
+                ]
             anchor_xy = (
                 (sum(p[0] for p in anchor_pts) / len(anchor_pts), sum(p[1] for p in anchor_pts) / len(anchor_pts))
                 if anchor_pts
@@ -1365,6 +1377,18 @@ def execute_interface_expansion(
                 continue
 
             # 2) Find collision-free placements (Phase A rigid cluster -> Phase B flexible pocket-by-pocket!)
+            if not anchor_pts:
+                sub_nets_u = {
+                    _subst_net_token(str(v), rails, net_alias_map).strip().upper()
+                    for cs in comp_specs
+                    for v in (cs.get("pins") or {}).values()
+                    if str(v).strip() and not is_ground_net_name(_subst_net_token(str(v), rails, net_alias_map))
+                }
+                anchor_pts.extend(
+                    (p.center_x, p.center_y)
+                    for p in doc.pads.values()
+                    if (p.net_name or "").strip().upper() in sub_nets_u
+                )
             anchor_xy = (
                 (sum(p[0] for p in anchor_pts) / len(anchor_pts), sum(p[1] for p in anchor_pts) / len(anchor_pts))
                 if anchor_pts

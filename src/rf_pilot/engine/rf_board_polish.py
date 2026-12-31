@@ -22,6 +22,7 @@ from shapely.geometry import LineString, Point, Polygon, box as shapely_box
 from shapely.ops import unary_union
 
 from ..eprj3.geometry import (
+    arc_to_geometry,
     build_layer_any_ground_geometry,
     component_body_box,
     is_ground_net_name,
@@ -965,89 +966,129 @@ def build_th_pad_via_keepout(doc: PcbDocument, *, via_dia_mil: float = 24.0, via
     return unary_union(geoms) if geoms else Polygon()
 
 
+def resolve_effective_rf_via_clearance_mil(doc: PcbDocument) -> float:
+    """Resolve effective RF SAFE rule clearance (mil) for GND vias without false-flagging compliant vias."""
+    ri = _parse_safe_rules_and_selectors(doc)
+    max_clr = max(
+        (
+            float(ent[k])
+            for rinfo in (ri.get("rules") or {}).values()
+            if not rinfo.get("is_default")
+            for ent in (rinfo.get("per_layer") or {}).values()
+            for k in ("track_track", "track_smd_pad", "track_th_pad", "track_pour")
+            if k in ent
+        ),
+        default=0.0,
+    )
+    return round(min(10.5, max(7.0, max_clr + 0.35)), 3)
+
+
 def nudge_rule_violating_gnd_vias(
     doc: PcbDocument,
     patcher: SafeEpcb2Patcher,
     rf_net_name: str = "",
 ) -> dict[str, Any]:
-    """Nudge/prune isolated GND vias violating custom RF SAFE rule clearance or TH-pad drill-hole clearance."""
-    ri = _parse_safe_rules_and_selectors(doc)
-    max_clr = 7.5
-    for rinfo in (ri.get("rules") or {}).values():
-        if rinfo.get("is_default"):
-            continue
-        for ent in (rinfo.get("per_layer") or {}).values():
-            for k in ("track_track", "track_smd_pad", "track_th_pad", "track_pour"):
-                if k in ent:
-                    max_clr = max(max_clr, float(ent[k]))
-    req_clr = min(11.5, max(8.5, max_clr + 1.5))
-    eff_hole_clr = resolve_hole_clearance_mil(doc)
-
+    """Orthogonally nudge or cleanly delete isolated GND vias violating RF SAFE or TH-pad drill-hole clearance."""
+    req_clr, eff_hole_clr = resolve_effective_rf_via_clearance_mil(doc), resolve_hole_clearance_mil(doc)
     bpoly = _board_bounds_polygon(doc)
     safe_b = bpoly.buffer(-16.0) if (bpoly is not None and not bpoly.is_empty) else None
     cu_layers = set(doc.copper_layer_ids() or [1, 2])
-    trace_pts = [pt for ln in doc.lines.values() for pt in ((ln.start_x, ln.start_y), (ln.end_x, ln.end_y))]
     smd_pad_raw = unary_union([pad_to_geometry(p) for p in doc.pads.values() if not _pad_has_hole(p)]) if doc.pads else Polygon()
-    f_obs = unary_union(
+    gnd_attach_geoms = (
+        [pad_to_geometry(p) for p in doc.pads.values() if not _pad_has_hole(p) and is_ground_net_name(p.net_name)]
+        + [line_to_geometry(ln) for ln in doc.lines.values() if ln.layer_id in cu_layers and is_ground_net_name(ln.net_name)]
+        + [arc_to_geometry(a) for a in doc.arcs.values() if a.layer_id in cu_layers and is_ground_net_name(a.net_name)]
+    )
+    gnd_attach = unary_union(gnd_attach_geoms) if gnd_attach_geoms else Polygon()
+    f_obs_geoms = (
         [pad_to_geometry(p) for p in doc.pads.values() if not is_ground_net_name(p.net_name)]
-        + [line_to_geometry(ln).buffer(0.5 * ln.width) for ln in doc.lines.values() if ln.layer_id in cu_layers and not is_ground_net_name(ln.net_name)]
-    ) if (doc.pads or doc.lines) else Polygon()
-
+        + [line_to_geometry(ln) for ln in doc.lines.values() if ln.layer_id in cu_layers and not is_ground_net_name(ln.net_name)]
+        + [arc_to_geometry(a) for a in doc.arcs.values() if a.layer_id in cu_layers and not is_ground_net_name(a.net_name)]
+    )
+    f_obs = unary_union(f_obs_geoms) if f_obs_geoms else Polygon()
+    rf_u = (rf_net_name or "").strip().upper()
+    non_gnd_lines = [
+        (ln, LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)]))
+        for ln in doc.lines.values()
+        if ln.layer_id in cu_layers and not is_ground_net_name(ln.net_name) and math.hypot(ln.end_x - ln.start_x, ln.end_y - ln.start_y) >= 1.0
+    ]
     th_pads = [p for p in doc.pads.values() if _pad_has_hole(p)]
 
     def _violates_th(cx: float, cy: float, vr: float, vhr: float) -> bool:
         pt = Point(cx, cy)
         for p in th_pads:
-            hw = float(p.hole.get("width", 0.0) or 0.0) if isinstance(p.hole, dict) else 0.0
-            hh = float(p.hole.get("height", 0.0) or 0.0) if isinstance(p.hole, dict) else 0.0
-            pad_hr = 0.5 * max(hw, hh, 0.0)
-            if math.hypot(cx - p.center_x, cy - p.center_y) < (pad_hr + vhr + eff_hole_clr):
-                return True
-            if pad_to_geometry(p).buffer(vr + 2.0).contains(pt):
+            pad_hr = 0.5 * max(float(p.hole.get("width", 0.0) or 0.0), float(p.hole.get("height", 0.0) or 0.0), 0.0) if isinstance(p.hole, dict) else 0.0
+            if math.hypot(cx - p.center_x, cy - p.center_y) < (pad_hr + vhr + eff_hole_clr) or pad_to_geometry(p).buffer(vr + 2.0).contains(pt):
                 return True
         return False
+
+    def _first_ok(v_obj: Any, vr: float, vhr: float, dirs: list[tuple[float, float]], steps: tuple[float, ...]) -> tuple[float, float] | None:
+        for step in steps:
+            for dx, dy in dirs:
+                cx, cy = round(v_obj.center_x + step * dx, 2), round(v_obj.center_y + step * dy, 2)
+                c_disc = Point(cx, cy).buffer(vr)
+                if (safe_b is not None and not safe_b.is_empty and not safe_b.contains(c_disc)) or (not smd_pad_raw.is_empty and smd_pad_raw.intersects(c_disc)):
+                    continue
+                if _violates_th(cx, cy, vr, vhr) or (not f_obs.is_empty and c_disc.distance(f_obs) < req_clr):
+                    continue
+                if any(ov.id != v_obj.id and math.hypot(cx - ov.center_x, cy - ov.center_y) < max(vr + 0.5 * ov.via_diameter + 7.5, vhr + 0.5 * ov.hole_diameter + eff_hole_clr) for ov in doc.vias.values()):
+                    continue
+                return (cx, cy)
+        return None
 
     nudged: list[dict[str, Any]] = []
     deleted: list[str] = []
     for v in list(doc.vias.values()):
         if v.locked or not is_ground_net_name(v.net_name):
             continue
-        vr = 0.5 * max(v.via_diameter, 18.0)
-        vhr = 0.5 * max(v.hole_diameter, 10.0)
-        vpt = Point(v.center_x, v.center_y)
-        if not smd_pad_raw.is_empty and smd_pad_raw.contains(vpt):
-            continue
-        if any(math.hypot(v.center_x - tx, v.center_y - ty) <= 4.0 for tx, ty in trace_pts):
+        vr, vhr, vpt = 0.5 * max(v.via_diameter, 18.0), 0.5 * max(v.hole_diameter, 10.0), Point(v.center_x, v.center_y)
+        if not gnd_attach.is_empty and gnd_attach.intersects(vpt.buffer(vr + 1.0)):
             continue
         bad_th = _violates_th(v.center_x, v.center_y, vr, vhr)
         bad_rf = (not f_obs.is_empty) and (vpt.buffer(vr).distance(f_obs) < req_clr - 0.1)
         if not bad_th and not bad_rf:
             continue
         chosen: tuple[float, float] | None = None
-        for rad in ((20.0, 28.0, 38.0, 50.0, 62.0, 75.0) if bad_th else (12.0, 18.0, 26.0, 36.0, 48.0)):
-            for deg in range(0, 360, 30):
-                cx = round(v.center_x + rad * math.cos(math.radians(deg)), 2)
-                cy = round(v.center_y + rad * math.sin(math.radians(deg)), 2)
-                cpt = Point(cx, cy)
-                if safe_b is not None and not safe_b.is_empty and not safe_b.contains(cpt.buffer(vr)):
-                    continue
-                if _violates_th(cx, cy, vr, vhr):
-                    continue
-                if not f_obs.is_empty and cpt.buffer(vr).distance(f_obs) < req_clr:
-                    continue
-                if any(ov.id != v.id and math.hypot(cx - ov.center_x, cy - ov.center_y) < max(vr + 0.5 * ov.via_diameter + 7.5, vhr + 0.5 * ov.hole_diameter + eff_hole_clr) for ov in doc.vias.values()):
-                    continue
-                chosen = (cx, cy)
-                break
-            if chosen is not None:
-                break
+        near_ln = min(
+            ((round(lseg.distance(vpt) - 0.5 * ln.width, 1), 0 if (rf_u and (ln.net_name or "").strip().upper() == rf_u) else 1, ln) for ln, lseg in non_gnd_lines if lseg.distance(vpt) <= 90.0),
+            key=lambda it: (it[0], it[1]),
+            default=None,
+        )
+        if near_ln is not None:
+            ln_ref = near_ln[2]
+            seg_l = math.hypot(ln_ref.end_x - ln_ref.start_x, ln_ref.end_y - ln_ref.start_y)
+            tx, ty = (ln_ref.end_x - ln_ref.start_x) / seg_l, (ln_ref.end_y - ln_ref.start_y) / seg_l
+            signed_d = (v.center_x - ln_ref.start_x) * (-ty) + (v.center_y - ln_ref.start_y) * tx
+            normals = [(-ty, tx), (ty, -tx)] if abs(signed_d) <= 1e-4 else ([(-ty, tx)] if signed_d > 0.0 else [(ty, -tx)])
+            chosen = _first_ok(v, vr, vhr, normals, (4.0, 7.0, 10.0, 14.0))
+        cur_gnd_vias = sum(1 for ov in doc.vias.values() if is_ground_net_name(ov.net_name))
+        if chosen is None and cur_gnd_vias < 4:
+            card_dirs = sorted(
+                [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)],
+                key=lambda d: Point(v.center_x + 12.0 * d[0], v.center_y + 12.0 * d[1]).distance(f_obs) if not f_obs.is_empty else 0.0,
+                reverse=True,
+            )
+            chosen = _first_ok(v, vr, vhr, card_dirs, (4.0, 8.0, 12.0))
         if chosen is not None:
-            patcher.delete_via(v.id)
-            patcher.add_via(chosen[0], chosen[1], net_name="GND", hole_diameter=v.hole_diameter, via_diameter=v.via_diameter, via_type=v.via_type or "NORMAL")
-            v.center_x, v.center_y = chosen
+            payload = dict(v.raw)
+            payload.setdefault("partitionId", "")
+            payload.setdefault("groupId", 0)
+            payload.setdefault("locked", False)
+            payload.setdefault("zIndex", 1)
+            payload.setdefault("netName", v.net_name or "GND")
+            payload.setdefault("ruleName", "default")
+            payload.setdefault("holeDiameter", round(v.hole_diameter, 4))
+            payload.setdefault("viaDiameter", round(v.via_diameter, 4))
+            payload.setdefault("viaType", str(v.via_type or "NORMAL").upper())
+            payload["centerX"], payload["centerY"] = round(chosen[0], 4), round(chosen[1], 4)
+            t_val = patcher._alloc_ticket()
+            patcher._pending_lines.append(patcher._format_record("VIA", v.id, t_val, payload))
+            v.center_x, v.center_y, v.ticket, v.raw = payload["centerX"], payload["centerY"], t_val, payload
+            if ("VIA", v.id) in doc.compacted_records:
+                doc.compacted_records[("VIA", v.id)].data = payload
+                doc.compacted_records[("VIA", v.id)].ticket = t_val
             nudged.append({"via_id": v.id, "to": list(chosen)})
-        elif bad_th:
-            # Redundant GND via trapped inside/beside a TH GND pad where TH pad already connects all layers
+        elif bad_th or cur_gnd_vias > 1:
             patcher.delete_via(v.id)
             doc.vias.pop(v.id, None)
             deleted.append(v.id)

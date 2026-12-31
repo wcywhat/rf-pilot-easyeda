@@ -128,7 +128,6 @@ def enlarge_sheet_border_to_fit(
             break
 
     dx = new_w - old_w
-    dy = new_h - old_h
 
     if frame_comp is not None:
         sch_patcher.update_component_attrs(
@@ -155,7 +154,7 @@ def enlarge_sheet_border_to_fit(
         # Shift TABLE & PART.BBOX inside the Drawing-Symbol SYMBOL block so titleblock moves with right edge
         sym_u = frame_comp.symbol_uuid
         if sym_u and hasattr(sch_patcher, "shift_drawing_symbol_geometry"):
-            sch_patcher.shift_drawing_symbol_geometry(sym_u, dx=dx, dy=(0.0 if is_neg_y else dy), new_w=new_w, new_h=new_h, is_neg_y=is_neg_y)
+            sch_patcher.shift_drawing_symbol_geometry(sym_u, dx=dx, dy=0.0, new_w=new_w, new_h=new_h, is_neg_y=is_neg_y)
 
     # Also enlarge any explicit outer sheet RECT on SCH_PAGE if present
     for p_uuid, pinfo in sdoc.pages.items():
@@ -702,6 +701,76 @@ def nudge_exclusive_pin_netflag_helper(
     return False
 
 
+def box_to_box_dist(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    return math.hypot(max(0.0, max(a[0] - b[2], b[0] - a[2])), max(0.0, max(a[1] - b[3], b[1] - a[3])))
+
+
+def box_to_wire_dist(box: tuple[float, float, float, float], segs: list[Any]) -> float:
+    x0, y0, x1, y1 = box
+    edges = ((x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0))
+    best = float("inf")
+    for s in segs:
+        if _seg_intersects_aabb(s.start_x, s.start_y, s.end_x, s.end_y, x0, y0, x1, y1):
+            return 0.0
+        for ex0, ey0, ex1, ey1 in edges:
+            d = _seg_seg_dist(s.start_x, s.start_y, s.end_x, s.end_y, ex0, ey0, ex1, ey1)
+            if d < best:
+                best = d
+    return best
+
+
+def is_closer_to_other_comp(
+    cbox: tuple[float, float, float, float],
+    own_cid: str,
+    tight_boxes: dict[str, tuple[float, float, float, float]],
+) -> bool:
+    own_b = tight_boxes.get(own_cid)
+    if own_b is None:
+        return False
+    lcx, lcy = 0.5 * (cbox[0] + cbox[2]), 0.5 * (cbox[1] + cbox[3])
+    own_ed = box_to_box_dist(cbox, own_b)
+    own_cd = math.hypot(lcx - 0.5 * (own_b[0] + own_b[2]), lcy - 0.5 * (own_b[1] + own_b[3]))
+    for ocid, ob in tight_boxes.items():
+        if ocid == own_cid:
+            continue
+        oed = box_to_box_dist(cbox, ob)
+        if oed < own_ed - 0.5:
+            return True
+        if abs(oed - own_ed) <= 0.5:
+            ocd = math.hypot(lcx - 0.5 * (ob[0] + ob[2]), lcy - 0.5 * (ob[1] + ob[3]))
+            if ocd < own_cd - 0.5:
+                return True
+    return False
+
+
+def resolve_attr_display_text(sch_doc: Any, pid: str, key: str, d_src: dict[str, Any]) -> str:
+    """Resolve visible display string for a schematic ATTR, including EasyEDA inherited `={...}` templates."""
+    vis = d_src.get("valueVisible")
+    if vis is False:
+        return ""
+    if key not in ("Designator", "Name", "Value", "NET") and vis is not True:
+        return ""
+    val = str(d_src.get("value") or "").strip()
+    if val and not (val.startswith("={") and val.endswith("}")):
+        return val
+    if (vis is True or (val.startswith("={") and val.endswith("}"))) and key in ("Name", "Value", "Designator") and pid in sch_doc.components:
+        comp = sch_doc.components[pid]
+        dmeta = sch_doc.device_meta.get(comp.device_uuid) or {}
+        dattrs = dmeta.get("attributes") if isinstance(dmeta.get("attributes"), dict) else {}
+        tpl = val if (val.startswith("={") and val.endswith("}")) else str(dattrs.get(key) or "").strip()
+        if tpl.startswith("={") and tpl.endswith("}"):
+            ref_k = tpl[2:-1].strip()
+            resolved = str(comp.attrs.get(ref_k) or dattrs.get(ref_k) or "").strip()
+            if resolved:
+                return resolved
+        elif tpl and not tpl.startswith("={"):
+            return tpl
+        if key == "Name":
+            return str(comp.attrs.get("Name") or comp.attrs.get("Value") or comp.attrs.get("Manufacturer Part") or dmeta.get("title") or "").strip()
+        return str(comp.attrs.get(key) or "").strip()
+    return ""
+
+
 def build_sch_label_candidates(
     sch_doc: Any,
     tb_entry: dict[str, Any],
@@ -710,65 +779,869 @@ def build_sch_label_candidates(
 ) -> list[tuple[float, float, float, str]]:
     """Generate `(x, y, rot, align)` placement candidates for wire NETs, component ATTRs, and NetFlag Names."""
     pid, key, text, fs = tb_entry["parent_id"], tb_entry["key"], tb_entry["text"], tb_entry["font_size"]
+    y_down = bool(obs.get("y_down", False))
     tw = text_w_fn(text, fs)
     th = fs * 1.15
     cands: list[tuple[float, float, float, str]] = []
     if key == "NET" and pid in sch_doc.wires:
+        cands_h: list[tuple[float, float, float, str]] = []
+        cands_v: list[tuple[float, float, float, str]] = []
         for seg in sch_doc.wires[pid].segments:
             dx_s, dy_s = seg.end_x - seg.start_x, seg.end_y - seg.start_y
             sl_s = max(math.hypot(dx_s, dy_s), 1.0)
             ux, uy, horiz = dx_s / sl_s, dy_s / sl_s, abs(dx_s) >= abs(dy_s)
             anchors = [(seg.start_x + t_val * dx_s, seg.start_y + t_val * dy_s) for t_val in (0.5, 0.25, 0.75, 0.0, 1.0)]
-            anchors += [(seg.start_x + ext * ux, seg.start_y + ext * uy) for ext in (-15.0, sl_s + 15.0, -30.0, sl_s + 30.0, -45.0, sl_s + 45.0)]
+            anchors += [(seg.start_x + ext * ux, seg.start_y + ext * uy) for ext in (0.0, -8.0, sl_s + 8.0)]
             for bx, by in anchors:
-                for off in (12.0, 15.0, 20.0, 25.0, 35.0, 50.0, 65.0):
+                mid_y = round(by + (0.5 * th if y_down else -0.5 * th), 2)
+                for off in (4.0, 6.0, 10.0, 12.0, 14.0, 18.0, 22.0):
                     if horiz:
                         lx = round(bx - 0.5 * tw, 2)
-                        cands.extend([
-                            (lx, round(by - off, 2), 0.0, "LEFT_BOTTOM"),
-                            (lx, round(by + off + fs, 2), 0.0, "LEFT_BOTTOM"),
-                            (lx, round(by + off, 2), 0.0, "LEFT_BOTTOM"),
-                            (lx, round(by - off - fs, 2), 0.0, "LEFT_BOTTOM"),
-                            (round(bx + off, 2), round(by - 0.5 * th, 2), 0.0, "LEFT_BOTTOM"),
-                            (round(bx - off - tw, 2), round(by - 0.5 * th, 2), 0.0, "LEFT_BOTTOM"),
-                            (round(bx + off, 2), round(by - 0.5 * tw, 2), 90.0, "LEFT_BOTTOM"),
-                        ])
+                        if y_down:
+                            # Explicitly probe BOTH sides: -off (above wire) & +off (below wire)
+                            cands_h.extend([
+                                (lx, round(by - off, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx, 2), round(by - off, 2), 0.0, "CENTER_BOTTOM"),
+                                (lx, round(by + off, 2), 0.0, "LEFT_TOP"),
+                                (round(bx, 2), round(by + off, 2), 0.0, "CENTER_TOP"),
+                                (lx, round(by + off + th, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx, 2), round(by + off + th, 2), 0.0, "CENTER_BOTTOM"),
+                                (lx, round(by - off - th, 2), 0.0, "LEFT_TOP"),
+                                (round(bx, 2), round(by - off - th, 2), 0.0, "CENTER_TOP"),
+                                (round(bx, 2), round(by - off, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx - tw, 2), round(by - off, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx, 2), round(by + off + th, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx - tw, 2), round(by + off + th, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx, 2), round(by + off, 2), 0.0, "LEFT_TOP"),
+                                (round(bx - tw, 2), round(by + off, 2), 0.0, "LEFT_TOP"),
+                                (round(bx + off, 2), mid_y, 0.0, "LEFT_BOTTOM"),
+                                (round(bx - off - tw, 2), mid_y, 0.0, "LEFT_BOTTOM"),
+                            ])
+                        else:
+                            cands_h.extend([
+                                (lx, round(by + off, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx, 2), round(by + off, 2), 0.0, "CENTER_BOTTOM"),
+                                (lx, round(by - off, 2), 0.0, "LEFT_TOP"),
+                                (round(bx, 2), round(by - off, 2), 0.0, "CENTER_TOP"),
+                                (lx, round(by - off - th, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx, 2), round(by - off - th, 2), 0.0, "CENTER_BOTTOM"),
+                                (lx, round(by + off + th, 2), 0.0, "LEFT_TOP"),
+                                (round(bx, 2), round(by + off + th, 2), 0.0, "CENTER_TOP"),
+                                (round(bx, 2), round(by + off, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx - tw, 2), round(by + off, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx, 2), round(by - off - th, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx - tw, 2), round(by - off - th, 2), 0.0, "LEFT_BOTTOM"),
+                                (round(bx, 2), round(by - off, 2), 0.0, "LEFT_TOP"),
+                                (round(bx - tw, 2), round(by - off, 2), 0.0, "LEFT_TOP"),
+                                (round(bx + off, 2), mid_y, 0.0, "LEFT_BOTTOM"),
+                                (round(bx - off - tw, 2), mid_y, 0.0, "LEFT_BOTTOM"),
+                            ])
+                        cands_v.append((round(bx + off + th, 2), round(by + (0.5 * tw if y_down else -0.5 * tw), 2), 90.0, "LEFT_BOTTOM"))
                     else:
-                        cands.extend([
-                            (round(bx + off, 2), round(by - 0.5 * th, 2), 0.0, "LEFT_BOTTOM"),
-                            (round(bx - off - tw, 2), round(by - 0.5 * th, 2), 0.0, "LEFT_BOTTOM"),
-                            (round(bx - 0.5 * tw, 2), round(by - off, 2), 0.0, "LEFT_BOTTOM"),
-                            (round(bx - 0.5 * tw, 2), round(by + off + th, 2), 0.0, "LEFT_BOTTOM"),
-                            (round(bx + off, 2), round(by - 0.5 * tw, 2), 90.0, "LEFT_BOTTOM"),
+                        lx = round(bx - 0.5 * tw, 2)
+                        cands_h.extend([
+                            (round(bx + off, 2), mid_y, 0.0, "LEFT_BOTTOM"),
+                            (round(bx - off - tw, 2), mid_y, 0.0, "LEFT_BOTTOM"),
+                            (round(bx + off, 2), round(by, 2), 0.0, "LEFT_BOTTOM"),
+                            (round(bx + off, 2), round(by, 2), 0.0, "LEFT_TOP"),
+                            (round(bx - off - tw, 2), round(by, 2), 0.0, "LEFT_BOTTOM"),
+                            (round(bx - off - tw, 2), round(by, 2), 0.0, "LEFT_TOP"),
+                            (lx, round(by - off, 2), 0.0, "LEFT_BOTTOM" if y_down else "LEFT_TOP"),
+                            (round(bx, 2), round(by - off, 2), 0.0, "CENTER_BOTTOM" if y_down else "CENTER_TOP"),
+                            (lx, round(by + off, 2), 0.0, "LEFT_TOP" if y_down else "LEFT_BOTTOM"),
+                            (round(bx, 2), round(by + off, 2), 0.0, "CENTER_TOP" if y_down else "CENTER_BOTTOM"),
+                            (round(bx - tw, 2), round(by - off, 2), 0.0, "LEFT_BOTTOM" if y_down else "LEFT_TOP"),
+                            (round(bx, 2), round(by - off, 2), 0.0, "LEFT_BOTTOM" if y_down else "LEFT_TOP"),
+                            (round(bx - tw, 2), round(by + off, 2), 0.0, "LEFT_TOP" if y_down else "LEFT_BOTTOM"),
+                            (round(bx, 2), round(by + off, 2), 0.0, "LEFT_TOP" if y_down else "LEFT_BOTTOM"),
                         ])
-    elif pid in obs["component_boxes"]:
-        cx0, cy0, cx1, cy1 = obs["component_boxes"][pid]
+                        cands_v.append((round(bx + off + th, 2), round(by + (0.5 * tw if y_down else -0.5 * tw), 2), 90.0, "LEFT_BOTTOM"))
+        cands.extend(cands_h)
+        cands.extend(cands_v)
+    elif pid in (obs.get("tight_component_boxes") or obs["component_boxes"]):
+        cbox_map = obs.get("tight_component_boxes") or obs["component_boxes"]
+        cx0, cy0, cx1, cy1 = cbox_map[pid]
         cx, cy = 0.5 * (cx0 + cx1), 0.5 * (cy0 + cy1)
-        for ring in (4.0, 10.0, 16.0, 24.0, 34.0, 48.0, 64.0, 80.0):
+        rot90_cands: list[tuple[float, float, float, str]] = []
+        y_mid_c = round(cy + (0.5 * th if y_down else -0.5 * th), 2)
+        for ring in (4.0, 8.0, 12.0, 16.0, 22.0):
+            # Strictly horizontal 0-deg outside -Y and +Y sides FIRST (y_down-aware LEFT_BOTTOM anchors)
+            y_neg = round(cy0 - ring, 2) if y_down else round(cy0 - ring - th, 2)
+            y_pos = round(cy1 + ring + th, 2) if y_down else round(cy1 + ring, 2)
             cands.extend([
-                (round(cx0 - ring - tw, 2), round(cy - 0.5 * th, 2), 0.0, "LEFT_BOTTOM"),
-                (round(cx1 + ring, 2), round(cy - 0.5 * th, 2), 0.0, "LEFT_BOTTOM"),
-                (round(cx - 0.5 * tw, 2), round(cy0 - ring - th, 2), 0.0, "LEFT_BOTTOM"),
-                (round(cx - 0.5 * tw, 2), round(cy1 + ring, 2), 0.0, "LEFT_BOTTOM"),
-                (round(cx0 - ring - tw, 2), round(cy0 - ring - th, 2), 0.0, "LEFT_BOTTOM"),
-                (round(cx1 + ring, 2), round(cy0 - ring - th, 2), 0.0, "LEFT_BOTTOM"),
-                (round(cx0 - ring - tw, 2), round(cy1 + ring, 2), 0.0, "LEFT_BOTTOM"),
-                (round(cx1 + ring, 2), round(cy1 + ring, 2), 0.0, "LEFT_BOTTOM"),
-                (round(cx1 + ring, 2), round(cy0, 2), 90.0, "LEFT_BOTTOM"),
-                (round(cx0 - ring, 2), round(cy0, 2), 90.0, "LEFT_BOTTOM"),
+                (round(cx - 0.5 * tw, 2), y_neg, 0.0, "LEFT_BOTTOM"),
+                (round(cx - 0.5 * tw, 2), y_pos, 0.0, "LEFT_BOTTOM"),
             ])
+            if ring <= 16.0:
+                for dx_s in (-8.0, 8.0):
+                    cands.extend([
+                        (round(cx - 0.5 * tw + dx_s, 2), y_neg, 0.0, "LEFT_BOTTOM"),
+                        (round(cx - 0.5 * tw + dx_s, 2), y_pos, 0.0, "LEFT_BOTTOM"),
+                    ])
+            cands.extend([
+                (round(cx0 - ring - tw, 2), y_mid_c, 0.0, "LEFT_BOTTOM"),
+                (round(cx1 + ring, 2), y_mid_c, 0.0, "LEFT_BOTTOM"),
+                (round(cx0 - ring - tw, 2), y_neg, 0.0, "LEFT_BOTTOM"),
+                (round(cx1 + ring, 2), y_neg, 0.0, "LEFT_BOTTOM"),
+                (round(cx0 - ring - tw, 2), y_pos, 0.0, "LEFT_BOTTOM"),
+                (round(cx1 + ring, 2), y_pos, 0.0, "LEFT_BOTTOM"),
+            ])
+            if ring <= 16.0:
+                y_r90 = round(cy + (0.5 * tw if y_down else -0.5 * tw), 2)
+                rot90_cands.extend([
+                    (round(cx1 + ring + th, 2), y_r90, 90.0, "LEFT_BOTTOM"),
+                    (round(cx0 - ring, 2), y_r90, 90.0, "LEFT_BOTTOM"),
+                ])
+        cands.extend(rot90_cands)
     elif pid in sch_doc.components and sch_doc.components[pid].is_net_flag:
         nf = sch_doc.components[pid]
-        for off in (10.0, 16.0, 22.0):
-            cands.extend([
-                (round(nf.x - off, 2), round(nf.y, 2), 0.0, "RIGHT_MIDDLE"),
-                (round(nf.x + off, 2), round(nf.y, 2), 0.0, "LEFT_MIDDLE"),
-                (round(nf.x, 2), round(nf.y - off, 2), 0.0, "CENTER_MIDDLE"),
-                (round(nf.x, 2), round(nf.y + off, 2), 0.0, "CENTER_MIDDLE"),
-                (round(nf.x - off, 2), round(nf.y - 10.0, 2), 0.0, "RIGHT_MIDDLE"),
-                (round(nf.x + off, 2), round(nf.y - 10.0, 2), 0.0, "LEFT_MIDDLE"),
+        tip_y, up_s, bar_box = netflag_bar_geometry(nf, text)
+        raw_cands: list[tuple[float, float, float, str]] = []
+        for vy in (8.0, 12.0, 16.0, 20.0, 24.0, 27.0):
+            raw_cands.extend([
+                (round(nf.x, 2), round(tip_y - up_s * vy, 2), 0.0, "CENTER_MIDDLE"),
+                (round(nf.x, 2), round(tip_y + up_s * vy, 2), 0.0, "CENTER_MIDDLE"),
+                (round(nf.x, 2), round(nf.y - up_s * vy, 2), 0.0, "CENTER_MIDDLE"),
+                (round(nf.x, 2), round(nf.y + up_s * vy, 2), 0.0, "CENTER_MIDDLE"),
             ])
+        for hx in (10.0, 14.0, 18.0, 22.0, 26.0):
+            raw_cands.extend([
+                (round(nf.x - hx, 2), round(tip_y, 2), 0.0, "RIGHT_MIDDLE"),
+                (round(nf.x + hx, 2), round(tip_y, 2), 0.0, "LEFT_MIDDLE"),
+                (round(nf.x - hx, 2), round(nf.y, 2), 0.0, "RIGHT_MIDDLE"),
+                (round(nf.x + hx, 2), round(nf.y, 2), 0.0, "LEFT_MIDDLE"),
+            ])
+        # Extra side clearance for 90/270-degree horizontally-oriented NetFlags
+        if abs(bar_box[2] - bar_box[0]) > 21.0:
+            raw_cands.extend([
+                (round(bar_box[2] + 6.0, 2), round(nf.y, 2), 0.0, "LEFT_MIDDLE"),
+                (round(bar_box[0] - 6.0, 2), round(nf.y, 2), 0.0, "RIGHT_MIDDLE"),
+            ])
+        for dx_c in (-6.0, 6.0, -8.0, 8.0):
+            raw_cands.extend([
+                (round(nf.x + dx_c, 2), round(tip_y + up_s * 8.0, 2), 0.0, "CENTER_MIDDLE"),
+                (round(nf.x + dx_c, 2), round(tip_y - up_s * 14.0, 2), 0.0, "CENTER_MIDDLE"),
+                (round(nf.x + dx_c, 2), round(nf.y - up_s * 12.0, 2), 0.0, "CENTER_MIDDLE"),
+            ])
+        for hx in (10.0, 15.0, 20.0):
+            for vy in (6.0, 12.0, 16.0):
+                raw_cands.extend([
+                    (round(nf.x - hx, 2), round(tip_y + up_s * vy, 2), 0.0, "RIGHT_MIDDLE"),
+                    (round(nf.x + hx, 2), round(tip_y + up_s * vy, 2), 0.0, "LEFT_MIDDLE"),
+                    (round(nf.x - hx, 2), round(nf.y - up_s * vy, 2), 0.0, "RIGHT_MIDDLE"),
+                    (round(nf.x + hx, 2), round(nf.y - up_s * vy, 2), 0.0, "LEFT_MIDDLE"),
+                ])
+        seen_nf_c: set[tuple[float, float, str]] = set()
+        for cx, cy, rot, calign in raw_cands:
+            if math.hypot(cx - nf.x, cy - tip_y) <= 28.0:
+                ck = (cx, cy, calign)
+                if ck not in seen_nf_c:
+                    seen_nf_c.add(ck)
+                    cands.append((cx, cy, rot, calign))
     return cands
+
+
+def netflag_bar_geometry(
+    nf_comp: Any,
+    net_hint: str = "",
+) -> tuple[float, float, tuple[float, float, float, float]]:
+    """Return `(tip_y, up_sign, self_bar_box)` for a NetFlag component (rotation- & Y-axis-aware)."""
+    is_gnd = is_ground_net_name(getattr(nf_comp, "global_net_name", "") or net_hint)
+    y_up = bool(getattr(nf_comp, "y_axis_up", False))
+    x0, y0 = float(nf_comp.x), float(nf_comp.y)
+    eff_y_down = (not y_up) and (y0 <= 0.0)
+    rot = round(float(getattr(nf_comp, "rotation", 0.0) or 0.0)) % 360
+    if rot == 0:
+        return _netflag_bar_geometry_xy(x0, y0, is_gnd, eff_y_down)
+    if rot == 180:
+        return _netflag_bar_geometry_xy(x0, y0, is_gnd, not eff_y_down)
+    local_dy = (1.0 if eff_y_down else -1.0) * (1.0 if is_gnd else -1.0)
+    rad = math.radians(rot if y_up else -rot)
+    dx_dir = -local_dy * math.sin(rad)
+    if bool(getattr(nf_comp, "is_mirror", False)):
+        dx_dir = -dx_dir
+    dy_dir = local_dy * math.cos(rad)
+    span = 19.0 if is_gnd else 10.0
+    hw = 10.0 if is_gnd else 8.5
+    if abs(dx_dir) > abs(dy_dir):
+        far_x = round(x0 + (1.0 if dx_dir >= 0.0 else -1.0) * span, 4)
+        bar_box = (min(x0, far_x) - 1.0, y0 - hw, max(x0, far_x) + 1.0, y0 + hw)
+        return y0, (-1.0 if eff_y_down else 1.0), bar_box
+    return _netflag_bar_geometry_xy(x0, y0, is_gnd, (dy_dir > 0.0) if is_gnd else (dy_dir < 0.0))
+
+
+def _netflag_bar_geometry_xy(
+    x0: float,
+    y0: float,
+    is_gnd: bool,
+    eff_y_down: bool,
+) -> tuple[float, float, tuple[float, float, float, float]]:
+    """Return `(tip_y, up_sign, self_bar_box)` for a NetFlag origin `(x0, y0)`."""
+    up_sign = -1.0 if eff_y_down else 1.0
+    stem_len = 10.0
+    if is_gnd:
+        tip_y = round(y0 - up_sign * stem_len, 4)
+        far_y = round(tip_y - up_sign * 8.0, 4)
+        bar_box = (x0 - 10.0, min(y0, far_y) - 1.0, x0 + 10.0, max(y0, far_y) + 1.0)
+    else:
+        tip_y = round(y0 + up_sign * stem_len, 4)
+        bar_box = (x0 - 8.5, min(y0, tip_y) - 0.5, x0 + 8.5, max(y0, tip_y) + 0.5)
+    return tip_y, up_sign, bar_box
+
+
+def _score_netflag_placement(
+    sch_doc: Any,
+    x0: float,
+    y0: float,
+    net_clean: str,
+    is_gnd: bool,
+    eff_y_down: bool,
+    preferred_dir: str = "auto",
+    page_uuid: str | None = None,
+    *,
+    obs: dict[str, Any] | None = None,
+    exclude_nf_id: str = "",
+    extra_wire_segs: list[tuple[float, float, float, float]] = (),
+) -> tuple[float, float, float, str, tuple[float, float, float, float]]:
+    """Score candidate NetFlag `Name` text placements against 2D schematic obstacles."""
+    from .sch_label_layout import _box_inside, _boxes_overlap, _text_bbox, build_sch_obstacle_map
+
+    obs_map = obs if obs is not None else build_sch_obstacle_map(sch_doc, page_uuid=page_uuid)
+    tip_y, up_sign, self_bar_box = _netflag_bar_geometry_xy(x0, y0, is_gnd, eff_y_down)
+    far_gnd_y = round(tip_y - up_sign * 8.0, 4) if is_gnd else y0
+    top_anchor = y0 if is_gnd else tip_y
+    bot_anchor = far_gnd_y if is_gnd else y0
+
+    pref = str(preferred_dir or "auto").strip().lower()
+    if pref == "left":
+        dir_order = ("left", "top", "bottom", "right")
+    elif pref == "right":
+        dir_order = ("right", "top", "bottom", "left")
+    elif pref == "top":
+        dir_order = ("top", "left", "right", "bottom")
+    elif pref == "bottom":
+        dir_order = ("bottom", "left", "right", "top")
+    else:
+        dir_order = ("bottom", "right", "left", "top") if is_gnd else ("top", "right", "left", "bottom")
+
+    hx_min = 12.0 if is_gnd else 10.0
+    side_y0 = y0 if is_gnd else tip_y
+    cands: list[tuple[float, float, str, int, int]] = []
+    for d_idx, dname in enumerate(dir_order):
+        if dname == "left":
+            pts_d = [
+                (x0 - hx_min, side_y0, "RIGHT_MIDDLE"),
+                (x0 - (hx_min + 4.0), side_y0, "RIGHT_MIDDLE"),
+                (x0 - (hx_min + 2.0), side_y0 + up_sign * 6.0, "RIGHT_MIDDLE"),
+                (x0 - (hx_min + 2.0), side_y0 - up_sign * 8.0, "RIGHT_MIDDLE"),
+                (x0 - (hx_min + 8.0), side_y0, "RIGHT_MIDDLE"),
+                (x0 - (hx_min + 2.0), top_anchor + up_sign * 10.0, "RIGHT_MIDDLE"),
+                (x0 - (hx_min + 2.0), bot_anchor - up_sign * 12.0, "RIGHT_MIDDLE"),
+                (x0 - (hx_min + 12.0), side_y0, "RIGHT_MIDDLE"),
+            ]
+        elif dname == "right":
+            pts_d = [
+                (x0 + hx_min, side_y0, "LEFT_MIDDLE"),
+                (x0 + (hx_min + 4.0), side_y0, "LEFT_MIDDLE"),
+                (x0 + (hx_min + 2.0), side_y0 + up_sign * 6.0, "LEFT_MIDDLE"),
+                (x0 + (hx_min + 2.0), side_y0 - up_sign * 8.0, "LEFT_MIDDLE"),
+                (x0 + (hx_min + 8.0), side_y0, "LEFT_MIDDLE"),
+                (x0 + (hx_min + 2.0), top_anchor + up_sign * 10.0, "LEFT_MIDDLE"),
+                (x0 + (hx_min + 2.0), bot_anchor - up_sign * 12.0, "LEFT_MIDDLE"),
+                (x0 + (hx_min + 12.0), side_y0, "LEFT_MIDDLE"),
+            ]
+        elif dname == "top":
+            pts_d = [
+                (x0, top_anchor + up_sign * off, "CENTER_MIDDLE")
+                for off in (8.0, 12.0, 16.0, 20.0, 24.0, 28.0)
+            ] + [
+                (x0 - 6.0, top_anchor + up_sign * 8.0, "CENTER_MIDDLE"),
+                (x0 + 6.0, top_anchor + up_sign * 8.0, "CENTER_MIDDLE"),
+                (x0 - 8.0, top_anchor + up_sign * 8.0, "CENTER_MIDDLE"),
+                (x0 + 8.0, top_anchor + up_sign * 8.0, "CENTER_MIDDLE"),
+                (x0 - 12.0, top_anchor + up_sign * 10.0, "RIGHT_MIDDLE"),
+                (x0 + 12.0, top_anchor + up_sign * 10.0, "LEFT_MIDDLE"),
+                (x0 - 12.0, top_anchor + up_sign * 16.0, "RIGHT_MIDDLE"),
+                (x0 + 12.0, top_anchor + up_sign * 16.0, "LEFT_MIDDLE"),
+                (x0 + 8.0, top_anchor + up_sign * 26.0, "LEFT_MIDDLE"),
+                (x0 - 8.0, top_anchor + up_sign * 26.0, "RIGHT_MIDDLE"),
+                (x0 + 8.0, top_anchor + up_sign * 30.0, "LEFT_MIDDLE"),
+                (x0 - 8.0, top_anchor + up_sign * 30.0, "RIGHT_MIDDLE"),
+            ]
+        else:  # "bottom"
+            offs_b = (9.0, 12.0, 16.0, 20.0, 24.0, 28.0) if is_gnd else (10.0, 14.0, 18.0, 20.0, 24.0, 28.0)
+            pts_d = [
+                (x0, bot_anchor - up_sign * off, "CENTER_MIDDLE")
+                for off in offs_b
+            ] + [
+                (x0 - 6.0, bot_anchor - up_sign * offs_b[0], "CENTER_MIDDLE"),
+                (x0 + 6.0, bot_anchor - up_sign * offs_b[0], "CENTER_MIDDLE"),
+                (x0 - 12.0, bot_anchor - up_sign * 12.0, "RIGHT_MIDDLE"),
+                (x0 + 12.0, bot_anchor - up_sign * 12.0, "LEFT_MIDDLE"),
+                (x0 - 12.0, bot_anchor - up_sign * 16.0, "RIGHT_MIDDLE"),
+                (x0 + 12.0, bot_anchor - up_sign * 16.0, "LEFT_MIDDLE"),
+            ]
+        for o_idx, (cx, cy, calign) in enumerate(pts_d):
+            cands.append((round(cx, 4), round(cy, 4), calign, d_idx, o_idx))
+
+    sx0, sy0, sx1, sy1 = obs_map["sheet_bounds"]
+    tb_boxes = obs_map["title_block_boxes"]
+    frame_boxes = obs_map.get("frame_boxes") or ()
+    comp_boxes = list(obs_map["component_boxes"].values())
+    pin_boxes = [pb for _c, _p, pb in obs_map["pin_boxes"]]
+    nf_boxes = [nb for nfcid, nb in obs_map["netflag_boxes"] if not exclude_nf_id or nfcid != exclude_nf_id]
+    net_u = net_clean.strip().upper()
+    same_net_touching_wids: set[str] = set()
+    for wid_s, wx0_s, wy0_s, wx1_s, wy1_s in (obs_map.get("wire_segs") or ()):
+        if math.hypot(wx0_s - x0, wy0_s - y0) <= 1.5 or math.hypot(wx1_s - x0, wy1_s - y0) <= 1.5:
+            wg_t = sch_doc.wires.get(wid_s)
+            if wg_t is not None and (wg_t.net_name or wg_t.resolved_net or "").strip().upper() == net_u:
+                same_net_touching_wids.add(wid_s)
+    other_texts = [
+        t["bbox"] for t in obs_map["text_boxes"]
+        if not (exclude_nf_id and t["parent_id"] == exclude_nf_id and t["key"] == "Name")
+        and not (t["key"] == "NET" and t["parent_id"] in same_net_touching_wids and t["text"].strip().upper() == net_u)
+    ]
+    wire_boxes_tight = [
+        (min(wx0, wx1), min(wy0, wy1), max(wx0, wx1), max(wy0, wy1))
+        for _wid, wx0, wy0, wx1, wy1 in (obs_map.get("wire_segs") or ())
+    ]
+    foreign_wire_segs: list[tuple[float, float, float, float]] = [
+        (wx0, wy0, wx1, wy1)
+        for _wid, wx0, wy0, wx1, wy1 in (obs_map.get("wire_segs") or ())
+        if _pt_seg_dist(x0, y0, wx0, wy0, wx1, wy1) > 1.5
+    ]
+    for wx0, wy0, wx1, wy1 in extra_wire_segs:
+        wire_boxes_tight.append((min(wx0, wx1), min(wy0, wy1), max(wx0, wx1), max(wy0, wy1)))
+        if _pt_seg_dist(x0, y0, wx0, wy0, wx1, wy1) > 1.5:
+            foreign_wire_segs.append((wx0, wy0, wx1, wy1))
+
+    best_key: tuple[float, int, int, float] | None = None
+    best_res: tuple[float, float, float, str, tuple[float, float, float, float]] | None = None
+    for cx, cy, calign, d_idx, o_idx in cands:
+        tb = _text_bbox(cx, cy, net_clean, font_size=10.0, rotation=0.0, align=calign, y_down=eff_y_down)
+        pen = 0.0
+        if not _box_inside(tb, (sx0, sy0, sx1, sy1), margin=10.0):
+            pen += 10000.0
+        for tbb in tb_boxes:
+            if _boxes_overlap(tb, tbb, pad=1.5):
+                pen += 10000.0
+        if _boxes_overlap(tb, self_bar_box, pad=0.5):
+            pen += 5000.0
+        for cbox in comp_boxes:
+            if _boxes_overlap(tb, cbox, pad=0.6):
+                pen += 1000.0
+        for pbox in pin_boxes:
+            if _boxes_overlap(tb, pbox, pad=1.0):
+                pen += 1000.0
+        for nfbox in nf_boxes:
+            if _boxes_overlap(tb, nfbox, pad=1.0):
+                pen += 1000.0
+        for otb in other_texts:
+            if _boxes_overlap(tb, otb, pad=1.5):
+                pen += 1000.0
+        for wbox in wire_boxes_tight:
+            if _boxes_overlap(tb, wbox, pad=1.5):
+                pen += 800.0
+        tcx, tcy = 0.5 * (tb[0] + tb[2]), 0.5 * (tb[1] + tb[3])
+        if any(_segs_intersect(x0, tip_y, tcx, tcy, fx0, fy0, fx1, fy1) for fx0, fy0, fx1, fy1 in foreign_wire_segs):
+            pen += 1500.0
+        for fb in frame_boxes:
+            if fb[0] <= x0 <= fb[2] and fb[1] <= y0 <= fb[3]:
+                is_sub_frame = (fb[2] - fb[0]) < 0.72 * (sx1 - sx0)
+                if is_sub_frame:
+                    if not (fb[0] + 10.0 <= cx <= fb[2] - 10.0 and fb[1] + 35.0 <= cy <= fb[3] - 35.0):
+                        pen += 600.0
+                    elif not _box_inside(tb, (fb[0] - 4.0, fb[1] + 24.0, fb[2] + 4.0, fb[3] - 42.0)):
+                        pen += 600.0
+                elif not _box_inside(tb, (fb[0] + 6.0, fb[1] + 6.0, fb[2] - 6.0, fb[3] - 30.0)):
+                    pen += 600.0
+            elif _boxes_overlap(tb, fb, pad=1.0):
+                pen += 600.0
+        dist = math.hypot(cx - x0, cy - tip_y)
+        k_val = (pen, d_idx, o_idx, dist)
+        if best_key is None or k_val < best_key:
+            best_key = k_val
+            best_res = (pen, cx, cy, calign, tb)
+            if pen == 0.0 and d_idx == 0 and o_idx == 0:
+                break
+    assert best_res is not None
+    return best_res
+
+
+def choose_collision_free_netflag_placement(
+    sch_doc: Any,
+    x0: float,
+    y0: float,
+    net_clean: str,
+    is_gnd: bool,
+    eff_y_down: bool,
+    preferred_dir: str = "auto",
+    page_uuid: str | None = None,
+    *,
+    obs: dict[str, Any] | None = None,
+    exclude_nf_id: str = "",
+) -> tuple[float, float, str]:
+    """Pick `(lbl_x, lbl_y, lbl_align)` for a NetFlag `Name` ATTR with minimal/zero 2D collision."""
+    _pen, cx, cy, calign, _tb = _score_netflag_placement(
+        sch_doc, x0, y0, net_clean, is_gnd, eff_y_down,
+        preferred_dir=preferred_dir, page_uuid=page_uuid, obs=obs, exclude_nf_id=exclude_nf_id,
+    )
+    return (cx, cy, calign)
+
+
+def _seg_intersects_aabb(
+    ax: float, ay: float, bx: float, by: float,
+    x0: float, y0: float, x1: float, y1: float,
+    pad: float = 0.0,
+) -> bool:
+    rx0, ry0, rx1, ry1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
+    if max(ax, bx) < rx0 or min(ax, bx) > rx1 or max(ay, by) < ry0 or min(ay, by) > ry1:
+        return False
+    dx, dy = bx - ax, by - ay
+    tmin, tmax = 0.0, 1.0
+    for p_v, q_v in ((-dx, ax - rx0), (dx, rx1 - ax), (-dy, ay - ry0), (dy, ry1 - ay)):
+        if abs(p_v) < 1e-12:
+            if q_v < 0.0:
+                return False
+        else:
+            t_v = q_v / p_v
+            if p_v < 0.0:
+                if t_v > tmax:
+                    return False
+                if t_v > tmin:
+                    tmin = t_v
+            else:
+                if t_v < tmin:
+                    return False
+                if t_v < tmax:
+                    tmax = t_v
+    return tmin <= tmax
+
+
+def _pt_seg_dist(qx: float, qy: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 < 1e-9:
+        return math.hypot(qx - ax, qy - ay)
+    t = max(0.0, min(1.0, ((qx - ax) * dx + (qy - ay) * dy) / l2))
+    return math.hypot(qx - (ax + t * dx), qy - (ay + t * dy))
+
+
+def _segs_intersect(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> bool:
+    def _ccw(p1x: float, p1y: float, p2x: float, p2y: float, p3x: float, p3y: float) -> float:
+        return (p3y - p1y) * (p2x - p1x) - (p2y - p1y) * (p3x - p1x)
+
+    d1, d2 = _ccw(cx, cy, dx, dy, ax, ay), _ccw(cx, cy, dx, dy, bx, by)
+    d3, d4 = _ccw(ax, ay, bx, by, cx, cy), _ccw(ax, ay, bx, by, dx, dy)
+    if ((d1 > 1e-7 and d2 < -1e-7) or (d1 < -1e-7 and d2 > 1e-7)) and (
+        (d3 > 1e-7 and d4 < -1e-7) or (d3 < -1e-7 and d4 > 1e-7)
+    ):
+        return True
+    return (
+        _pt_seg_dist(ax, ay, cx, cy, dx, dy) < 1e-5
+        or _pt_seg_dist(bx, by, cx, cy, dx, dy) < 1e-5
+        or _pt_seg_dist(cx, cy, ax, ay, bx, by) < 1e-5
+        or _pt_seg_dist(dx, dy, ax, ay, bx, by) < 1e-5
+    )
+
+
+def _seg_seg_dist(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> float:
+    if _segs_intersect(ax, ay, bx, by, cx, cy, dx, dy):
+        return 0.0
+    return min(
+        _pt_seg_dist(ax, ay, cx, cy, dx, dy),
+        _pt_seg_dist(bx, by, cx, cy, dx, dy),
+        _pt_seg_dist(cx, cy, ax, ay, bx, by),
+        _pt_seg_dist(dx, dy, ax, ay, bx, by),
+    )
+
+
+def _component_world_body_box(sch_doc: Any, comp: Any) -> tuple[float, float, float, float] | None:
+    sbb = (getattr(sch_doc, "symbol_body_bboxes", None) or {}).get(comp.symbol_uuid)
+    if sbb is not None:
+        rad = math.radians(comp.rotation if comp.y_axis_up else -comp.rotation)
+        ca, sa = math.cos(rad), math.sin(rad)
+        pts_b = [
+            (
+                comp.x + (-(lx * ca - ly * sa) if comp.is_mirror else (lx * ca - ly * sa)),
+                comp.y + (lx * sa + ly * ca),
+            )
+            for lx, ly in ((sbb[0], sbb[1]), (sbb[2], sbb[1]), (sbb[2], sbb[3]), (sbb[0], sbb[3]))
+        ]
+        return (min(p[0] for p in pts_b), min(p[1] for p in pts_b), max(p[0] for p in pts_b), max(p[1] for p in pts_b))
+    tips = list(sch_doc.get_component_pin_tips(comp.id).values())
+    if not tips:
+        return None
+    xs = [comp.x] + [pt[0] for pt in tips]
+    ys = [comp.y] + [pt[1] for pt in tips]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    if x1 - x0 < 6.0:
+        x0, x1 = x0 - 3.0, x1 + 3.0
+    if y1 - y0 < 6.0:
+        y0, y1 = y0 - 3.0, y1 + 3.0
+    return (x0, y0, x1, y1)
+
+
+def pick_clean_stub_path(
+    sch_doc: Any,
+    px: float,
+    py: float,
+    out_dx: float,
+    out_dy: float,
+    exclude_comp_id: str,
+    exclude_pin_id: str,
+    page_uuid: str,
+    *,
+    net_name: str = "",
+    allow_l_stub: bool = True,
+) -> list[tuple[float, float]] | None:
+    """Choose a collision-free straight or 1-bend L-stub path from `(px, py)` clear of wires, bodies, NetFlags & labels."""
+    from ..eprj3.sch_parser import transform_symbol_pin
+    from .sch_label_layout import _box_inside, _boxes_overlap, build_sch_obstacle_map
+
+    other_pins: list[tuple[float, float]] = []
+    other_body_boxes: list[tuple[float, float, float, float]] = []
+    own_body_box: tuple[float, float, float, float] | None = None
+
+    for c in sch_doc.components.values():
+        if c.is_drawing_frame:
+            continue
+        if page_uuid and c.page_uuid and c.page_uuid != page_uuid:
+            continue
+        sym_pins = sch_doc.get_symbol_pins_for_component(c)
+        if sym_pins:
+            for pin in sym_pins.values():
+                if c.id == exclude_comp_id and pin.pin_id == exclude_pin_id:
+                    continue
+                ox, oy = transform_symbol_pin(pin, c.x, c.y, c.rotation, c.is_mirror, y_axis_up=c.y_axis_up)
+                other_pins.append((ox, oy))
+        elif c.is_net_flag and c.id != exclude_comp_id:
+            other_pins.append((c.x, c.y))
+        if not c.is_net_flag:
+            bb = _component_world_body_box(sch_doc, c)
+            if bb is not None:
+                if c.id == exclude_comp_id:
+                    own_body_box = bb
+                else:
+                    other_body_boxes.append(bb)
+
+    other_segs = [
+        seg
+        for wg in sch_doc.wires.values()
+        if not page_uuid or not wg.page_uuid or wg.page_uuid == page_uuid
+        for seg in wg.segments
+    ]
+
+    tclean = str(net_name or "").strip()
+    check_nf = bool(tclean and not tclean.startswith("$"))
+    obs_map = build_sch_obstacle_map(sch_doc, page_uuid=page_uuid) if check_nf else None
+    pinfo_pg = sch_doc.pages.get(page_uuid) if page_uuid else None
+    c_rec = pinfo_pg.compacted_records.get(("CANVAS", "CANVAS")) if pinfo_pg else None
+    page_y_up = bool(c_rec and isinstance(c_rec.data, dict) and str(c_rec.data.get("yAxisDirection") or "").strip().lower() == "up")
+    is_gnd = is_ground_net_name(tclean) if check_nf else False
+
+    def _snap5(val: float) -> float:
+        return round(round(val / 5.0) * 5.0, 4)
+
+    def _ortho_step(ax: float, ay: float, dx: float, dy: float, dist: float) -> tuple[float, float]:
+        """Compute exact post-`add_wire` snapped endpoint keeping orthogonal axis aligned with `(ax, ay)`."""
+        if abs(dy) <= 1e-4:
+            return (_snap5(ax + dx * dist), round(ay, 4))
+        if abs(dx) <= 1e-4:
+            return (round(ax, 4), _snap5(ay + dy * dist))
+        return (_snap5(ax + dx * dist), _snap5(ay + dy * dist))
+
+    def _is_polyline_clean(
+        pts: list[tuple[float, float]], *, min_clr: float = 5.0, allow_perp_cross: bool = False
+    ) -> tuple[bool, int]:
+        if len(pts) < 2 or math.hypot(pts[-1][0] - px, pts[-1][1] - py) < 4.5:
+            return False, 0
+        cross_cnt = 0
+        for si in range(len(pts) - 1):
+            ax, ay = pts[si]
+            bx, by = pts[si + 1]
+            if math.hypot(bx - ax, by - ay) < 4.5:
+                return False, 0
+            if any(_pt_seg_dist(ox, oy, ax, ay, bx, by) < min_clr for ox, oy in other_pins):
+                return False, 0
+            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+            for bx0, by0, bx1, by1 in other_body_boxes:
+                if si == 0 and (bx0 - 1.5 <= px <= bx1 + 1.5 and by0 - 1.5 <= py <= by1 + 1.5):
+                    if (bx0 <= bx <= bx1 and by0 <= by <= by1) or (bx0 <= mx <= bx1 and by0 <= my <= by1):
+                        return False, 0
+                elif _seg_intersects_aabb(ax, ay, bx, by, bx0, by0, bx1, by1, pad=1.5):
+                    return False, 0
+            if check_nf and own_body_box is not None and (own_body_box[2] - own_body_box[0]) > 6.0 and (own_body_box[3] - own_body_box[1]) > 6.0:
+                ob0, ob1, ob2, ob3 = own_body_box[0] + 2.0, own_body_box[1] + 2.0, own_body_box[2] - 2.0, own_body_box[3] - 2.0
+                if not (ob0 <= px <= ob2 and ob1 <= py <= ob3):
+                    tx0 = ax + (0.25 * (bx - ax) if si == 0 else 0.0)
+                    ty0 = ay + (0.25 * (by - ay) if si == 0 else 0.0)
+                    if _seg_intersects_aabb(tx0, ty0, bx, by, ob0, ob1, ob2, ob3):
+                        return False, 0
+            seg_horiz = abs(by - ay) <= 1e-3 and abs(bx - ax) > 1e-3
+            seg_vert = abs(bx - ax) <= 1e-3 and abs(by - ay) > 1e-3
+            for seg in other_segs:
+                touches_origin = (si == 0) and _pt_seg_dist(px, py, seg.start_x, seg.start_y, seg.end_x, seg.end_y) <= 0.6
+                if touches_origin:
+                    if _pt_seg_dist(bx, by, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < min_clr:
+                        return False, 0
+                    if _pt_seg_dist(mx, my, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < 0.5 * min_clr:
+                        return False, 0
+                    continue
+                if _seg_seg_dist(ax, ay, bx, by, seg.start_x, seg.start_y, seg.end_x, seg.end_y) >= min_clr:
+                    continue
+                if not allow_perp_cross:
+                    return False, 0
+                o_horiz = abs(seg.end_y - seg.start_y) <= 1e-3 and abs(seg.end_x - seg.start_x) > 1e-3
+                o_vert = abs(seg.end_x - seg.start_x) <= 1e-3 and abs(seg.end_y - seg.start_y) > 1e-3
+                if not ((seg_vert and o_horiz) or (seg_horiz and o_vert)):
+                    return False, 0
+                # Endpoints/bends of stub MUST stay strictly clear of foreign wire (pure interior X-crossing only!)
+                if _pt_seg_dist(bx, by, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < min_clr:
+                    return False, 0
+                if si > 0 and _pt_seg_dist(ax, ay, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < min_clr:
+                    return False, 0
+                ix, iy = (ax, seg.start_y) if seg_vert else (seg.start_x, ay)
+                if (
+                    min(math.hypot(ix - seg.start_x, iy - seg.start_y), math.hypot(ix - seg.end_x, iy - seg.end_y)) < 4.0
+                    or math.hypot(ix - bx, iy - by) < 4.0
+                    or (si > 0 and math.hypot(ix - ax, iy - ay) < 4.0)
+                ):
+                    return False, 0
+                cross_cnt += 1
+        if obs_map is not None:
+            sb = obs_map["sheet_bounds"]
+            for p_x, p_y in pts[1:]:
+                if not (sb[0] + 10.0 <= p_x <= sb[2] - 10.0 and sb[1] + 10.0 <= p_y <= sb[3] - 10.0):
+                    return False, 0
+                if any(tb[0] <= p_x <= tb[2] and tb[1] <= p_y <= tb[3] for tb in obs_map["title_block_boxes"]):
+                    return False, 0
+        return True, cross_cnt
+
+    def _netflag_endpoint_penalty(pts: list[tuple[float, float]]) -> tuple[float, float]:
+        assert obs_map is not None
+        ex, ey = pts[-1]
+        prev_x, prev_y = pts[-2]
+        eff_y_down = (not page_y_up) and (ey <= 0.0)
+        tip_y, up_sign, self_bar_box = _netflag_bar_geometry_xy(ex, ey, is_gnd, eff_y_down)
+        far_y = round(tip_y - up_sign * 8.0, 4) if is_gnd else tip_y
+        nf_body = (ex - 10.0, min(ey, far_y) - 2.0, ex + 10.0, max(ey, far_y) + 2.0)
+        hw_bar = 10.0 if is_gnd else 8.0
+
+        body_pen = 0.0
+        sb = obs_map["sheet_bounds"]
+        if not _box_inside(nf_body, sb, margin=10.0):
+            body_pen += 10000.0
+        for tbb in obs_map["title_block_boxes"]:
+            if _boxes_overlap(nf_body, tbb, pad=2.0):
+                body_pen += 10000.0
+        for obb in other_body_boxes:
+            if _boxes_overlap(nf_body, obb, pad=3.0):
+                body_pen += 5000.0
+        if own_body_box is not None and _boxes_overlap(nf_body, own_body_box, pad=2.0):
+            body_pen += 5000.0
+        for ox, oy in other_pins:
+            if nf_body[0] - 4.0 <= ox <= nf_body[2] + 4.0 and nf_body[1] - 4.0 <= oy <= nf_body[3] + 4.0:
+                body_pen += 5000.0
+        for _nfcid, nfb in obs_map["netflag_boxes"]:
+            if _boxes_overlap(nf_body, nfb, pad=2.0):
+                body_pen += 5000.0
+        for t_ent in obs_map["text_boxes"]:
+            if _boxes_overlap(nf_body, t_ent["bbox"], pad=1.0):
+                body_pen += 4000.0
+        for seg in other_segs:
+            if min(math.hypot(seg.start_x - ex, seg.start_y - ey), math.hypot(seg.end_x - ex, seg.end_y - ey)) <= 0.6:
+                continue
+            stem_d = _seg_seg_dist(ex, ey, ex, far_y, seg.start_x, seg.start_y, seg.end_x, seg.end_y)
+            bar_d = _seg_seg_dist(ex - hw_bar, tip_y, ex + hw_bar, tip_y, seg.start_x, seg.start_y, seg.end_x, seg.end_y)
+            if stem_d < 4.0 or bar_d < 4.0 or _seg_intersects_aabb(seg.start_x, seg.start_y, seg.end_x, seg.end_y, self_bar_box[0], self_bar_box[1], self_bar_box[2], self_bar_box[3], pad=4.0):
+                body_pen += 5000.0
+            elif stem_d < 5.5 or bar_d < 5.5:
+                body_pen += 200.0
+        # Avoid folding the NetFlag stem right back onto the incoming vertical stub wire
+        stem_dy = tip_y - ey
+        if abs(prev_x - ex) < 1.0 and (prev_y - ey) * stem_dy > 0.0:
+            body_pen += 500.0
+        for si in range(len(pts) - 2):
+            sx_a, sy_a = pts[si]
+            sx_b, sy_b = pts[si + 1]
+            if _seg_intersects_aabb(sx_a, sy_a, sx_b, sy_b, self_bar_box[0], self_bar_box[1], self_bar_box[2], self_bar_box[3], pad=1.0):
+                body_pen += 3000.0
+
+        sdx, sdy = ex - prev_x, ey - prev_y
+        if abs(sdx) >= abs(sdy) and sdx < -1.0:
+            ldir = "left"
+        elif abs(sdx) >= abs(sdy) and sdx > 1.0:
+            ldir = "right"
+        else:
+            ldir = "auto"
+        stub_segs = [(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) for i in range(len(pts) - 1)]
+        lbl_pen, _lx, _ly, _lal, _ltb = _score_netflag_placement(
+            sch_doc, ex, ey, tclean, is_gnd, eff_y_down,
+            preferred_dir=ldir, page_uuid=page_uuid, obs=obs_map, extra_wire_segs=stub_segs,
+        )
+        return body_pen, lbl_pen
+
+    perp_dirs = [(0.0, 1.0), (0.0, -1.0)] if abs(out_dx) >= abs(out_dy) else [(1.0, 0.0), (-1.0, 0.0)]
+    is_ic = len(sch_doc.get_component_pin_tips(exclude_comp_id)) >= 3
+    pref_len = 35.0 if is_ic else 20.0
+
+    if not check_nf:
+        stub_lens = (35.0, 30.0, 20.0, 14.0, 10.0) if is_ic else (20.0, 14.0, 10.0)
+        fwd_cands = [[(px, py), _ortho_step(px, py, out_dx, out_dy, ln)] for ln in stub_lens]
+        perp_cands = [
+            [(px, py), _ortho_step(px, py, dx, dy, ln)]
+            for ln in (15.0, 10.0, 6.0)
+            for dx, dy in perp_dirs
+        ]
+        back_cands = [[(px, py), _ortho_step(px, py, -out_dx, -out_dy, ln)] for ln in (12.0, 8.0)]
+        fwd_clear = any(_is_polyline_clean(c, min_clr=5.0)[0] for c in fwd_cands[:3])
+        ordered = (fwd_cands + perp_cands + back_cands) if fwd_clear else (perp_cands + fwd_cands + back_cands)
+        for min_clr in (5.0, 3.5):
+            for cand in ordered:
+                if _is_polyline_clean(cand, min_clr=min_clr)[0]:
+                    return cand
+        return None
+
+    # Build scored straight + 1-bend L-stub candidates for NetFlag placement
+    scored_cands: list[tuple[list[tuple[float, float]], float]] = []
+    fwd_lens = (35.0, 30.0, 25.0, 20.0, 15.0, 40.0, 45.0, 50.0, 55.0, 60.0, 70.0) if is_ic else (20.0, 25.0, 15.0, 30.0, 40.0, 45.0, 50.0, 55.0, 60.0, 70.0)
+    for ln in fwd_lens:
+        scored_cands.append(([(px, py), _ortho_step(px, py, out_dx, out_dy, ln)], 0.0 + 0.15 * abs(ln - pref_len)))
+    for ln in (15.0, 20.0, 25.0, 35.0, 45.0, 60.0):
+        for dx, dy in perp_dirs:
+            scored_cands.append(([(px, py), _ortho_step(px, py, dx, dy, ln)], 12.0 + 0.15 * ln))
+    if allow_l_stub:
+        # Family A: short outward step, then perpendicular into open whitespace
+        for l1 in (5.0, 10.0, 15.0, 20.0):
+            mid = _ortho_step(px, py, out_dx, out_dy, l1)
+            for dx, dy in perp_dirs:
+                for l2 in (15.0, 20.0, 25.0, 35.0, 45.0, 60.0):
+                    end = _ortho_step(mid[0], mid[1], dx, dy, l2)
+                    scored_cands.append(([(px, py), mid, end], 24.0 + 0.15 * (l1 + l2)))
+        # Family B: perpendicular escape first (e.g. around tight resistor above pin), then outward/away
+        for dx, dy in perp_dirs:
+            for l1 in (15.0, 20.0, 25.0, 35.0, 45.0, 60.0):
+                mid = _ortho_step(px, py, dx, dy, l1)
+                for d2x, d2y in ((out_dx, out_dy), (-out_dx, -out_dy)):
+                    for l2 in (15.0, 20.0, 25.0, 35.0, 45.0, 60.0):
+                        end = _ortho_step(mid[0], mid[1], d2x, d2y, l2)
+                        scored_cands.append(([(px, py), mid, end], 26.0 + 0.15 * (l1 + l2)))
+    for ln in (15.0, 20.0, 25.0, 10.0):
+        scored_cands.append(([(px, py), _ortho_step(px, py, -out_dx, -out_dy, ln)], 40.0 + 0.15 * ln))
+
+    best_noncross_score: tuple[float, float] | None = None
+    best_noncross_path: list[tuple[float, float]] | None = None
+    best_noncross_body_pen = float("inf")
+    for min_clr in (5.0, 3.5):
+        best_score: tuple[float, float] | None = None
+        best_path: list[tuple[float, float]] | None = None
+        best_bpen = float("inf")
+        for cand_pts, geom_cost in scored_cands:
+            ok_c, _ = _is_polyline_clean(cand_pts, min_clr=min_clr, allow_perp_cross=False)
+            if not ok_c:
+                continue
+            body_pen, lbl_pen = _netflag_endpoint_penalty(cand_pts)
+            tot_pen = body_pen + lbl_pen
+            sc = (tot_pen, geom_cost)
+            if best_score is None or sc < best_score:
+                best_score, best_path, best_bpen = sc, cand_pts, body_pen
+                if tot_pen == 0.0 and geom_cost <= 2.0:
+                    return best_path
+        if best_path is not None:
+            best_noncross_score, best_noncross_path, best_noncross_body_pen = best_score, best_path, best_bpen
+            break
+
+    # Pass 3: if pin is boxed inside a closed wire loop (all non-crossing ends hit foreign wire/body or jump wires),
+    # allow pure 90-deg interior perpendicular wire X-crossing so the red T-bar & stem land cleanly in open whitespace!
+    if best_noncross_path is None or best_noncross_body_pen >= 4000.0 or (best_noncross_score is not None and best_noncross_score[0] >= 800.0):
+        best_x_score = best_noncross_score
+        best_x_path = best_noncross_path
+        for cand_pts, geom_cost in scored_cands:
+            ok_x, x_cnt = _is_polyline_clean(cand_pts, min_clr=5.0, allow_perp_cross=True)
+            if not ok_x:
+                continue
+            body_pen, lbl_pen = _netflag_endpoint_penalty(cand_pts)
+            sc = (body_pen + lbl_pen, geom_cost + 80.0 * x_cnt)
+            if best_x_score is None or sc < best_x_score:
+                best_x_score, best_x_path = sc, cand_pts
+        return best_x_path
+    return best_noncross_path
+
+
+def _netflag_signed_bar_specs(nf_comp: Any) -> tuple[str, list[tuple[float, float]]]:
+    """Return exact `(stroke_color, [(half_w, signed_bar_y), ...])` emitted for a NetFlag."""
+    is_gnd_nf = is_ground_net_name(getattr(nf_comp, "global_net_name", "") or "")
+    tip_y, up_sign, _ = netflag_bar_geometry(nf_comp)
+    bar_step = -up_sign * 4.0
+    if is_gnd_nf:
+        return "#15803d", [(10.0, tip_y), (6.0, round(tip_y + bar_step, 4)), (2.5, round(tip_y + 2.0 * bar_step, 4))]
+    return "#cc0000", [(8.0, tip_y)]
+
+
+def _delete_netflag_only(sch_patcher: Any, nf: Any) -> None:
+    """Tombstone a NetFlag COMPONENT, its child ATTRs, and bar POLYs without deleting surviving wires."""
+    sdoc = sch_patcher.doc
+    pid = nf.page_uuid or sch_patcher._default_page_uuid
+    pinfo_pg = sdoc.pages.get(pid)
+    for _, (aid, _, _) in list(nf.child_attrs.items()):
+        sch_patcher._queue_line(sch_patcher._format_record("ATTR", aid, sch_patcher._alloc_ticket(pid), None), pid)
+        if pinfo_pg is not None:
+            pinfo_pg.compacted_records.pop(("ATTR", aid), None)
+    for p_attrs in nf.pin_attrs.values():
+        for _, (aid, _, _) in p_attrs.items():
+            sch_patcher._queue_line(sch_patcher._format_record("ATTR", aid, sch_patcher._alloc_ticket(pid), None), pid)
+            if pinfo_pg is not None:
+                pinfo_pg.compacted_records.pop(("ATTR", aid), None)
+    sch_patcher._queue_line(sch_patcher._format_record("COMPONENT", nf.id, sch_patcher._alloc_ticket(pid), None), pid)
+    sdoc.components.pop(nf.id, None)
+    if pinfo_pg is not None:
+        pinfo_pg.compacted_records.pop(("COMPONENT", nf.id), None)
+    deleted_gids: set[str] = set()
+    for gid in list(nf.raw.get("_flag_graphic_ids") or ()):
+        sch_patcher._queue_line(sch_patcher._format_record("POLY", gid, sch_patcher._alloc_ticket(pid), None), pid)
+        deleted_gids.add(gid)
+        if pinfo_pg is not None:
+            pinfo_pg.compacted_records.pop(("POLY", gid), None)
+    # Also clean re-parsed standalone flag bar POLYs matching nf's EXACT signed bar Ys (preserving any surviving sibling's bar!)
+    if pinfo_pg is not None:
+        want_col, want_bars = _netflag_signed_bar_specs(nf)
+        live_bar_specs = [
+            (float(c.x), *_netflag_signed_bar_specs(c))
+            for c in sdoc.components.values()
+            if c.is_net_flag and (not pid or not c.page_uuid or c.page_uuid == pid)
+        ]
+        for rkey, rec in list(pinfo_pg.compacted_records.items()):
+            if rec.rec_type != "POLY" or rec.rec_id in deleted_gids or not isinstance(rec.data, dict):
+                continue
+            d = rec.data
+            pts = d.get("points")
+            if (
+                d.get("zIndex") == 17 and d.get("strokeColor") == want_col and d.get("closed") is False
+                and isinstance(pts, list) and len(pts) == 2
+                and isinstance(pts[0], dict) and isinstance(pts[1], dict)
+            ):
+                x_a, y_a = float(pts[0].get("x", 0.0)), float(pts[0].get("y", 0.0))
+                x_b, y_b = float(pts[1].get("x", 0.0)), float(pts[1].get("y", 0.0))
+                x_mid = 0.5 * (x_a + x_b)
+                hw = 0.5 * abs(x_b - x_a)
+                matches_nf = (
+                    abs(y_a - y_b) <= 0.1
+                    and abs(x_mid - nf.x) <= 0.6
+                    and any(abs(hw - wh) <= 0.2 and abs(y_a - wy) <= 0.6 for wh, wy in want_bars)
+                )
+                if not matches_nf:
+                    continue
+                owned_by_live = any(
+                    o_col == want_col
+                    and abs(x_mid - ox) <= 0.6
+                    and any(abs(hw - owh) <= 0.2 and abs(y_a - owy) <= 0.6 for owh, owy in o_bars)
+                    for ox, o_col, o_bars in live_bar_specs
+                )
+                if not owned_by_live:
+                    sch_patcher._queue_line(sch_patcher._format_record("POLY", rec.rec_id, sch_patcher._alloc_ticket(pid), None), pid)
+                    pinfo_pg.compacted_records.pop(rkey, None)
 
 
 def prune_orphaned_netflags(
@@ -778,11 +1651,22 @@ def prune_orphaned_netflags(
     migrated_pts: list[tuple[float, float]] = (),
     old_net_u: str = "",
 ) -> list[str]:
-    """Delete any NetFlag left orphaned after deleting/splitting a wire or migrating a pin away from `old_net`."""
+    """Delete any NetFlag left orphaned or shorted onto a renamed wire after splitting/migrating away from `old_net`."""
+    from ..eprj3.sch_parser import _point_on_segment
+
     sdoc = sch_patcher.doc
     removed: list[str] = []
+    cand_ids = list(candidate_nf_ids)
+    if old_net_u and migrated_pts:
+        for nf in sdoc.components.values():
+            if not nf.is_net_flag or (nf.global_net_name or "").strip().upper() != old_net_u:
+                continue
+            nf_pts_c = list(sdoc.get_component_pin_tips(nf.id).values()) or [(nf.x, nf.y)]
+            if any(math.hypot(pt[0] - mp[0], pt[1] - mp[1]) <= 1.5 for pt in nf_pts_c for mp in migrated_pts):
+                cand_ids.append(nf.id)
+
     seen: set[str] = set()
-    for nfid in candidate_nf_ids:
+    for nfid in cand_ids:
         if nfid in seen or nfid not in sdoc.components:
             continue
         seen.add(nfid)
@@ -793,17 +1677,39 @@ def prune_orphaned_netflags(
         nf_u = (nf.global_net_name or "").strip().upper()
         if old_net_u and nf_u and nf_u != old_net_u:
             continue
-        if sch_patcher._netflag_used_by_other_wires(nf, "", pid):
-            continue
         nf_pts = list(sdoc.get_component_pin_tips(nf.id).values()) or [(nf.x, nf.y)]
+        touches_mismatched_wire = False
+        touches_matching_wire = False
+        for wg in sdoc.wires.values():
+            if pid and wg.page_uuid and wg.page_uuid != pid:
+                continue
+            if not any(
+                _point_on_segment(pt[0], pt[1], seg.start_x, seg.start_y, seg.end_x, seg.end_y, tol=1.0)
+                for pt in nf_pts
+                for seg in wg.segments
+            ):
+                continue
+            w_exp_u = (wg.net_name or "").strip().upper()
+            w_res_u = (wg.resolved_net or "").strip().upper()
+            w_net_u = w_exp_u or w_res_u
+            if w_net_u and nf_u and w_net_u != nf_u:
+                touches_mismatched_wire = True
+            elif not nf_u or not w_net_u or w_net_u == nf_u:
+                touches_matching_wire = True
+        if touches_mismatched_wire:
+            _delete_netflag_only(sch_patcher, nf)
+            removed.append(nf.id)
+            continue
+        if touches_matching_wire:
+            continue
         # Keep only if directly abutting a non-migrated electrical pin
         abut_elec = any(
             not h[0].is_net_flag
-            and not any(math.hypot(pt[0] - mp[0], pt[1] - mp[1]) <= 1.0 for mp in migrated_pts)
+            and not any(math.hypot(pt[0] - mp[0], pt[1] - mp[1]) <= 1.5 for mp in migrated_pts)
             for pt in nf_pts
             for h in sch_patcher._find_other_pins_at(pt[0], pt[1], nf.id, "", pid, tol=1.0)
         )
         if not abut_elec:
-            sch_patcher.delete_component(nf.id)
+            _delete_netflag_only(sch_patcher, nf)
             removed.append(nf.id)
     return removed

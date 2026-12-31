@@ -5,30 +5,236 @@ Split out of `engine/layout_router.py`.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from typing import Any
 
 from shapely import affinity
 from shapely.geometry import LineString, Point, Polygon, box as shapely_box
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
+from shapely.prepared import prep
 
 from ..eprj3.geometry import (
     arc_to_geometry,
     component_body_box,
     component_shape_polygon,
+    is_ground_net_name,
     line_to_geometry,
     pad_to_geometry,
     parse_complex_polygon,
+    poly_stroke_to_geometry,
     via_to_geometry,
 )
 from ..eprj3.parser import (
+    ArcPrimitive,
     ComponentPrimitive,
     PcbDocument,
     SafeEpcb2Patcher,
     pad_belongs_to_comp_id,
 )
 from .fixer import _board_bounds_polygon
+
+logger = logging.getLogger(__name__)
+
+_IC_PKG_HINT_RE = re.compile(
+    r"(?<![A-Z0-9])(?:SOIC|SOP|SSOP|TSSOP|MSOP|QFN|DFN|LQFP|TQFP|QFP|BGA|WLCSP|SOT-?23|SOT-?223|TO-?252|DPAK|SC-?70)(?![A-Z0-9])"
+)
+_CONN_KW_TOKENS = (
+    "SMA", "SMB", "SMC", "BNC", "TNC", "MCX", "MMCX", "IPEX", "UFL", "COAX",
+    "HEADER", "HDR", "CONN", "USB", "JACK", "TERM", "SOCKET", "PINHEAD",
+    "XH2.54", "PH2.0", "KF128", "KF301", "2.54", "5.08",
+    "连接器", "排针", "排母", "接插件", "端子", "插座",
+)
+_IMP_SUFFIX_RE = re.compile(r"[\s_-]*(?:50|75|100)\s*(?:R|OHM|Ω)\b", re.IGNORECASE)
+_VOLT_TOKEN_RE = re.compile(r"(?<![A-Z0-9])([+-]?)(?:(\d+)\.(\d+)V|(\d+)V(\d+)|(\d+)V)(?![0-9])")
+_NAMED_RAIL_TOKENS = frozenset({"VCC", "VDD", "VIN", "VOUT", "VBUS", "VBAT", "VSYS", "VREF", "AVCC", "DVCC", "AVDD", "DVDD"})
+_GND_TEXT_TOKENS = frozenset({"GND", "AGND", "DGND", "PGND", "VSS"})
+_SIGN_TEXT_TOKENS = frozenset({"+", "-"})
+
+
+def _silk_record_to_geom(rtype: str, data: dict[str, Any], pad_buf: float = 2.0) -> Any:
+    """Convert a Layer 3/4 LINE, POLY, RECT, ARC, CIRCLE, or FILL record into a Shapely geometry."""
+    if not isinstance(data, dict):
+        return None
+    if rtype == "LINE":
+        sx, sy = float(data.get("startX", 0.0) or 0.0), float(data.get("startY", 0.0) or 0.0)
+        ex, ey = float(data.get("endX", 0.0) or 0.0), float(data.get("endY", 0.0) or 0.0)
+        sw = max(float(data.get("strokeWidth") or data.get("width") or 5.0) * 0.5, pad_buf)
+        return Point(sx, sy).buffer(sw) if math.hypot(ex - sx, ey - sy) < 1e-6 else LineString([(sx, sy), (ex, ey)]).buffer(sw)
+    if rtype == "ARC":
+        sx, sy = float(data.get("startX", 0.0) or 0.0), float(data.get("startY", 0.0) or 0.0)
+        ex, ey = float(data.get("endX", 0.0) or 0.0), float(data.get("endY", 0.0) or 0.0)
+        sw = max(float(data.get("strokeWidth") or data.get("width") or 5.0), pad_buf * 2.0)
+        g_a = arc_to_geometry(ArcPrimitive(id="s_arc", ticket=0, net_name="", layer_id=3, start_x=sx, start_y=sy, end_x=ex, end_y=ey, angle=float(data.get("angle", 0.0) or 0.0), width=sw))
+        return g_a.buffer(pad_buf * 0.5) if (g_a is not None and not g_a.is_empty) else None
+    if rtype == "CIRCLE":
+        cx_v = next((data[k] for k in ("centerX", "cx", "x") if data.get(k) is not None), None)
+        cy_v = next((data[k] for k in ("centerY", "cy", "y") if data.get(k) is not None), None)
+        r_v = data.get("radius") if data.get("radius") is not None else (data.get("r") if data.get("r") is not None else (float(data["diameter"]) * 0.5 if data.get("diameter") is not None else None))
+        if cx_v is None or cy_v is None or r_v is None:
+            return None
+        sw = max(float(data.get("strokeWidth") or data.get("width") or 5.0) * 0.5, pad_buf)
+        return Point(float(cx_v), float(cy_v)).buffer(abs(float(r_v)) + sw, quad_segs=12)
+    if rtype == "RECT":
+        if data.get("dotX1") is not None and data.get("dotX2") is not None:
+            x0, x1 = sorted((float(data["dotX1"]), float(data["dotX2"])))
+            y0, y1 = sorted((float(data["dotY1"]), float(data["dotY2"])))
+            g_r = shapely_box(x0, y0, x1, y1)
+        else:
+            rx, ry = float(data.get("x", 0.0) or 0.0), float(data.get("y", 0.0) or 0.0)
+            rw, rh = float(data.get("width", 0.0) or 0.0), float(data.get("height", 0.0) or 0.0)
+            if rw <= 0.0 or rh <= 0.0:
+                return None
+            g_r = shapely_box(rx, ry, rx + rw, ry + rh)
+            rot = float(data.get("angle") or data.get("rotation") or 0.0)
+            if abs(rot) > 1e-6:
+                g_r = affinity.rotate(g_r, rot, origin=(rx, ry))
+        return g_r.buffer(pad_buf)
+    if rtype == "FILL" and isinstance(data.get("path"), list):
+        g_f = parse_complex_polygon(data["path"])
+        return g_f.buffer(pad_buf) if (g_f is not None and not g_f.is_empty) else None
+    if rtype == "POLY" and isinstance(data.get("path"), list) and data["path"]:
+        path, sw = data["path"], max(float(data.get("width") or data.get("strokeWidth") or 6.0), 4.0)
+        parts: list[Any] = []
+        g_st = poly_stroke_to_geometry(path, width_mil=sw)
+        if g_st is not None and not g_st.is_empty:
+            parts.append(g_st.buffer(pad_buf * 0.5))
+        head = path[0][0] if (isinstance(path[0], list) and path[0]) else path[0]
+        nums = [float(v) for v in path if isinstance(v, (int, float))] if not isinstance(path[0], list) else []
+        is_closed = head in ("R", "CIRCLE") or (len(nums) >= 6 and math.hypot(nums[0] - nums[-2], nums[1] - nums[-1]) <= 2.0)
+        if is_closed:
+            g_p = parse_complex_polygon(path)
+            if g_p is not None and not g_p.is_empty:
+                parts.append(g_p.buffer(pad_buf))
+        return unary_union(parts) if parts else None
+    return None
+
+
+def _extract_footprint_silkscreen(doc: PcbDocument) -> dict[tuple[int, str], Polygon]:
+    """Parse exact Layer 3/4 silkscreen primitives from embedded/companion FOOTPRINT blocks into world coords."""
+    if not doc.components or not doc.source_path or not doc.source_path.is_file():
+        return {}
+    needed_fps = {str(c.attrs.get("Footprint") or "") for c in doc.components.values() if c.attrs.get("Footprint")}
+    if not needed_fps:
+        return {}
+
+    from ..eprj3.pcb_reader import _discover_companion_lines, _read_pcb_source_lines, parse_epcb2_line
+
+    try:
+        all_lines = _discover_companion_lines(doc.source_path) + _read_pcb_source_lines(doc.source_path)
+    except OSError as exc:
+        logger.debug("Skipping footprint silkscreen extraction for %s: %s", doc.source_path, exc)
+        return {}
+
+    fp_origins: dict[str, tuple[int, float, float]] = {}
+    fp_prims: dict[str, dict[tuple[str, str], tuple[int, dict[str, Any] | None]]] = {}
+    cur_type, cur_uuid = "", ""
+    for raw_ln in all_lines:
+        if "||" not in raw_ln:
+            continue
+        try:
+            parsed = parse_epcb2_line(raw_ln)
+        except ValueError as exc:
+            logger.debug("Skipping malformed line during footprint silkscreen parse: %s", exc)
+            continue
+        if parsed is None:
+            continue
+        outer, inner = parsed
+        rtype = str(outer.get("type") or "")
+        if rtype == "DOCHEAD":
+            if isinstance(inner, dict):
+                cur_type = str(inner.get("docType") or "")
+                cur_uuid = str(inner.get("uuid") or "")
+            continue
+        if cur_type != "FOOTPRINT" or cur_uuid not in needed_fps:
+            continue
+        ticket = int(outer.get("ticket", 0))
+        if rtype == "CANVAS" and isinstance(inner, dict):
+            prev_o = fp_origins.get(cur_uuid)
+            if prev_o is None or ticket >= prev_o[0]:
+                fp_origins[cur_uuid] = (ticket, float(inner.get("originX") or 0.0), float(inner.get("originY") or 0.0))
+        elif rtype in ("LINE", "POLY", "RECT", "ARC", "CIRCLE", "FILL"):
+            if inner is not None and int(inner.get("layerId", 0) or 0) not in (3, 4):
+                continue
+            key = (rtype, str(outer.get("id") or ""))
+            bucket = fp_prims.setdefault(cur_uuid, {})
+            prev = bucket.get(key)
+            if prev is None or ticket >= prev[0]:
+                bucket[key] = (ticket, inner)
+
+    fp_local_geoms: dict[str, dict[int, list[Any]]] = {}
+    for fp_u, bucket in fp_prims.items():
+        _, ox, oy = fp_origins.get(fp_u, (0, 0.0, 0.0))
+        for (rtype, _), (_, data) in bucket.items():
+            if not isinstance(data, dict):
+                continue
+            lid = int(data.get("layerId", 0) or 0)
+            if lid not in (3, 4):
+                continue
+            g = _silk_record_to_geom(rtype, data, pad_buf=1.0)
+            if g is not None and not g.is_empty:
+                if abs(ox) > 1e-6 or abs(oy) > 1e-6:
+                    g = affinity.translate(g, -ox, -oy)
+                fp_local_geoms.setdefault(fp_u, {}).setdefault(lid, []).append(g)
+
+    out: dict[tuple[int, str], Polygon] = {}
+    for cid, comp in doc.components.items():
+        fp_u = str(comp.attrs.get("Footprint") or "")
+        by_lid = fp_local_geoms.get(fp_u)
+        if not by_lid:
+            continue
+        for local_lid, geoms in by_lid.items():
+            world_lid = (4 if local_lid == 3 else 3) if comp.layer_id == 2 else local_lid
+            merged_local = unary_union(geoms)
+            if merged_local.is_empty:
+                continue
+            if comp.layer_id == 2:
+                merged_local = affinity.scale(merged_local, yfact=-1.0, origin=(0, 0))
+            world_g = affinity.translate(affinity.rotate(merged_local, comp.angle, origin=(0, 0)), comp.x, comp.y)
+            if not world_g.is_empty:
+                out[(world_lid, cid)] = world_g
+    return out
+
+
+def _clamp_string_stroke_width(font_size: float, stroke_width: float) -> float:
+    """Clamp excessively thick silkscreen strokes so small labels never render as smudged blobs."""
+    if stroke_width > max(6.0, 0.16 * font_size):
+        return round(min(max(4.5, 0.12 * font_size), max(3.5, 0.16 * font_size)), 2)
+    return stroke_width
+
+
+def _free_string_polygon(data: dict[str, Any]) -> Polygon | None:
+    """Compute world polygon for a free STRING record supporting both `angle` and `rotation` keys."""
+    from .cad_dfm_rules import _string_text_polygon
+
+    if data.get("angle") is None and data.get("rotation") is not None:
+        return _string_text_polygon(dict(data, angle=data.get("rotation")))
+    return _string_text_polygon(data)
+
+
+def _extract_voltage_tokens(text: str) -> list[float]:
+    """Extract signed nominal voltages (in V) from a net or silkscreen string token."""
+    out: list[float] = []
+    for m in _VOLT_TOKEN_RE.finditer(text.upper()):
+        sign = -1.0 if m.group(1) == "-" else 1.0
+        if m.group(2) is not None:
+            val = float(f"{m.group(2)}.{m.group(3)}")
+        elif m.group(4) is not None:
+            val = float(f"{m.group(4)}.{m.group(5)}")
+        else:
+            val = float(m.group(6))
+        out.append(sign * val)
+    return out
+
+
+def _is_power_rail_token(tok: str) -> bool:
+    u = tok.strip().upper()
+    if not u:
+        return False
+    if u in _NAMED_RAIL_TOKENS or u in _GND_TEXT_TOKENS or u in _SIGN_TEXT_TOKENS:
+        return True
+    return bool(_VOLT_TOKEN_RE.fullmatch(u))
 
 
 def auto_place_clean_silkscreen(
@@ -84,38 +290,33 @@ def auto_place_clean_silkscreen(
         4: unary_union(bot_traces) if bot_traces else Polygon(),
     }
 
-    # Extract per-component silkscreen primitives (TOP_SILK=3 / BOT_SILK=4 LINE/POLY/RECT)
+    # Extract per-component AND free board silkscreen primitives (TOP_SILK=3 / BOT_SILK=4)
     comp_silk_items: dict[tuple[int, str], list[Any]] = {}
+    free_silk_items: dict[int, list[Any]] = {3: [], 4: []}
     comp_ids_sorted = sorted(doc.components.keys(), key=len, reverse=True)
     for (rtype, rid), rec in doc.compacted_records.items():
-        if rtype not in ("LINE", "POLY", "RECT") or not isinstance(rec.data, dict):
+        if rtype not in ("LINE", "POLY", "RECT", "ARC", "CIRCLE", "FILL") or not isinstance(rec.data, dict):
             continue
         slid = int(rec.data.get("layerId", 0) or 0)
         if slid not in (3, 4):
             continue
-        owner_cid = next((cid for cid in comp_ids_sorted if pad_belongs_to_comp_id(str(rid), cid)), None)
-        if owner_cid is None:
-            continue
-        geom_s: Any = None
-        if rtype == "LINE":
-            sx, sy = float(rec.data.get("startX", 0.0) or 0.0), float(rec.data.get("startY", 0.0) or 0.0)
-            ex, ey = float(rec.data.get("endX", 0.0) or 0.0), float(rec.data.get("endY", 0.0) or 0.0)
-            sw = max(float(rec.data.get("strokeWidth", 5.0) or 5.0) * 0.5, 2.5)
-            geom_s = LineString([(sx, sy), (ex, ey)]).buffer(sw)
-        elif rtype == "POLY" and isinstance(rec.data.get("path"), list):
-            p_s = parse_complex_polygon(rec.data.get("path"))
-            if p_s is not None and not p_s.is_empty:
-                geom_s = p_s.buffer(2.5)
-        elif rtype == "RECT":
-            rx, ry = float(rec.data.get("x", 0.0) or 0.0), float(rec.data.get("y", 0.0) or 0.0)
-            rw, rh = float(rec.data.get("width", 0.0) or 0.0), float(rec.data.get("height", 0.0) or 0.0)
-            if rw > 0.0 and rh > 0.0:
-                geom_s = shapely_box(rx, ry, rx + rw, ry + rh).buffer(2.5)
+        pid_hint = str(rec.data.get("parentId") or "")
+        owner_cid = pid_hint if pid_hint in doc.components else next(
+            (cid for cid in comp_ids_sorted if pad_belongs_to_comp_id(str(rid), cid)), None
+        )
+        geom_s = _silk_record_to_geom(rtype, rec.data, pad_buf=2.5)
         if geom_s is not None and not geom_s.is_empty:
-            comp_silk_items.setdefault((slid, owner_cid), []).append(geom_s)
+            if owner_cid is not None:
+                comp_silk_items.setdefault((slid, owner_cid), []).append(geom_s)
+            else:
+                free_silk_items[slid].append(geom_s)
     comp_silk_u: dict[tuple[int, str], Polygon] = {
         k: unary_union(gs) for k, gs in comp_silk_items.items() if gs
     }
+    free_silk_u: dict[int, Polygon] = {
+        s: unary_union(gs) if gs else Polygon() for s, gs in free_silk_items.items()
+    }
+    fp_silk_u = _extract_footprint_silkscreen(doc)
 
     pads_by_comp: dict[str, list[Polygon]] = {}
     for p_cb in doc.pads.values():
@@ -236,17 +437,30 @@ def auto_place_clean_silkscreen(
         )
     )
 
-    from .cad_dfm_rules import _string_text_polygon
-
     placed_label_polys: dict[int, list[Polygon]] = {3: [], 4: []}
     placed_des_polys: dict[int, list[Polygon]] = {3: [], 4: []}
     for (rtype, _rid), rec in doc.compacted_records.items():
         if rtype == "STRING" and isinstance(rec.data, dict):
             slid = int(rec.data.get("layerId", 0) or 0)
             if slid in (3, 4) and str(rec.data.get("text") or "").strip():
-                sp = _string_text_polygon(rec.data)
+                sp = _free_string_polygon(rec.data)
                 if sp is not None and not sp.is_empty:
                     placed_label_polys[slid].append(sp)
+
+    # Exact component + free silkscreen geometry per side for collision accounting on free STRINGs
+    str_silk_obs_chk: dict[int, Polygon] = {}
+    for s_o in (3, 4):
+        obs_parts: list[Any] = []
+        if not free_silk_u[s_o].is_empty:
+            obs_parts.append(free_silk_u[s_o])
+        for (s_k, cid_k), g_k in comp_silk_u.items():
+            if s_k == s_o and not g_k.is_empty:
+                obs_parts.append(g_k)
+        for (s_k, cid_k), g_k in fp_silk_u.items():
+            if s_k == s_o and not g_k.is_empty:
+                obs_parts.append(g_k)
+        str_silk_obs_chk[s_o] = unary_union(obs_parts) if obs_parts else Polygon()
+
     def _count_pcb_silk_collisions() -> int:
         cnt = 0
         for s_chk in (3, 4):
@@ -264,10 +478,11 @@ def auto_place_clean_silkscreen(
                             polys_s.append((pid_c, ep_c))
                 elif r_chk.rec_type == "STRING" and isinstance(r_chk.data, dict) and int(r_chk.data.get("layerId", 0) or 0) == s_chk:
                     if str(r_chk.data.get("text") or "").strip():
-                        sp_c = _string_text_polygon(r_chk.data)
+                        sp_c = _free_string_polygon(r_chk.data)
                         if sp_c is not None and not sp_c.is_empty:
                             polys_s.append(("", sp_c))
             pu_sm = pad_sm_by_side[s_chk]
+            so_chk = str_silk_obs_chk[s_chk]
             for i_a, (cid_a, pa) in enumerate(polys_s):
                 if not pu_sm.is_empty and pa.intersects(pu_sm):
                     cnt += 1
@@ -281,6 +496,8 @@ def auto_place_clean_silkscreen(
                         cs_a = comp_silk_u.get((s_chk, cid_a))
                         if cs_a is not None and not cs_a.is_empty and pa.intersects(cs_a):
                             cnt += 1
+                elif not cid_a and not so_chk.is_empty and pa.intersects(so_chk):
+                    cnt += 1
                 for _, pb in polys_s[i_a + 1 :]:
                     if pa.intersects(pb):
                         cnt += 1
@@ -693,6 +910,10 @@ def auto_place_clean_silkscreen(
         via_u=via_u,
         trace_u_by_side=trace_u_by_side,
         comp_bodies=comp_bodies,
+        core_bodies=core_bodies,
+        comp_silk_u=comp_silk_u,
+        fp_silk_u=fp_silk_u,
+        free_silk_u=free_silk_u,
         placed_label_polys=placed_des_polys,
         eff_label_gap=eff_label_gap,
     )
@@ -714,6 +935,214 @@ def auto_place_clean_silkscreen(
     }
 
 
+def _build_connector_catalog(
+    doc: PcbDocument,
+    roles_m: dict[str, str],
+    comp_silk_body: dict[str, Polygon],
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[tuple[str, float, float]]]:
+    """Discover all board connectors (SMA/J*/P*/H*/U* headers/terminals), net index, and IC non-GND pads."""
+    from .analog_dfm_audit import _build_pad_to_comp, _comp_text_upper
+    from .rf_chain import _extract_device_name, _is_rf_connector
+
+    pad_to_comp, comp_pads_map = _build_pad_to_comp(doc)
+    for pid, pad in doc.pads.items():
+        if pid not in pad_to_comp:
+            p_hint = str(pad.raw.get("parentId") or "")
+            if p_hint in doc.components:
+                pad_to_comp[pid] = p_hint
+                comp_pads_map.setdefault(p_hint, []).append(pad)
+
+    connectors: list[dict[str, Any]] = []
+    sig_conn_by_net: dict[str, list[dict[str, Any]]] = {}
+    ic_signal_pads: list[tuple[str, float, float]] = []
+
+    for cid, comp in doc.components.items():
+        des = (comp.designator or cid).strip()
+        des_u = des.upper()
+        ctext = _comp_text_upper(comp)
+        sfp = str(comp.attrs.get("Supplier Footprint") or "").upper()
+        fp_name = str(comp.attrs.get("FootprintName") or "").upper()
+        full_text = f"{ctext} {sfp} {fp_name}"
+        role = roles_m.get(cid, "other")
+        is_rf_c = _is_rf_connector(comp, _extract_device_name(comp))
+        has_ic_pkg = bool(_IC_PKG_HINT_RE.search(full_text))
+        is_non_conn_role = role in (
+            "diode", "tvs_esd", "resistor", "capacitor", "inductor", "ferrite_bead",
+            "transistor", "crystal", "ic", "ldo", "dcdc", "mcu", "pmic", "regulator", "opamp",
+        )
+        is_non_conn_des = bool(re.match(r"^(?:TVS|ESD|PTC|POT|FB|PF|PD|D|R|C|L|Q|F|Y|X)\d", des_u))
+        has_conn_kw = any(k in full_text for k in _CONN_KW_TOKENS)
+        is_conn = (
+            role == "connector"
+            or (is_rf_c and not is_non_conn_role and not is_non_conn_des)
+            or (
+                not has_ic_pkg
+                and not is_non_conn_role
+                and not is_non_conn_des
+                and (
+                    des_u.startswith(("J", "CN", "CON", "SMA", "USB", "RF", "HDR"))
+                    or bool(re.match(r"^[PH]\d", des_u))
+                    or has_conn_kw
+                )
+            )
+        )
+        cpads = comp_pads_map.get(cid, [])
+        if not is_conn:
+            if role in ("ic", "ldo", "dcdc", "mcu", "pmic", "regulator", "opamp") or len(cpads) >= 4:
+                for p in cpads:
+                    pn_u = (p.net_name or "").strip().upper()
+                    if pn_u and not is_ground_net_name(pn_u):
+                        ic_signal_pads.append((pn_u, p.center_x, p.center_y))
+            continue
+
+        all_nets: set[str] = set()
+        sig_pads: list[tuple[str, float, float]] = []
+        gnd_pads: list[tuple[float, float]] = []
+        all_pad_pts: list[tuple[float, float]] = []
+        for p in cpads:
+            all_pad_pts.append((p.center_x, p.center_y))
+            pn = (p.net_name or "").strip().upper()
+            if pn:
+                all_nets.add(pn)
+                if is_ground_net_name(pn):
+                    gnd_pads.append((p.center_x, p.center_y))
+                else:
+                    sig_pads.append((pn, p.center_x, p.center_y))
+        if not cpads:
+            for pn_raw in set(doc.component_pin_nets.get(cid, {}).values()):
+                pn = pn_raw.strip().upper()
+                if pn:
+                    all_nets.add(pn)
+                    if is_ground_net_name(pn):
+                        gnd_pads.append((comp.x, comp.y))
+                    else:
+                        sig_pads.append((pn, comp.x, comp.y))
+            all_pad_pts.append((comp.x, comp.y))
+
+        voltages: list[float] = []
+        for n_u in all_nets:
+            if not is_ground_net_name(n_u):
+                voltages.extend(_extract_voltage_tokens(n_u))
+        body_p = comp_silk_body.get(cid) or shapely_box(*component_body_box(doc, comp))
+        info = {
+            "cid": cid,
+            "des": des,
+            "des_u": des_u,
+            "is_rf": is_rf_c,
+            "body_poly": body_p,
+            "all_nets": all_nets,
+            "sig_pads": sig_pads,
+            "gnd_pads": gnd_pads,
+            "all_pad_pts": all_pad_pts or [(comp.x, comp.y)],
+            "has_gnd": bool(gnd_pads) or any(is_ground_net_name(n) for n in all_nets),
+            "voltages": voltages,
+            "center": (comp.x, comp.y),
+        }
+        connectors.append(info)
+        seen_n: set[str] = set()
+        for pn, _, _ in sig_pads:
+            if pn not in seen_n:
+                seen_n.add(pn)
+                sig_conn_by_net.setdefault(pn, []).append(info)
+
+    return connectors, sig_conn_by_net, ic_signal_pads
+
+
+def _match_string_owner_connector(
+    txt: str,
+    cur_pt: Point,
+    connectors: list[dict[str, Any]],
+    sig_conn_by_net: dict[str, list[dict[str, Any]]],
+) -> tuple[str, dict[str, Any] | None, set[str]]:
+    """Classify a free STRING (`signal_port` | `polarity` | `generic`) and find its true owner connector."""
+    from .cad_dfm_rules import _PORT_LABEL_ALIASES, _PORT_LABEL_RE
+    from .pi_emc import _is_power_net
+
+    def _nearest(cands: list[dict[str, Any]]) -> dict[str, Any]:
+        return min(
+            cands,
+            key=lambda c: min(
+                min(math.hypot(cur_pt.x - px, cur_pt.y - py) for px, py in c["all_pad_pts"]),
+                float(cur_pt.distance(c["body_poly"])),
+            ),
+        )
+
+    raw_u = txt.strip().upper()
+    if not raw_u or len(raw_u) > 28:
+        return "generic", None, set()
+
+    # 1. Exact active non-GND, non-power signal net match (stripping optional 50R/50Ω suffix)
+    stripped = _IMP_SUFFIX_RE.sub("", raw_u).strip()
+    k_nospace = re.sub(r"\s+", "", stripped)
+    k_under = re.sub(r"\s+", "_", stripped)
+    for key_try in (k_nospace, k_under):
+        if key_try and key_try in sig_conn_by_net and not is_ground_net_name(key_try) and not _is_power_net(key_try):
+            return "signal_port", _nearest(sig_conn_by_net[key_try]), {key_try}
+
+    # 2. Compound polarity / power-rail labels (e.g. "GND / +5V", "+2.5V / GND", "GND / +3V3", "+5V", "GND", "+")
+    raw_toks = [t for t in re.split(r"[/|,;&\s]+", raw_u) if t]
+    if raw_toks and all(_is_power_rail_token(t) for t in raw_toks):
+        req_volts: list[float] = []
+        req_named: list[str] = []
+        mentions_gnd = False
+        mentions_sign = False
+        for tok in raw_toks:
+            vs = _extract_voltage_tokens(tok)
+            if vs:
+                req_volts.extend(vs)
+            elif tok in _NAMED_RAIL_TOKENS:
+                req_named.append(tok)
+            elif tok in _GND_TEXT_TOKENS:
+                mentions_gnd = True
+            elif tok in _SIGN_TEXT_TOKENS:
+                mentions_sign = True
+
+        matched_pol: list[dict[str, Any]] = []
+        if req_volts:
+            both = [c for c in connectors if any(any(abs(cv - rv) <= 0.05 for cv in c["voltages"]) for rv in req_volts) and (not mentions_gnd or c["has_gnd"])]
+            matched_pol = both or [c for c in connectors if any(any(abs(cv - rv) <= 0.05 for cv in c["voltages"]) for rv in req_volts)]
+        elif req_named:
+            both = [c for c in connectors if any(any(rn in n for n in c["all_nets"]) for rn in req_named) and (not mentions_gnd or c["has_gnd"])]
+            matched_pol = both or [c for c in connectors if any(any(rn in n for n in c["all_nets"]) for rn in req_named)]
+        elif mentions_gnd or mentions_sign:
+            near_c = [
+                c for c in connectors
+                if (c["has_gnd"] if mentions_gnd else bool(c["sig_pads"]))
+                and min(math.hypot(cur_pt.x - px, cur_pt.y - py) for px, py in c["all_pad_pts"]) <= 260.0
+            ]
+            matched_pol = near_c
+
+        if matched_pol:
+            owner = _nearest(matched_pol)
+            return "polarity", owner, set(owner["all_nets"])
+        return "polarity", None, set()
+
+    # 3. Standard port label alias / RF-connector / designator-token fallback
+    if k_nospace and _PORT_LABEL_RE.match(k_nospace) and not is_ground_net_name(k_nospace) and not _is_power_net(k_nospace):
+        alias_cands: list[dict[str, Any]] = []
+        alias_nets: set[str] = set()
+        for al in _PORT_LABEL_ALIASES.get(k_nospace, (k_nospace,)):
+            if al in sig_conn_by_net:
+                alias_cands.extend(sig_conn_by_net[al])
+                alias_nets.add(al)
+        if alias_cands:
+            return "signal_port", _nearest(alias_cands), alias_nets
+        if k_nospace in ("RF", "RF_IN", "RF_OUT", "ANT"):
+            rf_conns = [c for c in connectors if c["is_rf"]]
+            if rf_conns:
+                owner = _nearest(rf_conns)
+                return "signal_port", owner, {n for n, _, _ in owner["sig_pads"]}
+        des_cands = [
+            c for c in connectors
+            if any(al in c["des_u"] for al in (k_nospace, "OUT" if k_nospace == "OUTPUT" else ("IN" if k_nospace == "INPUT" else k_nospace)))
+        ]
+        if des_cands:
+            owner = _nearest(des_cands)
+            return "signal_port", owner, {n for n, _, _ in owner["sig_pads"]}
+
+    return "generic", None, set()
+
+
 def _reposition_misplaced_port_strings(
     doc: PcbDocument,
     patcher: SafeEpcb2Patcher,
@@ -725,175 +1154,455 @@ def _reposition_misplaced_port_strings(
     via_u: Polygon,
     trace_u_by_side: dict[int, Polygon] | None = None,
     comp_bodies: dict[str, Polygon] | None = None,
+    core_bodies: dict[str, Polygon] | None = None,
+    comp_silk_u: dict[tuple[int, str], Polygon] | None = None,
+    fp_silk_u: dict[tuple[int, str], Polygon] | None = None,
+    free_silk_u: dict[int, Polygon] | None = None,
     placed_label_polys: dict[int, list[Polygon]],
     eff_label_gap: float,
 ) -> list[dict[str, Any]]:
-    """Reposition colliding, out-of-board, or over-distant free `STRING` port labels."""
-    from .cad_dfm_rules import _PORT_LABEL_ALIASES, _PORT_LABEL_RE, _string_text_polygon
+    """Relocate colliding, out-of-board, smudged, or misplaced free `STRING` port & polarity labels."""
     from .rlc_audit import classify_component_role
 
     comp_pins_m = {cid: dict(doc.component_pin_nets.get(cid, {})) for cid in doc.components}
     roles_m = {cid: classify_component_role(doc, cid, comp_pins_m) for cid in doc.components}
-    active_ic_geoms = [
-        comp_bodies[cid] for cid in doc.components
-        if cid in (comp_bodies or {}) and roles_m.get(cid) in ("ic", "ldo", "dcdc", "mcu", "pmic", "regulator", "opamp")
-    ]
-    conn_pts: dict[str, list[tuple[str, float, float]]] = {}
-    for cid, comp in doc.components.items():
-        des = (comp.designator or cid).strip()
-        pkg = f"{comp.attrs.get('Supplier Footprint', '')} {comp.attrs.get('Footprint', '')} {comp.attrs.get('Value', '')}".upper()
-        is_conn = des.upper().startswith(("J", "CN", "CON", "P", "SMA", "USB", "RF", "HDR")) or any(
-            k in pkg for k in ("SMA", "HEADER", "CONN", "USB", "HDR", "JACK")
+
+    # Build accurate component silkscreen + body geometries (free of ARC-angle fp_bb inflation)
+    comp_silk_body: dict[str, Polygon] = {}
+    silk_body_obs_by_side: dict[int, Polygon] = {}
+    silk_body_raw_by_side: dict[int, Polygon] = {}
+    comp_centroids = {cid: shapely_box(*component_body_box(doc, c)).centroid for cid, c in doc.components.items()}
+    for cid, c in doc.components.items():
+        s_c = 4 if c.layer_id == 2 else 3
+        c_core = (core_bodies or {}).get(cid) or shapely_box(*component_body_box(doc, c))
+        c_pcb_silk = (comp_silk_u or {}).get((s_c, cid))
+        c_fp_silk = (fp_silk_u or {}).get((s_c, cid))
+        pieces: list[Any] = []
+        cb = c_core.bounds
+        is_enclosing_shield = (
+            (cb[2] - cb[0] > 500.0 and cb[3] - cb[1] > 500.0)
+            and any(ocid != cid and c_core.contains(pt) for ocid, pt in comp_centroids.items())
         )
-        if not is_conn:
-            continue
-        for p in doc.pads.values():
-            if p.net_name and p.net_name.strip():
-                from ..eprj3.parser import pad_belongs_to_comp_id
+        if not is_enclosing_shield:
+            pieces.append(c_core)
+        if c_pcb_silk is not None and not c_pcb_silk.is_empty:
+            pieces.append(c_pcb_silk)
+            if not is_enclosing_shield and min(c_pcb_silk.bounds[2] - c_pcb_silk.bounds[0], c_pcb_silk.bounds[3] - c_pcb_silk.bounds[1]) <= 500.0:
+                ch = c_pcb_silk.convex_hull
+                if isinstance(ch, Polygon) and not ch.is_empty:
+                    pieces.append(ch)
+        if c_fp_silk is not None and not c_fp_silk.is_empty:
+            pieces.append(c_fp_silk)
+            if not is_enclosing_shield and min(c_fp_silk.bounds[2] - c_fp_silk.bounds[0], c_fp_silk.bounds[3] - c_fp_silk.bounds[1]) <= 500.0:
+                ch = c_fp_silk.convex_hull
+                if isinstance(ch, Polygon) and not ch.is_empty:
+                    pieces.append(ch)
+        if not pieces and comp_bodies and cid in comp_bodies:
+            pieces.append(comp_bodies[cid])
+        elif c_pcb_silk is None and c_fp_silk is None and comp_bodies and cid in comp_bodies and not is_enclosing_shield:
+            pieces.append(comp_bodies[cid])
+        comp_silk_body[cid] = unary_union(pieces) if pieces else c_core
 
-                if pad_belongs_to_comp_id(p.id, cid):
-                    conn_pts.setdefault(p.net_name.strip().upper(), []).append((des, p.center_x, p.center_y))
+    for s_side in (3, 4):
+        raw_list: list[Any] = []
+        buf_list: list[Any] = []
+        fs_g = (free_silk_u or {}).get(s_side)
+        if fs_g is not None and not fs_g.is_empty:
+            raw_list.append(fs_g)
+            buf_list.append(fs_g.buffer(3.0))
+        for cid, c in doc.components.items():
+            if (4 if c.layer_id == 2 else 3) == s_side and cid in comp_silk_body:
+                g_c = comp_silk_body[cid]
+                if not g_c.is_empty:
+                    raw_list.append(g_c)
+                    buf_list.append(g_c.buffer(3.5))
+        silk_body_raw_by_side[s_side] = unary_union(raw_list) if raw_list else Polygon()
+        silk_body_obs_by_side[s_side] = unary_union(buf_list) if buf_list else Polygon()
 
-    str_records: list[tuple[str, Any, int, str, str, Polygon]] = []
+    pad_5_by_side = {
+        s: pad_raw_by_side[s].buffer(5.0) if (s in pad_raw_by_side and not pad_raw_by_side[s].is_empty) else Polygon()
+        for s in (3, 4)
+    }
+    active_ic_geoms = [
+        comp_silk_body[cid]
+        for cid in doc.components
+        if cid in comp_silk_body and roles_m.get(cid) in ("ic", "ldo", "dcdc", "mcu", "pmic", "regulator", "opamp")
+    ]
+    connectors, sig_conn_by_net, ic_signal_pads = _build_connector_catalog(doc, roles_m, comp_silk_body)
+
+    # Collect all Layer 3/4 free STRING records
+    str_items: list[dict[str, Any]] = []
     for (rtype, rid), rec in doc.compacted_records.items():
-        if rtype == "STRING" and isinstance(rec.data, dict):
-            lid = int(rec.data.get("layerId", 0) or 0)
-            if lid not in (3, 4):
-                continue
-            txt = str(rec.data.get("text") or "").strip()
-            if not txt:
-                continue
-            poly = _string_text_polygon(rec.data)
-            if poly is not None and not poly.is_empty:
-                u_txt = re.sub(r"\s+", "", txt.upper())
-                str_records.append((rid, rec, lid, txt, u_txt, poly))
+        if rtype != "STRING" or not isinstance(rec.data, dict):
+            continue
+        lid = int(rec.data.get("layerId", 0) or 0)
+        if lid not in (3, 4):
+            continue
+        txt = str(rec.data.get("text") or "").strip()
+        if not txt:
+            continue
+        poly = _free_string_polygon(rec.data)
+        if poly is None or poly.is_empty:
+            continue
+        xv = float(rec.data.get("x") if rec.data.get("x") is not None else (rec.data.get("positionX") or 0.0))
+        yv = float(rec.data.get("y") if rec.data.get("y") is not None else (rec.data.get("positionY") or 0.0))
+        ang_raw = rec.data.get("angle") if rec.data.get("angle") is not None else (rec.data.get("rotation") or 0.0)
+        cur_ang = float(ang_raw)
+        u_txt = re.sub(r"\s+", "", txt.upper())
+        kind, owner_conn, matched_nets = _match_string_owner_connector(txt, poly.centroid, connectors, sig_conn_by_net)
+        str_items.append(
+            {
+                "rid": rid,
+                "rec": rec,
+                "side": lid,
+                "txt": txt,
+                "u_txt": u_txt,
+                "poly": poly,
+                "xv": xv,
+                "yv": yv,
+                "cur_ang": cur_ang,
+                "kind": kind,
+                "owner_conn": owner_conn,
+                "matched_nets": matched_nets,
+            }
+        )
 
     relocated_strs: list[dict[str, Any]] = []
-    body_obs_by_side: dict[int, Polygon] = {
-        3: unary_union([comp_bodies[cid].buffer(2.0) for cid, c in doc.components.items() if c.layer_id != 2 and cid in (comp_bodies or {})] or [Polygon()]),
-        4: unary_union([comp_bodies[cid].buffer(2.0) for cid, c in doc.components.items() if c.layer_id == 2 and cid in (comp_bodies or {})] or [Polygon()]),
-    }
-    seen_str_by_side: dict[int, list[tuple[str, Point]]] = {3: [], 4: []}
-    for idx, (rid, rec, side, txt, u_txt, cur_poly) in enumerate(str_records):
-        # Deduplicate identical free STRING labels sitting near the same region/port (e.g. stacked `RF 50R`)
-        is_dup = any(su == u_txt and spt.distance(cur_poly.centroid) <= 350.0 for su, spt in seen_str_by_side[side])
+    fixed_str_polys: dict[int, list[Polygon]] = {3: [], 4: []}
+    seen_str_by_side: dict[int, list[tuple[str, str | None, Polygon]]] = {3: [], 4: []}
+    moving_items: list[dict[str, Any]] = []
+
+    # Pass 1: deduplicate stacked identical strings, lock clean strings, queue offending strings
+    for item in str_items:
+        rid, rec, side = item["rid"], item["rec"], item["side"]
+        txt, u_txt, cur_poly = item["txt"], item["u_txt"], item["poly"]
+        owner_conn = item["owner_conn"]
+        owner_cid = owner_conn["cid"] if owner_conn is not None else None
+
+        is_multipin_conn = owner_conn is not None and (
+            len(owner_conn["all_pad_pts"]) > 2 or len(owner_conn["gnd_pads"]) > 1
+        )
+        is_dup = any(
+            su == u_txt
+            and (
+                (
+                    owner_cid is not None
+                    and prev_ocid == owner_cid
+                    and u_txt not in _SIGN_TEXT_TOKENS
+                    and (not is_multipin_conn or prev_p.centroid.distance(cur_poly.centroid) <= 80.0)
+                )
+                or (owner_cid is None and prev_ocid is None and prev_p.centroid.distance(cur_poly.centroid) <= 120.0)
+                or cur_poly.intersects(prev_p)
+            )
+            for su, prev_ocid, prev_p in seen_str_by_side[side]
+        )
         if is_dup:
             patcher._pending_lines.append(patcher._format_record("STRING", rid, patcher._alloc_ticket(), None))
             doc.compacted_records.pop(("STRING", rid), None)
             relocated_strs.append({"string_id": rid, "text": txt, "deduplicated": True})
             continue
-        seen_str_by_side[side].append((u_txt, cur_poly.centroid))
+        seen_str_by_side[side].append((u_txt, owner_cid, cur_poly))
 
-        data = dict(rec.data)
-        pad_u_buf = pad_buf_by_side.get(side, Polygon())
-        pad_u_raw = pad_raw_by_side.get(side, Polygon())
+        pad_chk_u = pad_buf_by_side.get(side, pad_5_by_side[side])
         trace_u = (trace_u_by_side or {}).get(side, Polygon())
-        body_u = body_obs_by_side.get(side, Polygon())
+        body_obs_u = silk_body_obs_by_side[side]
+        occ_cur_list = list(placed_label_polys.get(side, [])) + list(fixed_str_polys[side])
+        occ_cur_u = unary_union([g.buffer(max(4.0, eff_label_gap * 0.55)) for g in occ_cur_list]) if occ_cur_list else Polygon()
 
-        other_str_polys = [
-            p for j, (_, _, s2, _, _, p) in enumerate(str_records) if j != idx and s2 == side and ("STRING", str_records[j][0]) in doc.compacted_records
-        ]
-        all_occ = list(placed_label_polys.get(side, [])) + other_str_polys
-        occ_u = unary_union([g.buffer(max(4.0, eff_label_gap * 0.6)) for g in all_occ]) if all_occ else Polygon()
+        ang_mod = item["cur_ang"] % 360.0
+        bad_angle = min(ang_mod, 360.0 - ang_mod) > 1.0 and abs(ang_mod - 90.0) > 1.0
 
-        # Check target connector distance for port labels
-        xv = float(data.get("x") if data.get("x") is not None else (data.get("positionX") or 0.0))
-        yv = float(data.get("y") if data.get("y") is not None else (data.get("positionY") or 0.0))
-        cands_conn: list[tuple[str, float, float]] = []
-        if _PORT_LABEL_RE.match(u_txt):
-            for al in _PORT_LABEL_ALIASES.get(u_txt, (u_txt,)):
-                cands_conn.extend(conn_pts.get(al, ()))
-        tc = cur_poly.centroid
-        best_conn = (
-            min(cands_conn, key=lambda c: min(math.hypot(xv - c[1], yv - c[2]), math.hypot(tc.x - c[1], tc.y - c[2])))
-            if cands_conn
-            else None
-        )
-        conn_too_far = False
-        if best_conn is not None:
-            d_eff = min(math.hypot(xv - best_conn[1], yv - best_conn[2]), math.hypot(tc.x - best_conn[1], tc.y - best_conn[2]))
-            conn_too_far = d_eff > 180.0
+        sem_misplaced = False
+        if owner_conn is not None:
+            tc = cur_poly.centroid
+            owner_pad_pts = (
+                [(px, py) for n, px, py in owner_conn["sig_pads"] if not item["matched_nets"] or n in item["matched_nets"]]
+                or owner_conn["all_pad_pts"]
+            )
+            d_owner_pad = min(math.hypot(tc.x - px, tc.y - py) for px, py in owner_pad_pts)
+            d_owner_body = float(cur_poly.distance(owner_conn["body_poly"]))
+            if d_owner_pad > 220.0 and (item["kind"] == "signal_port" or d_owner_body > 160.0):
+                sem_misplaced = True
+            if item["kind"] == "signal_port" and not sem_misplaced:
+                for oc in connectors:
+                    if oc["cid"] == owner_cid or not oc["sig_pads"] or (item["matched_nets"] and (oc["all_nets"] & item["matched_nets"])):
+                        continue
+                    d_oc_pad = min(math.hypot(tc.x - px, tc.y - py) for _, px, py in oc["sig_pads"])
+                    if d_oc_pad < d_owner_pad or (float(cur_poly.distance(oc["body_poly"])) + 10.0 < d_owner_body):
+                        sem_misplaced = True
+                        break
+                if not sem_misplaced:
+                    for ic_net, icx, icy in ic_signal_pads:
+                        if ic_net not in item["matched_nets"]:
+                            d_ic_p = math.hypot(tc.x - icx, tc.y - icy)
+                            if d_ic_p < 105.0 and d_ic_p < d_owner_pad:
+                                sem_misplaced = True
+                                break
 
-        needs_move = (
-            (not pad_u_raw.is_empty and cur_poly.intersection(pad_u_raw).area >= 4.0)
-            or (not trace_u.is_empty and cur_poly.intersects(trace_u))
+        hard_needs_move = (
+            (not pad_chk_u.is_empty and cur_poly.intersects(pad_chk_u))
             or (not via_u.is_empty and cur_poly.intersects(via_u))
-            or (not body_u.is_empty and cur_poly.intersects(body_u))
+            or (not body_obs_u.is_empty and cur_poly.intersects(body_obs_u))
             or (safe_board is not None and not safe_board.contains(cur_poly))
-            or (bpoly is not None and not bpoly.contains(cur_poly) and cur_poly.difference(bpoly).area >= 4.0)
-            or (not occ_u.is_empty and cur_poly.intersects(occ_u))
-            or conn_too_far
+            or (bpoly is not None and not bpoly.contains(cur_poly))
+            or (not occ_cur_u.is_empty and cur_poly.intersects(occ_cur_u))
+            or bad_angle
+            or sem_misplaced
         )
-        if not needs_move:
-            placed_label_polys[side].append(cur_poly)
+        soft_trace_move = (not hard_needs_move) and (not trace_u.is_empty and cur_poly.intersects(trace_u))
+
+        if not hard_needs_move and not soft_trace_move:
+            data = dict(rec.data)
+            cur_fs = max(15.0, float(data.get("fontSize") or 45.0))
+            cur_sw = float(data.get("strokeWidth") or 6.0)
+            clamped_sw = _clamp_string_stroke_width(cur_fs, cur_sw)
+            if abs(clamped_sw - cur_sw) > 0.05:
+                data["strokeWidth"] = clamped_sw
+                patcher._pending_lines.append(patcher._format_record("STRING", rid, patcher._alloc_ticket(), data))
+                rec.data = data
+                new_p = _free_string_polygon(data) or cur_poly
+                fixed_str_polys[side].append(new_p)
+                placed_label_polys[side].append(new_p)
+                relocated_strs.append({"string_id": rid, "text": txt, "from": [item["xv"], item["yv"]], "to": [item["xv"], item["yv"]], "fontSize": cur_fs, "strokeWidth": clamped_sw})
+            else:
+                fixed_str_polys[side].append(cur_poly)
+                placed_label_polys[side].append(cur_poly)
             continue
 
-        ax, ay = (best_conn[1], best_conn[2]) if best_conn is not None else (xv, yv)
-        orig_fs = max(20.0, float(data.get("fontSize") or 45.0))
-        fs_tries = [orig_fs] + ([min(orig_fs, 34.0)] if orig_fs > 34.0 else []) + [28.0, 24.0]
-        chosen_str: tuple[float, float, float, Polygon] | None = None
-        max_rad = 180.0 if best_conn is not None else 380.0
+        item["hard_needs_move"] = hard_needs_move
+        item["soft_trace_move"] = soft_trace_move
+        moving_items.append(item)
 
-        best_c_pt = Point(best_conn[1], best_conn[2]) if best_conn is not None else Point(xv, yv)
-        for fs_try in dict.fromkeys(fs_tries):
-            best_score: float | None = None
-            for rad in (28.0, 48.0, 70.0, 95.0, 125.0, 160.0, 195.0, 240.0, 300.0, 360.0):
-                if rad > max_rad:
+    # Order moving strings: signal port labels first, then polarity labels, then generic
+    kind_rank = {"signal_port": 0, "polarity": 1, "generic": 2}
+    moving_items.sort(key=lambda it: (kind_rank.get(it["kind"], 2), len(it["txt"]), it["rid"]))
+
+    # Pass 2: relocate every offending free STRING to an upright collision-free spot near its true owner
+    for item in moving_items:
+        rid, rec, side = item["rid"], item["rec"], item["side"]
+        txt, cur_poly = item["txt"], item["poly"]
+        xv, yv = item["xv"], item["yv"]
+        owner_conn = item["owner_conn"]
+        matched_nets = item["matched_nets"]
+        is_sig_port = item["kind"] == "signal_port"
+        data = dict(rec.data)
+
+        pad_u_buf = pad_buf_by_side.get(side, Polygon())
+        pad_5_u = pad_5_by_side[side]
+        trace_u = (trace_u_by_side or {}).get(side, Polygon())
+        body_obs_u = silk_body_obs_by_side[side]
+        body_raw_u = silk_body_raw_by_side[side]
+
+        all_occ = list(placed_label_polys.get(side, []))
+        occ_std_u = unary_union([g.buffer(max(4.5, eff_label_gap * 0.6)) for g in all_occ]) if all_occ else Polygon()
+        occ_tight_u = unary_union([g.buffer(3.0) for g in all_occ]) if all_occ else Polygon()
+        occ_raw_u = unary_union(all_occ) if all_occ else Polygon()
+
+        orig_fs = max(20.0, float(data.get("fontSize") or 45.0))
+        orig_sw = float(data.get("strokeWidth") or 6.0)
+        fs_tries = list(dict.fromkeys([orig_fs] + ([min(orig_fs, 36.0)] if orig_fs > 36.0 else []) + [32.0, 28.0, 26.0, 24.0]))
+
+        other_all_conns = [
+            oc for oc in connectors if owner_conn is not None and oc["cid"] != owner_conn["cid"]
+        ]
+        other_sig_conns = [
+            oc for oc in other_all_conns
+            if oc["sig_pads"] and not (matched_nets and (oc["all_nets"] & matched_nets))
+        ]
+        wrong_ic_pts = [
+            Point(icx, icy) for ic_net, icx, icy in ic_signal_pads
+            if is_sig_port and ic_net not in matched_nets
+        ]
+
+        if owner_conn is not None:
+            owner_pad_pts = (
+                [(px, py) for n, px, py in owner_conn["sig_pads"] if not matched_nets or n in matched_nets]
+                or owner_conn["all_pad_pts"]
+            )
+            owner_body = owner_conn["body_poly"]
+            ob = owner_body.bounds
+            ocx, ocy = 0.5 * (ob[0] + ob[2]), 0.5 * (ob[1] + ob[3])
+            ax = sum(p[0] for p in owner_pad_pts) / len(owner_pad_pts)
+            ay = sum(p[1] for p in owner_pad_pts) / len(owner_pad_pts)
+        else:
+            owner_pad_pts = []
+            owner_body = None
+            ob = (xv - 10.0, yv - 10.0, xv + 10.0, yv + 10.0)
+            ocx, ocy = xv, yv
+            anchor_pt = Point(xv, yv)
+            if safe_board is not None and not safe_board.contains(anchor_pt):
+                _, np_in = nearest_points(anchor_pt, safe_board)
+                ax, ay = float(np_in.x), float(np_in.y)
+            else:
+                ax, ay = xv, yv
+
+        def _gen_cands(tw: float, th: float, ang_deg: float) -> list[tuple[float, float]]:
+            bw_t, bh_t = (th, tw) if abs(ang_deg - 90.0) < 0.5 else (tw, th)
+            x_off = th if abs(ang_deg - 90.0) < 0.5 else 0.0
+            pts: list[tuple[float, float]] = []
+            if owner_body is not None:
+                for gap in (6.0, 14.0, 24.0, 38.0, 56.0, 80.0, 112.0):
+                    for lat in (0.0, -28.0, 28.0, -56.0, 56.0, -92.0, 92.0):
+                        pts.append((round(ocx - 0.5 * bw_t + lat + x_off, 1), round(ob[3] + gap, 1)))
+                        pts.append((round(ocx - 0.5 * bw_t + lat + x_off, 1), round(ob[1] - gap - bh_t, 1)))
+                        pts.append((round(ob[0] - gap - bw_t + x_off, 1), round(ocy - 0.5 * bh_t + lat, 1)))
+                        pts.append((round(ob[2] + gap + x_off, 1), round(ocy - 0.5 * bh_t + lat, 1)))
+                    pts.extend([
+                        (round(ob[0] + x_off, 1), round(ob[3] + gap, 1)),
+                        (round(ob[2] - bw_t + x_off, 1), round(ob[3] + gap, 1)),
+                        (round(ob[0] + x_off, 1), round(ob[1] - gap - bh_t, 1)),
+                        (round(ob[2] - bw_t + x_off, 1), round(ob[1] - gap - bh_t, 1)),
+                    ])
+                for rad in (28.0, 52.0, 82.0, 118.0, 156.0, 195.0):
+                    for deg in range(0, 360, 30):
+                        cx_c, cy_c = ax + rad * math.cos(math.radians(deg)), ay + rad * math.sin(math.radians(deg))
+                        pts.append((round(cx_c - 0.5 * bw_t + x_off, 1), round(cy_c - 0.5 * bh_t, 1)))
+            else:
+                pts.append((round(ax - 0.5 * bw_t + x_off, 1), round(ay - 0.5 * bh_t, 1)))
+                for rad in (16.0, 36.0, 62.0, 96.0, 136.0, 184.0, 240.0, 310.0, 370.0):
+                    for deg in range(0, 360, 30):
+                        cx_c, cy_c = ax + rad * math.cos(math.radians(deg)), ay + rad * math.sin(math.radians(deg))
+                        pts.append((round(cx_c - 0.5 * bw_t + x_off, 1), round(cy_c - 0.5 * bh_t, 1)))
+            return list(dict.fromkeys(pts))
+
+        if item["soft_trace_move"]:
+            tiers = [((0.0,), pad_u_buf, body_obs_u, occ_std_u, True, safe_board, 220.0)]
+        else:
+            relaxed_board = bpoly.buffer(-5.0) if (bpoly is not None and not bpoly.is_empty) else safe_board
+            if relaxed_board is not None and relaxed_board.is_empty:
+                relaxed_board = bpoly
+            tiers = [
+                ((0.0,), pad_u_buf, body_obs_u, occ_std_u, True, safe_board, 220.0),
+                ((0.0,), pad_u_buf, body_obs_u, occ_tight_u, False, safe_board, 220.0),
+                ((90.0,), pad_u_buf, body_obs_u, occ_tight_u, False, safe_board, 220.0),
+                ((0.0, 90.0), pad_5_u, body_raw_u, occ_raw_u, False, relaxed_board, 260.0),
+            ]
+
+        prep_via = prep(via_u) if not via_u.is_empty else None
+        prep_trc = prep(trace_u) if not trace_u.is_empty else None
+        chosen_str: tuple[float, float, float, float, float, Polygon] | None = None
+        for tier_idx, (ang_list, p_obs, b_obs, o_obs, no_trc_hard, bd_lim, max_odist) in enumerate(tiers):
+            prep_bd = prep(bd_lim) if bd_lim is not None else None
+            prep_p = prep(p_obs) if not p_obs.is_empty else None
+            prep_b = prep(b_obs) if not b_obs.is_empty else None
+            prep_o = prep(o_obs) if not o_obs.is_empty else None
+            best_score: tuple[float, ...] | None = None
+            for fs_try in fs_tries:
+                sw_try = _clamp_string_stroke_width(fs_try, orig_sw)
+                ref_p = _free_string_polygon(dict(data, x=0.0, y=0.0, angle=0.0, origin="LEFT_BOTTOM", fontSize=fs_try, strokeWidth=sw_try))
+                if ref_p is None or ref_p.is_empty:
+                    continue
+                tw, th = ref_p.bounds[2] - ref_p.bounds[0], ref_p.bounds[3] - ref_p.bounds[1]
+                for ang_try in ang_list:
+                    ref_pa = _free_string_polygon(dict(data, x=0.0, y=0.0, angle=ang_try, origin="LEFT_BOTTOM", fontSize=fs_try, strokeWidth=sw_try))
+                    if ref_pa is None or ref_pa.is_empty:
+                        continue
+                    rx0, ry0, rx1, ry1 = ref_pa.bounds
+                    for cx, cy in _gen_cands(tw, th, ang_try):
+                        p_cand = shapely_box(cx + rx0, cy + ry0, cx + rx1, cy + ry1)
+                        if prep_bd is not None and not prep_bd.contains(p_cand):
+                            continue
+                        if prep_p is not None and prep_p.intersects(p_cand):
+                            continue
+                        if prep_via is not None and prep_via.intersects(p_cand):
+                            continue
+                        if prep_b is not None and prep_b.intersects(p_cand):
+                            continue
+                        if prep_o is not None and prep_o.intersects(p_cand):
+                            continue
+                        trc_a = float(p_cand.intersection(trace_u).area) if (prep_trc is not None and prep_trc.intersects(p_cand)) else 0.0
+                        if no_trc_hard and trc_a > 0.01:
+                            continue
+
+                        cc = p_cand.centroid
+                        if owner_conn is not None and owner_body is not None:
+                            d_own_pad = min(math.hypot(cc.x - px, cc.y - py) for px, py in owner_pad_pts)
+                            d_own_body = float(p_cand.distance(owner_body))
+                            if d_own_pad > max_odist and d_own_body > max_odist * 0.75:
+                                continue
+                            if is_sig_port:
+                                if d_own_pad > max_odist:
+                                    continue
+                                wrong_c_hit, min_d_other_c = False, 300.0
+                                for oc in other_sig_conns:
+                                    d_oc_p = min(math.hypot(cc.x - px, cc.y - py) for _, px, py in oc["sig_pads"])
+                                    min_d_other_c = min(min_d_other_c, d_oc_p)
+                                    if d_oc_p <= d_own_pad + 15.0 or float(p_cand.distance(oc["body_poly"])) <= d_own_body + 8.0:
+                                        wrong_c_hit = True
+                                        break
+                                if wrong_c_hit:
+                                    continue
+                                min_d_wic = min((float(p_cand.distance(wp)) for wp in wrong_ic_pts), default=220.0)
+                                if tier_idx <= 2 and min_d_wic < 60.0:
+                                    continue
+                            else:
+                                min_d_other_c = min(
+                                    (min(math.hypot(cc.x - px, cc.y - py) for px, py in oc["all_pad_pts"]) for oc in other_all_conns),
+                                    default=250.0,
+                                )
+                                min_d_wic = 220.0
+                            min_d_other_b = min((float(p_cand.distance(oc["body_poly"])) for oc in other_all_conns), default=250.0)
+                            other_amb_pen = max(0.0, d_own_pad - min_d_other_c + 10.0) * 2.5 + max(0.0, d_own_body - min_d_other_b + 6.0) * 3.0
+                            d_ic = min((float(p_cand.distance(ig)) for ig in active_ic_geoms), default=200.0)
+                            score_val = (
+                                1 if abs(ang_try) > 0.5 else 0,
+                                round(d_own_body * 1.6 + d_own_pad * 0.45 + other_amb_pen + max(0.0, orig_fs - fs_try) * 0.9 + trc_a * 1.5 - 0.75 * min(d_ic, 200.0) - 0.35 * min(min_d_wic, 180.0) - 0.25 * min(min_d_other_c, 260.0), 2),
+                            )
+                        else:
+                            score_val = (
+                                1 if abs(ang_try) > 0.5 else 0,
+                                round(math.hypot(cc.x - ax, cc.y - ay) + max(0.0, orig_fs - fs_try) * 0.9 + trc_a * 1.5, 2),
+                            )
+                        if best_score is None or score_val < best_score:
+                            best_score = score_val
+                            chosen_str = (cx, cy, ang_try, fs_try, sw_try, p_cand)
+                if chosen_str is not None and fs_try >= min(orig_fs, 32.0):
                     break
-                for deg in range(0, 360, 30):
-                    cx = round(ax + rad * math.cos(math.radians(deg)), 1)
-                    cy = round(ay + rad * math.sin(math.radians(deg)), 1)
-                    probe = dict(data, x=cx, y=cy, angle=0.0, origin="LEFT_BOTTOM", fontSize=fs_try)
-                    if "positionX" in probe:
-                        probe["positionX"] = cx
-                    if "positionY" in probe:
-                        probe["positionY"] = cy
-                    p_cand = _string_text_polygon(probe)
-                    if p_cand is None or p_cand.is_empty:
-                        continue
-                    if safe_board is not None and not safe_board.contains(p_cand):
-                        continue
-                    if not pad_u_buf.is_empty and p_cand.intersects(pad_u_buf):
-                        continue
-                    if not trace_u.is_empty and p_cand.intersects(trace_u):
-                        continue
-                    if not via_u.is_empty and p_cand.intersects(via_u):
-                        continue
-                    if not body_u.is_empty and p_cand.intersects(body_u):
-                        continue
-                    if not occ_u.is_empty and p_cand.intersects(occ_u):
-                        continue
-                    d_host = float(p_cand.centroid.distance(best_c_pt))
-                    if best_conn is not None and d_host > 180.0:
-                        continue
-                    d_ic = min((float(p_cand.distance(ig)) for ig in active_ic_geoms), default=160.0)
-                    cand_score = d_host - 0.5 * min(d_ic, 160.0)
-                    if best_score is None or cand_score < best_score:
-                        best_score = cand_score
-                        chosen_str = (cx, cy, fs_try, p_cand)
             if chosen_str is not None:
                 break
 
         if chosen_str is not None:
-            nx, ny, nfs, npoly = chosen_str
+            nx, ny, nang, nfs, nsw, npoly = chosen_str
             new_data = dict(data)
             new_data["x"] = nx
             new_data["y"] = ny
-            new_data["angle"] = 0.0
+            new_data["angle"] = nang
             new_data["origin"] = "LEFT_BOTTOM"
             new_data["fontSize"] = nfs
+            new_data["strokeWidth"] = nsw
             if "positionX" in new_data:
                 new_data["positionX"] = nx
             if "positionY" in new_data:
                 new_data["positionY"] = ny
+            if "rotation" in new_data:
+                new_data["rotation"] = nang
             patcher._pending_lines.append(
                 patcher._format_record("STRING", rid, patcher._alloc_ticket(), new_data)
             )
             rec.data = new_data
-            str_records[idx] = (rid, rec, side, txt, u_txt, npoly)
             placed_label_polys[side].append(npoly)
-            relocated_strs.append({"string_id": rid, "text": txt, "from": [xv, yv], "to": [nx, ny], "fontSize": nfs})
+            fixed_str_polys[side].append(npoly)
+            relocated_strs.append(
+                {
+                    "string_id": rid,
+                    "text": txt,
+                    "from": [xv, yv],
+                    "to": [nx, ny],
+                    "angle": nang,
+                    "fontSize": nfs,
+                    "strokeWidth": nsw,
+                    "owner_connector": owner_conn["des"] if owner_conn is not None else None,
+                }
+            )
         else:
+            clamped_sw = _clamp_string_stroke_width(orig_fs, orig_sw)
+            if abs(clamped_sw - orig_sw) > 0.05:
+                new_data = dict(data, strokeWidth=clamped_sw)
+                patcher._pending_lines.append(patcher._format_record("STRING", rid, patcher._alloc_ticket(), new_data))
+                rec.data = new_data
+                cur_poly = _free_string_polygon(new_data) or cur_poly
+                relocated_strs.append({"string_id": rid, "text": txt, "from": [xv, yv], "to": [xv, yv], "fontSize": orig_fs, "strokeWidth": clamped_sw})
             placed_label_polys[side].append(cur_poly)
+            fixed_str_polys[side].append(cur_poly)
 
     return relocated_strs

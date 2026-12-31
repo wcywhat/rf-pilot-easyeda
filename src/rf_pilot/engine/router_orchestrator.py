@@ -10,13 +10,18 @@ import time
 from pathlib import Path
 from typing import Any
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 from ..eda.lceda_cli import LcedaCli
 from ..eprj3.geometry import (
+    arc_to_geometry,
+    build_layer_copper_geometry,
     is_ground_net_name,
+    line_to_geometry,
+    pad_to_geometry,
     parse_complex_polygon,
+    poly_stroke_to_geometry,
 )
 from ..eprj3.parser import (
     ComponentPrimitive,
@@ -271,6 +276,86 @@ def _render_layout_route_eco(
     return "\n".join(lines) + "\n"
 
 
+def _prune_orphaned_signal_vias(
+    doc: PcbDocument,
+    patcher: SafeEpcb2Patcher,
+    target_nets_upper: set[str],
+) -> list[str]:
+    """Delete unlocked non-GND transition vias left floating (zero pad connectivity) after net rip-up/reroute."""
+    deleted: list[str] = []
+    if not target_nets_upper:
+        return deleted
+    cu_layers = set(doc.copper_layer_ids() or [1, 2])
+    for net_u in sorted(target_nets_upper):
+        if not net_u or is_ground_net_name(net_u):
+            continue
+        vias = [v for v in list(doc.vias.values()) if v.net_name.strip().upper() == net_u]
+        if not any(not v.locked for v in vias):
+            continue
+        pads = [p for p in doc.pads.values() if p.net_name.strip().upper() == net_u]
+        lines = [l for l in doc.lines.values() if l.layer_id in cu_layers and l.net_name.strip().upper() == net_u]
+        arcs = [a for a in doc.arcs.values() if a.layer_id in cu_layers and a.net_name.strip().upper() == net_u]
+        area_layers = {
+            pr.layer_id for pr in doc.pours.values() if pr.layer_id in cu_layers and pr.net_name.strip().upper() == net_u
+        } | {
+            fl.layer_id for fl in doc.fills.values()
+            if fl.layer_id in cu_layers and fl.fill_style in (0, 1, 2) and fl.net_name.strip().upper() == net_u
+        }
+        cu_area_nodes: list[tuple[str, Any, Any, set[int]]] = []
+        for lid in sorted(area_layers):
+            cg = build_layer_copper_geometry(doc, lid, net_u)
+            if not cg.is_empty:
+                for part in (list(cg.geoms) if hasattr(cg, "geoms") else [cg]):
+                    if not part.is_empty:
+                        cu_area_nodes.append(("C", None, part, {lid}))
+        for rec in doc.compacted_records.values():
+            if rec.rec_type == "POLY" and isinstance(rec.data, dict):
+                lid = int(rec.data.get("layerId", 0) or 0)
+                if lid in cu_layers and str(rec.data.get("netName") or "").strip().upper() == net_u:
+                    pg = poly_stroke_to_geometry(list(rec.data.get("path") or []), width_mil=float(rec.data.get("width") or 6.0))
+                    if pg is not None and not pg.is_empty:
+                        for part in (list(pg.geoms) if hasattr(pg, "geoms") else [pg]):
+                            if not part.is_empty:
+                                cu_area_nodes.append(("C", None, part, {lid}))
+        nodes: list[tuple[str, Any, Any, set[int]]] = (
+            [("P", p, pad_to_geometry(p), cu_layers if p.layer_id == 12 else {p.layer_id}) for p in pads]
+            + [("L", l, line_to_geometry(l), {l.layer_id}) for l in lines]
+            + [("A", a, arc_to_geometry(a), {a.layer_id}) for a in arcs]
+            + cu_area_nodes
+            + [("V", v, Point(v.center_x, v.center_y).buffer(max(v.via_diameter, 10.0) * 0.5), cu_layers) for v in vias]
+        )
+        bboxes = [nd[2].bounds for nd in nodes]
+        parent = list(range(len(nodes)))
+
+        def _find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(len(nodes)):
+            gi, li, bi = nodes[i][2], nodes[i][3], bboxes[i]
+            for j in range(i + 1, len(nodes)):
+                if not (li & nodes[j][3]):
+                    continue
+                bj = bboxes[j]
+                if bi[2] + 1.0 < bj[0] or bj[2] + 1.0 < bi[0] or bi[3] + 1.0 < bj[1] or bj[3] + 1.0 < bi[1]:
+                    continue
+                if gi.distance(nodes[j][2]) <= 1.0:
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+
+        pad_roots = {_find(idx) for idx, nd in enumerate(nodes) if nd[0] == "P"}
+        for idx, nd in enumerate(nodes):
+            if nd[0] == "V" and (not nd[1].locked) and _find(idx) not in pad_roots:
+                v = nd[1]
+                patcher.delete_via(v.id)
+                doc.vias.pop(v.id, None)
+                deleted.append(v.id)
+    return deleted
+
+
 def relocate_and_route_pcb(
     project_or_epcb2: str | Path,
     *,
@@ -289,6 +374,7 @@ def relocate_and_route_pcb(
     enable_ripup_and_reroute: bool = True,
     enable_congestion_push: bool = True,
     add_hs_return_gnd_vias: bool = True,
+    auto_relocate_misplaced_decaps: bool = False,
     output_dir: str | Path | None = None,
     confirmed: bool = False,
     validate_erc_drc: bool = False,
@@ -364,12 +450,29 @@ def relocate_and_route_pcb(
     all_deleted_line_specs: list[dict[str, Any]] = []
     affected_non_gnd_nets: set[str] = {n.strip() for n in (reroute_nets or []) if n and n.strip() and not is_ground_net_name(n)}
     moved_designators: set[str] = set()
+    effective_moves: list[dict[str, Any]] = list(component_moves or [])
+    auto_decap_candidates: list[dict[str, Any]] = []
+    if auto_relocate_misplaced_decaps:
+        from .decap_relocator import plan_misplaced_decoupling_relocations
+
+        decap_plan = plan_misplaced_decoupling_relocations(
+            doc,
+            project_or_epcb2=project_or_epcb2,
+            locked_designators=locked_set,
+            existing_moves=effective_moves,
+            locked_zone_union=locked_zone_union,
+        )
+        auto_decap_candidates = list(decap_plan["candidates"])
+        effective_moves.extend(decap_plan["component_moves"])
+        for rnet in decap_plan["reroute_nets"]:
+            if rnet and not is_ground_net_name(rnet):
+                affected_non_gnd_nets.add(rnet)
 
     # Step 1: Execute component relocations (with optional automatic constraint-guided placement & neighbor push)
     bpoly = _board_bounds_polygon(doc)
     safe_board = bpoly.buffer(-15.0) if (bpoly is not None and not bpoly.is_empty) else None
 
-    for raw_mv in component_moves or []:
+    for raw_mv in effective_moves:
         des = str(raw_mv.get("designator") or "").strip()
         if not des:
             continue
@@ -507,6 +610,10 @@ def relocate_and_route_pcb(
             doc.lines.pop(ln.id, None)
             all_deleted_line_ids.append(ln.id)
 
+    # Prune now-orphaned unlocked non-GND transition vias on ripped-up/affected nets before re-routing
+    ripup_nets_upper = explicit_upper | {n.strip().upper() for n in affected_non_gnd_nets if n and n.strip()}
+    _prune_orphaned_signal_vias(doc, patcher, ripup_nets_upper)
+
     # Step 3: Classify and prioritize all nets to route (Tier 1 HS/RF -> Tier 2 Power -> Tier 3 Signal)
     net_specs = [
         _classify_net_routing_spec(doc, net_name, net_rules)
@@ -643,6 +750,13 @@ def relocate_and_route_pcb(
                             net_specs.append(spec_by_net[pnet])
                         _route_one(spec_by_net[pnet])
 
+    # Post-route safety: prune any remaining orphaned non-GND transition vias with zero pad connectivity
+    _prune_orphaned_signal_vias(
+        doc,
+        patcher,
+        {n.strip().upper() for n in affected_non_gnd_nets if n and n.strip()} | explicit_upper,
+    )
+
     # Step 4: Detect ALL newly orphaned GND pads (including neighbors whose shared GND trace was removed!)
     after_orphans = _find_orphaned_gnd_pads(doc, detected_gnd_layer)
     target_orphans = [
@@ -711,6 +825,7 @@ def relocate_and_route_pcb(
             "pushed_neighbors_planned": pushed_neighbors,
             "congestion_pushes_planned": congestion_pushes,
             "blocked_moves": blocked_moves,
+            "auto_decap_relocations": auto_decap_candidates,
             "routes_preview": [
                 {
                     "net": r["net"],
@@ -734,7 +849,11 @@ def relocate_and_route_pcb(
             },
         }
 
-    # Confirmed execution: write patched project + global unified 86-rule & native DRC self-healing gate!
+    # Confirmed execution: keep moved silkscreen clean, write patched project & run self-healing gate!
+    if moves_applied or pushed_neighbors or congestion_pushes:
+        from .router_silkscreen import auto_place_clean_silkscreen
+
+        auto_place_clean_silkscreen(doc, patcher, board_margin_mil=12.0, pad_margin_mil=5.5, label_gap_mil=8.5)
     out_root = Path(output_dir) if output_dir else (epcb2_path.parent.parent / "output" / "layout_route")
     out_root.mkdir(parents=True, exist_ok=True)
     patched_proj_dir = out_root / "routed_project"
@@ -834,6 +953,7 @@ def relocate_and_route_pcb(
         "pushed_neighbors": pushed_neighbors,
         "congestion_pushes": congestion_pushes,
         "blocked_moves": blocked_moves,
+        "auto_decap_relocations": auto_decap_candidates,
         "routes": ordered_results,
         "ripup_events": ripup_events,
         "gnd_repair": {

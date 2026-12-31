@@ -867,12 +867,13 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
         ps = str(comp.attrs.get("Page Size") or comp.attrs.get("Size") or "").strip().upper()
         if ps:
             frame_page_sizes.append(ps)
+        cw_comp, blade_comp = 0.0, 10.0
         try:
-            cw = float(comp.attrs.get("Width") or 0.0)
+            cw_comp = float(comp.attrs.get("Width") or 0.0)
+            blade_comp = float(comp.attrs.get("Blade Width") or 10.0)
             ch = float(comp.attrs.get("Height") or 0.0)
-            blade = float(comp.attrs.get("Blade Width") or 10.0)
-            if cw >= 400.0 and ch >= 300.0:
-                explicit_wh_frames.append((comp.x, comp.y, cw, ch, blade))
+            if cw_comp >= 400.0 and ch >= 300.0:
+                explicit_wh_frames.append((comp.x, comp.y, cw_comp, ch, blade_comp))
         except (TypeError, ValueError):
             pass
         sym_rec_map = symbol_records.get(comp.symbol_uuid, {})
@@ -887,6 +888,10 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
                 tw = sum(float(x or 0.0) for x in (d.get("colSizes") or []))
                 th = sum(float(x or 0.0) for x in (d.get("rowSizes") or []))
                 if tw > 10.0 and th > 10.0:
+                    if cw_comp >= 400.0 and tw >= 200.0 and sx >= comp.x + 200.0:
+                        right_inner = comp.x + cw_comp - blade_comp
+                        if right_inner - (sx + tw) > 40.0:
+                            sx = right_inner - tw
                     if not sym_y_up and sy <= 0.0:
                         tb_boxes.append((round(sx - 5.0, 2), round(sy - 5.0, 2), round(sx + tw + 5.0, 2), round(sy + th + 5.0, 2)))
                     else:
@@ -1479,6 +1484,7 @@ class SafeEschPatcher:
         page_uuid: str | None = None,
         *,
         label_offset_y: float | None = None,
+        snap_grid: bool = True,
     ) -> str:
         """Append a V3 WIRE + LINE(s) with lineGroup + ATTR(key='NET', value=net_name)."""
         if len(points) < 2:
@@ -1495,15 +1501,36 @@ class SafeEschPatcher:
             for pt in self.doc.get_component_pin_tips(c.id).values()
         ]
 
-        def _snap_pt(px_v: float, py_v: float) -> tuple[float, float]:
-            if any(math.hypot(px_v - px, py_v - py) <= 0.6 for px, py in pin_pts_pg):
-                return (round(float(px_v), 4), round(float(py_v), 4))
-            return (round(round(float(px_v) / 5.0) * 5.0, 4), round(round(float(py_v) / 5.0) * 5.0, 4))
+        raw_pts = [(round(float(p[0]), 4), round(float(p[1]), 4)) for p in points]
+        if not snap_grid:
+            snapped_pts = list(raw_pts)
+        else:
+            is_pin_pt = [any(math.hypot(rx - px, ry - py) <= 0.6 for px, py in pin_pts_pg) for rx, ry in raw_pts]
+            snapped_pts = []
+            for idx, (rx, ry) in enumerate(raw_pts):
+                if is_pin_pt[idx]:
+                    snapped_pts.append((rx, ry))
+                    continue
+                sx, sy = round(round(rx / 5.0) * 5.0, 4), round(round(ry / 5.0) * 5.0, 4)
+                if idx > 0:
+                    prx, pry = raw_pts[idx - 1]
+                    psx, psy = snapped_pts[idx - 1]
+                    if abs(ry - pry) <= 1e-4 and abs(rx - prx) > 1e-4:
+                        sy = psy
+                    elif abs(rx - prx) <= 1e-4 and abs(ry - pry) > 1e-4:
+                        sx = psx
+                if idx + 1 < len(raw_pts) and is_pin_pt[idx + 1]:
+                    nrx, nry = raw_pts[idx + 1]
+                    if abs(ry - nry) <= 1e-4 and abs(rx - nrx) > 1e-4:
+                        sy = nry
+                    elif abs(rx - nrx) <= 1e-4 and abs(ry - nry) > 1e-4:
+                        sx = nrx
+                snapped_pts.append((sx, sy))
 
         segs: list[SchWireSegment] = []
-        for idx in range(len(points) - 1):
-            x0, y0 = _snap_pt(points[idx][0], points[idx][1])
-            x1, y1 = _snap_pt(points[idx + 1][0], points[idx + 1][1])
+        for idx in range(len(snapped_pts) - 1):
+            x0, y0 = snapped_pts[idx]
+            x1, y1 = snapped_pts[idx + 1]
             if abs(x0 - x1) < 1e-6 and abs(y0 - y1) < 1e-6:
                 continue
             lid, lticket = self._new_id(), self._alloc_ticket(pid)
@@ -1515,8 +1542,8 @@ class SafeEschPatcher:
             segs.append(SchWireSegment(lid, lticket, wire_id, x0, y0, x1, y1, page_uuid=pid, raw=linner))
 
         if not segs:
-            x0, y0 = _snap_pt(points[0][0], points[0][1])
-            x1, y1 = x0 + 10.0, y0
+            x0, y0 = snapped_pts[0]
+            x1, y1 = round(round((x0 + 10.0) / 5.0) * 5.0, 4), y0
             lid, lticket = self._new_id(), self._alloc_ticket(pid)
             linner = {
                 "fillColor": None, "fillStyle": None, "strokeColor": None, "strokeStyle": None, "strokeWidth": None,
@@ -2154,126 +2181,12 @@ class SafeEschPatcher:
         page_uuid: str,
     ) -> tuple[float, float] | None:
         """Choose a collision-free stub endpoint from `(px, py)` that never crosses other pins or wires."""
-        other_pins: list[tuple[float, float]] = []
-        for c in self.doc.components.values():
-            if c.is_drawing_frame:
-                continue
-            if page_uuid and c.page_uuid and c.page_uuid != page_uuid:
-                continue
-            sym_pins = self.doc.get_symbol_pins_for_component(c)
-            if sym_pins:
-                for pin in sym_pins.values():
-                    if c.id == exclude_comp_id and pin.pin_id == exclude_pin_id:
-                        continue
-                    ox, oy = transform_symbol_pin(pin, c.x, c.y, c.rotation, c.is_mirror, y_axis_up=c.y_axis_up)
-                    other_pins.append((ox, oy))
-            elif c.is_net_flag and c.id != exclude_comp_id:
-                other_pins.append((c.x, c.y))
+        from ..engine.sch_symbol_art import pick_clean_stub_path
 
-        other_segs: list[SchWireSegment] = [
-            seg
-            for wg in self.doc.wires.values()
-            if not page_uuid or not wg.page_uuid or wg.page_uuid == page_uuid
-            for seg in wg.segments
-        ]
-
-        body_boxes: list[tuple[float, float, float, float]] = []
-        for c in self.doc.components.values():
-            if c.is_drawing_frame or c.id == exclude_comp_id:
-                continue
-            if page_uuid and c.page_uuid and c.page_uuid != page_uuid:
-                continue
-            sbb = self.doc.symbol_body_bboxes.get(c.symbol_uuid)
-            if sbb is not None:
-                rad = math.radians(c.rotation if c.y_axis_up else -c.rotation)
-                ca, sa = math.cos(rad), math.sin(rad)
-                pts_b = [
-                    (
-                        c.x + (-(lx * ca - ly * sa) if c.is_mirror else (lx * ca - ly * sa)),
-                        c.y + (lx * sa + ly * ca),
-                    )
-                    for lx, ly in ((sbb[0], sbb[1]), (sbb[2], sbb[1]), (sbb[2], sbb[3]), (sbb[0], sbb[3]))
-                ]
-                body_boxes.append((
-                    min(p[0] for p in pts_b),
-                    min(p[1] for p in pts_b),
-                    max(p[0] for p in pts_b),
-                    max(p[1] for p in pts_b),
-                ))
-
-        def _pt_seg_dist(qx: float, qy: float, ax: float, ay: float, bx: float, by: float) -> float:
-            dx, dy = bx - ax, by - ay
-            l2 = dx * dx + dy * dy
-            if l2 < 1e-9:
-                return math.hypot(qx - ax, qy - ay)
-            t = max(0.0, min(1.0, ((qx - ax) * dx + (qy - ay) * dy) / l2))
-            return math.hypot(qx - (ax + t * dx), qy - (ay + t * dy))
-
-        def _segs_intersect(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> bool:
-            def _ccw(p1x: float, p1y: float, p2x: float, p2y: float, p3x: float, p3y: float) -> float:
-                return (p3y - p1y) * (p2x - p1x) - (p2y - p1y) * (p3x - p1x)
-            d1, d2 = _ccw(cx, cy, dx, dy, ax, ay), _ccw(cx, cy, dx, dy, bx, by)
-            d3, d4 = _ccw(ax, ay, bx, by, cx, cy), _ccw(ax, ay, bx, by, dx, dy)
-            if ((d1 > 1e-7 and d2 < -1e-7) or (d1 < -1e-7 and d2 > 1e-7)) and (
-                (d3 > 1e-7 and d4 < -1e-7) or (d3 < -1e-7 and d4 > 1e-7)
-            ):
-                return True
-            return (
-                _pt_seg_dist(ax, ay, cx, cy, dx, dy) < 1e-5
-                or _pt_seg_dist(bx, by, cx, cy, dx, dy) < 1e-5
-                or _pt_seg_dist(cx, cy, ax, ay, bx, by) < 1e-5
-                or _pt_seg_dist(dx, dy, ax, ay, bx, by) < 1e-5
-            )
-
-        def _seg_seg_dist(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> float:
-            if _segs_intersect(ax, ay, bx, by, cx, cy, dx, dy):
-                return 0.0
-            return min(
-                _pt_seg_dist(ax, ay, cx, cy, dx, dy),
-                _pt_seg_dist(bx, by, cx, cy, dx, dy),
-                _pt_seg_dist(cx, cy, ax, ay, bx, by),
-                _pt_seg_dist(dx, dy, ax, ay, bx, by),
-            )
-
-        def _is_stub_clean(ex: float, ey: float, *, min_clr: float = 5.0) -> bool:
-            if math.hypot(ex - px, ey - py) < 4.5:
-                return False
-            if any(_pt_seg_dist(ox, oy, px, py, ex, ey) < min_clr for ox, oy in other_pins):
-                return False
-            mx, my = 0.5 * (px + ex), 0.5 * (py + ey)
-            for bx0, by0, bx1, by1 in body_boxes:
-                if min(px, ex) <= bx1 and max(px, ex) >= bx0 and min(py, ey) <= by1 and max(py, ey) >= by0:
-                    if (bx0 <= ex <= bx1 and by0 <= ey <= by1) or (bx0 <= mx <= bx1 and by0 <= my <= by1):
-                        return False
-            for seg in other_segs:
-                touches_origin = _pt_seg_dist(px, py, seg.start_x, seg.start_y, seg.end_x, seg.end_y) <= 0.6
-                if not touches_origin:
-                    if _seg_seg_dist(px, py, ex, ey, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < min_clr:
-                        return False
-                else:
-                    if _pt_seg_dist(ex, ey, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < min_clr:
-                        return False
-                    if _pt_seg_dist(mx, my, seg.start_x, seg.start_y, seg.end_x, seg.end_y) < 0.5 * min_clr:
-                        return False
-            return True
-
-        perp_dirs = [(0.0, 1.0), (0.0, -1.0)] if abs(out_dx) >= abs(out_dy) else [(1.0, 0.0), (-1.0, 0.0)]
-        is_ic = len(self.doc.get_component_pin_tips(exclude_comp_id)) >= 3
-        stub_lens = (35.0, 30.0, 20.0, 14.0, 10.0) if is_ic else (20.0, 14.0, 10.0)
-        fwd_cands = [(round(px + out_dx * ln, 4), round(py + out_dy * ln, 4)) for ln in stub_lens]
-        perp_cands = [
-            (round(px + dx * ln, 4), round(py + dy * ln, 4))
-            for ln in (15.0, 10.0, 6.0)
-            for dx, dy in perp_dirs
-        ]
-        back_cands = [(round(px - out_dx * ln, 4), round(py - out_dy * ln, 4)) for ln in (12.0, 8.0)]
-        fwd_clear = any(_is_stub_clean(ex, ey, min_clr=5.0) for ex, ey in fwd_cands[:3])
-        ordered_cands = (fwd_cands + perp_cands + back_cands) if fwd_clear else (perp_cands + fwd_cands + back_cands)
-        for min_clr in (5.0, 3.5):
-            for ex, ey in ordered_cands:
-                if _is_stub_clean(ex, ey, min_clr=min_clr):
-                    return (ex, ey)
-        return None
+        pts = pick_clean_stub_path(
+            self.doc, px, py, out_dx, out_dy, exclude_comp_id, exclude_pin_id, page_uuid, allow_l_stub=False,
+        )
+        return pts[-1] if pts else None
 
     def remap_pin_net(
         self,
@@ -2602,7 +2515,7 @@ class SafeEschPatcher:
         label_dir: str = "auto",
     ) -> dict[str, Any]:
         """Emit a native 1-pin EasyEDA NetFlag/GND COMPONENT (0 SHOWFLOATING) + readable flag bars & label."""
-        from ..engine.sch_symbol_art import build_netflag_symbol_and_device
+        from ..engine.sch_symbol_art import build_netflag_symbol_and_device, choose_collision_free_netflag_placement
 
         pid = self._target_page(page_uuid)
         x0 = round(round(float(x) / 5.0) * 5.0, 4) if snap_to_grid else round(float(x), 4)
@@ -2615,23 +2528,13 @@ class SafeEschPatcher:
         stem_len = 10.0
         if eff_y_down:
             tip_y = round(y0 + stem_len, 4) if is_gnd else round(y0 - stem_len, 4)
-            label_y = round(tip_y + 15.0, 4) if is_gnd else round(tip_y - 5.0, 4)
             bar_step = 4.0
         else:
             tip_y = round(y0 - stem_len, 4) if is_gnd else round(y0 + stem_len, 4)
-            label_y = round(tip_y - 15.0, 4) if is_gnd else round(tip_y + 5.0, 4)
             bar_step = -4.0
-        ldir = str(label_dir or "auto").strip().lower()
-        if ldir == "left":
-            lbl_x, lbl_y, lbl_align = round(x0 - 10.0, 4), round(y0 if is_gnd else tip_y, 4), "RIGHT_MIDDLE"
-        elif ldir == "right":
-            lbl_x, lbl_y, lbl_align = round(x0 + 10.0, 4), round(y0 if is_gnd else tip_y, 4), "LEFT_MIDDLE"
-        elif ldir == "top":
-            lbl_x, lbl_y, lbl_align = x0, round(min(y0, tip_y) - (15.0 if eff_y_down else 6.0), 4), "CENTER_MIDDLE"
-        elif ldir == "bottom":
-            lbl_x, lbl_y, lbl_align = x0, round(max(y0, tip_y) + (15.0 if is_gnd else 8.0), 4), "CENTER_MIDDLE"
-        else:
-            lbl_x, lbl_y, lbl_align = x0, label_y, "CENTER_MIDDLE"
+        lbl_x, lbl_y, lbl_align = choose_collision_free_netflag_placement(
+            self.doc, x0, y0, net_clean, bool(is_gnd), eff_y_down, preferred_dir=label_dir, page_uuid=pid,
+        )
         stroke_color = "#15803d" if is_gnd else "#cc0000"
 
         nf_key = (bool(is_gnd), net_clean)
@@ -2781,10 +2684,12 @@ class SafeEschPatcher:
         upstream_net: str = "",
     ) -> dict[str, Any]:
         """Graph-aware batch schematic net split keeping same-net segments intact (`0` dangling pin dots)."""
-        from ..engine.sch_symbol_art import compute_sch_net_split_plan, prune_orphaned_netflags
+        from ..engine.sch_symbol_art import compute_sch_net_split_plan, pick_clean_stub_path, prune_orphaned_netflags
 
         plan = compute_sch_net_split_plan(self.doc, old_net, branch_pin_groups, upstream_net=upstream_net)
-        deleted_wires, added_wires, touched_nfs = [], [], []
+        old_net_u = old_net.strip().upper()
+        deleted_wires, added_wires, touched_nfs, renamed_pts = [], [], [], []
+        edges_by_key: dict[tuple[str, str], list[tuple[tuple[float, float], tuple[float, float], str, str]]] = {}
         for wp in plan["wire_plans"]:
             wg_w = self.doc.wires.get(wp["wire_id"])
             if wg_w is not None:
@@ -2795,19 +2700,61 @@ class SafeEschPatcher:
                 )
             self.delete_wire(wp["wire_id"])
             deleted_wires.append(wp["wire_id"])
-            added_wires.extend(self.add_wire([p0, p1], net_name=tnet, page_uuid=wp["page_uuid"]) for p0, p1, tnet in wp["kept_edges"])
-        prune_orphaned_netflags(self, touched_nfs, migrated_pts=[pt for _c, _p, pt, _tn in plan["stub_pins"]], old_net_u=old_net.strip().upper())
+            pid_w = wp["page_uuid"] or self._default_page_uuid
+            for p0, p1, tnet in wp["kept_edges"]:
+                edges_by_key.setdefault((pid_w, tnet.strip().upper()), []).append((p0, p1, tnet, wp["page_uuid"]))
+                if tnet.strip().upper() != old_net_u:
+                    renamed_pts.extend([p0, p1])
+        for edge_list in edges_by_key.values():
+            par = list(range(len(edge_list)))
+            def _uf_find(x: int, p: list[int] = par) -> int:
+                while p[x] != x:
+                    p[x] = p[p[x]]
+                    x = p[x]
+                return x
+            for i in range(len(edge_list)):
+                a0, a1 = edge_list[i][0], edge_list[i][1]
+                for j in range(i + 1, len(edge_list)):
+                    b0, b1 = edge_list[j][0], edge_list[j][1]
+                    if (
+                        any(_point_on_segment(px, py, b0[0], b0[1], b1[0], b1[1], tol=0.25) for px, py in (a0, a1))
+                        or any(_point_on_segment(qx, qy, a0[0], a0[1], a1[0], a1[1], tol=0.25) for qx, qy in (b0, b1))
+                    ):
+                        par[_uf_find(i)] = _uf_find(j)
+            islands: dict[int, list[int]] = {}
+            for i in range(len(edge_list)):
+                islands.setdefault(_uf_find(i), []).append(i)
+            for idxs in islands.values():
+                best_i = max(
+                    idxs,
+                    key=lambda idx: (
+                        1 if abs(edge_list[idx][1][0] - edge_list[idx][0][0]) >= abs(edge_list[idx][1][1] - edge_list[idx][0][1]) else 0,
+                        round(math.hypot(edge_list[idx][1][0] - edge_list[idx][0][0], edge_list[idx][1][1] - edge_list[idx][0][1]), 3),
+                    ),
+                )
+                for idx in idxs:
+                    p0, p1, tnet, pid_e = edge_list[idx]
+                    wid = self.add_wire([p0, p1], net_name=(tnet if idx == best_i else ""), page_uuid=pid_e, snap_grid=False)
+                    if wid in self.doc.wires and tnet:
+                        self.doc.wires[wid].resolved_net = tnet
+                    added_wires.append(wid)
+        migrated_pts = [pt for _c, _p, pt, tn in plan["stub_pins"] if tn.strip().upper() != old_net_u] + renamed_pts
+        prune_orphaned_netflags(self, touched_nfs, migrated_pts=migrated_pts, old_net_u=old_net_u)
         for comp, pin, pt, tnet in plan["stub_pins"]:
             pid = comp.page_uuid or self._default_page_uuid
             if self.doc.resolve_net_at_point(pt[0], pt[1], page_uuid=pid).strip().upper() == tnet.strip().upper():
                 continue
             odx, ody = transform_pin_outward_dir(pin, comp.rotation, comp.is_mirror, y_axis_up=comp.y_axis_up)
-            end_pt = self._pick_clean_stub_end(pt[0], pt[1], odx, ody, comp.id, pin.pin_id, pid)
-            if end_pt is not None:
-                added_wires.append(self.add_wire([pt, end_pt], net_name=tnet, page_uuid=pid))
-                tclean = str(tnet or "").strip()
+            tclean = str(tnet or "").strip()
+            stub_pts = pick_clean_stub_path(self.doc, pt[0], pt[1], odx, ody, comp.id, pin.pin_id, pid, net_name=tclean, allow_l_stub=True)
+            if stub_pts is not None:
+                wid_s = self.add_wire(stub_pts, net_name=tnet, page_uuid=pid)
+                added_wires.append(wid_s)
+                wg_s = self.doc.wires.get(wid_s)
+                end_pt = (wg_s.segments[-1].end_x, wg_s.segments[-1].end_y) if (wg_s and wg_s.segments) else stub_pts[-1]
+                prev_pt = (wg_s.segments[-1].start_x, wg_s.segments[-1].start_y) if (wg_s and wg_s.segments) else stub_pts[-2]
                 if tclean and not tclean.startswith("$") and not self._find_other_pins_at(end_pt[0], end_pt[1], comp.id, pin.pin_id, pid, tol=1.0):
-                    sdx, sdy = end_pt[0] - pt[0], end_pt[1] - pt[1]
+                    sdx, sdy = end_pt[0] - prev_pt[0], end_pt[1] - prev_pt[1]
                     ldir = "left" if (abs(sdx) >= abs(sdy) and sdx < -1.0) else ("right" if (abs(sdx) >= abs(sdy) and sdx > 1.0) else "auto")
                     self.add_power_rail_flag(
                         end_pt[0], end_pt[1], tclean, is_gnd=is_ground_net_name(tclean), page_uuid=pid, snap_to_grid=False, label_dir=ldir,
@@ -2861,7 +2808,7 @@ class SafeEschPatcher:
                 if pid and wg.page_uuid and wg.page_uuid != pid:
                     continue
                 if any(_point_on_segment(tip[0], tip[1], s.start_x, s.start_y, s.end_x, s.end_y, tol=0.6) for s in wg.segments):
-                    if (wg.net_name or "").strip().upper() == nu and wg.net_attr_id:
+                    if (wg.resolved_net or wg.net_name or "").strip().upper() == nu and (wg.net_attr_id or not (wg.net_name or "").strip()):
                         return []
                     if not (wg.net_name or "").strip():
                         touched_wids.extend(self.rename_wire_or_netflag(wg.id, nclean))

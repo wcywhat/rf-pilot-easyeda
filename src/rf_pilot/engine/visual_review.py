@@ -204,9 +204,15 @@ def _sch_attr_polygon(comp: SchComponent, key: str, ad: dict[str, Any], world_bb
         rot, align = 0.0, "LEFT_BOTTOM"
         ax, ay = (0.5 * (bx0 + bx1) - 2.0, by0 - 3.0) if key == "Designator" else (bx0, by1 + h + 3.0)
     lx0, lx1 = (-0.5 * w, 0.5 * w) if ("CENTER" in align and "LEFT" not in align and "RIGHT" not in align) else ((-w, 0.0) if "RIGHT" in align else (0.0, w))
-    ly0, ly1 = (0.0, h) if "TOP" in align else ((-0.5 * h, 0.5 * h) if ("MIDDLE" in align or align == "CENTER") else (-h, 0.0))
+    is_y_up = bool(getattr(comp, "y_axis_up", False)) or str(ad.get("yAxisDirection") or "").strip().lower() == "up"
+    if is_y_up:
+        ly0, ly1 = (-h, 0.0) if "TOP" in align else ((-0.5 * h, 0.5 * h) if ("MIDDLE" in align or align == "CENTER") else (0.0, h))
+        r_ang = rot
+    else:
+        ly0, ly1 = (0.0, h) if "TOP" in align else ((-0.5 * h, 0.5 * h) if ("MIDDLE" in align or align == "CENTER") else (-h, 0.0))
+        r_ang = -rot
     poly = box(lx0, ly0, lx1, ly1)
-    return affinity.translate(affinity.rotate(poly, -rot, origin=(0.0, 0.0)) if abs(rot) > 1e-3 else poly, ax, ay)
+    return affinity.translate(affinity.rotate(poly, r_ang, origin=(0.0, 0.0)) if abs(rot) > 1e-3 else poly, ax, ay)
 
 # ---------------------------------------------------------------------------
 # High-DPI Pillow Multi-Layer True-Geometry Fallback Renderers
@@ -685,6 +691,9 @@ def export_project_visual_pngs(
 # ---------------------------------------------------------------------------
 def _build_sch_page_obstacles(sch_doc: SchematicDocument, sym_bboxes: dict[str, tuple[float, float, float, float]], page_uuid: str) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]], list[tuple[str, Polygon]], list[Any]]:
     wire_geoms, pin_geoms, net_boxes, sym_borders = [], [], [], []
+    pinfo_o = sch_doc.pages.get(page_uuid) if page_uuid else next(iter(sch_doc.pages.values()), None)
+    c_rec_o = pinfo_o.compacted_records.get(("CANVAS", "CANVAS")) if pinfo_o else None
+    page_y_up = bool(c_rec_o and isinstance(c_rec_o.data, dict) and str(c_rec_o.data.get("yAxisDirection") or "").strip().lower() == "up")
     for wg in sch_doc.wires.values():
         if page_uuid and wg.page_uuid and wg.page_uuid != page_uuid:
             continue
@@ -696,7 +705,8 @@ def _build_sch_page_obstacles(sch_doc: SchematicDocument, sym_bboxes: dict[str, 
             s0 = wg.segments[0]
             nx = float(wg.net_attr_raw["x"]) if wg.net_attr_raw.get("x") is not None else 0.5 * (s0.start_x + s0.end_x) - 3.0 * len(nl)
             ny = float(wg.net_attr_raw["y"]) if wg.net_attr_raw.get("y") is not None else 0.5 * (s0.start_y + s0.end_y) - 1.0
-            net_boxes.append((f"NET:{nl}", box(nx, ny - 8.5, nx + max(7.0, len(nl) * 5.6), ny)))
+            nw = max(7.0, len(nl) * 5.6)
+            net_boxes.append((f"NET:{nl}", box(nx, ny, nx + nw, ny + 8.5) if page_y_up else box(nx, ny - 8.5, nx + nw, ny)))
     for comp in sch_doc.components.values():
         if comp.is_drawing_frame or (page_uuid and comp.page_uuid and comp.page_uuid != page_uuid):
             continue

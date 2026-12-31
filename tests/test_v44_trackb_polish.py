@@ -728,8 +728,8 @@ def test_optimize_labels_separates_component_name_from_netflag_name(tmp_path: Pa
         _rec("ATTR", "ap1d", 24, {"parentId": "c_p1", "key": "Device", "value": dev_u, "valueVisible": False}),
         _rec("ATTR", "ap1s", 25, {"parentId": "c_p1", "key": "Symbol", "value": sym_u, "valueVisible": False}),
         _rec("ATTR", "ap1des", 26, {"parentId": "c_p1", "key": "Designator", "value": "P1", "valueVisible": True, "x": 290.0, "y": -425.0}),
-        # P1 Name intentionally overlapping NetFlag 5V_VCO at (340, -400)
-        _rec("ATTR", "ap1nam", 27, {"parentId": "c_p1", "key": "Name", "value": "2.54-1*2P母", "valueVisible": True, "x": 335.0, "y": -415.0}),
+        # P1 Name intentionally overlapping NetFlag 5V_VCO at (350, -400) in y_down coords
+        _rec("ATTR", "ap1nam", 27, {"parentId": "c_p1", "key": "Name", "value": "2.54-1*2P母", "valueVisible": True, "x": 335.0, "y": -405.0}),
     ]
     sch_p.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     sdoc = parse_esch2(sch_p)
