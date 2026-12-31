@@ -451,7 +451,7 @@ def _insert_one_component(
 ) -> dict[str, Any]:
     """Insert a 2-pin or 3-pin component consistently into SCH + PCB."""
     role = str(cspec.get("role") or "resistor").strip().lower()
-    prefix = str(cspec.get("prefix") or {"led": "D", "zener": "D", "diode": "D", "pmos": "Q", "transistor": "Q", "ferrite_bead": "FB", "fb": "FB", "capacitor": "C"}.get(role, "R")).strip()
+    prefix = str(cspec.get("prefix") or {"led": "D", "zener": "D", "diode": "D", "schottky": "D", "schottky_neg": "D", "pmos": "Q", "nmos": "Q", "transistor": "Q", "ferrite_bead": "FB", "fb": "FB", "capacitor": "C"}.get(role, "R")).strip()
     des = str(cspec.get("designator") or "").strip() or _next_designator(doc, sch_patcher, prefix, alloc_des)
     pkg = str(cspec.get("package") or "0603").strip()
     val = str(cspec.get("value") or "").strip()
@@ -461,7 +461,7 @@ def _insert_one_component(
     vrat = str(cspec.get("voltage_rating") or "").strip()
     pclass = str(cspec.get("part_class") or ("Basic Part" if cspec.get("is_basic_part") else "Extended Part")).strip()
 
-    is_3pin_or_ic = len(pin_nets) >= 3 or any(k in pkg.upper() for k in ("SOT-23", "SOD-123", "3296", "SOIC"))
+    is_3pin_or_ic = len(pin_nets) >= 3 or any(k in pkg.upper() for k in ("SOT-23", "SOD-123", "SMA", "3296", "SOIC"))
     clr_r = 75.0 if is_3pin_or_ic else 46.0
     half_w = 95.0 if is_3pin_or_ic else 48.0
     half_h = 75.0 if is_3pin_or_ic else 28.0
@@ -513,12 +513,13 @@ def _insert_one_component(
         else:
             pin_names = dict(cspec.get("pin_names") or {})
             ordered_pnums = sorted(pin_nets.keys(), key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
+            diode_roles = ("led", "zener", "diode", "schottky", "schottky_neg")
             pin_defs = [
                 {
                     "num": pnum,
-                    "name": str(pin_names.get(pnum) or ("K" if (role in ("led", "zener", "diode") and pnum == "1") else ("A" if (role in ("led", "zener", "diode") and pnum == "2") else pnum))),
+                    "name": str(pin_names.get(pnum) or ("K" if (role in diode_roles and pnum == "1") else ("A" if (role in diode_roles and pnum == "2") else pnum))),
                     "net": pin_nets[pnum],
-                    "side": "left" if idx_p == 0 or (role in ("led", "zener", "diode") and pnum == "1") else "right",
+                    "side": "left" if idx_p == 0 or (role in diode_roles and pnum == "1") else "right",
                 }
                 for idx_p, pnum in enumerate(ordered_pnums)
             ]
@@ -823,21 +824,25 @@ def split_net_insert(
 
     sch_frames_created: list[dict[str, Any]] = []
     if sch_patcher is not None and sch_pending:
-        m_rv = re.search(r"(\d+(?:\.\d+)?V)", canonical_src, re.IGNORECASE)
+        m_rv = re.search(r"(-?\d+(?:\.\d+)?V)", canonical_src, re.IGNORECASE)
         rail_lbl = m_rv.group(1).upper() if m_rv else ""
         fb_out_nets_u = {pit["pin_nets"].get("2", "").strip().upper() for pit in sch_pending if str(pit["cspec"].get("role") or "").lower() in ("ferrite_bead", "fb") and pit["pin_nets"].get("2", "").strip()}
         grouped_sch: dict[str, list[dict[str, Any]]] = {}
         for pit in sch_pending:
-            gk = classify_functional_group(pit["cspec"], pit["pin_nets"])
+            gk = str(pit["cspec"].get("sch_group") or "").strip() or classify_functional_group(pit["cspec"], pit["pin_nets"])
             if gk == "ferrite_decoupling" and str(pit["cspec"].get("role") or "").lower() == "capacitor" and fb_out_nets_u:
                 cap_rails = {str(n).strip().upper() for n in pit["pin_nets"].values() if str(n).strip() and not is_ground_net_name(str(n))}
                 if not (cap_rails & fb_out_nets_u):
                     gk = "branch_decoupling"
             grouped_sch.setdefault(gk, []).append(pit)
         used_frame_rects: list[tuple[float, float, float, float]] = extra_frame_rects if extra_frame_rects is not None else []
-        for g_order in ("reverse_polarity", "power_led", "ferrite_decoupling", "debug_0r", "branch_decoupling", "repair_patch"):
+        for g_order in ("neg_reverse_polarity", "reverse_polarity", "power_led", "ferrite_decoupling", "debug_0r", "branch_decoupling", "repair_patch"):
             if g_order in grouped_sch:
-                blk_res = synthesize_functional_sch_block(sch_patcher, g_order, grouped_sch[g_order], rail_label=rail_lbl, extra_frame_rects=used_frame_rects)
+                if g_order == "neg_reverse_polarity":
+                    from .neg_rail_protection import synthesize_neg_rail_sch_block
+                    blk_res = synthesize_neg_rail_sch_block(sch_patcher, grouped_sch[g_order], rail_label=rail_lbl, extra_frame_rects=used_frame_rects)
+                else:
+                    blk_res = synthesize_functional_sch_block(sch_patcher, g_order, grouped_sch[g_order], rail_label=rail_lbl, extra_frame_rects=used_frame_rects)
                 if blk_res:
                     sch_frames_created.append(blk_res)
 
@@ -957,8 +962,22 @@ def build_power_protection_spec(
     ferrite_bead_part: dict[str, Any] | str | None = None,
     decoupling_values: tuple[str, ...] = ("10uF", "100nF"),
     debug_branches: list[dict[str, Any]] | None = None,
+    strategy: str = "auto",
+    include_debug_0r: bool | None = None,
 ) -> dict[str, Any]:
-    """Synthesize universal PMOS + optional Zener clamp + single-per-board Power LED + FB + decoupling spec."""
+    """Synthesize universal PMOS/NMOS + optional Zener clamp + Power LED + FB + decoupling spec."""
+    from .neg_rail_protection import build_negative_power_protection_spec, is_negative_power_rail
+
+    if is_negative_power_rail(vin_raw_net, rail_v_min, rail_v_max):
+        return build_negative_power_protection_spec(
+            vin_raw_net, rail_v_min, rail_v_max, downstream_pins,
+            prot_net=prot_net, filt_net=filt_net, gnd_net=gnd_net,
+            strategy=strategy, include_zener_clamp=include_zener_clamp,
+            include_ferrite_bead=include_ferrite_bead, ferrite_bead_part=ferrite_bead_part,
+            include_debug_0r=(True if include_debug_0r is None else bool(include_debug_0r)),
+            decoupling_values=decoupling_values,
+            debug_branches=debug_branches,
+        )
     v_min = float(rail_v_min)
     v_max = float(rail_v_max)
     v_nom = 0.5 * (v_min + v_max) if v_max > v_min else v_min
@@ -1051,12 +1070,15 @@ def build_power_protection_spec(
         if "10U" in str(dval).strip().upper():
             if v_max >= 15.0:
                 branch_shunts.extend([{"role": "capacitor", "prefix": "C", "value": "1uF", "voltage_rating": "50V", "package": "0603", "lcsc_id": "C525334", "mpn": "FS18X105K500PBG", "manufacturer": "PSA", "part_class": "Extended Part", "is_basic_part": False, "pins": {"1": "{DOWNSTREAM}", "2": gnd_net}}] * 2)
+            elif v_max >= 10.0:
+                branch_shunts.append({"role": "capacitor", "prefix": "C", "value": "10uF", "voltage_rating": "25V", "package": "0805", "lcsc_id": "C15850", "mpn": "CL21A106KAYNNNE", "manufacturer": "Samsung", "part_class": "Basic Part", "is_basic_part": True, "pins": {"1": "{DOWNSTREAM}", "2": gnd_net}})
             else:
                 branch_shunts.append({"role": "capacitor", "prefix": "C", "value": "10uF", "voltage_rating": "25V", "package": "0603", "lcsc_id": "C96446", "mpn": "CL10A106MA8NRNC", "manufacturer": "Samsung", "part_class": "Basic Part", "is_basic_part": True, "pins": {"1": "{DOWNSTREAM}", "2": gnd_net}})
         else:
             branch_shunts.append({"role": "capacitor", "prefix": "C", "value": "100nF", "voltage_rating": "50V", "package": "0603", "lcsc_id": "C14663", "mpn": "CC0603KRX7R9BB104", "manufacturer": "YAGEO", "part_class": "Basic Part", "is_basic_part": True, "pins": {"1": "{DOWNSTREAM}", "2": gnd_net}})
 
     branches: list[SeriesBranchSpec] = []
+    final_downstream = final_rail
     if debug_branches:
         rail_shunts = [{**sh, "pins": {"1": final_rail, "2": gnd_net}} for sh in branch_shunts]
         for idx_b, db in enumerate(debug_branches):
@@ -1069,11 +1091,17 @@ def build_power_protection_spec(
                 insert_components=(list(series_chain) + b_series) if (idx_b == 0 and series_chain) else b_series,
                 shunt_components=(rail_shunts + b_local) if (idx_b == 0 and series_chain) else b_local,
             ))
+    elif include_debug_0r is True:
+        load_net = f"{final_rail}_LOAD"
+        zero_r = {"role": "resistor", "prefix": "R", "value": "0Ω", "package": "0603", "lcsc_id": "C21189", "mpn": "0603WAF0000T5E", "manufacturer": "UNI-ROYAL", "part_class": "Basic Part", "is_basic_part": True, "out_net": load_net, "pins": {"1": "{UPSTREAM}", "2": "{DOWNSTREAM}"}}
+        rail_shunts = [{**sh, "pins": {"1": final_rail, "2": gnd_net}} for sh in branch_shunts]
+        branches.append(SeriesBranchSpec(new_downstream_net=load_net, downstream_pins=list(downstream_pins), insert_components=list(series_chain) + [zero_r], shunt_components=rail_shunts))
+        final_downstream = load_net
     else:
         branches.append(SeriesBranchSpec(new_downstream_net=final_rail, downstream_pins=list(downstream_pins), insert_components=series_chain, shunt_components=branch_shunts))
 
     split_spec = SeriesSplitSpec(source_net=vin_raw_net, new_upstream_net=vin_raw_net, branches=branches, shunt_components=shunts, allow_board_expand=True, include_led=include_led)
-    return {"split_spec": split_spec, "pmos_bounds_ok": pmos_bounds_ok, "vgs_margin_note": vgs_margin_note, "zener_clamp_enabled": use_zener, "led_calculation": led_calc, "protected_net": post_pmos_net, "filtered_net": final_rail}
+    return {"split_spec": split_spec, "pmos_bounds_ok": pmos_bounds_ok, "vgs_margin_note": vgs_margin_note, "zener_clamp_enabled": use_zener, "led_calculation": led_calc, "protected_net": post_pmos_net, "filtered_net": final_rail, "final_downstream_net": final_downstream}
 
 
 def apply_power_rail_protection(
@@ -1099,19 +1127,24 @@ def apply_power_rail_protection(
                     pair = (owner.designator, str(p.num).strip())
                     if pair not in src_u and (owner.designator.upper(), str(p.num)) not in {(d.upper(), pn) for d, pn in src_u}:
                         dn_pins.append(pair)
+    inc_fb = bool(params["include_ferrite_bead"]) if "include_ferrite_bead" in params else (bool(params["include_ferrite"]) if "include_ferrite" in params else True)
+    inc_0r = bool(params["include_debug_0r"]) if "include_debug_0r" in params else (bool(params["include_0ohm_debug"]) if "include_0ohm_debug" in params else None)
     built = build_power_protection_spec(
         vin_raw_net=vin_raw, rail_v_min=v_min, rail_v_max=v_max, downstream_pins=dn_pins,
         prot_net=str(params.get("prot_net") or ""), filt_net=str(params.get("filt_net") or ""), gnd_net=str(params.get("gnd_net") or "GND"),
         include_pmos=bool(params.get("include_pmos", True)), include_zener_clamp=params.get("include_zener_clamp"),
         include_led=bool(params.get("include_led", True)), led_target_ma=float(params.get("led_target_ma") or 2.0),
-        include_ferrite_bead=bool(params.get("include_ferrite_bead", True)), ferrite_bead_part=params.get("ferrite_bead_part"),
+        include_ferrite_bead=inc_fb, ferrite_bead_part=params.get("ferrite_bead_part"),
         decoupling_values=tuple(params.get("decoupling_values") or ("10uF", "100nF")), debug_branches=params.get("debug_branches"),
+        strategy=str(params.get("strategy") or "auto"), include_debug_0r=inc_0r,
     )
     src_pins_cfg = _normalize_pin_list(params.get("source_pins"))
     split_s = SeriesSplitSpec(**{**built["split_spec"].__dict__, "anchor_pins": src_pins_cfg}) if src_pins_cfg else built["split_spec"]
     res = split_net_insert(doc, patcher, sch_patcher, split_s, alloc_des=alloc_des, route_after=bool(params.get("route_after", True)), extra_frame_rects=extra_frame_rects)
     res["led_calculation"] = built["led_calculation"]
     res["zener_clamp_enabled"] = built["zener_clamp_enabled"]
+    if built.get("is_negative_rail"):
+        res["is_negative_rail"], res["strategy"] = True, built.get("strategy")
     if built.get("vgs_margin_note"):
         res["vgs_margin_note"] = built["vgs_margin_note"]
     return res

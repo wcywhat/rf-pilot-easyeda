@@ -1,8 +1,9 @@
 """Formal Markdown (.md) and Dark-Theme HTML (.html) Board Audit Report Exporter.
 
-Writes synchronized engineering audit reports for both full `audit_board` payloads
-and standalone `preflight` payloads, reusing `rf_pilot.report.html_report` dark-mode
-visual conventions, severity badges, and structured inspection tables.
+Writes synchronized engineering audit reports organized into the v4.5 Three-Column
+Engineering Verdict Structure (P0 Confirmed Hard Defects / Physical Feature Intent Check /
+P2 Craft & Proactive Board-Profile Recommendations) for both full `audit_board` payloads
+and standalone `preflight` payloads, reusing dark-mode visual conventions.
 """
 
 from __future__ import annotations
@@ -11,6 +12,65 @@ import html
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_INTENT_CONFIRM_CODES: frozenset[str] = frozenset({
+    "SCH_MULTI_LABEL_SAME_WIRE",
+    "SCH_MULTI_LABEL_WIRE",
+    "SCH_ORPHAN_WIRE_GRAPHIC_LINE",
+    "ISOLATED_GROUND_BOUNDARY_DETECTED",
+    "SPLIT_GROUND_ISOLATED_INFO",
+    "ISOLATED_GROUND_BOUNDARY_INFO",
+    "GROUND_SPLIT_FERRITE_BEAD_TRAP",
+    "SPLIT_GROUND_MULTI_POINT_LOOP",
+    "OPAMP_HIGH_DC_GAIN_OFFSET_RISK",
+    "OUTPUT_PORT_HIGH_SERIES_IMPEDANCE",
+    "OPAMP_CLASSB_VIRTUAL_GND_DEADBAND",
+    "UNUSED_OPAMP_PINS_FLOATING",
+    "RF_CASCADE_BUDGET_VIOLATION",
+    "POUR_COVERAGE_ANOMALY",
+    "DUPLICATE_OVERLAPPING_POUR",
+    "ASYMMETRIC_CUSTOM_RULE_BINDING",
+    "LDO_MISSING_CAP",
+})
+
+_DFM_COSMETIC_INFO_CODES: frozenset[str] = frozenset({
+    "INTERFACE_POLARITY_SILKSCREEN_MISSING",
+    "PORT_LABEL_SILKSCREEN_MISPLACED",
+    "SILKSCREEN_OVERLAP_PAD",
+    "SILKSCREEN_OUTSIDE_BOARD",
+    "SMD_THERMAL_RELIEF_MISSING",
+    "FINE_PITCH_SOLDER_BRIDGE_RISK",
+    "CONNECTOR_MISSING_SILKSCREEN",
+    "OUT_OF_BOARD_SILKSCREEN",
+})
+
+_DFM_COSMETIC_CATEGORIES: frozenset[str] = frozenset({
+    "dfm",
+    "dfm_manufacturability",
+    "silkscreen",
+    "cosmetic",
+    "aesthetic",
+    "visual",
+})
+
+_AUTO_FIX_HINT_BY_CODE: dict[str, str] = {
+    "PTH_PAD_ANNULAR_RING_VIOLATION": "plan_board_reshape -> fix_broken_mounting_holes (P0)",
+    "GND_PLANES_NO_STITCHING_VIAS": "plan_board_reshape -> gnd_stitching (7.5mm 网格)",
+    "SPARSE_GND_STITCHING_VIAS": "plan_board_reshape -> gnd_stitching",
+    "OPAMP_CAPACITIVE_LOAD_STABILITY_RISK": "plan_board_reshape -> opamp_r_iso",
+    "OPAMP_CLASSB_VIRTUAL_GND_DEADBAND": "plan_board_reshape -> opamp_r_iso (+Class-A 偏置)",
+    "CAP_VOLTAGE_OVERSTRESS": "plan_board_reshape -> bom_3way_sync 升压替换",
+    "CAP_SAME_RAIL_VOLTAGE_CLIFF": "plan_board_reshape -> bom_3way_sync 统一高耐压等级",
+    "MCU_OCTAL_PSRAM_PIN_CONFLICT": "plan_board_reshape -> gpio_remap 自动换脚",
+    "MODULE_ANTENNA_KEEPOUT_VIOLATION": "plan_board_reshape -> add_module_antenna_keepout",
+    "POWER_TRUNK_NECKDOWN": "plan_board_reshape -> widen_power_trunk",
+    "SOLDER_MASK_OPENING_BRIDGE_RISK": "plan_board_reshape -> solder_mask_bridge",
+    "FLOATING_UNASSIGNED_VIA": "plan_board_reshape -> floating_via",
+    "BOM_VALUE_MPN_MISMATCH": "plan_board_reshape -> bom_3way_sync 自动对账",
+    "SMD_THERMAL_RELIEF_MISSING": "apply_dfm_and_thermal_fix(actions=['thermal_relief'])",
+    "INTERFACE_POLARITY_SILKSCREEN_MISSING": "apply_dfm_and_thermal_fix(actions=['polarity_silkscreen'])",
+    "THERMAL_RUNAWAY_RISK": "apply_dfm_and_thermal_fix(actions=['thermal_vias']) / plan_power_topology_swap",
+}
 
 
 def _normalize_report_stem(report_output_path: str | Path) -> Path:
@@ -44,6 +104,148 @@ def _fmt_num(val: Any, suffix: str = "", default: str = "-") -> str:
     return f"{val}{suffix}"
 
 
+def _format_evidence_snippet(finding: dict[str, Any]) -> str:
+    """Extract concise deterministic netlist/physics/JLCPCB truth metrics from a finding."""
+    m = _as_dict(finding.get("metrics"))
+    parts: list[str] = []
+    if m.get("layer_tier") and m.get("worst_drill_mm") is not None:
+        parts.append(
+            f"JLCPCB {m['layer_tier']}: drill={m.get('worst_drill_mm')}mm, "
+            f"pad={m.get('worst_pad_mm')}mm, ring={m.get('worst_annular_ring_mm')}mm"
+        )
+    if m.get("gnd_via_count") is not None and m.get("layer_coverage_pct"):
+        cov = ", ".join(f"{k}:{v}%" for k, v in _as_dict(m.get("layer_coverage_pct")).items())
+        parts.append(f"GND vias={m['gnd_via_count']} ({cov})")
+    if m.get("total_direct_cap_nf") is not None:
+        parts.append(f"direct_C={m['total_direct_cap_nf']}nF")
+    if m.get("dc_gain") is not None:
+        parts.append(f"DC_gain={m['dc_gain']}x")
+    if m.get("estimated_power_w") is not None and m.get("rated_power_w") is not None:
+        parts.append(f"P={float(m['estimated_power_w']) * 1e3:.1f}mW/{float(m['rated_power_w']) * 1e3:.1f}mW")
+    if m.get("tj_c") is not None:
+        parts.append(f"T_J={m['tj_c']}°C")
+    if m.get("violation_count") is not None and not parts:
+        parts.append(f"count={m['violation_count']}")
+    return "; ".join(parts)
+
+
+def _derive_fallback_proactive_recs(profile: dict[str, Any], findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build board-profile proactive recommendations when not pre-populated in payload."""
+    recs: list[dict[str, Any]] = []
+    codes = {str(f.get("code") or "") for f in findings}
+    domains = [str(x) for x in _as_list(profile.get("detected_domains"))]
+    rails = [str(x) for x in _as_list(profile.get("primary_power_rails")) if str(x) and not str(x).startswith("$")]
+
+    if "PTH_PAD_ANNULAR_RING_VIOLATION" in codes:
+        recs.append({
+            "priority": "P0",
+            "category": "机械与制造修复",
+            "title": "自动修复破损安装孔/通孔焊盘焊环",
+            "detail": "调用 `plan_board_reshape` -> `execute_board_reshape` 执行 `fix_broken_mounting_holes`。",
+            "suggested_op": "fix_broken_mounting_holes",
+        })
+    if "GND_PLANES_NO_STITCHING_VIAS" in codes or "SPARSE_GND_STITCHING_VIAS" in codes:
+        recs.append({
+            "priority": "P1",
+            "category": "地平面与 EMC",
+            "title": "全板均匀补打防撞 GND 缝合过孔网格",
+            "detail": "调用 `plan_board_reshape` 执行 `gnd_stitching (grid_pitch_mm=7.5, min_clearance_mil=7.5)`。",
+            "suggested_op": "gnd_stitching",
+        })
+    for chk in _as_list(profile.get("checklist")):
+        if not isinstance(chk, dict):
+            continue
+        ik, st = str(chk.get("item") or ""), str(chk.get("status") or "")
+        if ik == "reverse_polarity_or_esd" and st == "missing" and rails:
+            recs.append({
+                "priority": "P1",
+                "category": "电源入口防呆与可测性",
+                "title": f"为电源轨 ({', '.join(rails[:4])}) 增补防反接、滤波磁珠与 0Ω 调试隔离",
+                "detail": "通过 `plan_board_reshape` 勾选 `power_rail_protection` / `neg_power_rail_protection` 联动补齐 SCH+PCB。",
+                "suggested_op": "power_rail_protection",
+            })
+        elif ik == "test_points" and st == "missing":
+            recs.append({
+                "priority": "P2",
+                "category": "可测性 (DFT)",
+                "title": "关键电源轨与信号节点增补测试点与 GND 接地夹环",
+                "detail": f"当前板卡画像 ({', '.join(domains) or 'mixed'}) 缺少专用测试点（{chk.get('detail', '')}）。",
+                "suggested_op": "plan_interface_expansion",
+            })
+        elif ik == "connector_silkscreen" and st == "missing_port_labels":
+            recs.append({
+                "priority": "P2",
+                "category": "端口丝印防呆",
+                "title": "补全板边接口极性与功能丝印",
+                "detail": f"{chk.get('detail', '')}；可通过 `apply_dfm_and_thermal_fix(actions=['polarity_silkscreen'])` 补齐。",
+                "suggested_op": "polarity_silkscreen",
+            })
+    return recs
+
+
+def _classify_three_column_verdicts(
+    findings: list[dict[str, Any]],
+    profile: dict[str, Any],
+    proactive_raw: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Classify deterministic findings into the 3-column formal engineering verdict structure."""
+    col1_hard: list[dict[str, Any]] = []
+    col2_intent: list[dict[str, Any]] = []
+    col3_opt: list[dict[str, Any]] = []
+
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity") or "INFO").upper()
+        conf = str(f.get("confidence") or "CONFIRMED").upper()
+        code = str(f.get("code") or "-")
+        des = ", ".join(str(x) for x in _as_list(f.get("designators"))) or "-"
+        net = str(f.get("net_name") or "-")
+        msg = str(f.get("message") or "").replace("\n", " ").strip()
+        row = {
+            "severity": sev,
+            "confidence": conf,
+            "category": str(f.get("category") or "-"),
+            "code": code,
+            "designators": des,
+            "net": net,
+            "message": msg,
+            "evidence": _format_evidence_snippet(f),
+            "fix_hint": _AUTO_FIX_HINT_BY_CODE.get(code, ""),
+        }
+        cat_l = str(f.get("category") or "").strip().lower()
+        is_dfm_cosmetic = (
+            code not in _INTENT_CONFIRM_CODES
+            and (
+                code in _DFM_COSMETIC_INFO_CODES
+                or "SILKSCREEN" in code.upper()
+                or cat_l in _DFM_COSMETIC_CATEGORIES
+            )
+        )
+        if sev == "CRITICAL" and conf != "NEEDS_MANUAL_CHECK":
+            col1_hard.append(row)
+        elif code in _INTENT_CONFIRM_CODES or conf == "NEEDS_MANUAL_CHECK":
+            col2_intent.append(row)
+        elif sev == "INFO":
+            if is_dfm_cosmetic:
+                col3_opt.append(row)
+            else:
+                col2_intent.append(row)
+        else:
+            col3_opt.append(row)
+
+    proactive = [dict(r) for r in proactive_raw if isinstance(r, dict)]
+    if not proactive:
+        proactive = _derive_fallback_proactive_recs(profile, findings)
+
+    return {
+        "col1_hard_defects": col1_hard,
+        "col2_confirm_intent": col2_intent,
+        "col3_p2_optimize": col3_opt,
+        "col3_proactive": proactive,
+    }
+
+
 def _extract_normalized_sections(payload: dict[str, Any]) -> dict[str, Any]:
     """Normalize either an `audit_board` payload or a standalone `preflight` payload."""
     is_unified = "preflight" in payload or "physical_vitals" in payload
@@ -58,6 +260,7 @@ def _extract_normalized_sections(payload: dict[str, Any]) -> dict[str, Any]:
     thermal = _as_dict(payload.get("thermal_mcad"))
     rf = _as_dict(payload.get("rf"))
     profile = _as_dict(payload.get("engineering_profile"))
+    proactive_raw = _as_list(payload.get("proactive_recommendations"))
 
     crit_cnt = int(summary.get("critical_count", sum(1 for f in findings if str(f.get("severity")).upper() == "CRITICAL")))
     warn_cnt = int(summary.get("warning_count", sum(1 for f in findings if str(f.get("severity")).upper() == "WARNING")))
@@ -78,9 +281,11 @@ def _extract_normalized_sections(payload: dict[str, Any]) -> dict[str, Any]:
             "engineer_profile_applied": pf.get("engineer_profile_applied") or "-",
         }
 
+    three_col = _classify_three_column_verdicts(findings, profile, proactive_raw)
     return {
         "project_name": str(payload.get("project_name") or pf.get("project_name") or vitals.get("project_name") or "PCB_Project"),
         "project_path": str(payload.get("project_path") or payload.get("source_epcb2") or "-"),
+        "raw_draft_path": str(payload.get("raw_draft_path") or ""),
         "elapsed_ms": payload.get("elapsed_ms"),
         "verdict": verdict,
         "bringup_ready": bringup_ready,
@@ -91,6 +296,7 @@ def _extract_normalized_sections(payload: dict[str, Any]) -> dict[str, Any]:
         "needs_manual_check_count": manual_cnt,
         "total_findings": len(findings),
         "findings": findings,
+        "three_column": three_col,
         "vitals": vitals,
         "profile": profile,
         "parity": parity,
@@ -124,10 +330,14 @@ def _vitals_rows(sec: dict[str, Any]) -> list[tuple[str, str]]:
         rows.append(("Total Nets Checked", _fmt_num(v.get("total_nets_checked", 0))))
         rows.append(("Embedded Symbol Pins", _fmt_num(v.get("has_embedded_symbol_pins", False))))
     if prof:
+        if prof.get("detected_domains"):
+            rows.append(("Board Engineering Profile", ", ".join(str(x) for x in prof["detected_domains"])))
         if prof.get("board_speed_profile"):
             rows.append(("Board Speed Profile", str(prof["board_speed_profile"])))
         if prof.get("primary_power_rails"):
-            rows.append(("Primary Power Rails", ", ".join(str(x) for x in prof["primary_power_rails"][:8])))
+            rails_disp = [str(x) for x in prof["primary_power_rails"] if not str(x).startswith("$")][:8]
+            if rails_disp:
+                rows.append(("Primary Power Rails", ", ".join(rails_disp)))
         if prof.get("mcu_or_soc_devices"):
             rows.append(("Primary MCU / SoC", ", ".join(str(x) for x in prof["mcu_or_soc_devices"][:6])))
     return rows
@@ -185,17 +395,51 @@ def _collect_radar_items(sec: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
+def _md_esc(text: str) -> str:
+    return str(text or "").replace("|", "/").replace("\n", " ")
+
+
+def _render_verdict_table_md(rows: list[dict[str, Any]], empty_msg: str) -> list[str]:
+    if not rows:
+        return [f"_{empty_msg}_"]
+    out = [
+        "| # | Severity | Code | Designators | Net | Tool Evidence & Detail | Suggested Action |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for idx, r in enumerate(rows, start=1):
+        detail = _md_esc(r["message"])
+        if r["evidence"]:
+            detail = f"{detail} (`{_md_esc(r['evidence'])}`)"
+        fix_txt = f"`{r['fix_hint']}`" if r["fix_hint"] else "-"
+        out.append(
+            f"| #{idx} | {r['severity']} ({r['confidence']}) | `{r['code']}` | "
+            f"{_md_esc(r['designators'])} | `{_md_esc(r['net'])}` | {detail} | {fix_txt} |"
+        )
+    return out
+
+
 def _render_markdown(sec: dict[str, Any], generated_utc: str) -> str:
+    tc = sec["three_column"]
+    col1, col2, col3_opt, col3_pro = (
+        tc["col1_hard_defects"],
+        tc["col2_confirm_intent"],
+        tc["col3_p2_optimize"],
+        tc["col3_proactive"],
+    )
     lines: list[str] = [
         f"# RF-Pilot Hardware Engineering Audit Report — {sec['project_name']}",
         "",
         f"- **Generated (UTC)**: `{generated_utc}`",
         f"- **Project Path**: `{sec['project_path']}`",
         f"- **Overall Verdict**: **{sec['verdict']}** (`bringup_ready={sec['bringup_ready']}`)",
+        f"- **Three-Column Summary**: `栏一 必改硬伤(P0)={len(col1)}`, `栏二 物理特征核对={len(col2)}`, `栏三 工艺防呆优化={len(col3_opt)}` + `主动改版建议={len(col3_pro)}`",
         f"- **Findings Summary**: `{sec['total_findings']}` total (`CRITICAL={sec['critical_count']}`, `CONFIRMED_CRITICAL={sec['confirmed_critical_count']}`, `WARNING={sec['warning_count']}`, `INFO={sec['info_count']}`, `NEEDS_MANUAL_CHECK={sec['needs_manual_check_count']}`)",
     ]
+    if sec["raw_draft_path"]:
+        lines.append(f"- **Track-1 Raw Draft Archive**: `{sec['raw_draft_path']}`")
     if sec["elapsed_ms"] is not None:
         lines.append(f"- **Audit Runtime**: `{sec['elapsed_ms']} ms`")
+
     lines.extend(["", "## 1. Physical Vitals & Engineering Profile", "", "| Metric | Value |", "|---|---|"])
     for k, v in _vitals_rows(sec):
         lines.append(f"| {k} | {v} |")
@@ -210,21 +454,34 @@ def _render_markdown(sec: dict[str, Any], generated_utc: str) -> str:
         lines.extend(["| Severity | Source | Code | Target | Signal |", "|---|---|---|---|---|"])
         for it in radar_items[:25]:
             lines.append(
-                f"| {it.get('severity', 'INFO')} | {it.get('source', '-')} | `{it.get('code', '-')}` | {it.get('target', '-')} | {str(it.get('detail', '')).replace('|', '/')} |"
+                f"| {it.get('severity', 'INFO')} | {it.get('source', '-')} | `{it.get('code', '-')}` | {it.get('target', '-')} | {_md_esc(str(it.get('detail', '')))} |"
             )
     else:
         lines.append("_No raw structural or placement anomalies flagged._")
 
-    lines.extend(["", f"## 4. Preflight / RLC / Layout Findings ({sec['total_findings']} items)", ""])
-    if sec["findings"]:
-        lines.extend(["| # | Severity | Confidence | Category | Code | Designators | Net | Message |", "|---|---|---|---|---|---|---|---|"])
-        for idx, f in enumerate(sec["findings"], start=1):
-            des = ", ".join(_as_list(f.get("designators"))) or "-"
-            net = str(f.get("net_name") or "-")
-            msg = str(f.get("message") or "").replace("|", "/").replace("\n", " ")
-            lines.append(f"| #{idx} | {f.get('severity', 'INFO')} | {f.get('confidence', 'CONFIRMED')} | {f.get('category', '-')} | `{f.get('code', '-')}` | {des} | `{net}` | {msg} |")
-    else:
-        lines.append("_All deterministic preflight & RLC rules passed with 0 findings._")
+    lines.extend([
+        "",
+        f"## 4. 三栏正式审板结论 — Three-Column Engineering Verdict ({sec['total_findings']} findings)",
+        "",
+        f"### 栏一：必改硬伤（P0 Confirmed Hard Defects — {len(col1)} items）",
+        "",
+        *_render_verdict_table_md(col1, "未检出确定性 P0 必改硬伤。"),
+        "",
+        f"### 栏二：物理特征核对（请工程师确认是否刻意设计 — {len(col2)} items）",
+        "",
+        *_render_verdict_table_md(col2, "无需人工意图核对的边界物理特征项。"),
+        "",
+        f"### 栏三：工艺与防呆优化建议（P2 — {len(col3_opt)} items）+ 贴合板卡画像的主动改版建议（{len(col3_pro)} items）",
+        "",
+        *_render_verdict_table_md(col3_opt, "工艺与防呆规则项均已达标。"),
+    ])
+    if col3_pro:
+        lines.extend(["", "#### 贴合板卡画像的主动改版建议 (`board_engineering_profile` / `plan_board_reshape`)", "", "| Priority | Category | Recommendation | Details | Suggested Op |", "|---|---|---|---|---|"])
+        for rec in col3_pro:
+            lines.append(
+                f"| {rec.get('priority', 'P2')} | {_md_esc(str(rec.get('category', '-')))} | "
+                f"**{_md_esc(str(rec.get('title', '-')))}** | {_md_esc(str(rec.get('detail', '-')))} | `{rec.get('suggested_op', '-')}` |"
+            )
 
     pdn = sec["pdn"]
     lines.extend(["", "## 5. PDN Impedance & Anti-Resonance Summary", ""])
@@ -274,12 +531,41 @@ def _render_markdown(sec: dict[str, Any], generated_utc: str) -> str:
 
 def _sev_badge_html(sev: str) -> str:
     s = str(sev or "INFO").upper()
-    cls = "badge-crit" if s in ("CRITICAL", "FAIL", "ACTION_REQUIRED") else ("badge-warn" if s == "WARNING" else ("badge-pass" if s in ("PASS", "EXEMPT") else "badge-info"))
+    cls = "badge-crit" if s in ("CRITICAL", "FAIL", "ACTION_REQUIRED", "P0") else (
+        "badge-warn" if s in ("WARNING", "P1") else ("badge-pass" if s in ("PASS", "EXEMPT") else "badge-info")
+    )
     return f'<span class="badge {cls}">{html.escape(s)}</span>'
+
+
+def _render_verdict_rows_html(rows: list[dict[str, Any]], empty_msg: str) -> str:
+    e = html.escape
+    if not rows:
+        return f'<tr><td colspan="7" class="muted">{e(empty_msg)}</td></tr>'
+    out: list[str] = []
+    for idx, r in enumerate(rows, start=1):
+        ev = f"<div class='ev-note'>Evidence: <code>{e(r['evidence'])}</code></div>" if r["evidence"] else ""
+        fix = f"<code>{e(r['fix_hint'])}</code>" if r["fix_hint"] else '<span class="muted">-</span>'
+        out.append(
+            f"<tr><td><strong>#{idx}</strong></td>"
+            f"<td>{_sev_badge_html(r['severity'])}<div class='ev-note'>{e(r['confidence'])}</div></td>"
+            f"<td><code>{e(r['code'])}</code></td>"
+            f"<td>{e(r['designators'])}</td>"
+            f"<td><code>{e(r['net'])}</code></td>"
+            f"<td>{e(r['message'])}{ev}</td>"
+            f"<td>{fix}</td></tr>"
+        )
+    return "\n".join(out)
 
 
 def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
     e = html.escape
+    tc = sec["three_column"]
+    col1, col2, col3_opt, col3_pro = (
+        tc["col1_hard_defects"],
+        tc["col2_confirm_intent"],
+        tc["col3_p2_optimize"],
+        tc["col3_proactive"],
+    )
     vitals_html = "\n".join(f"<tr><td>{e(k)}</td><td><strong>{e(v)}</strong></td></tr>" for k, v in _vitals_rows(sec))
     parity_html = "\n".join(f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in _parity_rows(sec["parity"]))
 
@@ -289,10 +575,17 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
         for it in radar_items[:30]
     ) or '<tr><td colspan="5" class="muted">No raw structural or placement anomalies flagged.</td></tr>'
 
-    finding_rows = "\n".join(
-        f"<tr><td><strong>#{idx}</strong></td><td>{_sev_badge_html(str(f.get('severity', 'INFO')))}</td><td><code>{e(str(f.get('confidence', 'CONFIRMED')))}</code></td><td>{e(str(f.get('category', '-')))}</td><td><code>{e(str(f.get('code', '-')))}</code></td><td>{e(', '.join(_as_list(f.get('designators'))) or '-')}</td><td><code>{e(str(f.get('net_name') or '-'))}</code></td><td>{e(str(f.get('message') or ''))}</td></tr>"
-        for idx, f in enumerate(sec["findings"], start=1)
-    ) or '<tr><td colspan="8" style="color:#86efac;">All deterministic preflight &amp; RLC rules passed (0 findings).</td></tr>'
+    col1_rows = _render_verdict_rows_html(col1, "未检出确定性 P0 必改硬伤。")
+    col2_rows = _render_verdict_rows_html(col2, "无需人工意图核对的边界物理特征项。")
+    col3_rows = _render_verdict_rows_html(col3_opt, "工艺与防呆规则项均已达标。")
+    proactive_rows = "\n".join(
+        f"<tr><td>{_sev_badge_html(str(rec.get('priority', 'P2')))}</td>"
+        f"<td>{e(str(rec.get('category', '-')))}</td>"
+        f"<td><strong>{e(str(rec.get('title', '-')))}</strong></td>"
+        f"<td>{e(str(rec.get('detail', '-')))}</td>"
+        f"<td><code>{e(str(rec.get('suggested_op', '-')))}</code></td></tr>"
+        for rec in col3_pro
+    ) or '<tr><td colspan="5" class="muted">当前板卡画像暂无额外主动改版建议。</td></tr>'
 
     pdn = sec["pdn"]
     if pdn and not pdn.get("skipped") and _as_list(pdn.get("rail_list")):
@@ -344,8 +637,9 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
         rf_block = '<p class="muted">RF chain audit skipped or not provided.</p>'
 
     elapsed_txt = f" | Runtime: <code>{sec['elapsed_ms']} ms</code>" if sec["elapsed_ms"] is not None else ""
+    draft_txt = f" | Raw Draft: <code>{e(sec['raw_draft_path'])}</code>" if sec["raw_draft_path"] else ""
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8"/>
 <title>RF-Pilot Audit Report - {e(sec['project_name'])}</title>
@@ -354,10 +648,14 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
   .container {{ max-width: 1240px; margin: 0 auto; }}
   h1 {{ margin: 0 0 6px 0; font-size: 23px; color: #38bdf8; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
   h2 {{ margin: 0 0 10px 0; font-size: 15px; color: #f8fafc; }}
-  .meta {{ color: #94a3b8; font-size: 12.5px; margin-bottom: 14px; }}
+  h3 {{ margin: 12px 0 8px 0; font-size: 14px; color: #e2e8f0; }}
+  .meta {{ color: #94a3b8; font-size: 12.5px; margin-bottom: 14px; line-height: 1.6; }}
   .kpis {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 18px; }}
   .grid2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }}
   .card, .kpi {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 14px; margin-bottom: 16px; }}
+  .col-hard {{ border-left: 4px solid #ef4444; }}
+  .col-intent {{ border-left: 4px solid #a855f7; }}
+  .col-opt {{ border-left: 4px solid #38bdf8; }}
   .kpi {{ margin-bottom: 0; }}
   .kpi-lbl {{ color: #94a3b8; font-size: 11.5px; }}
   .kpi-val {{ font-size: 22px; font-weight: 700; margin-top: 4px; color: #f8fafc; }}
@@ -372,18 +670,19 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
   .badge-warn {{ background: #78350f; color: #fde68a; }}
   .badge-info {{ background: #0c4a6e; color: #7dd3fc; }}
   .muted {{ color: #94a3b8; font-size: 13px; }}
+  .ev-note {{ color: #94a3b8; font-size: 11.5px; margin-top: 4px; }}
   ul {{ margin: 6px 0 0 18px; line-height: 1.6; font-size: 13px; }}
 </style>
 </head>
 <body>
 <div class="container">
   <h1>RF-Pilot Engineering Audit Report — {e(sec['project_name'])} {_sev_badge_html(sec['verdict'])}</h1>
-  <div class="meta">Source: <code>{e(sec['project_path'])}</code> | Generated (UTC): <code>{e(generated_utc)}</code> | Bring-Up Ready: <code>{sec['bringup_ready']}</code>{elapsed_txt}</div>
+  <div class="meta">Source: <code>{e(sec['project_path'])}</code> | Generated (UTC): <code>{e(generated_utc)}</code> | Bring-Up Ready: <code>{sec['bringup_ready']}</code>{elapsed_txt}{draft_txt}</div>
   <div class="kpis">
-    <div class="kpi"><div class="kpi-lbl">Critical Findings</div><div class="kpi-val {'val-bad' if sec['critical_count'] else 'val-ok'}">{sec['critical_count']}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Confirmed Critical</div><div class="kpi-val {'val-bad' if sec['confirmed_critical_count'] else 'val-ok'}">{sec['confirmed_critical_count']}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Warning Findings</div><div class="kpi-val {'val-warn' if sec['warning_count'] else 'val-ok'}">{sec['warning_count']}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Needs Manual Check</div><div class="kpi-val">{sec['needs_manual_check_count']}</div></div>
+    <div class="kpi"><div class="kpi-lbl">栏一：必改硬伤 (P0)</div><div class="kpi-val {'val-bad' if col1 else 'val-ok'}">{len(col1)}</div></div>
+    <div class="kpi"><div class="kpi-lbl">栏二：物理特征核对</div><div class="kpi-val {'val-warn' if col2 else 'val-ok'}">{len(col2)}</div></div>
+    <div class="kpi"><div class="kpi-lbl">栏三：P2 工艺防呆</div><div class="kpi-val {'val-warn' if col3_opt else 'val-ok'}">{len(col3_opt)}</div></div>
+    <div class="kpi"><div class="kpi-lbl">主动板卡画像建议</div><div class="kpi-val">{len(col3_pro)}</div></div>
     <div class="kpi"><div class="kpi-lbl">Total Findings</div><div class="kpi-val">{sec['total_findings']}</div></div>
   </div>
   <div class="grid2">
@@ -391,7 +690,20 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
     <div class="card"><h2>2. Schematic &harr; PCB Parity</h2><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody>{parity_html}</tbody></table></div>
   </div>
   <div class="card"><h2>3. Raw Anomaly Radar ({len(radar_items)} signals)</h2><table><thead><tr><th>Severity</th><th>Source</th><th>Code</th><th>Target</th><th>Signal</th></tr></thead><tbody>{radar_rows}</tbody></table></div>
-  <div class="card"><h2>4. Preflight / RLC / Layout Findings ({sec['total_findings']})</h2><table><thead><tr><th>#</th><th>Severity</th><th>Confidence</th><th>Category</th><th>Code</th><th>Designators</th><th>Net</th><th>Message</th></tr></thead><tbody>{finding_rows}</tbody></table></div>
+  <div class="card col-hard">
+    <h2>4A. 栏一：必改硬伤（P0 Confirmed Hard Defects — {len(col1)}）</h2>
+    <table><thead><tr><th>#</th><th>Severity</th><th>Code</th><th>Designators</th><th>Net</th><th>Evidence &amp; Detail</th><th>Suggested Action</th></tr></thead><tbody>{col1_rows}</tbody></table>
+  </div>
+  <div class="card col-intent">
+    <h2>4B. 栏二：物理特征核对（请工程师确认是否刻意设计 — {len(col2)}）</h2>
+    <table><thead><tr><th>#</th><th>Severity</th><th>Code</th><th>Designators</th><th>Net</th><th>Evidence &amp; Detail</th><th>Suggested Action</th></tr></thead><tbody>{col2_rows}</tbody></table>
+  </div>
+  <div class="card col-opt">
+    <h2>4C. 栏三：工艺与防呆优化建议（P2 — {len(col3_opt)}）+ 贴合板卡画像的主动改版建议（{len(col3_pro)}）</h2>
+    <table><thead><tr><th>#</th><th>Severity</th><th>Code</th><th>Designators</th><th>Net</th><th>Evidence &amp; Detail</th><th>Suggested Action</th></tr></thead><tbody>{col3_rows}</tbody></table>
+    <h3>贴合板卡画像的主动改版建议 (board_engineering_profile / plan_board_reshape)</h3>
+    <table><thead><tr><th>Priority</th><th>Category</th><th>Recommendation</th><th>Details</th><th>Suggested Op</th></tr></thead><tbody>{proactive_rows}</tbody></table>
+  </div>
   <div class="card"><h2>5. PDN Impedance &amp; Anti-Resonance Summary</h2>{pdn_block}</div>
   <div class="card"><h2>6. Thermal &amp; 3D MCAD Summary</h2>{thm_block}</div>
   <div class="card"><h2>7. RF Chain &amp; Trace Audit Summary</h2>{rf_block}</div>

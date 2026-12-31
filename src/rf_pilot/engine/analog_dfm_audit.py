@@ -30,6 +30,7 @@ from shapely.strtree import STRtree
 from rf_pilot.eprj3.geometry import build_layer_copper_geometry, fill_to_geometry, is_ground_net_name, pad_to_geometry
 from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
 from .ir_drop import infer_rail_nominal_voltage, is_positive_power_rail
+from .power_isolation_audit import is_diode_not_rf_sma
 from .rf_chain import _build_comp_net_maps, _extract_device_name, _is_rf_connector, discover_rf_chains
 from .rlc_audit import (
     classify_component_role,
@@ -141,6 +142,8 @@ def _comp_text_upper(comp: ComponentPrimitive) -> str:
 def _classify_role(doc: PcbDocument, cid: str, comp_pins: dict[str, dict[str, str]]) -> str:
     """Wrap `classify_component_role` with safe fallback for non-numeric passive designators (`R_BIAS`, `C_IN`, etc.)."""
     role = classify_component_role(doc, cid, comp_pins)
+    if role == "connector" and is_diode_not_rf_sma(doc.components[cid], pad_count=len(comp_pins.get(cid, {})) or None, pin_nets=comp_pins.get(cid)):
+        return "diode"
     if role != "other":
         return role
     comp = doc.components[cid]

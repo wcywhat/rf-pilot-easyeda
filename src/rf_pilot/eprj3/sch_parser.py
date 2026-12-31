@@ -1113,7 +1113,7 @@ class SafeEschPatcher:
                     },
                 )
             ]
-        elif role_norm in ("led", "zener", "diode"):
+        elif role_norm in ("led", "zener", "diode", "schottky", "schottky_neg"):
             pin1_name, pin2_name = "K", "A"
             if role_norm == "led":
                 title = "LED_2P_STD"
@@ -1123,16 +1123,21 @@ class SafeEschPatcher:
                 title = "ZENER_2P_STD"
                 tags = ["稳压二极管", "Zener"]
                 des_tmpl = "D?"
+            elif role_norm in ("schottky", "schottky_neg"):
+                title = "SCHOTTKY_2P_STD"
+                tags = ["肖特基二极管", "Schottky"]
+                des_tmpl = "D?"
             else:
                 title = "DIODE_2P_STD"
                 tags = ["二极管"]
                 des_tmpl = "D?"
             # Triangle pointing Pin 2 (A, +6) -> Pin 1 (K, -6) + Cathode bar at x=-6
-            k_bar_pts = (
-                [{"x": -9, "y": -7}, {"x": -6, "y": -5}, {"x": -6, "y": 5}, {"x": -3, "y": 7}]
-                if role_norm == "zener"
-                else [{"x": -6, "y": -6}, {"x": -6, "y": 6}]
-            )
+            if role_norm == "zener":
+                k_bar_pts = [{"x": -9, "y": -7}, {"x": -6, "y": -5}, {"x": -6, "y": 5}, {"x": -3, "y": 7}]
+            elif role_norm in ("schottky", "schottky_neg"):
+                k_bar_pts = [{"x": -4, "y": -6}, {"x": -4, "y": -8}, {"x": -6, "y": -8}, {"x": -6, "y": 8}, {"x": -8, "y": 8}, {"x": -8, "y": 6}]
+            else:
+                k_bar_pts = [{"x": -6, "y": -6}, {"x": -6, "y": 6}]
             body_records = [
                 self._format_record(
                     "POLY",
@@ -1390,8 +1395,15 @@ class SafeEschPatcher:
         if role_norm.startswith("res"):
             tags = ["电阻", "贴片电阻"]
             des_tmpl = "R?"
-        elif role_norm in ("led", "zener", "diode"):
-            tags = ["发光二极管", "LED"] if role_norm == "led" else (["稳压二极管", "Zener"] if role_norm == "zener" else ["二极管"])
+        elif role_norm in ("led", "zener", "diode", "schottky", "schottky_neg"):
+            if role_norm == "led":
+                tags = ["发光二极管", "LED"]
+            elif role_norm == "zener":
+                tags = ["稳压二极管", "Zener"]
+            elif role_norm in ("schottky", "schottky_neg"):
+                tags = ["肖特基二极管", "Schottky"]
+            else:
+                tags = ["二极管"]
             des_tmpl = "D?"
         elif role_norm in ("ferrite_bead", "fb", "bead"):
             tags = ["磁珠", "铁氧体磁珠"]

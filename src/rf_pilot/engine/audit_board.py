@@ -8,6 +8,10 @@ plus optional dual Markdown + dark-HTML report export.
 
 from __future__ import annotations
 
+import json
+import logging
+import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -16,13 +20,16 @@ from rf_pilot.eprj3.parser import MIL_TO_MM, PcbDocument, find_epcb2_files, pars
 from rf_pilot.eprj3.sch_parser import find_esch2_files, parse_esch2
 from rf_pilot.physics.stackups import resolve_stackup_with_source
 from .analyzer import analyze_rf_pcb
-from .audit_report_export import export_audit_reports
+from .audit_report_export import _normalize_report_stem, export_audit_reports
 from .pdn_impedance import analyze_pdn_impedance
 from .preflight import run_preflight_audit
+from .reshape_recommendations import build_proactive_audit_recommendations
 from .review_packet import build_design_review_packet
 from .rf_chain import discover_rf_chains
 from .rlc_audit import is_component_dnp
 from .thermal_mcad import run_thermal_mcad_audit
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_project_targets(project_path: str | Path) -> tuple[Path, Path]:
@@ -305,6 +312,49 @@ def _summarize_rf(doc: PcbDocument, *, stackup_name: str | None = None) -> dict[
     }
 
 
+def _archive_raw_track1_draft(
+    payload: dict[str, Any],
+    report_output_path: str | Path | None = None,
+) -> str:
+    """Persist unfiltered Track-1 deterministic audit telemetry for traceability without cluttering deliverables."""
+    raw_draft = {
+        "schema": "rf_pilot_track1_raw_draft_v45",
+        "project_name": payload.get("project_name"),
+        "project_path": payload.get("project_path"),
+        "source_epcb2": payload.get("source_epcb2"),
+        "elapsed_ms": payload.get("elapsed_ms"),
+        "summary": payload.get("summary"),
+        "physical_vitals": payload.get("physical_vitals"),
+        "engineering_profile": payload.get("engineering_profile"),
+        "preflight": payload.get("preflight"),
+        "sch_pcb_parity": payload.get("sch_pcb_parity"),
+        "anomaly_radar": payload.get("anomaly_radar"),
+        "pdn": payload.get("pdn"),
+        "thermal_mcad": payload.get("thermal_mcad"),
+        "rf": payload.get("rf"),
+    }
+    safe_proj = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(payload.get("project_name") or "board")).strip("_") or "board"
+    ts_ms = int(time.time() * 1000)
+    fallback_dir = Path(tempfile.gettempdir()) / "rf_pilot_track1_drafts"
+    if report_output_path:
+        try:
+            stem = _normalize_report_stem(report_output_path)
+            target = stem.parent / "_raw_track1_draft.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(raw_draft, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+            return str(target.resolve())
+        except OSError as exc:
+            logger.warning("Failed to archive raw Track-1 draft next to report (%s); falling back to temp dir.", exc)
+    try:
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        target = fallback_dir / f"{safe_proj}_{ts_ms}_raw_track1_draft.json"
+        target.write_text(json.dumps(raw_draft, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+        return str(target.resolve())
+    except OSError as exc:
+        logger.warning("Failed to archive raw Track-1 draft in temp dir: %s", exc)
+        return ""
+
+
 def audit_board(
     project_path: str | Path,
     *,
@@ -314,6 +364,7 @@ def audit_board(
     include_thermal: bool = True,
     include_rf: bool = True,
     compact: bool = True,
+    archive_raw_draft: bool = True,
 ) -> dict[str, Any]:
     """Run unified single-call board audit and optionally export `.md` + `.html` reports."""
     t_total0 = time.perf_counter()
@@ -365,6 +416,7 @@ def audit_board(
     )
     peak_cnt = sum(len(r.get("anti_resonance_peaks") or []) for r in (pdn_summary.get("rail_list") or []))
 
+    proactive_recs = build_proactive_audit_recommendations(doc, pf_dict, eng_profile, review_packet)
     elapsed_ms = round((time.perf_counter() - t_total0) * 1000.0, 2)
     payload: dict[str, Any] = {
         "ok": True,
@@ -388,9 +440,11 @@ def audit_board(
             "thermal_passed": bool(thermal_summary.get("passed", True)),
             "peak_tj_c": thermal_summary.get("peak_tj_c"),
             "is_rf_board": bool(rf_summary.get("is_rf_board", False)),
+            "proactive_recommendation_count": len(proactive_recs),
         },
         "physical_vitals": vitals,
         "engineering_profile": eng_profile,
+        "proactive_recommendations": proactive_recs,
         "preflight": pf_dict,
         "sch_pcb_parity": parity_dict,
         "review_packet": review_packet,
@@ -398,9 +452,17 @@ def audit_board(
         "pdn": pdn_summary,
         "thermal_mcad": thermal_summary,
         "rf": rf_summary,
+        "raw_draft_path": None,
         "report_paths": None,
     }
 
+    if archive_raw_draft:
+        raw_draft_path = _archive_raw_track1_draft(payload, report_output_path=report_output_path)
+        payload["raw_draft_path"] = raw_draft_path or None
+
     if report_output_path:
-        payload["report_paths"] = export_audit_reports(payload, report_output_path)
+        report_paths = export_audit_reports(payload, report_output_path)
+        if payload.get("raw_draft_path"):
+            report_paths["raw_draft_path"] = str(payload["raw_draft_path"])
+        payload["report_paths"] = report_paths
     return payload

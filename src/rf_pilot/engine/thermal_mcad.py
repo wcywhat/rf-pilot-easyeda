@@ -38,6 +38,7 @@ from .pmic_audit import (
     _NON_REGULATOR_BIG_IC_RE, _PMIC_NAME_RE, _build_comp_maps, _comp_search_text,
     _discover_inductor_coupled_rails, _infer_effective_rail_voltage, estimate_component_body_polygon,
 )
+from .power_isolation_audit import classify_power_switch_thermal_devices
 from .rf_chain import _extract_device_name
 from .rlc_audit import classify_component_role, is_component_dnp, parse_resistance_ohm
 
@@ -299,9 +300,11 @@ _EXTERNAL_CONTROLLER_EXCLUDE_RE = re.compile(r"(?:RT3628|ISL958|NCP81|MP29|IR35|
 _ATX_OR_EXT_MAIN_CONN_RE = re.compile(r"(?:ATX|24PIN|PWR_24|PCIE_PWR|CPU_PWR|8PIN_PWR)", re.IGNORECASE)
 
 _THERMAL_PKG_RULES: tuple[tuple[tuple[str, ...], str, float, float, float, float], ...] = (
+    (("TO-247", "TO247", "TO-264", "TO-3P"), "TO-247 / TO-264", 40.0, 18.0, 2.5, 1.30),
     (("TO-263", "TO263", "D2PAK", "DDPAK"), "TO-263 / D2PAK", 42.0, 20.0, 4.0, 1.35),
     (("TO-252", "TO252", "DPAK", "D-PAK"), "TO-252 / DPAK", 55.0, 28.0, 6.0, 1.25),
     (("TO-220", "TO220"), "TO-220", 50.0, 24.0, 3.5, 1.20),
+    (("LFPAK", "SO-8FL", "SO8FL", "POWERPAK", "DIRECTFET", "TDSON", "TOLL"), "LFPAK / PowerPAK", 48.0, 24.0, 5.0, 1.30),
     (("SOT-223", "SOT223"), "SOT-223", 85.0, 45.0, 15.0, 1.00),
     (("SOT-89", "SOT89"), "SOT-89", 115.0, 68.0, 28.0, 0.72),
     (("WLCSP", "DSBGA", "BGA", "_WT"), "QFN-EP <=4mm", 52.0, 30.0, 8.0, 1.10),
@@ -967,6 +970,16 @@ def audit_board_thermals(
                     p_w = p_cond + 0.006 * vin_v * ia * (f_khz / 500.0) + vin_v * (iq / 1000.0)
             tabs = _resolve_thermal_tab_nets(pads_reg, reg_kind=rk, pkg_family=pkg_f_reg, vout_net=vout_net, gnd_nets=reg["gnd_nets"], sw_nets=reg["sw_nets"])
             _record(cid, comp, rk, vin_net, vout_net, vin_v, vout_v, i_ma, reg_src.get(cid, "power_tree_estimate"), iq, p_w, tabs, reg_bd.get(cid, {}), vin_assumed_k=bool(reg.get("vin_assumed", False)))
+
+    for sw in classify_power_switch_thermal_devices(
+        doc, comp_pins, roles, comp_pads=comp_pads, exclude_cids=reg_cids,
+        board_env=board_env, rail_load_overrides_ma=rail_load_overrides_ma,
+    ):
+        _record(
+            sw["cid"], sw["comp"], sw["reg_kind"], sw["vin_net"], sw["vout_net"],
+            sw["vin_v"], sw["vout_v"], sw["i_load_ma"], sw["load_source"], sw["iq_ma"],
+            sw["p_diss_w"], sw["tab_nets"], sw["load_breakdown_ma"], vin_assumed_k=bool(sw["vin_assumed"]),
+        )
 
     seen_diodes: set[str] = set()
     for cd in async_catch_diodes:

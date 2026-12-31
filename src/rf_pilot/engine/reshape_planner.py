@@ -841,6 +841,7 @@ def plan_board_reshape(
     mcu_designator: str = "",
     run_drc: bool = True,
     force_refresh: bool = False,
+    pin_rewire_ops: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only whole-board audit + tiered reshape proposal generator."""
     t_total0 = time.perf_counter()
@@ -931,6 +932,23 @@ def plan_board_reshape(
         )
         covered_keys |= gpio_covered
         raw_items.extend(gpio_items)
+
+    if want_preflight or eff_want_power or pin_rewire_ops or upgrade_requests:
+        from .reshape_recommendations import build_v45_auto_reshape_items
+
+        raw_items.extend(
+            build_v45_auto_reshape_items(
+                doc,
+                preflight_report,
+                sch_doc=sch_doc,
+                existing_items=raw_items,
+                covered_keys=covered_keys,
+                include_preflight=want_preflight,
+                include_proactive_power=eff_want_power,
+                pin_rewire_ops=pin_rewire_ops,
+                upgrade_requests=upgrade_requests,
+            )
+        )
 
     if want_preflight or want_rf or eff_want_power or want_cost:
         from .wave2_reshape_bridge import build_wave2_reshape_items
@@ -1126,6 +1144,8 @@ def plan_board_reshape(
         "rf_chain_count": len(digest.get("rf_chains") or []),
     }
 
+    from .reshape_recommendations import REWIRE_CONFIRMATION_HINT
+
     plan = ReshapePlan(
         plan_id=plan_id,
         plan_hash=plan_hash,
@@ -1144,6 +1164,7 @@ def plan_board_reshape(
         confirmation_instructions=(
             "请工程师审阅上述分级方案并勾选/微调参数后，传入 confirmed=True（及可选 approved_item_ids / item_overrides）"
             "调用 execute_board_reshape 执行改版。未明确确认前不会改动任何文件或画布。"
+            + REWIRE_CONFIRMATION_HINT
         ),
     )
 

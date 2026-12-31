@@ -21,6 +21,7 @@ from rf_pilot.eprj3.parser import (
     LinePrimitive,
     PcbDocument,
 )
+from .power_isolation_audit import is_diode_not_rf_sma
 
 
 RF_CONNECTOR_KEYWORDS = (
@@ -29,6 +30,14 @@ RF_CONNECTOR_KEYWORDS = (
     "U.FL",
     "UFL",
     "SMA",
+    "SMB-K",
+    "SMB_K",
+    "SMB-J",
+    "SMB_J",
+    "SMC-K",
+    "SMC_K",
+    "SMC-J",
+    "SMC_J",
     "MMCX",
     "MCX",
     "COAX",
@@ -195,7 +204,9 @@ def _is_ground_or_power(net_name: str) -> bool:
     return False
 
 
-def _is_rf_connector(comp: ComponentPrimitive, dev_name: str) -> bool:
+def _is_rf_connector(comp: ComponentPrimitive, dev_name: str, *, pin_nets: dict[str, str] | None = None) -> bool:
+    if is_diode_not_rf_sma(comp, pad_count=len(pin_nets) if pin_nets else None, pin_nets=pin_nets):
+        return False
     u_dev = dev_name.upper()
     u_fp = str(comp.attrs.get("FootprintName") or "").upper()
     u_des = comp.designator.upper()
@@ -671,7 +682,7 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
     roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
 
     connector_ids = [
-        cid for cid, c in doc.components.items() if _is_rf_connector(c, dev_names[cid])
+        cid for cid, c in doc.components.items() if _is_rf_connector(c, dev_names[cid], pin_nets=comp_pins.get(cid))
     ]
     connector_id_set = set(connector_ids)
     transceiver_ids = {

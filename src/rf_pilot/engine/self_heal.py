@@ -66,6 +66,7 @@ _AUTO_HEALABLE_PREFLIGHT_CODES: frozenset[str] = frozenset(
         "DIFF_PAIR_LENGTH_SKEW",
         "UNPLUGGED_VIA_IN_SMD_PAD",
         "SPARSE_GND_STITCHING_VIAS",
+        "GND_PLANES_NO_STITCHING_VIAS",
         "SOLDER_MASK_OPENING_BRIDGE_RISK",
         "FLOATING_UNASSIGNED_VIA",
         "PORT_LABEL_SILKSCREEN_MISPLACED",
@@ -1188,7 +1189,7 @@ def verify_and_self_heal_pcb(
             n_vip = int(vip_fix.get("relocated_count") or 0) + int(vip_fix.get("removed_redundant_count") or 0)
             if n_vip > 0:
                 repairs.append(f"cleared {n_vip} unplugged via(s) in non-thermal SMD pads")
-        if "SPARSE_GND_STITCHING_VIAS" in fixable_codes:
+        if "SPARSE_GND_STITCHING_VIAS" in fixable_codes or "GND_PLANES_NO_STITCHING_VIAS" in fixable_codes:
             from .bom_reconcile import add_collision_free_gnd_stitching_vias
 
             gs_fix = add_collision_free_gnd_stitching_vias(doc, heal_patcher)

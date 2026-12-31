@@ -44,7 +44,7 @@ from .thermal_mcad import audit_board_thermals, classify_thermal_package, comput
 EPS0_PF_PER_MM = 0.008854187817
 VALID_DFM_THERMAL_ACTIONS: tuple[str, ...] = (
     "antipad", "thermal_vias", "thermal_relief", "polarity_silkscreen",
-    "relocate_via_in_pad", "gnd_stitching", "solder_mask_bridge", "floating_via",
+    "relocate_via_in_pad", "gnd_stitching", "fix_broken_mounting_holes", "solder_mask_bridge", "floating_via",
     "custom_rule_binding", "port_silkscreen", "unused_opamp_follower", "virtual_gnd_dummy_load", "power_input_protection",
 )
 DEFAULT_DFM_THERMAL_ACTIONS: tuple[str, ...] = ("antipad", "thermal_vias", "thermal_relief", "polarity_silkscreen")
@@ -311,7 +311,8 @@ def apply_antipad_cutouts(
         owner = pad_owner.get(pad.id)
         des = (owner.designator if owner else "").strip()
         ctxt = f"{des} {owner.attrs.get('DeviceName', '')} {owner.attrs.get('FootprintName', '')} {owner.attrs.get('Value', '')}".upper() if owner else ""
-        is_rf_conn = any(k in ctxt for k in _RF_CONN_KEYWORDS)
+        from .power_isolation_audit import is_diode_not_rf_sma
+        is_rf_conn = any(k in ctxt for k in _RF_CONN_KEYWORDS) and not (owner is not None and is_diode_not_rf_sma(owner, pin_nets=doc.component_pin_nets.get(owner.id)))
         pw, ph = _pad_dimensions_mil(pad)
         if explicit_mode:
             if (des_filter and des.upper() not in des_filter and not (net_filter and net_u in net_filter)) or (not des_filter and net_filter and net_u not in net_filter):
@@ -727,7 +728,8 @@ def _derive_interface_silk_label(doc: PcbDocument, comp: ComponentPrimitive) -> 
     non_gnd = [n for n in nets if not is_ground_net_name(n)]
     non_gnd_u = [n.upper() for n in non_gnd]
 
-    if des_u.startswith(("ANT", "SMA")) or any(k in name_u for k in _RF_CONN_KEYWORDS) or any(re.search(r"(?:^|_)(?:RF|ANT|LORA|WIFI|BLE|LO|IF)(?:$|_|\d)", nu) for nu in non_gnd_u):
+    from .power_isolation_audit import is_diode_not_rf_sma
+    if (not is_diode_not_rf_sma(comp, pad_count=len(comp_pads), pin_nets=doc.component_pin_nets.get(comp.id))) and (des_u.startswith(("ANT", "SMA")) or any(k in name_u for k in _RF_CONN_KEYWORDS) or any(re.search(r"(?:^|_)(?:RF|ANT|LORA|WIFI|BLE|LO|IF)(?:$|_|\d)", nu) for nu in non_gnd_u)):
         if any(re.search(r"(?:^|_)LO(?:$|_|\d)", nu) for nu in non_gnd_u):
             return "LO 50R"
         if any(re.search(r"(?:^|_)IF(?:$|_|\d)", nu) for nu in non_gnd_u):
@@ -1067,6 +1069,9 @@ def _run_dfm_actions(
     if "gnd_stitching" in eff_actions and not dry_run:
         from .bom_reconcile import add_collision_free_gnd_stitching_vias
         results["gnd_stitching"] = add_collision_free_gnd_stitching_vias(doc, patcher)
+    if "fix_broken_mounting_holes" in eff_actions:
+        from .mounting_hole_fixer import repair_broken_mounting_holes_in_doc
+        results["fix_broken_mounting_holes"] = repair_broken_mounting_holes_in_doc(doc, patcher, dry_run=dry_run)
     if any(k in eff_actions for k in ("solder_mask_bridge", "floating_via", "custom_rule_binding", "port_silkscreen")):
         from . import rf_board_polish as _rbp
         for ak, fn in (("solder_mask_bridge", _rbp.clean_bridging_solder_mask_openings), ("floating_via", _rbp.clean_or_assign_floating_vias), ("custom_rule_binding", _rbp.reconcile_asymmetric_custom_rules), ("port_silkscreen", _rbp.relocate_misplaced_port_strings)):

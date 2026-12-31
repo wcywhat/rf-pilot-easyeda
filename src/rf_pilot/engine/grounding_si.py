@@ -49,6 +49,11 @@ from rf_pilot.eprj3.geometry import (
 from rf_pilot.eprj3.parser import MIL_TO_MM, ArcPrimitive, LinePrimitive, PcbDocument
 from .outline_geom import build_board_outline_polygon
 from .pi_emc import _is_power_net
+from .power_isolation_audit import (
+    RULE_ISOLATED_GROUND_BOUNDARY,
+    find_isolation_boundaries,
+    is_purely_isolated_ground_topology,
+)
 from .rf_chain import RF_TRANSCEIVER_KEYWORDS, _build_comp_net_maps, _extract_device_name
 from .rlc_audit import (
     classify_component_role,
@@ -281,9 +286,15 @@ def classify_grounding_topology(doc: PcbDocument) -> dict[str, Any]:
     ) or any("MOTOR" in p for pmap in comp_pins.values() for p in (n.upper() for n in pmap.values() if n))
 
     if len(gnd_domains) >= 2:
-        arch = "hybrid_split_ground"
-        desc = f"多地域分区架构 ({list(gnd_domains.values())})：检测到 {len(bridges)} 处跨地桥接点"
-        rec_strategy = "单点低感桥接（0Ω 宽铜桥，禁串高频高阻磁珠跨高速区）且所有跨区信号线须紧贴桥接点上方通过"
+        pure_iso, iso_des = is_purely_isolated_ground_topology(doc, comp_pins, roles, gnd_domains, bridges)
+        if pure_iso:
+            arch = "isolated_split_ground"
+            desc = f"电气隔离分地架构 ({list(gnd_domains.values())})：检测到隔离边界器件 {iso_des}"
+            rec_strategy = "保持原副边地网电气独立并复核爬电距离与电气间隙（严禁短接 0Ω 电阻破坏隔离耐压）"
+        else:
+            arch = "hybrid_split_ground"
+            desc = f"多地域分区架构 ({list(gnd_domains.values())})：检测到 {len(bridges)} 处跨地桥接点"
+            rec_strategy = "单点低感桥接（0Ω 宽铜桥，禁串高频高阻磁珠跨高速区）且所有跨区信号线须紧贴桥接点上方通过"
     elif has_rf_or_hs and has_analog_or_motor:
         arch = "hybrid_unified_plane"
         desc = "统一地平面混合信号/功率架构（射频/高速主控 + 模拟或电机功率负载共用 GND）"
@@ -318,13 +329,10 @@ def audit_multi_domain_grounding(doc: PcbDocument) -> list[GroundingSiIssue]:
     if len(gnd_domains) < 2:
         return issues
 
-    # Identify galvanic isolator components (optocouplers, digital isolators, isolated DC-DCs)
-    isolator_cids: set[str] = set()
-    for cid, comp in doc.components.items():
-        tags_s = " ".join(str(t) for t in (comp.attrs.get("DeviceTags") or [])).upper()
-        comb = f"{tags_s} {_extract_device_name(comp).upper()} {str(comp.attrs.get('LCSC Part Name') or '').upper()}"
-        if any(kw in comb for kw in ISOLATOR_KEYWORDS):
-            isolator_cids.add(cid)
+    # Identify galvanic isolator components & boundaries (isolated gate drivers, optocouplers, isolators, DC-DC, xfmrs)
+    iso_info = find_isolation_boundaries(doc, comp_pins)
+    isolator_cids: set[str] = set(iso_info["isolator_cids"])
+    iso_boundaries: dict[tuple[str, str], list[dict[str, Any]]] = iso_info["boundaries"]
 
     # Map each component -> which ground domain(s) (UPPER) it directly touches
     comp_gnds: dict[str, set[str]] = defaultdict(set)
@@ -469,6 +477,18 @@ def audit_multi_domain_grounding(doc: PcbDocument) -> list[GroundingSiIssue]:
                 metrics={"domain_a": disp_a, "domain_b": disp_b, "coupled_signals": ev[:5]},
             )
         )
+
+    for (u_a, u_b), iso_recs in sorted(iso_boundaries.items()):
+        if not iso_recs or _domains_connected(u_a, u_b) or coupled_domain_pairs.get((u_a, u_b)):
+            continue
+        disp_a, disp_b = gnd_domains.get(u_a, u_a), gnd_domains.get(u_b, u_b)
+        iso_des = [r["designator"] for r in iso_recs]
+        issues.append(GroundingSiIssue(
+            code=RULE_ISOLATED_GROUND_BOUNDARY, severity="INFO", confidence="CONFIRMED", category="emc_grounding",
+            message=f"检测到电气隔离边界（隔离器件 {', '.join(iso_des)}），地网络 '{disp_a}' 与 '{disp_b}' 由隔离器件跨接，请保持原副边地网独立并复核爬电距离与电气间隙。",
+            designators=iso_des, net_name=disp_a, location_mil=iso_recs[0].get("location_mil"),
+            metrics={"domain_a": disp_a, "domain_b": disp_b, "isolators": iso_des, "isolation_kinds": sorted({r["kind"] for r in iso_recs})},
+        ))
 
     # Rule D: Signal trace crossing an AGND <-> DGND/PGND split moat far from the single-point bridge (> 180 mil)
     copper_layers = doc.copper_layer_ids() or [1, 2]

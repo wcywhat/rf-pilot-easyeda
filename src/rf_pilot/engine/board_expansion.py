@@ -386,13 +386,40 @@ def execute_pcb_geometry_fix_op(
         from .bom_reconcile import add_collision_free_gnd_stitching_vias
 
         gs_res = add_collision_free_gnd_stitching_vias(
-            doc, pcb_patcher, min_clearance_mil=float(params.get("min_clearance_mil") or 7.5)
+            doc,
+            pcb_patcher,
+            min_clearance_mil=float(params.get("min_clearance_mil") or 7.5),
+            grid_pitch_mm=float(params.get("grid_pitch_mm") or 7.5),
+            force_grid=True,
         )
-        for gx, gy in gs_res.get("gnd_via_coords") or []:
-            live_pcb_ops["create_vias"].append({"net": "GND", "x": gx, "y": gy, "suture": True})
+        via_specs = gs_res.get("via_specs")
+        if via_specs:
+            for vs in via_specs:
+                live_pcb_ops["create_vias"].append({"net": vs["net"], "x": vs["x"], "y": vs["y"], "suture": True})
+        else:
+            for gx, gy in gs_res.get("gnd_via_coords") or []:
+                live_pcb_ops["create_vias"].append({"net": "GND", "x": gx, "y": gy, "suture": True})
         return (
             {"action": "GND_STITCHING_VIAS", "detail": f"[{iid}] 自动补打 {gs_res.get('vias_added', 0)} 颗防撞 GND 缝合地孔"},
             {"item_id": iid, "execution_mode": "pcb_geometry_fix", "op": op, **gs_res, "status": "applied"},
+            None,
+            None,
+        )
+
+    if op == "fix_broken_mounting_holes":
+        from .mounting_hole_fixer import repair_broken_mounting_holes_in_doc
+
+        mh_res = repair_broken_mounting_holes_in_doc(
+            doc,
+            pcb_patcher,
+            mode=str(params.get("mode") or "auto"),
+            enlarge_margin_mm=float(params.get("enlarge_margin_mm") or 1.6),
+            min_clearance_mil=float(params.get("min_clearance_mil") or 8.0),
+            dry_run=False,
+        )
+        return (
+            {"action": "FIX_BROKEN_MOUNTING_HOLES", "detail": f"[{iid}] 修复 {mh_res.get('repaired_count', 0)} 个破孔安装孔"},
+            {"item_id": iid, "execution_mode": "pcb_geometry_fix", "op": op, **mh_res, "status": "applied"},
             None,
             None,
         )

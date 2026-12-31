@@ -1952,7 +1952,8 @@ def run_preflight_audit(
             dcdc_issues = check_dcdc_sw_and_hot_loop(doc, pad_to_comp)
             esd_issues = check_esd_tvs_routing_order(doc, pad_to_comp)
             edge_issues = check_board_edge_radiation(doc)
-            raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp) + check_mlcc_dc_bias_for_preflight(doc, pad_to_comp)
+            from .power_isolation_audit import check_same_net_cap_voltage_cliff
+            raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp) + check_mlcc_dc_bias_for_preflight(doc, pad_to_comp) + check_same_net_cap_voltage_cliff(doc, pad_to_comp)
             diff_findings = _check_differential_pairs(doc)
             layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
             overlap_findings = _check_component_body_overlap(doc)
@@ -2019,7 +2020,8 @@ def run_preflight_audit(
             + audit_multi_domain_grounding(doc)
             + audit_high_speed_return_paths(doc)
         )
-        raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp) + check_mlcc_dc_bias_for_preflight(doc, pad_to_comp)
+        from .power_isolation_audit import check_same_net_cap_voltage_cliff
+        raw_rlc = run_rlc_parameter_audit(doc, pad_to_comp) + check_mlcc_dc_bias_for_preflight(doc, pad_to_comp) + check_same_net_cap_voltage_cliff(doc, pad_to_comp)
         diff_findings = _check_differential_pairs(doc)
         layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
         overlap_findings = _check_component_body_overlap(doc)

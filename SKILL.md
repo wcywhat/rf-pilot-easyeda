@@ -12,7 +12,7 @@ license: MIT
 
 # RF-Pilot for EasyEDA — Agent Skill
 
-Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent) with **42 deterministic hardware engineering tools** (or **8-tool compact mode** via `RF_PILOT_TOOLSET=compact`), **154 deterministic rules**, and **EasyEDA Pro (`lceda-pro v4.1.70+`) native ERC/DRC closed-loop verification**.
+Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae, or EasyEDA's official Agent) with **42 deterministic hardware engineering tools** (or **8-tool compact mode** via `RF_PILOT_TOOLSET=compact` — zero tool drift), **154+ deterministic rules**, and **EasyEDA Pro (`lceda-pro v4.1.70+`) native ERC/DRC closed-loop verification**.
 
 > **Zero Hallucination Principle**: Never hand-calculate microstrip/differential impedance, DC-bias derating, thermal resistance, PDN anti-resonance, or PCB coordinates. Always delegate physics, geometry, simulation, and V3 file mutations to deterministic MCP tools.
 
@@ -37,8 +37,8 @@ Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae
 | :--- | :--- | :--- |
 | Audit currently open EasyEDA window | `inspect_active_easyeda` *(embeds `review_packet`)* | `apply_board_fix` / `execute_board_reshape` |
 | Pull cloud/team project from EasyEDA | `pull_workspace_project(list_only=True)` | `pull_workspace_project(project_name_or_uuid=...)` |
-| Full board health check / bring-up audit | `preflight_check` *(`audit_board_mode`, `report_output_path`)* + `extract_circuit_digest` | `plan_board_reshape` → `execute_board_reshape` |
-| Whole-board revision / Basic-Part cost-down / power / GPIO | `plan_board_reshape` | `execute_board_reshape(confirmed=True)` |
+| Full board health check / bring-up audit | `preflight_check` *(`audit_board_mode=True`, `report_output_path`)* + `extract_circuit_digest` | `plan_board_reshape` → `execute_board_reshape` |
+| Whole-board revision, mounting holes, 0-via GND grid, ±rail protection, op-amp `R_iso`, Basic-Part cost-down, GPIO, or authorized `rewire_component_pins` | `plan_board_reshape` *(auto-surfaces v4.5 ops + `pin_rewire_ops` / `upgrade_requests`)* | `execute_board_reshape(confirmed=True)` |
 | Single RF trace (50Ω) or diff-pair (90Ω/100Ω) tune | `diagnose_rf_pcb` / `diagnose_diff_pair` | `apply_rf_fix` / `apply_diff_pair_fix` |
 | Swap MCU (same-pkg or cross-pkg / frozen islands) | `ingest_mcu_datasheet` → `evaluate_mcu_swap` | `upgrade_mcu_cross_package(confirmed=True)` |
 | Swap regulator (`LDO ↔ Buck/Boost DCDC`) | `plan_power_topology_swap` | `execute_power_topology_swap(confirmed=True)` |
@@ -56,18 +56,19 @@ Equips any MCP-capable Agent host (Google Antigravity, Claude Code, Cursor, Trae
 | RF antipads, thermal vias, SMD thermal relief & silkscreen | `apply_dfm_and_thermal_fix(confirmed=False)` | `apply_dfm_and_thermal_fix(confirmed=True)` |
 | Export JLCPCB Gerber + BOM + CPL (+ 3D STEP) | `export_manufacturing_pack` | *(DRC-gated; never pass `force=True` unapproved)* |
 
-## Two-Track First-Principles Design Review & Execution Workflow
+## Two-Track First-Principles Design Review & Default 3-Column Delivery
 
-1. **Track 1 — Deterministic Baseline**: Start with `inspect_active_easyeda` or `preflight_check(audit_board_mode=True, report_output_path=...)` / `rf-pilot audit-board` + `extract_circuit_digest` (`.epro2/.eprj3/.epru/.epcb2`). Enforces 4-tier passive parsing (`passive_value_parser.py`), word-boundary DNP exclusion, JLCPCB `2L/4L/6L+` Via-vs-PTH checks (`jlcpcb_capabilities.yaml`), and `SCH↔PCB` parity (`SCH_PCB_NETLIST_MISMATCH`). Use `trace_rf_chain` for anonymous RF nets (`$23N...`), honor `rfpilot.rules.yaml`, and confirm `inferred_fallback` stackups via `list_stackups()`.
-2. **Track 2 — First-Principles Review**: Inspect `review_packet` (`active_device_topology`, `power_and_analog_loops`, `spatial_passive_placement_matrix`, `board_physical_vitals`, `raw_anomaly_radar`, `board_engineering_profile`, `pitfall_hints`) and PNGs across 5 dimensions:
-   - **① Power & Driver/Load Roles**: Verify true drivers vs loads/headers, dropout, ratings, and return paths.
-   - **② Analog/Feedback Stability**: Check `direct_capacitance_uf`, `has_series_isolation_resistor`, and Class-B deadbands.
-   - **③ Decoupling Proximity**: Check `nearest_active_ic_pin`, `nearest_header_or_conn`, and `distant_headers_over_10mm`.
-   - **④ Pinout & Strapping**: Verify package pinouts (`pitfall_hints`), polarity, and `EN`/`NRST`/`BOOT`/`VREF` strapping.
-   - **⑤ Protection & Testability**: Check reverse-polarity, ESD/TVS placement, connector mechanics, and GND return access.
-3. **Anti-Hallucination Gate**: Back every Track 2 finding with `review_packet` pin/mm evidence or `simulate_circuit_bode` before reporting; save reusable lessons via `manage_pitfall_memory(action="add")`.
-4. **Plan & HITL Gate**: For board edits, run `plan_*` or `confirmed=False`, present `P0/P1/P2/MANUAL_REVIEW`, `plan_hash`, and honest limits, then **wait for explicit approval**.
-5. **Execute & Verify**: Pass literal `confirmed=True` (+ `expected_plan_hash`/`live_session_id`). Mutating tools run `self_heal.py` + `validate_with_lceda`; report quantified metrics, LCSC `Cxxxxxx` parts, PNG/report paths, and `remaining_findings`.
+1. **Track 1 — Deterministic Baseline & Auto-Draft Archival**: Start with `inspect_active_easyeda` or `preflight_check(audit_board_mode=True, report_output_path=...)` / `rf-pilot audit-board` + `extract_circuit_digest` (`.epro2/.eprj3/.epru/.epcb2`). Unfiltered Track-1 raw draft telemetry is automatically archived to temp/`_raw_track1_draft.json` (`raw_draft_path`) for traceability without cluttering the user-facing deliverable. Enforces 4-tier passive parsing, word-boundary DNP exclusion, JLCPCB `2L/4L/6L+` Via-vs-PTH checks, and `SCH↔PCB` parity.
+2. **Track 2 — First-Principles Cross-Verification**: Inspect `review_packet` (`active_device_topology`, `power_and_analog_loops`, `spatial_passive_placement_matrix`, `board_physical_vitals`, `raw_anomaly_radar`, `board_engineering_profile`, `pitfall_hints`) and PNGs across 5 dimensions (① power driver/load roles, ② analog/feedback stability & `R_iso`, ③ decoupling proximity, ④ pinout & strapping, ⑤ protection & testability). Back every candidate issue with netlist/mm/JLCPCB truth evidence or `simulate_circuit_bode`, and drop unverified hunches.
+3. **Default Filtered Three-Column Formal Report Delivery (审板默认直接交付过滤后三栏正式报告)**:
+   - On EVERY board audit, directly deliver the AI-cross-verified, false-positive-filtered **Three-Column Formal Report** (`.md` + dark `.html` when `report_output_path` is set, plus clean chat summary) on the first reply — **never wait for the user to ask "给我出个报告"**:
+     - **栏一：必改硬伤（P0 Confirmed Hard Defects）** — backed by netlist/physics/JLCPCB truth evidence.
+     - **栏二：物理特征核对（请工程师确认是否刻意设计）** — objective tool facts whose intent depends on system design (isolated grounds `INFO`, multi-label wires, filter/gain topology choices).
+     - **栏三：工艺与防呆优化建议（P2）+ 贴合板卡画像的主动改版建议** — DFM/silkscreen/decap polish plus tailored `board_engineering_profile` & `plan_board_reshape` upgrades.
+4. **Plan & HITL Gate (v4.5 Universal Executors Under Existing 42/8 Tools)**:
+   - `plan_board_reshape` auto-surfaces v4.5 executors with **zero new top-level tools**: `fix_broken_mounting_holes` (`P0_CRITICAL`), 0-via `gnd_stitching` 7.5 mm grid (`P1_RECOMMENDED`), positive `power_rail_protection` (PMOS + LED + ferrite + `0Ω` debug) & negative `neg_power_rail_protection` (NMOS/Schottky + ferrite + `0Ω` debug), op-amp `opamp_r_iso`, and explicit authorized `rewire_component_pins` (`[designator, pin, from_net -> to_net]` via `upgrade_requests` / `pin_rewire_ops` under `mutation_guard`).
+   - Present `P0/P1/P2/MANUAL_REVIEW`, `plan_hash`, and honest limits, then **wait for explicit approval**.
+5. **Execute & Verify**: Pass literal `confirmed=True` (+ `expected_plan_hash`/`live_session_id`). Mutating tools run `mutation_guard` + `self_heal.py` + `validate_with_lceda`; report quantified metrics, LCSC `Cxxxxxx` parts, PNG/report paths, and `remaining_findings`.
 
 ## Non-Negotiable Safety Iron Rules
 

@@ -16,6 +16,12 @@
 3. **Anti-Hallucination Cross-Verification Gate**:
    - Every candidate issue spotted during Track 2 MUST be backed by concrete deterministic evidence before reporting: exact pin-to-net topology from `review_packet`, exact `mm` distances, or a quick `simulate_circuit_bode` MNA check for analog stability / filter response.
    - Drop unverified hunches; once confirmed by the engineer, persist reusable lessons into `manage_pitfall_memory(action="add")` without overfitting hard-coded rules.
+4. **Default Filtered Three-Column Formal Report Delivery (审板默认直接交付过滤后的三栏正式报告)**:
+   - `audit_board` automatically archives the raw unfiltered Track-1 deterministic draft JSON to `raw_draft_path` (`<report_dir>/_raw_track1_draft.json` or system temp `rf_pilot_track1_drafts/`), preserving full raw telemetry for traceability without cluttering the user's primary report.
+   - Immediately deliver the AI-cross-verified, false-positive-filtered **Three-Column Formal Report** (`.md` + dark `.html` via `report_output_path` and direct summary in chat — never make the user ask again "给我出个报告"):
+     - **栏一：必改硬伤（P0 Confirmed Hard Defects）** — backed by netlist, physics, or official JLCPCB truth-table evidence.
+     - **栏二：物理特征核对（请工程师确认是否刻意设计）** — objective tool-verified facts whose intent depends on system design (isolated ground boundaries `INFO`, multi-label schematic wires, filter/gain topology choices, `NEEDS_MANUAL_CHECK` items).
+     - **栏三：工艺与防呆优化建议（P2）+ 贴合板卡画像的主动改版建议** — DFM/silkscreen/decap optimizations plus tailored `board_engineering_profile` & `plan_board_reshape` recommendations.
 
 ## Playbook 1: RF / High-Speed Single-Net & Diff-Pair Self-Healing
 
@@ -26,12 +32,20 @@
    - If `acceptance_passed == False` with non-empty `width_clamped_segments` (e.g. 50Ω trace on thick `JLC04161H-7628` blocked by tight neighbors), autonomously switch to thinner prepreg (`JLC04161H-3313` or `JLC04101H-3313`) and re-run.
 5. **Verify**: Run `validate_with_lceda(...)`. If `clearance_error_count > 0`, raise `min_clearance_mil` (e.g. `6 → 8 mil`) or thin dielectric and re-run until `clearance_error_count == 0`.
 
-## Playbook 2: Human-in-the-Loop (HITL) Whole-Board Reshape
+## Playbook 2: Human-in-the-Loop (HITL) Whole-Board Reshape (v4.5 Universal Auto-Recommendations)
 
-1. **Plan (Strictly Read-Only)**: Call `plan_board_reshape(project_path, output_dir=..., target_mcu_datasheet=...)` (pass `project_path="live"` for an open EasyEDA tab). Includes 103 preflight rules, JLCPCB Basic-Part cost-down, power upgrade, safe GPIO remap, and actionable Wave-2 fixes (MLCC DC-bias upgrade, ADC E24 divider retune, PDN bridging decoupling).
+1. **Plan (Strictly Read-Only — Zero New Top-Level Tools, 42/8 Parity Preserved)**:
+   - Call `plan_board_reshape(project_path, output_dir=..., target_mcu_datasheet=..., upgrade_requests=...)` (pass `project_path="live"` for an open EasyEDA tab).
+   - Combines 154+ preflight rules, JLCPCB Basic-Part cost-down, power upgrade, safe GPIO remap, Wave-2 fixes, and **v4.5 auto-surfaced executors**:
+     - `PTH_PAD_ANNULAR_RING_VIOLATION` → `P0_CRITICAL` `fix_broken_mounting_holes` (`mode="auto"`, `enlarge_margin_mm=1.6`, default checked).
+     - `GND_PLANES_NO_STITCHING_VIAS` → `P1_RECOMMENDED` 0-via full-board `gnd_stitching` grid (`grid_pitch_mm=7.5`, `min_clearance_mil=7.5`, default checked).
+     - Unprotected external **positive** power rails → `P1_RECOMMENDED` `power_rail_protection` (`include_led=True`, `include_ferrite=True`, `include_0ohm_debug=True`, default unchecked unless requested).
+     - Unprotected external **negative** power rails (`-12V`/`-5V`/`-15V`/`VEE`) → `P1_RECOMMENDED` `neg_power_rail_protection` (`strategy="auto"` NMOS/Schottky + ferrite + `0Ω` debug, default unchecked unless requested).
+     - Op-amp capacitive load or virtual ground deadband → `P1_RECOMMENDED` `opamp_r_iso` (out-of-loop `R_iso` + optional Class-A dummy load, default checked).
+     - **Authorized `rewire_component_pins`**: pass explicit `[{"designator": "U1", "pin": "3", "from_net": "OLD", "to_net": "NEW"}]` via `pin_rewire_ops` or `upgrade_requests=[{"type": "rewire_component_pins", "rewires": [...]}]` to execute pin-whitelist-gated SCH+PCB rewires under `mutation_guard`.
 2. **Present & Pause**: Summarize `P0_CRITICAL`, `P1_RECOMMENDED`, `P2_OPTIMIZE` (default unchecked), and `MANUAL_REVIEW` items in plain language along with `plan_hash`, item IDs (`RSH-001`, ...), and `adjustable_fields`. **Stop and wait for explicit approval.**
 3. **Execute**: On confirmation, call `execute_board_reshape(..., confirmed=True, expected_plan_hash=..., approved_item_ids=..., rejected_item_ids=..., item_overrides=..., validate_erc_drc=True)`.
-   - On live EasyEDA sync, always pass matching `live_session_id` (`LIVE_SESSION_MISMATCH` guard).
+   - On live EasyEDA sync, always pass matching `live_session_id` (`LIVE_SESSION_MISMATCH` guard). All pad-net edits are verified by `mutation_guard` with automatic rollback on unauthorized drift.
 
 ## Playbook 3: Datasheet-Driven MCU Swap & Frozen-Island Surgery
 

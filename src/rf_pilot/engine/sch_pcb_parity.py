@@ -26,6 +26,11 @@ from typing import Any
 from rf_pilot.eprj3.geometry import is_ground_net_name
 from rf_pilot.eprj3.parser import PcbDocument, pad_belongs_to_comp_id, parse_epcb2
 from rf_pilot.eprj3.sch_parser import SchematicDocument, parse_esch2
+from .power_isolation_audit import (
+    build_sch_multi_label_findings,
+    classify_sch_multi_label_groups,
+    detect_sch_multi_label_same_wire,
+)
 from .rf_chain import _build_comp_net_maps, _extract_device_name
 from .rlc_audit import classify_component_role, is_component_dnp
 from .sch_semantic_graph import _is_attrs_dnp, _resolve_inputs, build_cross_page_schematic_graph
@@ -309,6 +314,9 @@ def audit_sch_pcb_parity(
 
     sch_named_sets, sch_anon_sets = _build_pin_sets(sch_pin_nets)
     pcb_named_sets, pcb_anon_sets = _build_pin_sets(pcb_pin_nets)
+    multi_label_aliases, multi_label_groups = detect_sch_multi_label_same_wire(sch_docs)
+    safe_alias_groups, group_eval = classify_sch_multi_label_groups(multi_label_groups, sch_pin_nets, pcb_pin_nets)
+    alias_hits: dict[frozenset[str], list[tuple[str, str, str, str]]] = defaultdict(list)
 
     mismatches: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
@@ -358,7 +366,13 @@ def audit_sch_pcb_parity(
 
             s_anon, p_anon = _is_anonymous_net(s_net), _is_anonymous_net(p_net)
             if not s_anon and not p_anon:
-                if _canon_named_net(s_net) != _canon_named_net(p_net):
+                s_u, p_u = _canon_named_net(s_net), _canon_named_net(p_net)
+                if s_u != p_u:
+                    if p_u in multi_label_aliases.get(s_u, ()):
+                        gkey = frozenset(multi_label_aliases[s_u])
+                        if gkey in safe_alias_groups:
+                            alias_hits[gkey].append((des, pin, s_net, p_net))
+                            continue
                     mismatched_comps.add(des)
                     m_rec = {"kind": "named_net_mismatch", "designator": des, "pin": pin, "sch_net": s_net, "pcb_net": p_net}
                     mismatches.append(m_rec)
@@ -379,6 +393,14 @@ def audit_sch_pcb_parity(
                 m_rec = {"kind": "named_vs_anonymous_mismatch", "designator": des, "pin": pin, "sch_net": s_net, "pcb_net": p_net}
                 mismatches.append(m_rec)
                 findings.append(_mk_finding(f"SCH<->PCB 网络属性冲突：{des}.{pin} 原理图为 '{s_net}'，而 PCB 为 '{p_net}'！", [des], s_net if not s_anon else p_net, sch_locs.get(des), m_rec))
+
+    if multi_label_groups:
+        ml_findings, ml_mismatches, ml_bad = build_sch_multi_label_findings(
+            multi_label_groups, alias_hits, sch_pin_nets, pcb_pin_nets, group_eval=group_eval,
+        )
+        findings.extend(ml_findings)
+        mismatches.extend(ml_mismatches)
+        mismatched_comps.update(ml_bad)
 
     ic_and_connector_summary: list[dict[str, Any]] = []
     for des in all_des:

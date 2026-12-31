@@ -1061,24 +1061,24 @@ def execute_board_reshape(
                     }
                 )
             elif op in (
-                "split_net_insert",
-                "add_power_rail_protection",
-                "trimmer_overvoltage_clamp",
-                "opamp_r_iso",
-                "tie_floating_pot_terminal",
+                "split_net_insert", "add_power_rail_protection", "power_rail_protection",
+                "neg_power_rail_protection", "trimmer_overvoltage_clamp", "opamp_r_iso",
+                "tie_floating_pot_terminal", "rewire_component_pins",
             ):
                 from .net_split_surgery import (
-                    apply_opamp_r_iso_fix,
-                    apply_power_rail_protection,
-                    apply_tie_floating_pot_terminal,
-                    apply_trimmer_overvoltage_fix,
-                    execute_split_net_insert_action,
+                    apply_opamp_r_iso_fix, apply_power_rail_protection,
+                    apply_tie_floating_pot_terminal, apply_trimmer_overvoltage_fix, execute_split_net_insert_action,
                 )
-
                 if op == "split_net_insert":
                     s_res = execute_split_net_insert_action(doc, pcb_patcher, sch_patcher, params, extra_frame_rects=batch_frame_rects)
-                elif op == "add_power_rail_protection":
-                    s_res = apply_power_rail_protection(doc, pcb_patcher, sch_patcher, params, extra_frame_rects=batch_frame_rects)
+                elif op in ("add_power_rail_protection", "power_rail_protection", "neg_power_rail_protection"):
+                    p_eff = dict(params)
+                    if not p_eff.get("vin_raw_net") and p_eff.get("rail_net"):
+                        p_eff["vin_raw_net"] = p_eff["rail_net"]
+                    s_res = apply_power_rail_protection(doc, pcb_patcher, sch_patcher, p_eff, extra_frame_rects=batch_frame_rects)
+                elif op == "rewire_component_pins":
+                    from .pin_rewire_surgery import apply_pin_rewire_ops
+                    s_res = apply_pin_rewire_ops(doc, pcb_patcher, sch_patcher, params.get("operations") or params.get("rewires") or [], trace_width_mil=params.get("trace_width_mil"))
                 elif op == "trimmer_overvoltage_clamp":
                     s_res = apply_trimmer_overvoltage_fix(doc, pcb_patcher, sch_patcher, params, extra_frame_rects=batch_frame_rects)
                 elif op == "opamp_r_iso":
@@ -1090,8 +1090,12 @@ def execute_board_reshape(
                 if s_res.get("inserted_component"):
                     ic = s_res["inserted_component"]
                     des_to_comp[ic["designator"].upper()] = doc.components[ic["component_id"]]
-                eco_actions.append({"action": op.upper(), "detail": f"[{iid}] {it.get('title')}"})
-                executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, **s_res, "status": "applied"})
+                if s_res.get("ok") is False:
+                    eco_warnings.append(f"[{iid}] {op} 未执行: {s_res.get('errors') or s_res.get('violation') or s_res}")
+                    executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, **s_res, "status": "failed"})
+                else:
+                    eco_actions.append({"action": op.upper(), "detail": f"[{iid}] {it.get('title')}"})
+                    executed_items.append({"item_id": iid, "execution_mode": mode, "op": op, **s_res, "status": "applied"})
             elif op == "clean_sch_orphans_and_erc" and sch_patcher is not None:
                 from .sch_erc_cleaner import clean_schematic_erc_in_patcher
 

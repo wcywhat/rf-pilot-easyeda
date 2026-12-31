@@ -316,6 +316,33 @@ def component_body_box(doc: PcbDocument, comp: ComponentPrimitive) -> tuple[floa
     return tuple(float(v) for v in unary_union(geoms).bounds)  # type: ignore[return-value]
 
 
+def _union_oversized_hole(geom: BaseGeometry, pad: PadPrimitive) -> BaseGeometry:
+    """Ensure pad obstacle envelope covers physical drill/slot when hole exceeds pad copper (e.g. broken MH / NPTH)."""
+    hole = pad.hole
+    if not isinstance(hole, dict):
+        return geom
+    hw = float(hole.get("width") or 0.0)
+    hh = float(hole.get("height") or hw)
+    if hw <= 0.1 and hh <= 0.1:
+        return geom
+    dp = pad.default_pad if isinstance(pad.default_pad, dict) else {}
+    pw = float(dp.get("width") or 0.0)
+    ph = float(dp.get("height") or 0.0)
+    if hw <= pw + 1e-6 and hh <= ph + 1e-6:
+        return geom
+    cx, cy = pad.center_x, pad.center_y
+    if abs(hw - hh) <= 1e-6:
+        hgeom: BaseGeometry = Point(cx, cy).buffer(hw / 2.0, quad_segs=8)
+    else:
+        r = min(hw, hh) / 2.0
+        span = abs(hw - hh) / 2.0
+        seg = [(cx - span, cy), (cx + span, cy)] if hw >= hh else [(cx, cy - span), (cx, cy + span)]
+        hgeom = LineString(seg).buffer(r, cap_style="round", quad_segs=8)
+        if abs(pad.pad_angle) > 1e-6:
+            hgeom = affinity.rotate(hgeom, pad.pad_angle, origin=(cx, cy))
+    return geom.union(hgeom)
+
+
 def pad_to_geometry(pad: PadPrimitive) -> BaseGeometry:
     dp = pad.default_pad
     if isinstance(dp, dict):
@@ -336,15 +363,15 @@ def pad_to_geometry(pad: PadPrimitive) -> BaseGeometry:
                 geom = LineString([(cx, cy - hs), (cx, cy + hs)]).buffer(r, cap_style="round", quad_segs=8)
             if abs(pad.pad_angle) > 1e-6 and span > 1e-6:
                 geom = affinity.rotate(geom, pad.pad_angle, origin=(cx, cy))
-            return geom
+            return _union_oversized_hole(geom, pad)
         if ptype in ("ELLIPSE", "ROUND"):
             if abs(w - h) <= 1e-6:
-                return Point(cx, cy).buffer(w / 2.0, quad_segs=8)
+                return _union_oversized_hole(Point(cx, cy).buffer(w / 2.0, quad_segs=8), pad)
             unit = Point(cx, cy).buffer(1.0, quad_segs=8)
             geom = affinity.scale(unit, xfact=w / 2.0, yfact=h / 2.0, origin=(cx, cy))
             if abs(pad.pad_angle) > 1e-6:
                 geom = affinity.rotate(geom, pad.pad_angle, origin=(cx, cy))
-            return geom
+            return _union_oversized_hole(geom, pad)
         raw_r = float(dp.get("radius") or 0.0)
         if raw_r > 1e-6:
             r = min(raw_r, min(w, h) / 2.0)
@@ -362,8 +389,8 @@ def pad_to_geometry(pad: PadPrimitive) -> BaseGeometry:
             geom = box(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
         if abs(pad.pad_angle) > 1e-6:
             geom = affinity.rotate(geom, pad.pad_angle, origin=(cx, cy))
-        return geom
-    return Point(pad.center_x, pad.center_y).buffer(12.0)
+        return _union_oversized_hole(geom, pad)
+    return _union_oversized_hole(Point(pad.center_x, pad.center_y).buffer(12.0), pad)
 
 
 _GROUND_EXACT_NAMES = {"GND", "AGND", "DGND", "PGND", "RF_GND", "GND_RF", "VSS", "CHASSIS_GND", "SGND", "EGND", "MGND"}
