@@ -689,6 +689,3 @@ def test_decap_max_ok_dist_override_and_auto_lock_core_zones(tmp_path: Path) -> 
     c11_mv = next(m for m in prev["moves_planned"] if m["designator"] == "C11")
     # C11 must be planned on the left of J1 (x < 320), cleanly outside U_PMIC's locked core zone!
     assert c11_mv["new_x"] < 320.0
-
-
-

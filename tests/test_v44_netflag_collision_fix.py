@@ -1223,6 +1223,3 @@ def test_split_offgrid_corner_and_sub_tol_net_preservation_and_unlabeled_nf_prun
     sd3.wires[wid_sib].resolved_net = "VDD_SUB"
     removed = prune_orphaned_netflags(sp3, [nf_old["component_id"]], old_net_u="VDD_MAIN")
     assert nf_old["component_id"] in removed
-
-
-

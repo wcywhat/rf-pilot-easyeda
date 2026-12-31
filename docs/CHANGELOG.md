@@ -18,6 +18,12 @@
 - **Track 4 — `review_packet` 三项低 Token 工程体检 (`review_packet_vitals.py`, `review_packet.py`)**：注入 `board_physical_vitals`（尺寸/层数/过孔分档/逐层铜皮占比与空层提示/连接器引脚表/SCH↔PCB 摘要）、`raw_anomaly_radar`（非标层图元/自定义 `RULE`/孤立图元/缺丝印接口）与 `board_engineering_profile`。
 - **Track 5 — 统一 `audit_board` + 正式 Markdown/深色 HTML 审计报告导出 (`audit_report_export.py`, `audit_board.py`, `cli.py`, `mcp_server.py`)**：保持 **`42/42` 规范工具 + `8/8` 精简门面零漂移**，新增 `rf-pilot audit-board`、`--report-output-path` 与 `preflight_check(..., audit_board_mode=True, report_output_path=...)` 一键输出 MD+HTML 正式工程审计报告。
 
+### 3. Part 3：通用原理图/版图视觉与 RF 硬件精修封版（Commit `d90cea5`）
+- **原生 EasyEDA V3 原理图标签与 NetFlag 精确求解 (`sch_parser.py`, `sch_label_layout.py`, `sch_symbol_art.py`, `visual_review.py`)**：`split_sch_net_pins` 按连通岛（`tol=0.25`, `snap_grid=False` 保非栅格拐角）每岛仅发 1 枚主 `NET` 标、同岛支线原生 `value=""`；`_hide_wire_net_attr` 清 `value=""` 适配嘉立创EDA忽略 `valueVisible:false` 的渲染机制；`_text_bbox` 与 `_sch_attr_polygon` 全链路对齐 `y_down / y_up` 坐标系并引入 `own_body_boxes` 与 NetFlag 跨线跳字惩罚（`+1500`）。
+- **紧凑齐边中文功能框与动态图幅标题栏解析 (`sch_parser.py`, `sch_functional_frames.py`)**：支持放大图幅（A4→A3/A2）后标题栏 `TABLE` 自动右对齐锚定；消除 A4 升 A3 时的左侧阶梯外凸与跨宽框孤立偏框。
+- **错位去耦电容 HITL 迁位、共线 RF 地孔围栏与已有焊盘质心锚定 (`decap_relocator.py`, `router_orchestrator.py`, `rf_board_polish.py`, `fixer.py`, `router_silkscreen.py`, `interface_expansion.py`)**：新增通用错位去耦电容自动识别与就近重布（`auto_relocate_misplaced_decaps=False` 默认严格 HITL）；修复 RF 线宽双倍膨胀导致地孔散射；新增端口丝印精确锚定与 `strokeWidth` 可读性钳位；`add_subcircuit` 无 MCU 引脚锚点时自动回退目标非地网络已有 PCB 焊盘质心。
+- **封版实测**：全仓离线回归 **`712 / 712` 通过**（`pyflakes = 0`、`git diff --check = 0`、`42/42 + 8/8` 工具零漂移）、陌生真板 `ProDoc_if_codex` 零脚本 `audit_board` **`766.6 ms`**、`LAB1`–`LAB5` 5/5 Gate A 全绿（`P0=0`）、代码红军 (`Neon XHigh` 第 5 轮) 与硬件布局红军均签发 **`VERDICT: APPROVED (P0=0, P1=0)`**。
+
 ---
 
 ## Wave-4.3 — 5 块真实雷达板「Skill vs 裸 AI」双盲打磨、13 项通用物理引擎升维与 `Gemini Carbon (High)` 红军终审 (`wip/skill-vs-raw-ai-polishing`)

@@ -21,9 +21,10 @@
 
 ## 二、当前已完成的核心架构与功能（42 个 MCP/Agent/CLI 100% 对称工具 + 8 个中小模型紧凑门面；154+ 项确定性工程规则；全仓 `pyflakes = 0`）
 
-> **Wave-4.4 (`wip/redesign-engine-v44`) 新增通用改版与信任加固能力**：
+> **Wave-4.4（已合入 `main`，全仓 `712` 离线测试全绿 / `ProDoc_if_codex` `766.6 ms` / 代码与硬件红军双 `APPROVED`）**：
 > - **Part 1 通用无硬编码自动改版引擎**：模块化中文原理图功能框 (`sch_functional_frames.py`)、IEEE 标准 PMOS/稳压管/`NetFlag` 符号图元 (`sch_symbol_art.py`)、图感知共线批量拆网 (`net_split_surgery.py`)、板边连接器保护智能扩板 (`board_expansion.py`)、跨端 BOM-SCH-PCB 同步 (`bom_reconcile.py`)、`45°` 无直角 A* 布线与 RF `LINE ↔ POLY` 50Ω 统一及 `0°` 绝对正向丝印全局防碰撞 (`rf_board_polish.py` / `router_silkscreen.py`)。
 > - **Part 2 `v44-trust-hardening` 7 项信任升级**：4 级阻容感回退链与词边界 `DNP` 剔除 (`passive_value_parser.py`)、`.epro2` 全工具路径打通与 JLCPCB 官方 `2L/4L/6L+` Via-vs-PTH 工艺表 (`jlcpcb_capabilities.yaml/.py`)、全引脚双向 `SCH↔PCB` 同构一致性 (`sch_pcb_parity.py`)、`review_packet_vitals.py` (`board_physical_vitals` / `raw_anomaly_radar` / `board_engineering_profile`)，以及统一 `audit_board` + Markdown/深色 HTML 审计报告导出 (`audit_board.py` / `audit_report_export.py`，保持 `42/42 + 8/8` 工具数不变)。
+> - **Part 3 视觉与 RF 硬件精修封版 (`d90cea5`)**：原生 EasyEDA V3 `value=""` 连通岛单标与 `y_down / y_up` 文本碰撞全对齐、放大图幅标题栏动态右对齐、紧凑无阶梯框排布、HITL 错位去耦电容迁位器 (`decap_relocator.py`)、共线 RF 缝合地孔围栏、端口丝印锚定，以及 `add_subcircuit` 非地网络已有焊盘质心锚定。
 
 1. **全工程 V3 解析与无损图元补丁（`src/rf_pilot/eprj3/`）**
    - `parser.py`：解析 `.eprj3` / `.epcb2` / `.epru` / `.epro2`（自动加载 `*.elib2` 封装库与 `*.esch2` 原理图），支持直线/圆弧 `ARC`、`POURED`（`10 mil` 单位归一化）、`FILL` 散热铜、世界坐标焊盘展开、标准阻容感 MPN 解码、`DNP/NC` 识别；`SafeEpcb2Patcher` 支持单调递增 `ticket` 改线宽、切 45° 防撞倒角、打/删 `SUTURE`/`NORMAL` 过孔、写 `PROHIBIT` 禁布区、写 `LAYER_PHYS` 物理叠层、重塑裁切 `POUR` 铺铜、无损挪动/旋转已有器件（`move_component` 同步平移子 `ATTR` 丝印与世界坐标焊盘）、新增贴片阻容封装与 `PAD_NET`。

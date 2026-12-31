@@ -333,4 +333,3 @@ def test_do214_diode_not_misclassified_as_connector_and_multipin_gnd_labels_pres
     # 2) Both distinct non-overlapping GND pin labels on 4-pin header J1 MUST survive!
     assert ("STRING", "s_gnd_p1") in doc.compacted_records
     assert ("STRING", "s_gnd_p4") in doc.compacted_records
-
