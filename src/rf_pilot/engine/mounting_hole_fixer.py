@@ -401,28 +401,43 @@ def _prune_or_trim_tracks_entering_npth(
     old_net: str,
     drill_mil: float,
     min_clearance_mil: float,
-) -> dict[str, int]:
-    """Remove or trim `old_net` LINE/ARC/VIA copper entering a newly converted NPTH drill clearance zone."""
+) -> dict[str, Any]:
+    """Remove or trim `old_net` (or drill-plunging) LINE/ARC/VIA copper entering a newly converted NPTH zone."""
     old_u = (old_net or "").strip().upper()
-    if not old_u:
-        return {"removed_lines": 0, "trimmed_lines": 0, "removed_arcs": 0, "removed_vias": 0}
     cx, cy = pad.center_x, pad.center_y
     hole_r = 0.5 * drill_mil
     clr = max(float(min_clearance_mil), 8.0) + 3.0
     cu_layers = set(doc.copper_layer_ids() or [1, 2])
     removed = trimmed = removed_arcs = removed_vias = 0
+    deleted_line_ids: list[str] = []
+    deleted_line_specs: list[dict[str, Any]] = []
+    created_line_specs: list[dict[str, Any]] = []
+    deleted_arc_specs: list[dict[str, Any]] = []
+    deleted_via_specs: list[dict[str, Any]] = []
 
     for lid, ln in list(doc.lines.items()):
-        if ln.layer_id not in cu_layers or (ln.net_name or "").strip().upper() != old_u:
+        if ln.layer_id not in cu_layers:
             continue
+        ln_u = (ln.net_name or "").strip().upper()
         seg = LineString([(ln.start_x, ln.start_y), (ln.end_x, ln.end_y)])
         excl_r = hole_r + 0.5 * max(ln.width, 6.0) + clr
-        if Point(cx, cy).distance(seg) >= excl_r:
+        dist = float(Point(cx, cy).distance(seg))
+        if old_u:
+            # Clean all old_net tracks inside clearance zone, AND any foreign track physically intersecting the drill
+            if ln_u != old_u and dist >= hole_r + 0.5 * max(ln.width, 6.0) + 2.0:
+                continue
+        else:
+            # Un-netted hole converted to NPTH: still clean GND/empty/any copper plunging straight into the hole clearance
+            if dist >= excl_r:
+                continue
+        if dist >= excl_r:
             continue
         keepout = Point(cx, cy).buffer(excl_r)
         rem = seg.difference(keepout)
         patcher.delete_line(lid)
         doc.lines.pop(lid, None)
+        deleted_line_ids.append(lid)
+        deleted_line_specs.append({"id": lid, "net": ln.net_name, "layer": ln.layer_id, "start_x": round(ln.start_x, 3), "start_y": round(ln.start_y, 3), "end_x": round(ln.end_x, 3), "end_y": round(ln.end_y, 3), "width_mil": round(ln.width, 3)})
         sub_segs: list[LineString] = []
         if isinstance(rem, LineString) and rem.length >= 8.0:
             sub_segs = [rem]
@@ -435,32 +450,37 @@ def _prune_or_trim_tracks_entering_npth(
             for s in sub_segs:
                 coords = list(s.coords)
                 if len(coords) >= 2:
-                    sx, sy = float(coords[0][0]), float(coords[0][1])
-                    ex, ey = float(coords[-1][0]), float(coords[-1][1])
+                    sx, sy, ex, ey = float(coords[0][0]), float(coords[0][1]), float(coords[-1][0]), float(coords[-1][1])
                     new_id = patcher.add_line(ln.net_name, ln.layer_id, sx, sy, ex, ey, ln.width)
-                    doc.lines[new_id] = LinePrimitive(
-                        id=new_id, ticket=ln.ticket, layer_id=ln.layer_id, net_name=ln.net_name,
-                        start_x=sx, start_y=sy, end_x=ex, end_y=ey, width=ln.width, raw={},
-                    )
+                    doc.lines[new_id] = LinePrimitive(id=new_id, ticket=ln.ticket, layer_id=ln.layer_id, net_name=ln.net_name, start_x=sx, start_y=sy, end_x=ex, end_y=ey, width=ln.width, raw={})
+                    created_line_specs.append({"net": ln.net_name, "layer": ln.layer_id, "start_x": round(sx, 3), "start_y": round(sy, 3), "end_x": round(ex, 3), "end_y": round(ey, 3), "width_mil": round(ln.width, 3)})
 
     for aid, ar in list(doc.arcs.items()):
-        if ar.layer_id not in cu_layers or (ar.net_name or "").strip().upper() != old_u:
+        if ar.layer_id not in cu_layers:
             continue
-        ag = arc_to_geometry(ar)
-        if Point(cx, cy).distance(ag) < hole_r + clr:
+        ar_u = (ar.net_name or "").strip().upper()
+        dist_a = float(Point(cx, cy).distance(arc_to_geometry(ar)))
+        if old_u and ar_u != old_u and dist_a >= hole_r + 2.0:
+            continue
+        if dist_a < hole_r + clr:
             patcher.delete_arc(aid)
             doc.arcs.pop(aid, None)
             removed_arcs += 1
+            deleted_arc_specs.append({"id": aid, "net": ar.net_name, "layer": ar.layer_id, "start_x": round(ar.start_x, 3), "start_y": round(ar.start_y, 3), "end_x": round(ar.end_x, 3), "end_y": round(ar.end_y, 3)})
 
     for vid, v in list(doc.vias.items()):
-        if (v.net_name or "").strip().upper() != old_u:
+        v_u = (v.net_name or "").strip().upper()
+        dist_v = math.hypot(v.center_x - cx, v.center_y - cy)
+        excl_v = hole_r + 0.5 * max(v.via_diameter, 16.0) + clr
+        if old_u and v_u != old_u and dist_v >= hole_r + 0.5 * max(v.via_diameter, 16.0) + 2.0:
             continue
-        if math.hypot(v.center_x - cx, v.center_y - cy) < hole_r + 0.5 * max(v.via_diameter, 16.0) + clr:
+        if dist_v < excl_v:
             patcher.delete_via(vid)
             doc.vias.pop(vid, None)
             removed_vias += 1
+            deleted_via_specs.append({"id": vid, "net": v.net_name, "x": round(v.center_x, 3), "y": round(v.center_y, 3)})
 
-    return {"removed_lines": removed, "trimmed_lines": trimmed, "removed_arcs": removed_arcs, "removed_vias": removed_vias}
+    return {"removed_lines": removed, "trimmed_lines": trimmed, "removed_arcs": removed_arcs, "removed_vias": removed_vias, "deleted_line_ids": deleted_line_ids, "deleted_line_specs": deleted_line_specs, "created_line_specs": created_line_specs, "deleted_arc_specs": deleted_arc_specs, "deleted_via_specs": deleted_via_specs}
 
 
 def _route_npth_bypass_if_split(
@@ -470,8 +490,11 @@ def _route_npth_bypass_if_split(
     keep_pad_ids: set[str],
     pre_cc: int,
     min_clearance_mil: float,
+    *,
+    out_live_lines: list[dict[str, Any]] | None = None,
+    out_live_vias: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, bool]:
-    """Return `(was_split, reconnected_ok)` after bridging split `old_net` islands around the NPTH hole via 45° A*."""
+    """Return `(was_split, reconnected_ok)` after bridging split `old_net` islands; optionally records live ops."""
     if not old_net or len(keep_pad_ids) <= 1:
         return False, True
     islands = _pad_subset_islands(doc, old_net, keep_pad_ids)
@@ -502,7 +525,18 @@ def _route_npth_bypass_if_split(
                     trace_width_mil=w_mil, allow_vias=True, max_expansions=max_exp,
                 )
                 if rr.get("routed"):
+                    pre_lids, pre_vids = set(doc.lines.keys()), set(doc.vias.keys())
                     commit_route_to_doc_and_patcher(doc, patcher, rr, chamfer_90=True)
+                    if out_live_lines is not None:
+                        for lid in doc.lines:
+                            if lid not in pre_lids:
+                                ln_n = doc.lines[lid]
+                                out_live_lines.append({"net": ln_n.net_name, "layer": ln_n.layer_id, "start_x": round(ln_n.start_x, 3), "start_y": round(ln_n.start_y, 3), "end_x": round(ln_n.end_x, 3), "end_y": round(ln_n.end_y, 3), "width_mil": round(ln_n.width, 3)})
+                    if out_live_vias is not None:
+                        for vid in doc.vias:
+                            if vid not in pre_vids:
+                                vn = doc.vias[vid]
+                                out_live_vias.append({"net": vn.net_name, "x": round(vn.center_x, 3), "y": round(vn.center_y, 3), "hole_mil": round(vn.hole_diameter, 3), "diameter_mil": round(vn.via_diameter, 3), "suture": False})
                     bridged = True
                     break
             if bridged:
@@ -537,6 +571,7 @@ def repair_broken_mounting_holes_in_doc(
     repaired: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     authorized_pin_nets: list[tuple[str, str]] = []
+    live_pcb_ops: dict[str, list[Any]] = {k: [] for k in ("modify_pads", "delete_line_ids", "delete_line_specs", "delete_arc_specs", "delete_via_specs", "create_lines", "create_vias")}
 
     for pad in sorted(doc.pads.values(), key=lambda p: (round(p.center_x, 2), round(p.center_y, 2), p.id)):
         dims = _extract_pth_pad_dims_mm(pad)
@@ -572,11 +607,8 @@ def repair_broken_mounting_holes_in_doc(
         if mode == "enlarge_pad":
             if not can_enlarge:
                 skipped.append({
-                    "pad_id": pad.id,
-                    "net": pad.net_name,
-                    "drill_mm": round(drill_mm, 3),
-                    "pad_mm": round(pad_mm, 3),
-                    "reason": "enlarge_pad_blocked:" + ";".join(block_reasons),
+                    "pad_id": pad.id, "net": pad.net_name, "drill_mm": round(drill_mm, 3),
+                    "pad_mm": round(pad_mm, 3), "reason": "enlarge_pad_blocked:" + ";".join(block_reasons),
                 })
                 continue
             chosen_action: Literal["enlarge_pad", "convert_npth"] = "enlarge_pad"
@@ -592,21 +624,14 @@ def repair_broken_mounting_holes_in_doc(
         is_standalone = ("PAD", pad.id) in doc.compacted_records
 
         entry: dict[str, Any] = {
-            "pad_id": pad.id,
-            "designator": (owner_comp.designator if owner_comp else ""),
-            "pin": str(pad.num or ""),
-            "standalone": is_standalone,
+            "pad_id": pad.id, "designator": (owner_comp.designator if owner_comp else ""),
+            "pin": str(pad.num or ""), "standalone": is_standalone,
             "location_mil": [round(pad.center_x, 2), round(pad.center_y, 2)],
-            "old_net": old_net,
-            "new_net": "" if chosen_action == "convert_npth" else old_net,
-            "old_drill_mm": round(drill_mm, 3),
-            "old_pad_mm": round(pad_mm, 3),
-            "action": chosen_action,
+            "old_net": old_net, "new_net": "" if chosen_action == "convert_npth" else old_net,
+            "old_drill_mm": round(drill_mm, 3), "old_pad_mm": round(pad_mm, 3), "action": chosen_action,
             "new_pad_mm": round(drill_mm if chosen_action == "convert_npth" else target_pad_mm, 3),
-            "new_plated": chosen_action != "convert_npth",
-            "enlarge_clearance_ok": can_enlarge,
-            "enlarge_block_reasons": block_reasons,
-            "classification_reason": mh_reason,
+            "new_plated": chosen_action != "convert_npth", "enlarge_clearance_ok": can_enlarge,
+            "enlarge_block_reasons": block_reasons, "classification_reason": mh_reason,
         }
 
         if not dry_run:
@@ -627,6 +652,9 @@ def repair_broken_mounting_holes_in_doc(
             snap_comp_attrs = dict(owner_comp.attrs) if owner_comp is not None else None
             snap_comp_rec = doc.compacted_records.get(("PAD", pad.id))
 
+            cleanup_res: dict[str, Any] = {}
+            bypass_lines: list[dict[str, Any]] = []
+            bypass_vias: list[dict[str, Any]] = []
             if is_standalone:
                 nd = dict(pad.raw)
                 nd["layerId"] = 12
@@ -651,7 +679,8 @@ def repair_broken_mounting_holes_in_doc(
                 pad.hole = dict(nd["hole"])
                 if chosen_action == "convert_npth":
                     pad.net_name = ""
-                    entry["copper_cleanup"] = _prune_or_trim_tracks_entering_npth(doc, patcher, pad, old_net, drill_mil, min_clearance_mil)
+                    cleanup_res = _prune_or_trim_tracks_entering_npth(doc, patcher, pad, old_net, drill_mil, min_clearance_mil)
+                    entry["copper_cleanup"] = {k: cleanup_res[k] for k in ("removed_lines", "trimmed_lines", "removed_arcs", "removed_vias")}
                 doc.compacted_records[("PAD", pad.id)] = RawRecord("PCB", doc.doc_uuid, doc.client, "PAD", pad.id, t_val, nd, -1)
             elif owner_comp is not None:
                 fp_uuid, fp_title = _create_repaired_hole_footprint(
@@ -660,7 +689,8 @@ def repair_broken_mounting_holes_in_doc(
                 entry["new_footprint_uuid"] = fp_uuid
                 entry["new_footprint_name"] = fp_title
                 if chosen_action == "convert_npth":
-                    entry["copper_cleanup"] = _prune_or_trim_tracks_entering_npth(doc, patcher, pad, old_net, drill_mil, min_clearance_mil)
+                    cleanup_res = _prune_or_trim_tracks_entering_npth(doc, patcher, pad, old_net, drill_mil, min_clearance_mil)
+                    entry["copper_cleanup"] = {k: cleanup_res[k] for k in ("removed_lines", "trimmed_lines", "removed_arcs", "removed_vias")}
             else:
                 skipped.append({
                     "pad_id": pad.id, "net": old_net, "drill_mm": round(drill_mm, 3), "pad_mm": round(pad_mm, 3),
@@ -669,7 +699,10 @@ def repair_broken_mounting_holes_in_doc(
                 continue
 
             if chosen_action == "convert_npth" and old_net and len(keep_pad_ids) >= 2:
-                was_split, bypass_ok = _route_npth_bypass_if_split(doc, patcher, old_net, keep_pad_ids, pre_cc, min_clearance_mil)
+                was_split, bypass_ok = _route_npth_bypass_if_split(
+                    doc, patcher, old_net, keep_pad_ids, pre_cc, min_clearance_mil,
+                    out_live_lines=bypass_lines, out_live_vias=bypass_vias,
+                )
                 entry["old_net_split_detected"] = was_split
                 entry["bypass_routed"] = bool(was_split and bypass_ok)
                 if was_split and not bypass_ok:
@@ -702,21 +735,31 @@ def repair_broken_mounting_holes_in_doc(
             if not is_standalone and owner_comp is not None and chosen_action == "convert_npth" and owner_comp.designator:
                 authorized_pin_nets.append((owner_comp.designator.strip().upper(), str(pad.num or "1").strip()))
 
+            live_pcb_ops["modify_pads"].append({
+                "pad_id": pad.id, "designator": (owner_comp.designator if owner_comp else ""), "pin": str(pad.num or "1"),
+                "x": round(pad.center_x, 3), "y": round(pad.center_y, 3), "action": chosen_action,
+                "drill_mil": round(drill_mil, 4), "pad_dia_mil": round(drill_mil if chosen_action == "convert_npth" else target_pad_mil, 4),
+                "plated": chosen_action != "convert_npth", "net": "" if chosen_action == "convert_npth" else old_net,
+                "old_net": old_net, "cleanup_clearance_mil": round(max(float(min_clearance_mil), 8.0) + 3.0, 2),
+            })
+            if cleanup_res:
+                for ck, lk in (("deleted_line_ids", "delete_line_ids"), ("deleted_line_specs", "delete_line_specs"), ("deleted_arc_specs", "delete_arc_specs"), ("deleted_via_specs", "delete_via_specs"), ("created_line_specs", "create_lines")):
+                    live_pcb_ops[lk].extend(cleanup_res.get(ck) or [])
+            live_pcb_ops["create_lines"].extend(bypass_lines)
+            live_pcb_ops["create_vias"].extend(bypass_vias)
+
         repaired.append(entry)
 
     post_p2c = _build_pad_to_comp(doc)[0]
     post_findings = audit_jlcpcb_via_and_pth_rules(doc, post_p2c)
     rem_pth = [f for f in post_findings if f.get("code") == "PTH_PAD_ANNULAR_RING_VIOLATION"]
     return {
-        "ok": True,
-        "dry_run": dry_run,
-        "mode": mode,
-        "repaired_count": len(repaired),
-        "repaired_holes": repaired,
-        "skipped_count": len(skipped),
-        "skipped_holes": skipped,
+        "ok": True, "dry_run": dry_run, "mode": mode,
+        "repaired_count": len(repaired), "repaired_holes": repaired,
+        "skipped_count": len(skipped), "skipped_holes": skipped,
         "authorized_pin_nets": [list(pair) for pair in authorized_pin_nets],
         "remaining_pth_violations": sum(int((f.get("metrics") or {}).get("violation_count", 1)) for f in rem_pth),
+        "live_pcb_ops": live_pcb_ops,
     }
 
 
@@ -729,6 +772,8 @@ def fix_broken_mounting_holes(
     min_clearance_mil: float = 8.0,
     confirmed: bool = False,
     dry_run: bool = True,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Repair broken mechanical mounting-hole PTH pads (`PTH_PAD_ANNULAR_RING_VIOLATION`) with HITL & rollback guard."""
     src_root, epcb_path = _resolve_project_and_pcb(project_path)
@@ -741,11 +786,8 @@ def fix_broken_mounting_holes(
             doc, patcher, mode=mode, enlarge_margin_mm=enlarge_margin_mm, min_clearance_mil=min_clearance_mil, dry_run=True
         )
         return {
-            **preview,
-            "confirmed": bool(confirmed),
-            "requires_confirmation": not bool(confirmed),
-            "modified": False,
-            "output_path": str(output_dir) if output_dir else str(src_root),
+            **preview, "confirmed": bool(confirmed), "requires_confirmation": not bool(confirmed),
+            "modified": False, "output_path": str(output_dir) if output_dir else str(src_root),
             "summary": (
                 f"Dry-run preview: {preview['repaired_count']} broken mounting hole(s) queued for repair "
                 f"(mode={mode}, skipped={preview['skipped_count']}). Pass confirmed=True, dry_run=False to apply."
@@ -758,10 +800,7 @@ def fix_broken_mounting_holes(
     )
     if res["repaired_count"] == 0:
         return {
-            **res,
-            "confirmed": True,
-            "modified": False,
-            "rolled_back": False,
+            **res, "confirmed": True, "modified": False, "rolled_back": False,
             "output_path": str(output_dir) if output_dir else str(src_root),
             "summary": "No broken mechanical mounting holes required modification.",
         }
@@ -771,39 +810,27 @@ def fix_broken_mounting_holes(
 
     with tempfile.TemporaryDirectory(prefix="rf_pilot_mh_fix_") as td:
         td_path = Path(td)
-        stage_dir = td_path / "stage_out"
-        backup_dir = td_path / "backup"
+        stage_dir, backup_dir = td_path / "stage_out", td_path / "backup"
         shutil.copytree(src_root, backup_dir)
 
         written_pcb = patcher.write_to_project(stage_dir)
         post_doc = parse_epcb2(written_pcb)
-        after_snap = snapshot_pad_nets(post_doc)
         guard = verify_pad_net_blast_radius(
-            before_snap,
-            after_snap,
-            authorized_pin_nets=[tuple(p) for p in res["authorized_pin_nets"]],
-            allow_new_designators=False,
+            before_snap, snapshot_pad_nets(post_doc),
+            authorized_pin_nets=[tuple(p) for p in res["authorized_pin_nets"]], allow_new_designators=False,
         )
-        post_p2c = _build_pad_to_comp(post_doc)[0]
-        post_findings = audit_jlcpcb_via_and_pth_rules(post_doc, post_p2c)
+        post_findings = audit_jlcpcb_via_and_pth_rules(post_doc, _build_pad_to_comp(post_doc)[0])
         rem_pth_cnt = sum(
             int((f.get("metrics") or {}).get("violation_count", 1))
-            for f in post_findings
-            if f.get("code") == "PTH_PAD_ANNULAR_RING_VIOLATION"
+            for f in post_findings if f.get("code") == "PTH_PAD_ANNULAR_RING_VIOLATION"
         )
 
         if not guard["passed"]:
             if in_place:
                 rollback_project_dir_from_backup(src_root, backup_dir)
             return {
-                "ok": False,
-                "dry_run": False,
-                "confirmed": True,
-                "modified": False,
-                "rolled_back": True,
-                "violation": guard["summary"],
-                "mutation_guard": guard,
-                "remaining_pth_violations": rem_pth_cnt,
+                "ok": False, "dry_run": False, "confirmed": True, "modified": False, "rolled_back": True,
+                "violation": guard["summary"], "mutation_guard": guard, "remaining_pth_violations": rem_pth_cnt,
             }
 
         if in_place:
@@ -815,16 +842,21 @@ def fix_broken_mounting_holes(
             shutil.copytree(stage_dir, target_dir)
             final_pcb = find_epcb2_files(target_dir)[0]
 
+    live_result: dict[str, Any] | None = None
+    if apply_to_live_easyeda and res.get("live_pcb_ops"):
+        from ..eda.lceda_cli import LcedaCli
+        from ..eda.lceda_live_helpers import execute_unified_live_push
+
+        live_result = execute_unified_live_push(
+            LcedaCli(), session_id=live_session_id, backup_dir=target_dir / "live_backup",
+            live_pcb_ops=res["live_pcb_ops"], rebuild_copper=True, run_drc=True, save_after=True,
+        )
+
     return {
-        **res,
-        "ok": True,
-        "confirmed": True,
-        "modified": True,
-        "rolled_back": False,
-        "output_path": str(target_dir),
-        "pcb_path": str(final_pcb),
-        "mutation_guard": guard,
-        "remaining_pth_violations": rem_pth_cnt,
+        **res, "ok": True if live_result is None else bool(live_result.get("ok")),
+        "confirmed": True, "modified": True, "rolled_back": False,
+        "output_path": str(target_dir), "pcb_path": str(final_pcb),
+        "mutation_guard": guard, "remaining_pth_violations": rem_pth_cnt, "live_easyeda": live_result,
         "summary": (
             f"Repaired {res['repaired_count']} broken mounting hole(s) "
             f"(enlarged={sum(1 for h in res['repaired_holes'] if h['action'] == 'enlarge_pad')}, "

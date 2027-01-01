@@ -12,6 +12,7 @@ from typing import Any
 from .lceda_bridge import (
     _flatten_drc_categories,
     _summarize_erc_detail,
+    get_cached_session_title,
     invalidate_live_snapshot_cache,
 )
 from .lceda_live_sch_js import (
@@ -33,19 +34,36 @@ class _LcedaLiveSchematicMixin:
         run_erc: bool = True,
         import_to_pcb: bool = False,
         settle_ms: int = 600,
+        existing_backup_path: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Execute schematic primitive operations on a live EasyEDA session with .epru backup, settle/readback, abort-without-save, and optional importChanges."""
-        chosen = self._pick_alive_session(session_id)
-        if chosen is None:
-            raise RuntimeError(
-                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
-            )
-        sid = str(chosen["sessionId"])
-        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
+        """Execute schematic primitive operations on a live EasyEDA session with backup, settle/readback, abort-without-save, and safe importChanges."""
+        explicit_sid = bool(session_id is not None and str(session_id).strip())
+        if explicit_sid:
+            sid = str(session_id).strip()
+            title = get_cached_session_title(sid)
+        else:
+            chosen = self._pick_alive_session(None, use_cache=True)
+            if chosen is None:
+                raise RuntimeError(
+                    "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
+                )
+            sid = str(chosen["sessionId"])
+            title = str(chosen.get("title") or chosen.get("windowTitle") or "")
 
-        bdir = Path(backup_dir)
-        bdir.mkdir(parents=True, exist_ok=True)
-        backup_snap = self.export_active_project_snapshot(bdir, session_id=sid)
+        if existing_backup_path:
+            backup_path_str = str(existing_backup_path)
+        else:
+            bdir = Path(backup_dir)
+            bdir.mkdir(parents=True, exist_ok=True)
+            try:
+                backup_snap = self.export_active_project_snapshot(
+                    bdir, session_id=sid, run_drc=False, force_refresh=False, reuse_any_cached=True
+                )
+            except TypeError:
+                backup_snap = self.export_active_project_snapshot(bdir, session_id=sid)
+            backup_path_str = str(backup_snap.snapshot_path)
+            if not title:
+                title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
 
         payload = _normalize_sch_ops_payload(
             operations,
@@ -55,15 +73,17 @@ class _LcedaLiveSchematicMixin:
         )
         js = _build_live_schematic_ops_js(payload)
         try:
-            res = self.invoke(sid, js, timeout=75)
+            sid, inv_title, res, _ = self._invoke_session_fast(sid, js, timeout=75)
         finally:
             invalidate_live_snapshot_cache(sid)
+        if not title and inv_title:
+            title = inv_title
         val = res.get("value") or {}
         if not res.get("ok"):
             raise RuntimeError(f"嘉立创EDA 原理图实时调用失败: {res}")
 
         undo_hint = (
-            f"修改前工程快照已备份至 {backup_snap.snapshot_path}；"
+            f"修改前工程快照已备份至 {backup_path_str}；"
             "若发生部分失败已自动中止且未调用 save()，也可在嘉立创EDA窗口中按 Ctrl+Z 撤销。"
         )
         if not val.get("ok"):
@@ -74,7 +94,7 @@ class _LcedaLiveSchematicMixin:
                 "readback_verified": bool(val.get("readbackVerified", False)),
                 "session_id": sid,
                 "window_title": title,
-                "backup_snapshot_path": backup_snap.snapshot_path,
+                "backup_snapshot_path": backup_path_str,
                 "undo_hint": undo_hint,
                 "errors": list(val.get("errors") or [val.get("error") or "Unknown live schematic error"]),
                 "applied_counts": dict(val.get("counts") or {}),
@@ -88,7 +108,7 @@ class _LcedaLiveSchematicMixin:
             "readback_verified": bool(val.get("readbackVerified", True)),
             "session_id": sid,
             "window_title": title,
-            "backup_snapshot_path": backup_snap.snapshot_path,
+            "backup_snapshot_path": backup_path_str,
             "undo_hint": undo_hint,
             "applied_counts": dict(val.get("counts") or {}),
             "created_component_ids": list(val.get("createdComponentIds") or []),
@@ -98,6 +118,8 @@ class _LcedaLiveSchematicMixin:
             "imported_pcb_component_ids": list(val.get("importedPcbComponentIds") or []),
             "placed_pcb_components": list(val.get("placedPcbComponents") or []),
             "import_skipped_reason": val.get("importSkippedReason"),
+            "net_rename_map": dict(val.get("netRenameMap") or {}),
+            "reconciled_copper": dict(val.get("reconciledCopper") or {}),
             "native_erc": {
                 "ran": bool(run_erc),
                 "passed": erc_err == 0,
@@ -117,19 +139,36 @@ class _LcedaLiveSchematicMixin:
         rebuild_copper: bool = True,
         run_drc: bool = True,
         save_after: bool = True,
+        existing_backup_path: str | Path | None = None,
     ) -> dict[str, Any]:
         """Execute PCB copper pour create/reshape (IPCB_Polygon), standalone pad-net updates, importChanges, repour, save, and native DRC."""
-        chosen = self._pick_alive_session(session_id)
-        if chosen is None:
-            raise RuntimeError(
-                "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
-            )
-        sid = str(chosen["sessionId"])
-        title = str(chosen.get("title") or chosen.get("windowTitle") or "")
+        explicit_sid = bool(session_id is not None and str(session_id).strip())
+        if explicit_sid:
+            sid = str(session_id).strip()
+            title = get_cached_session_title(sid)
+        else:
+            chosen = self._pick_alive_session(None, use_cache=True)
+            if chosen is None:
+                raise RuntimeError(
+                    "未检测到正在运行的嘉立创EDA客户端会话。请先在嘉立创EDA中打开目标工程窗口。"
+                )
+            sid = str(chosen["sessionId"])
+            title = str(chosen.get("title") or chosen.get("windowTitle") or "")
 
-        bdir = Path(backup_dir)
-        bdir.mkdir(parents=True, exist_ok=True)
-        backup_snap = self.export_active_project_snapshot(bdir, session_id=sid)
+        if existing_backup_path:
+            backup_path_str = str(existing_backup_path)
+        else:
+            bdir = Path(backup_dir)
+            bdir.mkdir(parents=True, exist_ok=True)
+            try:
+                backup_snap = self.export_active_project_snapshot(
+                    bdir, session_id=sid, run_drc=False, force_refresh=False, reuse_any_cached=True
+                )
+            except TypeError:
+                backup_snap = self.export_active_project_snapshot(bdir, session_id=sid)
+            backup_path_str = str(backup_snap.snapshot_path)
+            if not title:
+                title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
 
         payload = _normalize_pcb_pour_sync_payload(
             operations,
@@ -139,15 +178,17 @@ class _LcedaLiveSchematicMixin:
         )
         js = _build_live_pcb_pour_sync_js(payload)
         try:
-            res = self.invoke(sid, js, timeout=75)
+            sid, inv_title, res, _ = self._invoke_session_fast(sid, js, timeout=75)
         finally:
             invalidate_live_snapshot_cache(sid)
+        if not title and inv_title:
+            title = inv_title
         val = res.get("value") or {}
         if not res.get("ok"):
             raise RuntimeError(f"嘉立创EDA PCB 铺铜/同步实时调用失败: {res}")
 
         undo_hint = (
-            f"修改前工程快照已备份至 {backup_snap.snapshot_path}；"
+            f"修改前工程快照已备份至 {backup_path_str}；"
             "若发生部分失败已自动中止且未调用 save()，也可在嘉立创EDA窗口中按 Ctrl+Z 撤销。"
         )
         if not val.get("ok"):
@@ -157,7 +198,7 @@ class _LcedaLiveSchematicMixin:
                 "saved": bool(val.get("saved", False)),
                 "session_id": sid,
                 "window_title": title,
-                "backup_snapshot_path": backup_snap.snapshot_path,
+                "backup_snapshot_path": backup_path_str,
                 "undo_hint": undo_hint,
                 "errors": list(val.get("errors") or [val.get("error") or "Unknown live PCB pour/sync error"]),
                 "applied_counts": dict(val.get("counts") or {}),
@@ -171,13 +212,15 @@ class _LcedaLiveSchematicMixin:
             "session_id": sid,
             "window_title": title,
             "pcb_name": val.get("pcbName"),
-            "backup_snapshot_path": backup_snap.snapshot_path,
+            "backup_snapshot_path": backup_path_str,
             "undo_hint": undo_hint,
             "applied_counts": dict(val.get("counts") or {}),
             "pour_readbacks": list(val.get("pourReadbacks") or []),
             "imported_from_sch": bool(val.get("importedFromSch")),
             "imported_pcb_component_ids": list(val.get("importedPcbComponentIds") or []),
             "import_skipped_reason": val.get("importSkippedReason"),
+            "net_rename_map": dict(val.get("netRenameMap") or {}),
+            "reconciled_copper": dict(val.get("reconciledCopper") or {}),
             "repour_executed": bool(val.get("repourOk")),
             "native_drc": {
                 "ran": bool(run_drc),

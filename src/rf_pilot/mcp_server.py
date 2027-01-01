@@ -1707,8 +1707,10 @@ def apply_dfm_and_thermal_fix_json(
     confirmed: bool = False,
     run_self_heal: bool = True,
     run_lceda_validation: bool = False,
+    apply_to_live_easyeda: bool = False,
+    live_session_id: str = "",
 ) -> dict[str, Any]:
-    """HITL confirmation-gated DFM, Antipad, Thermal Via Array & L1 Analog Patch executor with unified self-heal gate and Before/After SVG report (#42)."""
+    """HITL confirmation-gated DFM, Antipad, Thermal Via Array, Mounting-Hole & L1 Analog Patch executor (#42)."""
     try:
         res = engine_apply_dfm_and_thermal_fix(
             project_path=project_path,
@@ -1723,6 +1725,8 @@ def apply_dfm_and_thermal_fix_json(
             confirmed=confirmed,
             run_self_heal=run_self_heal,
             run_lceda_validation=run_lceda_validation,
+            apply_to_live_easyeda=apply_to_live_easyeda,
+            live_session_id=(live_session_id or None),
         )
         return enrich_tool_response_with_recovery("apply_dfm_and_thermal_fix", res)
     except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:

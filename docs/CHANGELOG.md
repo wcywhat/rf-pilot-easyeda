@@ -4,6 +4,27 @@
 
 ---
 
+## Wave-4.5.1 — 嘉立创EDA 实时桌面窗口 4 大现场硬伤硬化 + V3 事务/EOF 根治
+
+> 严守 **`42/42` 规范工具 + `8/8` 精简门面零漂移**；新增统一实时桥接短模块 [`lceda_live_helpers.py`](../src/rf_pilot/eda/lceda_live_helpers.py)，`pyflakes = 0`、`test_code_health_guards` **7/7 全绿**、真实无头 `lceda-pro` 双实机 E2E（PCB + 原理图）**0 跳过全过**。
+
+- **1. 破孔安装孔转 NPTH 实时桥接 + 扎孔旧铜线自动扫除 (`mounting_hole_fixer.py`, `board_expansion.py`, `dfm_thermal_fixer.py`, `lceda_live_canvas.py`, `lceda_live_helpers.py`)**：
+  - `repair_broken_mounting_holes_in_doc` 新增输出结构化 `live_pcb_ops`（`modify_pads` + 全部待删/裁短铜线、弧线与过孔），并打通 `fix_broken_mounting_holes` / `apply_dfm_and_thermal_fix` / `execute_board_reshape` 的实时推送；
+  - 实时 JS 端新增 `modifyPads`（兼容独立焊盘与器件通孔焊盘的 `enlarge_pad` / `convert_npth`）与 NPTH 几何安全清扫，自动清除/截断扎入 NPTH 钻孔内的残余铜线（实机 4 颗破孔 + 8 段 GND 扎孔线一次推送即达 **`DRC = 0`**）。
+- **2. 实时原理图 Y 轴坐标自动对齐与图框内安全钳位 (`lceda_live_helpers.py`, `lceda_live_sch_js.py`, `reshape_executor.py`)**：
+  - 实测校准 `.esch2` 文件 Y 轴向下为负与嘉立创EDA 实时 API Y 轴向上为正的符号差异；新增 `_measureLiveSchCoordFrame` / `_toLiveSchY` / `_clampSchToFrame` / `_convertWireLineToLive` 与 `coord_space="file"|"live"|"auto"` 标记，彻底杜绝新增电容/导线/网络标签被扔出原理图图框外。
+- **3. `importChanges` 匿名网重命名 (`$1N6 -> $1N391`) 自动追平 + 过孔参数多版本兼容 (`lceda_live_helpers.py`, `lceda_live_sch_js.py`, `lceda_live_canvas.py`)**：
+  - 在 `importChanges` 前后自动快照全板焊盘网络，识别被嘉立创EDA 重命名或拆分的匿名网（`^\$\d*N\d+$`），通过连通岛匹配同步更新实时画布上已有 `LINE`/`VIA`/`ARC`/`POUR` 的网络名，并把 `net_rename_map` 回传 Python 侧自动重映射待推 PCB 操作；
+  - 新增 `_createViaCompat` 归一化 `hole_mil`/`drill_mil`、`diameter_mil`/`via_diameter` 与数值枚举 `viaType`（`0`/`2`，严禁字符串 `"suture"` 及非地网络误用缝合孔），配合 9 参 → 6 参 → 5 参渐进兜底。
+- **4. 单次备份 + 显式缓存复用 + 合并单次 PCB 推送 (`lceda_live_helpers.py`, `lceda_bridge.py`, `lceda_live_canvas.py`, `lceda_live_sch.py`, `reshape_executor.py`)**：
+  - 提炼 `execute_unified_live_push`，全程仅在最开始抓取 **1 次 `run_drc=False, reuse_any_cached=True` 轻量备份**（优先命中 60s 已有工程/PCB 快照缓存，零多余冷启动与废弃前导 DRC），通过 `existing_backup_path` 贯通 SCH/PCB 阶段，并将 `pour_updates` / `create_pours` / `pad_net_updates` 合并进同一次 PCB 调用（仅 **1 次重铺铜 + 1 次终检 DRC**）。
+- **5. 实机顺手根治的 3 个隐蔽底坑 (`live_tx_guard.py`, `self_heal.py`, `sch_erc_cleaner.py`, `pcb_reader.py`)**：
+  - 修复 `lceda-pro` v4.1.70+ `commitCommandGroup(groupId)` / `rollbackCommandGroup(groupId)` 必须传 `beginCommandGroup` 返回的非空 `groupId`；
+  - 修复 `.epcb2`/`.esch2` 末尾缺 `|` 却带 `\n`（`}\n`）导致 `format validate=0` 却被嘉立创EDA 静默丢弃末条记录的 V3 暗坑；
+  - 防止 `pcb_reader.py` 聚合子 `ATTR` 时被封装模板占位符（`"U?"`/`"C?"`/`"={...}"`）覆盖真实位号与属性值。
+
+---
+
 ## Wave-4.5 — 电力电子/隔离审板硬化 + 4 大高频外科手术 + CAM/ARC/通道预算/双轨草图/中文模块原理图全栈升级 (`wip/v45-full-upgrade`)
 
 > 严守 **`42/42` 规范工具 + `8/8` 精简门面零漂移**，新增 **17 个短模块（均 `<= 900` 行）** 零反屎山膨胀；全仓 **893 项回归全覆盖通过**（`pyflakes = 0`、`git diff --check = 0`、`test_code_health_guards` 7/7 全绿），Phase A 与 Phase B 均通过独立 **`Gemini Neon (XHigh)`** 红军对抗终审并签发 **`VERDICT: APPROVED (P0=0, P1=0)`**。

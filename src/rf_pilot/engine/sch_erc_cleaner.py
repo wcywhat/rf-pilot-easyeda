@@ -924,7 +924,9 @@ def sync_pcb_bom_device_meta(pcb_file: str | Path, sch_files: list[Path] | None 
     patched = _apply_device_meta_updates_to_lines(out_lines, dev_updates)
     changed = patched != raw_lines
     if changed:
-        pcb_p.write_text("\n".join(patched) + "\n", encoding="utf-8", newline="\n")
+        from .self_heal import _join_v3_records_clean
+
+        pcb_p.write_bytes(_join_v3_records_clean(patched))
 
     # Sync PCB-upgraded Footprint UUID + Supplier Footprint + FOOTPRINT DOCHEAD block back onto companion .esch2
     pcb_fp_by_uid: dict[str, tuple[str, str]] = {}
@@ -981,7 +983,9 @@ def sync_pcb_bom_device_meta(pcb_file: str | Path, sch_files: list[Path] | None 
                 s_out = _apply_device_meta_updates_to_lines(s_out, s_dev_upd)
             for fpu in need_fps:
                 s_out.extend(pcb_fp_blocks[fpu])
-            sf.write_text("\n".join(s_out) + "\n", encoding="utf-8", newline="\n")
+            from .self_heal import _join_v3_records_clean
+
+            sf.write_bytes(_join_v3_records_clean(s_out))
             changed = True
 
     return changed

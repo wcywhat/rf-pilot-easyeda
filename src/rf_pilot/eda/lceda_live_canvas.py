@@ -43,6 +43,7 @@ class _LcedaLiveCanvasMixin:
         run_drc: bool = True,
         force_refresh: bool = False,
         ttl_sec: float = _LIVE_SNAPSHOT_CACHE_TTL_SEC,
+        reuse_any_cached: bool = False,
     ) -> ActiveSnapshotResult:
         """Read-only export of the active PCB + embedded library metadata + optional single-pass live DRC."""
         t_total0 = time.perf_counter()
@@ -70,6 +71,7 @@ class _LcedaLiveCanvasMixin:
                 ttl_sec=ttl_sec,
                 session_resolve_ms=pre_resolve_ms,
                 expected_window_title=expected_title,
+                reuse_any_cached=bool(reuse_any_cached),
             )
             if cached is not None:
                 return cached
@@ -590,12 +592,18 @@ class _LcedaLiveCanvasMixin:
         use_command_group: bool = True,
         enforce_optimistic_lock: bool = True,
         verify_centerline_readback: bool = False,
+        existing_backup_path: str | Path | None = None,
     ) -> dict[str, Any]:
         """Execute collision-checked PCB surgeries directly on the active EasyEDA canvas (with backup, dual-hash lock & CommandGroup rollback)."""
         from ..engine.live_tx_guard import (
             compute_pcb_source_double_hash,
             verify_centerline_readback_consistency,
             wrap_live_js_command_group,
+        )
+        from .lceda_live_helpers import (
+            JS_CREATE_VIA_SAFE_HELPER,
+            JS_EXECUTE_EXTENDED_PCB_OPS_SNIPPET,
+            JS_MODIFY_PADS_AND_NPTH_CLEANUP_HELPER,
         )
 
         explicit_sid = bool(session_id is not None and str(session_id).strip())
@@ -611,17 +619,24 @@ class _LcedaLiveCanvasMixin:
             sid = str(chosen["sessionId"])
             title = str(chosen.get("title") or chosen.get("windowTitle") or "")
 
-        # 1. Invalidate snapshot cache & always export a fresh safety backup BEFORE modifying live canvas
-        invalidate_live_snapshot_cache(sid)
+        # 1. Reuse existing backup from unified transaction or export 1 fresh safety backup (run_drc=False)
         bdir = Path(backup_dir)
         bdir.mkdir(parents=True, exist_ok=True)
-        backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
-        if not title:
-            title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
+        if existing_backup_path:
+            backup_path_str = str(existing_backup_path)
+        else:
+            invalidate_live_snapshot_cache(sid)
+            try:
+                backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid, run_drc=False, force_refresh=False)
+            except TypeError:
+                backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
+            backup_path_str = str(backup_snap.snapshot_path)
+            if not title:
+                title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
 
         backup_hashes: dict[str, str] | None = None
-        if enforce_optimistic_lock and backup_snap.snapshot_path:
-            snap_p = Path(backup_snap.snapshot_path)
+        if enforce_optimistic_lock and backup_path_str:
+            snap_p = Path(backup_path_str)
             if snap_p.is_file() and snap_p.suffix.lower() == ".epcb2":
                 backup_hashes = compute_pcb_source_double_hash(snap_p)
 
@@ -630,9 +645,16 @@ class _LcedaLiveCanvasMixin:
             "lineWidthUpdates": operations.get("line_width_updates") or [],
             "deleteLineIds": operations.get("delete_line_ids") or [],
             "deleteLineSpecs": operations.get("delete_line_specs") or [],
+            "deleteViaSpecs": operations.get("delete_via_specs") or [],
+            "deleteArcSpecs": operations.get("delete_arc_specs") or [],
+            "modifyPads": operations.get("modify_pads") or [],
             "createLines": operations.get("create_lines") or [],
             "createVias": operations.get("create_vias") or [],
             "createKeepoutRegions": operations.get("create_keepout_regions") or [],
+            "pourUpdates": operations.get("pour_updates") or [],
+            "createPours": operations.get("create_pours") or [],
+            "deletePourIds": [str(x) for x in (operations.get("delete_pour_ids") or [])],
+            "padNetUpdates": operations.get("pad_net_updates") or [],
             "rebuildCopper": bool(rebuild_copper),
             "runDrc": bool(run_drc),
             "highlightAfter": bool(highlight_after),
@@ -857,7 +879,9 @@ class _LcedaLiveCanvasMixin:
           }}
         }}
 
-        // C. Create new chamfer / strap lines
+        __EXTENDED_PCB_OPS__
+
+        // C. Create new chamfer / strap / trimmed / bypass lines
         for (const ln of ops.createLines) {{
           try {{
             const obj = await eda.pcb_PrimitiveLine.create(
@@ -881,26 +905,17 @@ class _LcedaLiveCanvasMixin:
           }}
         }}
 
-        // D. Create SUTURE (viaType=2) or normal (viaType=0) vias
+        // D. Create SUTURE (viaType=2) or normal (viaType=0) vias via safe compatibility wrapper
         for (const v of ops.createVias) {{
           try {{
-            const vType = (v.suture === false) ? 0 : 2;
-            const obj = await eda.pcb_PrimitiveVia.create(
-              String(v.net || 'GND'),
-              Number(v.x),
-              Number(v.y),
-              Number(v.hole_mil || 11.811),
-              Number(v.diameter_mil || 23.622),
-              vType,
-              null,
-              null,
-              false
-            );
+            const obj = await _createViaCompat(v);
             if (obj) {{
               createdVias += 1;
               if (obj.getState_PrimitiveId) touchedIds.push(String(obj.getState_PrimitiveId()));
               focusXs.push(Number(v.x));
               focusYs.push(Number(v.y));
+            }} else {{
+              errors.push(`create_vias: create returned empty for (${{v.x}}, ${{v.y}}) net=${{v.net || 'GND'}}`);
             }}
           }} catch (e) {{
             errors.push(`create_vias error: ${{e && e.message ? e.message : String(e)}}`);
@@ -1036,12 +1051,24 @@ class _LcedaLiveCanvasMixin:
           createdLines,
           createdVias,
           createdRegions,
+          modifiedPads,
+          deletedVias,
+          deletedArcs,
+          updatedPours,
+          createdPours,
+          deletedPours,
+          updatedPadNets,
           repourOk,
           drcOk,
           drcDetail,
           readbackSource
         }};
         """
+        js = (
+            JS_CREATE_VIA_SAFE_HELPER
+            + JS_MODIFY_PADS_AND_NPTH_CLEANUP_HELPER
+            + js.replace("__EXTENDED_PCB_OPS__", JS_EXECUTE_EXTENDED_PCB_OPS_SNIPPET)
+        )
         if use_command_group or backup_hashes is not None:
             js = wrap_live_js_command_group(
                 js,
@@ -1083,7 +1110,7 @@ class _LcedaLiveCanvasMixin:
             "session_id": sid,
             "window_title": title,
             "pcb_name": val.get("pcbName"),
-            "backup_snapshot_path": backup_snap.snapshot_path,
+            "backup_snapshot_path": backup_path_str,
             "backup_hashes": backup_hashes,
             "command_group_wrapped": bool(use_command_group or backup_hashes is not None),
             "centerline_readback": readback_report,
@@ -1095,6 +1122,13 @@ class _LcedaLiveCanvasMixin:
                 "created_lines": int(val.get("createdLines") or 0),
                 "created_vias": int(val.get("createdVias") or 0),
                 "created_keepout_regions": int(val.get("createdRegions") or 0),
+                "modified_pads": int(val.get("modifiedPads") or 0),
+                "deleted_vias": int(val.get("deletedVias") or 0),
+                "deleted_arcs": int(val.get("deletedArcs") or 0),
+                "updated_pours": int(val.get("updatedPours") or 0),
+                "created_pours": int(val.get("createdPours") or 0),
+                "deleted_pours": int(val.get("deletedPours") or 0),
+                "updated_pad_nets": int(val.get("updatedPadNets") or 0),
             },
             "repour_executed": bool(val.get("repourOk")),
             "native_drc": {
@@ -1139,6 +1173,7 @@ class _LcedaLiveCanvasMixin:
         backup_dir: str | Path = "output/live_backups",
         run_erc: bool = True,
         run_drc: bool = True,
+        existing_backup_path: str | Path | None = None,
     ) -> dict[str, Any]:
         """Synchronize component attributes across BOTH Schematic & PCB in an open EasyEDA window + run native ERC & DRC."""
         explicit_sid = bool(session_id is not None and str(session_id).strip())
@@ -1154,12 +1189,19 @@ class _LcedaLiveCanvasMixin:
             sid = str(chosen["sessionId"])
             title = str(chosen.get("title") or chosen.get("windowTitle") or "")
 
-        invalidate_live_snapshot_cache(sid)
-        bdir = Path(backup_dir)
-        bdir.mkdir(parents=True, exist_ok=True)
-        backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
-        if not title:
-            title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
+        if existing_backup_path:
+            backup_path_str = str(existing_backup_path)
+        else:
+            invalidate_live_snapshot_cache(sid)
+            bdir = Path(backup_dir)
+            bdir.mkdir(parents=True, exist_ok=True)
+            try:
+                backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid, run_drc=False, force_refresh=False)
+            except TypeError:
+                backup_snap = self.export_active_pcb_snapshot(bdir, session_id=sid)
+            backup_path_str = str(backup_snap.snapshot_path)
+            if not title:
+                title = get_cached_session_title(sid) or str(getattr(backup_snap, "window_title", "") or "")
 
         req_payload = {
             "replacements": replacements,
@@ -1314,7 +1356,7 @@ class _LcedaLiveCanvasMixin:
             "ok": True,
             "session_id": sid,
             "window_title": title,
-            "backup_snapshot_path": backup_snap.snapshot_path,
+            "backup_snapshot_path": backup_path_str,
             "schematic_updated_count": int(val.get("schUpdated") or 0),
             "schematic_touched_designators": list(val.get("schTouched") or []),
             "pcb_updated_count": int(val.get("pcbUpdated") or 0),
@@ -1345,6 +1387,7 @@ class _LcedaLiveCanvasMixin:
         force_refresh: bool = False,
         ttl_sec: float = _LIVE_SNAPSHOT_CACHE_TTL_SEC,
         allow_pcb_snapshot_reuse: bool = False,
+        reuse_any_cached: bool = False,
     ) -> ActiveProjectSnapshotResult:
         """Read-only snapshot capturing BOTH active PCB and all active schematic pages from an open EasyEDA session."""
         t_total0 = time.perf_counter()
@@ -1373,6 +1416,7 @@ class _LcedaLiveCanvasMixin:
                 session_resolve_ms=pre_resolve_ms,
                 allow_pcb_snapshot_reuse=allow_pcb_snapshot_reuse,
                 expected_window_title=expected_title,
+                reuse_any_cached=bool(reuse_any_cached),
             )
             if cached is not None:
                 return cached

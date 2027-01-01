@@ -796,34 +796,80 @@ def _get_cached_pcb_snapshot(
     ttl_sec: float = _LIVE_SNAPSHOT_CACHE_TTL_SEC,
     session_resolve_ms: float = 0.0,
     expected_window_title: str = "",
+    reuse_any_cached: bool = False,
 ) -> ActiveSnapshotResult | None:
     """Return a materialized `ActiveSnapshotResult` on 60s cache hit, or None on miss."""
     if ttl_sec <= 0:
         return None
     t0 = time.perf_counter()
-    ckey = (str(session_id), bool(run_drc))
+    cand_keys = [(str(session_id), bool(run_drc))]
+    if reuse_any_cached and not run_drc:
+        cand_keys.append((str(session_id), True))
     exe_key = _cli_cache_key(cli)
     exp_title = str(expected_window_title or "").strip()
+    entry: dict[str, Any] | None = None
+    proj_fallback: dict[str, Any] | None = None
     with _LIVE_SNAPSHOT_CACHE_LOCK:
-        entry = _LIVE_SNAPSHOT_CACHE.get(ckey)
-        if entry is None or entry.get("cli_key") != exe_key:
+        for ckey in cand_keys:
+            cand = _LIVE_SNAPSHOT_CACHE.get(ckey)
+            if cand is None or cand.get("cli_key") != exe_key:
+                continue
+            if (time.monotonic() - float(cand.get("timestamp") or 0.0)) > float(ttl_sec):
+                _LIVE_SNAPSHOT_CACHE.pop(ckey, None)
+                continue
+            base_res_c: ActiveSnapshotResult = cand["snapshot_result"]
+            if exp_title and base_res_c.window_title and exp_title != base_res_c.window_title:
+                for cache in (_LIVE_SNAPSHOT_CACHE, _LIVE_PROJECT_SNAPSHOT_CACHE):
+                    for k in [key for key in cache if key[0] == str(session_id)]:
+                        cache.pop(k, None)
+                return None
+            entry = cand
+            break
+        if entry is None and reuse_any_cached:
+            for ckey in cand_keys:
+                pcand = _LIVE_PROJECT_SNAPSHOT_CACHE.get(ckey)
+                if pcand is None or pcand.get("cli_key") != exe_key:
+                    continue
+                if (time.monotonic() - float(pcand.get("timestamp") or 0.0)) > float(ttl_sec):
+                    _LIVE_PROJECT_SNAPSHOT_CACHE.pop(ckey, None)
+                    continue
+                if not pcand.get("pcb_bytes") or not pcand.get("pcb_filename"):
+                    continue
+                pres_c: ActiveProjectSnapshotResult = pcand["snapshot_result"]
+                if exp_title and pres_c.window_title and exp_title != pres_c.window_title:
+                    for cache in (_LIVE_SNAPSHOT_CACHE, _LIVE_PROJECT_SNAPSHOT_CACHE):
+                        for k in [key for key in cache if key[0] == str(session_id)]:
+                            cache.pop(k, None)
+                    return None
+                proj_fallback = pcand
+                break
+        if entry is None and proj_fallback is None:
             return None
-        if (time.monotonic() - float(entry.get("timestamp") or 0.0)) > float(ttl_sec):
-            _LIVE_SNAPSHOT_CACHE.pop(ckey, None)
-            return None
-        base_res: ActiveSnapshotResult = entry["snapshot_result"]
-        if exp_title and base_res.window_title and exp_title != base_res.window_title:
-            for cache in (_LIVE_SNAPSHOT_CACHE, _LIVE_PROJECT_SNAPSHOT_CACHE):
-                for k in [key for key in cache if key[0] == str(session_id)]:
-                    cache.pop(k, None)
-            return None
-        snap_bytes: bytes = entry["snapshot_bytes"]
-        snap_filename: str = entry["snapshot_filename"]
+        if entry is not None:
+            base_res = entry["snapshot_result"]
+            snap_bytes = entry["snapshot_bytes"]
+            snap_filename = entry["snapshot_filename"]
+            src_path_str = entry["snapshot_path"]
+        else:
+            pres_fb: ActiveProjectSnapshotResult = proj_fallback["snapshot_result"]
+            base_res = ActiveSnapshotResult(
+                session_id=pres_fb.session_id,
+                window_title=pres_fb.window_title,
+                project_name=pres_fb.project_name,
+                pcb_name=pres_fb.pcb_name,
+                pcb_uuid=pres_fb.pcb_uuid,
+                snapshot_path=pres_fb.pcb_snapshot_path,
+                has_embedded_libraries=pres_fb.has_embedded_libraries,
+                native_drc=copy.deepcopy(pres_fb.native_drc),
+            )
+            snap_bytes = proj_fallback["pcb_bytes"]
+            snap_filename = proj_fallback["pcb_filename"]
+            src_path_str = pres_fb.pcb_snapshot_path
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     dest_file = out_path / snap_filename
-    src_path = Path(entry["snapshot_path"])
+    src_path = Path(src_path_str) if src_path_str else dest_file
     if not dest_file.is_file() or dest_file.resolve() != src_path.resolve() or dest_file.stat().st_size != len(snap_bytes):
         dest_file.write_bytes(snap_bytes)
 
@@ -882,6 +928,7 @@ def _get_cached_project_snapshot(
     session_resolve_ms: float = 0.0,
     allow_pcb_snapshot_reuse: bool = False,
     expected_window_title: str = "",
+    reuse_any_cached: bool = False,
 ) -> ActiveProjectSnapshotResult | None:
     """Return a materialized `ActiveProjectSnapshotResult` on 60s cache hit, or None on miss."""
     if ttl_sec <= 0:

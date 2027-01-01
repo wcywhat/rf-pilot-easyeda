@@ -532,9 +532,19 @@ if (typeof eda !== 'undefined' && eda && eda.sys_FileManager && typeof eda.sys_F
 const _txGroupName = {gname_json};
 const _hasCmdGroup = Boolean(typeof eda !== 'undefined' && eda && eda.pcb_Document && typeof eda.pcb_Document.beginCommandGroup === 'function' && typeof eda.pcb_Document.commitCommandGroup === 'function');
 let _txOpen = false;
+let _txGroupId = _txGroupName;
 if (_hasCmdGroup) {{
-  await eda.pcb_Document.beginCommandGroup(_txGroupName);
-  _txOpen = true;
+  try {{
+    const _begRes = await eda.pcb_Document.beginCommandGroup(_txGroupName);
+    if (typeof _begRes === 'string' && _begRes.trim()) {{
+      _txGroupId = _begRes.trim();
+    }} else if (_begRes && typeof _begRes === 'object' && typeof _begRes.groupId === 'string' && _begRes.groupId.trim()) {{
+      _txGroupId = _begRes.groupId.trim();
+    }}
+    _txOpen = true;
+  }} catch (_begErr) {{
+    _txOpen = false;
+  }}
 }}
 try {{
   const _txResult = await (async () => {{
@@ -542,16 +552,16 @@ try {{
   }})();
   if (_txOpen) {{
     if (_txResult && _txResult.rollback === true && typeof eda.pcb_Document.rollbackCommandGroup === 'function') {{
-      await eda.pcb_Document.rollbackCommandGroup();
+      try {{ await eda.pcb_Document.rollbackCommandGroup(_txGroupId); }} catch (_eRb) {{ try {{ await eda.pcb_Document.rollbackCommandGroup(); }} catch (_eRb2) {{}} }}
     }} else {{
-      await eda.pcb_Document.commitCommandGroup();
+      try {{ await eda.pcb_Document.commitCommandGroup(_txGroupId); }} catch (_eCm) {{ try {{ await eda.pcb_Document.commitCommandGroup(); }} catch (_eCm2) {{}} }}
     }}
     _txOpen = false;
   }}
   return _txResult;
 }} catch (_txErr) {{
   if (_txOpen && typeof eda !== 'undefined' && eda && eda.pcb_Document && typeof eda.pcb_Document.rollbackCommandGroup === 'function') {{
-    try {{ await eda.pcb_Document.rollbackCommandGroup(); }} catch (_rbErr) {{}}
+    try {{ await eda.pcb_Document.rollbackCommandGroup(_txGroupId); }} catch (_rbErr) {{ try {{ await eda.pcb_Document.rollbackCommandGroup(); }} catch (_rbErr2) {{}} }}
     _txOpen = false;
   }}
   throw _txErr;

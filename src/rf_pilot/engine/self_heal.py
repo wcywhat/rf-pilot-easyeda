@@ -449,7 +449,14 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
         deleted_by_doc = {di: (seen_by_doc[di] - live_by_doc.get(di, set())) for di in seen_by_doc}
 
         out_sch: list[str] = []
-        needs_eof_fix = bool(lines_s and (lines_s[-1].endswith("|||") or raw_bytes.endswith((b"||\n", b"||\r\n", b"|\n"))))
+        needs_eof_fix = bool(
+            lines_s
+            and (
+                lines_s[-1].endswith("|||")
+                or raw_bytes.endswith((b"||\n", b"||\r\n", b"|\n"))
+                or (raw_bytes.endswith((b"\n", b"\r\n")) and not lines_s[-1].rstrip().endswith("|"))
+            )
+        )
         changed = (b"\r\n" in raw_bytes) or needs_eof_fix
         cur_doc_idx = -1
         for raw in lines_s:
@@ -621,7 +628,14 @@ def sanitize_v3_schema_files(sch_file: Path | None, pcb_file: Path | None) -> No
                             logging.getLogger(__name__).debug("Skipping non-JSON PCB ATTR during dedup scan: %s", exc_ap)
 
         out_pcb: list[str] = []
-        needs_pcb_eof = bool(lines and (lines[-1].endswith("|||") or raw_bytes.endswith((b"||\n", b"||\r\n"))))
+        needs_pcb_eof = bool(
+            lines
+            and (
+                lines[-1].endswith("|||")
+                or raw_bytes.endswith((b"||\n", b"||\r\n", b"|\n"))
+                or (raw_bytes.endswith((b"\n", b"\r\n")) and not lines[-1].rstrip().endswith("|"))
+            )
+        )
         changed = (b"\r\n" in raw_bytes) or needs_pcb_eof or (pcb_dochead_idx is not None and not pcb_has_meta)
         write_dtype = ""
         for idx_p, raw in enumerate(lines):

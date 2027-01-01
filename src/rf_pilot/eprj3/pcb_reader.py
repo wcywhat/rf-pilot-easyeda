@@ -939,7 +939,16 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             parent_id = str(d.get("parentId") or "")
             key_name = str(d.get("key") or "")
             if parent_id and key_name:
-                comp_child_attrs.setdefault(parent_id, {})[key_name] = d.get("value")
+                val = d.get("value")
+                sv = str(val or "").strip()
+                prev = comp_child_attrs.get(parent_id, {}).get(key_name)
+                prev_s = str(prev or "").strip()
+                if prev_s and not prev_s.startswith("={"):
+                    if not sv or sv.startswith("={"):
+                        continue
+                    if key_name == "Designator" and "?" not in prev_s and "?" in sv:
+                        continue
+                comp_child_attrs.setdefault(parent_id, {})[key_name] = val
 
         elif t == "COMPONENT":
             attrs = dict(d.get("attrs") or {})
@@ -982,7 +991,11 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 if v is not None and (k not in comp.attrs or comp.attrs[k] in ("", None)):
                     comp.attrs[k] = v
             cdes = str(child.get("Designator") or "").strip()
-            if cdes and not cdes.startswith("={") and (not comp.designator or comp.designator.startswith("={")):
+            if cdes and not cdes.startswith("={") and "?" not in cdes and (
+                not comp.designator or comp.designator.startswith("={") or "?" in comp.designator
+            ):
+                comp.designator = cdes
+            elif cdes and not cdes.startswith("={") and (not comp.designator or comp.designator.startswith("={")):
                 comp.designator = cdes
 
         uid_val = str(comp.attrs.get("Unique ID") or "").strip()
@@ -1000,7 +1013,9 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 if cur_v is None or str(cur_v).strip() == "" or str(cur_v).strip().startswith("={"):
                     comp.attrs[k] = v
             sdes = str(sch_grp.get("Designator") or "").strip()
-            if sdes and not sdes.startswith("={") and (not comp.designator or comp.designator.startswith("={")):
+            if sdes and not sdes.startswith("={") and "?" not in sdes and (
+                not comp.designator or comp.designator.startswith("={") or "?" in comp.designator
+            ):
                 comp.designator = sdes
 
         dev_uuid = str(comp.attrs.get("Device") or "")

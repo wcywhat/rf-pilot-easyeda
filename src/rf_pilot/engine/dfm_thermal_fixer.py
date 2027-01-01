@@ -1096,28 +1096,13 @@ def _run_dfm_actions(
 
 
 def apply_dfm_and_thermal_fix(
-    project_path: str | Path,
-    *,
-    actions: list[str] | None = None,
-    target_designators: list[str] | None = None,
-    via_pitch_mil: float = 45.0,
-    via_drill_mil: float = 11.811,
-    via_dia_mil: float = 20.0,
-    antipad_clearance_mil: float = 12.0,
-    opamp_follower_spec: dict[str, Any] | None = None,
-    out_dir: str | Path | None = None,
-    confirmed: bool = False,
-    run_self_heal: bool = True,
-    run_lceda_validation: bool = False,
+    project_path: str | Path, *, actions: list[str] | None = None, target_designators: list[str] | None = None,
+    via_pitch_mil: float = 45.0, via_drill_mil: float = 11.811, via_dia_mil: float = 20.0,
+    antipad_clearance_mil: float = 12.0, opamp_follower_spec: dict[str, Any] | None = None,
+    out_dir: str | Path | None = None, confirmed: bool = False, run_self_heal: bool = True,
+    run_lceda_validation: bool = False, apply_to_live_easyeda: bool = False, live_session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Unified HITL-gated DFM, Antipad, Thermal Via Array & Analog Quick-Patch fixer.
-
-    STRICT HITL GATE:
-    - `confirmed is not True`: pure in-memory dry-run preview (ZERO writes to source project),
-      returning `status="CONFIRMATION_REQUIRED"`, proposed plan, and estimated physics deltas.
-    - `confirmed is True`: clones project to isolated `out_dir`, writes fixes, runs optional
-      `verify_and_self_heal_pcb`, and generates `report_dfm_thermal_fix.html`.
-    """
+    """Unified HITL-gated DFM, Antipad, Thermal Via Array, Mounting-Hole & Analog Quick-Patch fixer."""
     epcb2_path = _resolve_epcb2_input(project_path)
     proj_name = epcb2_path.parent.parent.name if epcb2_path.parent.name.lower() == "pcb" else epcb2_path.stem
     eff_actions = (
@@ -1177,18 +1162,34 @@ def apply_dfm_and_thermal_fix(
         {str(opamp_follower_spec.get("designator") or "").strip().upper()}
         if ("unused_opamp_follower" in eff_actions and opamp_follower_spec) else set()
     )
-    blast_res = verify_pad_net_blast_radius(before_pad_snap, snapshot_pad_nets(after_doc), authorized_designators=auth_des, allow_new_designators=False)
+    mh_auth_pins = [tuple(p) for p in ((results.get("fix_broken_mounting_holes") or {}).get("authorized_pin_nets") or [])]
+    blast_res = verify_pad_net_blast_radius(
+        before_pad_snap, snapshot_pad_nets(after_doc),
+        authorized_designators=auth_des, authorized_pin_nets=mh_auth_pins, allow_new_designators=False,
+    )
     rolled_back = rollback_project_dir_from_backup(target_out_dir, src_proj_dir) if not blast_res["passed"] else False
+    live_push_res: dict[str, Any] | None = None
+    if apply_to_live_easyeda and blast_res["passed"]:
+        from ..eda.lceda_cli import LcedaCli
+        from ..eda.lceda_live_helpers import collect_dfm_results_live_ops, execute_unified_live_push
+        dfm_live_ops = collect_dfm_results_live_ops(results)
+        if dfm_live_ops:
+            live_push_res = execute_unified_live_push(
+                LcedaCli(), session_id=live_session_id, backup_dir=target_out_dir / "live_backup",
+                live_pcb_ops=dfm_live_ops, rebuild_copper=True, run_drc=True, save_after=True,
+            )
     after_thermal = audit_board_thermals(after_doc)
 
     summary: dict[str, Any] = {
-        "ok": bool(blast_res["passed"]), "status": "APPLIED" if blast_res["passed"] else "ROLLED_BACK_BLAST_RADIUS",
+        "ok": bool(blast_res["passed"]) and (live_push_res is None or bool(live_push_res.get("ok"))),
+        "status": "APPLIED" if blast_res["passed"] else "ROLLED_BACK_BLAST_RADIUS",
         "confirmed": True, "project_name": proj_name,
         "source_epcb2": str(epcb2_path), "output_dir": str(target_out_dir), "output_epcb2": str(out_epcb2),
         "requested_actions": eff_actions, "outline_geometry": outline_info, "pending_records_written": patcher.pending_count,
         "before_thermal_peak_tj_c": before_thermal.peak_tj_c, "after_thermal_peak_tj_c": after_thermal.peak_tj_c,
         "delta_peak_tj_c": round(after_thermal.peak_tj_c - before_thermal.peak_tj_c, 1),
         "results": results, "subcircuit_specs": specs_out, "self_heal": self_heal_res,
+        "live_easyeda": live_push_res,
         "mutation_guard": {"passed": bool(blast_res["passed"]), "rolled_back": rolled_back, "blast_radius": blast_res},
     }
     summary["report_html"] = str(render_dfm_thermal_fix_html(before_doc, after_doc, before_thermal, after_thermal, summary, target_out_dir / "report_dfm_thermal_fix.html"))

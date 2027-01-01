@@ -417,6 +417,11 @@ def execute_pcb_geometry_fix_op(
             min_clearance_mil=float(params.get("min_clearance_mil") or 8.0),
             dry_run=False,
         )
+        mh_live = mh_res.get("live_pcb_ops") or {}
+        for lk in ("modify_pads", "delete_line_ids", "delete_line_specs", "delete_arc_specs", "delete_via_specs", "create_lines", "create_vias"):
+            vals = mh_live.get(lk)
+            if vals:
+                live_pcb_ops.setdefault(lk, []).extend(vals)
         return (
             {"action": "FIX_BROKEN_MOUNTING_HOLES", "detail": f"[{iid}] 修复 {mh_res.get('repaired_count', 0)} 个破孔安装孔"},
             {"item_id": iid, "execution_mode": "pcb_geometry_fix", "op": op, **mh_res, "status": "applied"},

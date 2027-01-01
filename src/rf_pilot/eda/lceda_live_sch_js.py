@@ -9,6 +9,10 @@ import json
 from typing import Any
 
 from .lceda_bridge import mil_to_sch_units
+from .lceda_live_helpers import (
+    JS_POST_IMPORT_NET_RECONCILE_HELPERS,
+    JS_SCH_COORD_AND_PIN_HELPERS,
+)
 
 
 def _normalize_sch_ops_payload(
@@ -114,6 +118,8 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
     """Build EasyEDA Pro JS script for schematic primitive edits, save/readback, ERC, and safe importChanges."""
     js_template = """
     const req = __PAYLOAD_JSON__;
+__SCH_HELPERS__
+__NET_RECONCILE_HELPERS__
     const schPages = (eda.dmt_Schematic && eda.dmt_Schematic.getAllSchematicPagesInfo)
       ? ((await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [])
       : [];
@@ -126,6 +132,7 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
 
     let currentPgUuid = null;
     const touchedPageUuids = new Set();
+    const pageFrames = new Map();
     const openSchPage = async (pgUuid) => {
       const target = pgUuid || schPages[0].uuid;
       if (currentPgUuid !== target) {
@@ -134,6 +141,9 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
         currentPgUuid = target;
       }
       touchedPageUuids.add(target);
+      if (!pageFrames.has(target)) {
+        try { pageFrames.set(target, await _measureLiveSchCoordFrame()); } catch (e) {}
+      }
       return target;
     };
     await openSchPage(schPages[0].uuid);
@@ -250,19 +260,23 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
       }
     }
 
-    // 2. Add new schematic components (with libraryUuid normalization)
+    // 2. Add new schematic components (with libraryUuid normalization & Y-axis frame alignment)
     for (const op of req.addComponents) {
       try {
-        await openSchPage(op.page_uuid);
+        const pgId = await openSchPage(op.page_uuid);
+        const frame = pageFrames.get(pgId) || null;
         const devRef = await resolveNormalizedDevice(op);
         if (!devRef) {
           errors.push(`add_components: LCSC device not found (${op.lcsc_id || op.device_uuid || ''})`);
           continue;
         }
+        const rawX = Number(op.x || 0);
+        const liveY0 = _toLiveSchY(op.y || 0, op.coord_space, frame);
+        const [placeX, placeY] = _clampSchToFrame(rawX, liveY0, frame);
         const created = await eda.sch_PrimitiveComponent.create(
           devRef,
-          Number(op.x || 0),
-          Number(op.y || 0),
+          placeX,
+          placeY,
           op.sub_part || undefined,
           Number(op.rotation || 0),
           Boolean(op.mirror),
@@ -282,16 +296,16 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
         if (Array.isArray(op.connect_pins) && op.connect_pins.length > 0 && cid) {
           const pins = (await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(cid)) || [];
           for (const cp of op.connect_pins) {
-            const pMatch = pins.find(p => String(p.pinNumber || '').trim() === String(cp.pin || '').trim());
+            const pMatch = pins.find(p => _getSchPinNum(p) === String(cp.pin || '').trim());
             if (!pMatch) {
               errors.push(`add_components: pin ${cp.pin} not found on ${op.designator || cid}`);
               continue;
             }
-            const px = Number(pMatch.x || 0);
-            const py = Number(pMatch.y || 0);
+            const px = _getSchPinX(pMatch);
+            const py = _getSchPinY(pMatch);
             const stubLen = Number(cp.stub_len_sch || 20);
-            const dx = Number(cp.dx_sch !== undefined ? cp.dx_sch : (px >= Number(op.x || 0) ? stubLen : -stubLen));
-            const dy = Number(cp.dy_sch !== undefined ? cp.dy_sch : 0);
+            const dx = Number(cp.dx_sch !== undefined ? cp.dx_sch : (px >= placeX ? stubLen : -stubLen));
+            const dy = cp.dy_sch !== undefined ? _toLiveSchDy(cp.dy_sch, op.coord_space, frame) : 0;
             const wx2 = px + dx;
             const wy2 = py + dy;
             const wObj = await eda.sch_PrimitiveWire.create([px, py, wx2, wy2], cp.net ? String(cp.net) : undefined, null, null, null);
@@ -318,9 +332,11 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
     // 3. Add schematic wires
     for (const w of req.addWires) {
       try {
-        await openSchPage(w.page_uuid);
+        const pgId = await openSchPage(w.page_uuid);
+        const frame = pageFrames.get(pgId) || null;
+        const liveLine = _convertWireLineToLive(w.line, w.coord_space, frame);
         const wObj = await eda.sch_PrimitiveWire.create(
-          w.line,
+          liveLine,
           w.net ? String(w.net) : undefined,
           w.color ?? null,
           w.line_width ?? null,
@@ -340,14 +356,15 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
     // 4. Modify schematic wires
     for (const w of req.modifyWires) {
       try {
-        await openSchPage(w.page_uuid);
+        const pgId = await openSchPage(w.page_uuid);
+        const frame = pageFrames.get(pgId) || null;
         const wid = String(w.id || '').trim();
         if (!wid) {
           errors.push('modify_wires: missing wire id');
           continue;
         }
         const patch = {};
-        if (w.line !== undefined) patch.line = w.line;
+        if (w.line !== undefined) patch.line = _convertWireLineToLive(w.line, w.coord_space, frame);
         if (w.net !== undefined) patch.net = String(w.net);
         if (w.color !== undefined) patch.color = w.color;
         if (w.line_width !== undefined) patch.lineWidth = Number(w.line_width);
@@ -386,12 +403,14 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
     // 6. Add net flags
     for (const nf of req.addNetFlags) {
       try {
-        await openSchPage(nf.page_uuid);
+        const pgId = await openSchPage(nf.page_uuid);
+        const frame = pageFrames.get(pgId) || null;
+        const nfY = _toLiveSchY(nf.y || 0, nf.coord_space, frame);
         const flag = await eda.sch_PrimitiveComponent.createNetFlag(
           String(nf.identification || 'Power'),
           String(nf.net || 'VCC'),
           Number(nf.x || 0),
-          Number(nf.y || 0),
+          nfY,
           Number(nf.rotation || 0),
           Boolean(nf.mirror)
         );
@@ -432,13 +451,13 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
         let fy = 0;
 
         if (fromKey) {
-          fromPin = pins.find(p => String(p.pinNumber || '').trim() === fromKey || String(p.pinName || '').trim() === fromKey);
+          fromPin = pins.find(p => _getSchPinNum(p) === fromKey || _getSchPinName(p) === fromKey);
           if (!fromPin) {
             errors.push(`remap_component_pins: from_pin '${fromKey}' not found on ${rm.designator || hit.primitiveId}`);
             continue;
           }
-          fx = Number(fromPin.x || 0);
-          fy = Number(fromPin.y || 0);
+          fx = _getSchPinX(fromPin);
+          fy = _getSchPinY(fromPin);
 
           for (const w of wires) {
             const wId = w.getState_PrimitiveId ? String(w.getState_PrimitiveId()) : '';
@@ -473,7 +492,7 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
         }
 
         if (toKey) {
-          const toPin = pins.find(p => String(p.pinNumber || '').trim() === toKey || String(p.pinName || '').trim() === toKey);
+          const toPin = pins.find(p => _getSchPinNum(p) === toKey || _getSchPinName(p) === toKey);
           if (!toPin) {
             errors.push(`remap_component_pins: to_pin '${toKey}' not found on ${rm.designator || hit.primitiveId}`);
             continue;
@@ -482,8 +501,8 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
             errors.push(`remap_component_pins: could not determine signal_net for ${rm.designator || hit.primitiveId} pin ${fromKey || ''}->${toKey}`);
             continue;
           }
-          const tx = Number(toPin.x || 0);
-          const ty = Number(toPin.y || 0);
+          const tx = _getSchPinX(toPin);
+          const ty = _getSchPinY(toPin);
           const stub = await eda.sch_PrimitiveWire.create([tx, ty, tx + 20, ty], detectedNet, null, null, null);
           if (!stub) {
             errors.push(`remap_component_pins: failed creating wire on target pin ${toKey}`);
@@ -553,11 +572,13 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
       } catch (e) {}
     }
 
-    // Optional safe importChanges into linked PCB with exact planned placement & pad orientation verification
+    // Optional safe importChanges into linked PCB with exact planned placement & anonymous net reconciliation
     let importedToPcb = false;
     const importedPcbComponentIds = [];
     const placedPcbComponents = [];
     let importSkippedReason = null;
+    let netRenameMap = {};
+    let reconciledCopper = { lines: 0, vias: 0, arcs: 0, pours: 0 };
     if (req.importToPcb) {
       const boards = (eda.dmt_Board && eda.dmt_Board.getAllBoardsInfo)
         ? ((await eda.dmt_Board.getAllBoardsInfo()) || [])
@@ -568,6 +589,7 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
       } else {
         await eda.dmt_EditorControl.openDocument(linkedBoard.pcb.uuid);
         await new Promise(r => setTimeout(r, 450));
+        const beforePadSnap = await _snapshotLivePcbPadNets();
         const beforeComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
         const beforeIds = new Set(beforeComps.map(c => c.getState_PrimitiveId ? String(c.getState_PrimitiveId()) : '').filter(Boolean));
         const occupied = beforeComps.map(c => ({
@@ -624,6 +646,24 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
         await new Promise(r => setTimeout(r, 400));
 
         if (importedToPcb) {
+          // Reconcile EasyEDA anonymous net renames (e.g. $1N6 -> $1N391) across existing PCB copper immediately
+          try {
+            const exclPins = [];
+            for (const rm of (req.remapComponentPins || [])) {
+              const d = String(rm.designator || '').trim().toUpperCase();
+              if (d && rm.from_pin) exclPins.push(`${d}.${String(rm.from_pin).trim()}`);
+              if (d && rm.to_pin) exclPins.push(`${d}.${String(rm.to_pin).trim()}`);
+              if (d && rm.pin_number) exclPins.push(`${d}.${String(rm.pin_number).trim()}`);
+            }
+            const rNet = await _reconcileAnonNetsAfterImport(beforePadSnap, exclPins);
+            netRenameMap = rNet.netRenameMap || {};
+            reconciledCopper = {
+              lines: rNet.reconciledLines || 0,
+              vias: rNet.reconciledVias || 0,
+              arcs: rNet.reconciledArcs || 0,
+              pours: rNet.reconciledPours || 0,
+            };
+          } catch (e) {}
           const afterComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
           const findFreeSpot = () => {
             const step = 140;
@@ -764,10 +804,21 @@ def _build_live_schematic_ops_js(payload: dict[str, Any]) -> str:
       importedToPcb,
       importedPcbComponentIds,
       placedPcbComponents,
-      importSkippedReason
+      importSkippedReason,
+      netRenameMap,
+      reconciledCopper
     };
     """
-    return js_template.replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+    raw_js = (
+        js_template
+        .replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+        .replace("__SCH_HELPERS__", JS_SCH_COORD_AND_PIN_HELPERS)
+        .replace(
+            "__NET_RECONCILE_HELPERS__",
+            JS_POST_IMPORT_NET_RECONCILE_HELPERS if payload.get("importToPcb") else "",
+        )
+    )
+    return "\n".join(line.strip() for line in raw_js.splitlines() if line.strip())
 
 
 def _normalize_pcb_pour_sync_payload(
@@ -829,6 +880,7 @@ def _build_live_pcb_pour_sync_js(payload: dict[str, Any]) -> str:
     """Build EasyEDA Pro JS script for PCB copper pour create/modify (`createPolygon`), pad net fallback, importChanges, repour, save, and DRC."""
     js_template = """
     const req = __PAYLOAD_JSON__;
+__NET_RECONCILE_HELPERS__
     const pcbs = (eda.dmt_Pcb && eda.dmt_Pcb.getAllPcbsInfo)
       ? ((await eda.dmt_Pcb.getAllPcbsInfo()) || [])
       : [];
@@ -854,6 +906,8 @@ def _build_live_pcb_pour_sync_js(payload: dict[str, Any]) -> str:
     let importedFromSch = false;
     const importedPcbComponentIds = [];
     let importSkippedReason = null;
+    let netRenameMap = {};
+    let reconciledCopper = { lines: 0, vias: 0, arcs: 0, pours: 0 };
 
     // 1. Optional importChanges from linked schematic via dmt_Board
     if (req.importChangesFromSch) {
@@ -869,6 +923,7 @@ def _build_live_pcb_pour_sync_js(payload: dict[str, Any]) -> str:
           importSkippedReason = 'No dmt_Board link exists between schematic and PCB';
         }
       } else {
+        const beforePadSnap = await _snapshotLivePcbPadNets();
         const beforeComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
         const beforeIds = new Set(beforeComps.map(c => c.getState_PrimitiveId ? String(c.getState_PrimitiveId()) : '').filter(Boolean));
         const occupied = beforeComps.map(c => ({
@@ -887,6 +942,16 @@ def _build_live_pcb_pour_sync_js(payload: dict[str, Any]) -> str:
         if (!importedFromSch) {
           errors.push('import_changes_from_sch: importChanges returned false');
         } else {
+          try {
+            const rNet = await _reconcileAnonNetsAfterImport(beforePadSnap, []);
+            netRenameMap = rNet.netRenameMap || {};
+            reconciledCopper = {
+              lines: rNet.reconciledLines || 0,
+              vias: rNet.reconciledVias || 0,
+              arcs: rNet.reconciledArcs || 0,
+              pours: rNet.reconciledPours || 0,
+            };
+          } catch (e) {}
           const afterComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
           let minX = occupied.length ? Math.min(...occupied.map(p => p.x)) : 200;
           let maxX = occupied.length ? Math.max(...occupied.map(p => p.x)) + 400 : 1800;
@@ -1106,9 +1171,15 @@ def _build_live_pcb_pour_sync_js(payload: dict[str, Any]) -> str:
       importedFromSch,
       importedPcbComponentIds,
       importSkippedReason,
+      netRenameMap,
+      reconciledCopper,
       repourOk,
       drcOk,
       drcDetail
     };
     """
-    return js_template.replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+    return (
+        js_template
+        .replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+        .replace("__NET_RECONCILE_HELPERS__", JS_POST_IMPORT_NET_RECONCILE_HELPERS)
+    )

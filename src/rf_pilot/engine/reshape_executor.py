@@ -1019,6 +1019,7 @@ def execute_board_reshape(
                     "manufacturer": str(params.get("manufacturer") or ""),
                     "x": sch_x,
                     "y": sch_y,
+                    "coord_space": "file",
                     "pcb_x": pcb_x,
                     "pcb_y": pcb_y,
                     "angle": float(angle),
@@ -1439,133 +1440,45 @@ def execute_board_reshape(
     has_live_pcb = any(bool(live_pcb_ops[k]) for k in live_pcb_ops)
     has_live_pour = bool(live_pour_sync_ops["pour_updates"] or live_pour_sync_ops["create_pours"] or live_pour_sync_ops["pad_net_updates"])
     if apply_to_live_easyeda and mutation_guard["passed"] and (has_live_sch or has_live_pcb or has_live_pour):
+        from ..eda.lceda_live_helpers import execute_unified_live_push
+
         cli = _rp.LcedaCli()
         backup_dir = out_root / "live_backup"
-        pre_snap = cli.export_active_project_snapshot(backup_dir, session_id=str(target_sid))
-        has_board_link = any(
-            isinstance(b, dict) and b.get("schematicUuid") and b.get("pcbUuid")
-            for b in (pre_snap.boards or [])
-        )
-        # Single-source-of-truth: only apply standalone pad_net_updates if NO dmt_Board link exists!
-        pour_ops_filtered = dict(live_pour_sync_ops)
-        if has_board_link:
-            pour_ops_filtered["pad_net_updates"] = []
-        will_run_live_pour = bool(
-            pour_ops_filtered.get("pour_updates")
-            or pour_ops_filtered.get("create_pours")
-            or pour_ops_filtered.get("pad_net_updates")
-        )
-        live_sch_res: dict[str, Any] | None = None
-        live_pcb_res: dict[str, Any] | None = None
-        live_pour_res: dict[str, Any] | None = None
-
-        if has_live_sch and pre_snap.schematic_pages:
-            # Single-source-of-truth: if dmt_Board link exists and we added/remapped SCH items, importChanges handles PCB pads
-            need_import = has_board_link and bool(live_sch_ops["add_components"] or live_sch_ops["remap_component_pins"])
-            try:
-                live_sch_res = cli.apply_live_schematic_operations(
-                    live_sch_ops,
-                    session_id=str(target_sid),
-                    backup_dir=backup_dir,
-                    run_erc=True,
-                    import_to_pcb=need_import,
-                )
-            except Exception as exc:
-                return {
-                    "status": "LIVE_EXECUTION_FAILED",
-                    "executed": False,
-                    "aborted_without_save": True,
-                    "backup_snapshot_path": pre_snap.snapshot_path,
-                    "undo_hint": f"修改前工程快照已备份至 {pre_snap.snapshot_path}；原理图实时操作异常已中止且未调用 save()。",
-                    "errors": [str(exc)],
-                    "patched_project_dir": str(patched_proj_dir),
-                    "patched_epcb2": str(out_epcb2),
-                }
-            if not live_sch_res.get("ok"):
-                return {
-                    "status": "LIVE_EXECUTION_FAILED",
-                    "executed": False,
-                    "aborted_without_save": True,
-                    "backup_snapshot_path": live_sch_res.get("backup_snapshot_path") or pre_snap.snapshot_path,
-                    "undo_hint": live_sch_res.get("undo_hint"),
-                    "errors": live_sch_res.get("errors"),
-                    "patched_project_dir": str(patched_proj_dir),
-                    "patched_epcb2": str(out_epcb2),
-                }
-
-        if has_live_pcb:
-            try:
-                live_pcb_res = cli.apply_live_canvas_operations(
-                    live_pcb_ops,
-                    session_id=str(target_sid),
-                    backup_dir=backup_dir,
-                    rebuild_copper=not will_run_live_pour,
-                    run_drc=not will_run_live_pour,
-                    highlight_after=True,
-                    save_after=not will_run_live_pour,
-                )
-            except Exception as exc:
-                return {
-                    "status": "LIVE_EXECUTION_FAILED",
-                    "executed": False,
-                    "aborted_without_save": True,
-                    "backup_snapshot_path": pre_snap.snapshot_path,
-                    "undo_hint": (
-                        f"修改前工程快照已备份至 {pre_snap.snapshot_path}；"
-                        "PCB 实时画布修改失败已中止且未调用 save()，可在嘉立创EDA窗口中按 Ctrl+Z 撤销。"
-                    ),
-                    "errors": [str(exc)],
-                    "patched_project_dir": str(patched_proj_dir),
-                    "patched_epcb2": str(out_epcb2),
-                }
-
-        if will_run_live_pour:
-            try:
-                live_pour_res = cli.apply_live_pcb_pour_and_sync_operations(
-                    pour_ops_filtered,
-                    session_id=str(target_sid),
-                    backup_dir=backup_dir,
-                    rebuild_copper=True,
-                    run_drc=True,
-                    save_after=True,
-                )
-            except Exception as exc:
-                return {
-                    "status": "LIVE_EXECUTION_FAILED",
-                    "executed": False,
-                    "aborted_without_save": True,
-                    "backup_snapshot_path": pre_snap.snapshot_path,
-                    "undo_hint": (
-                        f"修改前工程快照已备份至 {pre_snap.snapshot_path}；"
-                        "PCB 铺铜/同步修改失败已中止且未调用 save()，可在嘉立创EDA窗口中按 Ctrl+Z 撤销。"
-                    ),
-                    "errors": [str(exc)],
-                    "patched_project_dir": str(patched_proj_dir),
-                    "patched_epcb2": str(out_epcb2),
-                }
-            if not live_pour_res.get("ok"):
-                return {
-                    "status": "LIVE_EXECUTION_FAILED",
-                    "executed": False,
-                    "aborted_without_save": True,
-                    "backup_snapshot_path": live_pour_res.get("backup_snapshot_path") or pre_snap.snapshot_path,
-                    "undo_hint": live_pour_res.get("undo_hint"),
-                    "errors": live_pour_res.get("errors"),
-                    "patched_project_dir": str(patched_proj_dir),
-                    "patched_epcb2": str(out_epcb2),
-                }
-
-        live_res = {
-            "ok": True,
-            "session_id": pre_snap.session_id,
-            "backup_snapshot_path": pre_snap.snapshot_path,
-            "has_dmt_board_link": has_board_link,
-            "schematic_ops": live_sch_res,
-            "pcb_canvas_ops": live_pcb_res,
-            "pcb_pour_sync_ops": live_pour_res,
-            "native_erc": (live_sch_res or {}).get("native_erc"),
-            "native_drc": (live_pour_res or live_pcb_res or {}).get("native_drc"),
-        }
+        try:
+            unified_res = execute_unified_live_push(
+                cli,
+                session_id=str(target_sid) if target_sid else None,
+                backup_dir=backup_dir,
+                live_sch_ops=live_sch_ops if has_live_sch else None,
+                live_pcb_ops=live_pcb_ops if has_live_pcb else None,
+                live_pour_sync_ops=live_pour_sync_ops if has_live_pour else None,
+                rebuild_copper=True,
+                run_drc=True,
+                save_after=True,
+                highlight_after=True,
+            )
+        except Exception as exc:
+            return {
+                "status": "LIVE_EXECUTION_FAILED",
+                "executed": False,
+                "aborted_without_save": True,
+                "undo_hint": "实时画布操作异常已中止且未调用 save()，可在嘉立创EDA窗口中按 Ctrl+Z 撤销。",
+                "errors": [str(exc)],
+                "patched_project_dir": str(patched_proj_dir),
+                "patched_epcb2": str(out_epcb2),
+            }
+        if not unified_res.get("ok"):
+            return {
+                "status": "LIVE_EXECUTION_FAILED",
+                "executed": False,
+                "aborted_without_save": bool(unified_res.get("aborted_without_save", True)),
+                "backup_snapshot_path": unified_res.get("backup_snapshot_path"),
+                "undo_hint": unified_res.get("undo_hint"),
+                "errors": unified_res.get("errors"),
+                "patched_project_dir": str(patched_proj_dir),
+                "patched_epcb2": str(out_epcb2),
+            }
+        live_res = unified_res
 
     # Second-pass MCU swap verification (post_swap_verification — lazy schematic parse)
     is_mcu_swap_run = (plan.get("mcu_swap_summary") is not None) or any(
