@@ -999,6 +999,9 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 cur_v = comp.attrs.get(k)
                 if cur_v is None or str(cur_v).strip() == "" or str(cur_v).strip().startswith("={"):
                     comp.attrs[k] = v
+            sdes = str(sch_grp.get("Designator") or "").strip()
+            if sdes and not sdes.startswith("={") and (not comp.designator or comp.designator.startswith("={")):
+                comp.designator = sdes
 
         dev_uuid = str(comp.attrs.get("Device") or "")
         if not dev_uuid:

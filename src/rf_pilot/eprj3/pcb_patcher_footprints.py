@@ -259,19 +259,38 @@ class _PassiveAndIcPatcherMixin:
                 )
             )
             tk += 1
+            # Always emit a closed Top Silkscreen (layerId=3) yellow courtyard border cleanly outside pads/solder mask
+            silk_w = 5.0 if pkg_norm == "0402" else 6.0
+            pad_margin = 9.0 if pkg_norm == "0402" else 10.0  # >= 4.5-5.0 mil clear of 2-mil solder mask opening
+            sx = round(max(hx + 4.0, pad_cx + pad_w * 0.5 + pad_margin), 3)
+            sy = round(max(hy + 4.0, pad_h * 0.5 + pad_margin), 3)
+            blk.append(
+                self._format_record(
+                    "POLY",
+                    "e4",
+                    tk,
+                    {
+                        "groupId": 0, "netName": "", "layerId": 3, "width": silk_w,
+                        "path": [-sx, -sy, "L", sx, -sy, sx, sy, -sx, sy, -sx, -sy],
+                        "locked": False, "zIndex": tk, "polyType": "NORMAL",
+                    },
+                )
+            )
+            tk += 1
+            body_min_x = -sx
             if is_pol:
-                # Top Silkscreen (layerId=3) Pin-1 Cathode bar outside Pad 1 + U-bracket around cathode
-                kx = round(-(pad_cx + pad_w * 0.5 + 7.0), 3)
-                ky = round(max(pad_h * 0.5 + 4.0, hy + 4.0), 3)
+                # Additional thick Pin-1 Cathode bar cleanly outside the left silkscreen border
+                kx = round(-(sx + silk_w + 2.0), 3)
                 blk.append(
                     self._format_record(
                         "POLY",
-                        "e4",
+                        "e5",
                         tk,
-                        {"groupId": 0, "netName": "", "layerId": 3, "width": 6, "path": [-pad_cx, -ky, "L", kx, -ky, kx, ky, -pad_cx, ky], "locked": False, "zIndex": tk, "polyType": "NORMAL"},
+                        {"groupId": 0, "netName": "", "layerId": 3, "width": 8.0, "path": [kx, -sy, "L", kx, sy], "locked": False, "zIndex": tk, "polyType": "NORMAL"},
                     )
                 )
                 tk += 1
+                body_min_x = round(kx - 4.0, 3)
             for akey, aval in (("Footprint", fp_title), ("Designator", "U?")):
                 blk.append(
                     self._format_record(
@@ -305,7 +324,7 @@ class _PassiveAndIcPatcherMixin:
             self.doc.footprint_uuids.add(fp_uuid)
             self.doc.footprint_pad_eids[fp_uuid] = {"1": "e1", "2": "e2"}
             self.doc.footprint_pad_bboxes[fp_uuid] = (-pad_cx, 0.0, pad_cx, 0.0)
-            self.doc.footprint_body_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
+            self.doc.footprint_body_bboxes[fp_uuid] = (body_min_x, -sy, sx, sy)
             self.doc.footprint_shape_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
             if footprint_uuid is None:
                 self._std_fp_uuids[cache_key] = fp_uuid
@@ -513,46 +532,46 @@ class _PassiveAndIcPatcherMixin:
         self._pending_lines.append(self._format_record("COMPONENT", comp_id, comp_ticket, comp_payload))
 
         silk_layer = 3 if layer_id == 1 else 4
+        _des_y_off = max(32.0, float(dp1.get("height", 35.433)) * 0.5 + 22.0)
         for idx_a, (akey, aval, vis, ax, ay) in enumerate(
             [
                 ("Footprint", fp_uuid, False, None, None),
-                ("Designator", designator, True, round(px - 20.0, 4), round(py + 28.0, 4)),
+                ("Designator", designator, True, round(px - 20.0, 4), round(py + _des_y_off, 4)),
                 ("Device", dev_uuid, False, None, None),
                 ("Value", value, False, None, None),
             ],
             start=1,
         ):
-            self._pending_lines.append(
-                self._format_record(
-                    "ATTR",
-                    self._new_id(),
-                    self._alloc_ticket(),
-                    {
-                        "partitionId": "",
-                        "groupID": 0,
-                        "parentId": comp_id,
-                        "layerId": silk_layer,
-                        "x": ax,
-                        "y": ay,
-                        "key": akey,
-                        "value": str(aval),
-                        "keyVisible": False,
-                        "valueVisible": vis,
-                        "fontFamily": "default",
-                        "fontSize": 45,
-                        "strokeWidth": 6,
-                        "bold": 0,
-                        "italic": 0,
-                        "origin": "LEFT_BOTTOM",
-                        "angle": float(angle),
-                        "reverse": False,
-                        "expansion": 0,
-                        "mirror": False,
-                        "locked": False,
-                        "zIndex": idx_a,
-                        "specialColor": None,
-                    },
-                )
+            aid = self._new_id()
+            apayload = {
+                "partitionId": "",
+                "groupID": 0,
+                "parentId": comp_id,
+                "layerId": silk_layer,
+                "x": ax,
+                "y": ay,
+                "key": akey,
+                "value": str(aval),
+                "keyVisible": False,
+                "valueVisible": vis,
+                "fontFamily": "default",
+                "fontSize": 45,
+                "strokeWidth": 6,
+                "bold": 0,
+                "italic": 0,
+                "origin": "LEFT_BOTTOM",
+                "angle": 0.0,
+                "reverse": False,
+                "expansion": 0,
+                "mirror": False,
+                "locked": False,
+                "zIndex": idx_a,
+                "specialColor": None,
+            }
+            tk_a = self._alloc_ticket()
+            self._pending_lines.append(self._format_record("ATTR", aid, tk_a, apayload))
+            self.doc.compacted_records[("ATTR", aid)] = RawRecord(
+                "PCB", self.doc.doc_uuid, self.doc.client, "ATTR", aid, tk_a, apayload, -1
             )
 
         # Update in-memory PcbDocument
@@ -876,16 +895,49 @@ class _PassiveAndIcPatcherMixin:
         hx, hy = round(body_w / 2.0, 3), round(body_h / 2.0, 3)
         blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 48, "width": 2, "path": [-hx, -hy, "L", -hx, hy, hx, hy, hx, -hy, -hx, -hy], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
         tk += 1
-        # Add Top Silkscreen (layerId=3) Pin-1 / Cathode polarity bar cleanly outside pads
+        # Always emit a closed Top Silkscreen (layerId=3) yellow border cleanly outside all pads and solder mask
+        silk_w = 6.0
+        pad_margin = 10.0  # 2 mil solder mask + 3 mil half silk + 5 mil clear gap
+        if pad_meta:
+            p_min_x = min(lcx - float(dp.get("width", 30.0)) * 0.5 for _, _, lcx, _, dp, _, _ in pad_meta)
+            p_max_x = max(lcx + float(dp.get("width", 30.0)) * 0.5 for _, _, lcx, _, dp, _, _ in pad_meta)
+            p_min_y = min(lcy - float(dp.get("height", 30.0)) * 0.5 for _, _, _, lcy, dp, _, _ in pad_meta)
+            p_max_y = max(lcy + float(dp.get("height", 30.0)) * 0.5 for _, _, _, lcy, dp, _, _ in pad_meta)
+        else:
+            p_min_x, p_max_x, p_min_y, p_max_y = -hx, hx, -hy, hy
+        sx0 = round(min(-hx - 4.0, p_min_x - pad_margin), 3)
+        sx1 = round(max(hx + 4.0, p_max_x + pad_margin), 3)
+        sy0 = round(min(-hy - 4.0, p_min_y - pad_margin), 3)
+        sy1 = round(max(hy + 4.0, p_max_y + pad_margin), 3)
+        blk.append(
+            self._format_record(
+                "POLY",
+                f"e{tk}",
+                tk,
+                {
+                    "groupId": 0, "netName": "", "layerId": 3, "width": silk_w,
+                    "path": [sx0, sy0, "L", sx1, sy0, sx1, sy1, sx0, sy1, sx0, sy0],
+                    "locked": False, "zIndex": tk, "polyType": "NORMAL",
+                },
+            )
+        )
+        tk += 1
+        body_x0, body_x1 = sx0, sx1
+        # Add Top Silkscreen (layerId=3) Pin-1 / Cathode polarity indicator cleanly outside the yellow border
         if pad_meta:
             _, p1_num, p1_x, p1_y, p1_dp, _, _ = pad_meta[0]
             pkg_u = (package or "").upper()
             if any(k in pkg_u for k in ("SOD", "SMA", "SMB", "DO-214", "LED", "DIODE", "ZENER")):
-                kx = round(p1_x - float(p1_dp.get("width", 40.0)) * 0.5 - 8.0, 3)
-                ky = round(max(float(p1_dp.get("height", 46.0)) * 0.5 + 6.0, hy * 0.7), 3)
-                blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 3, "width": 6, "path": [p1_x, -ky, "L", kx, -ky, kx, ky, p1_x, ky], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
+                kx = round(sx0 - silk_w - 2.0, 3)
+                blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 3, "width": 8.0, "path": [kx, sy0, "L", kx, sy1], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
+                body_x0 = round(kx - 4.0, 3)
             else:
-                mx = round(p1_x - float(p1_dp.get("width", 24.0)) * 0.5 - 10.0, 3)
+                if abs(p1_x - sx0) <= abs(sx1 - p1_x):
+                    mx = round(sx0 - 9.0, 3)
+                    body_x0 = round(mx - 6.0, 3)
+                else:
+                    mx = round(sx1 + 9.0, 3)
+                    body_x1 = round(mx + 6.0, 3)
                 my = round(p1_y, 3)
                 blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 3, "width": 8, "path": [mx - 3.0, my - 3.0, "L", mx + 3.0, my - 3.0, mx + 3.0, my + 3.0, mx - 3.0, my + 3.0, mx - 3.0, my - 3.0], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
         self._pending_lib_blocks.append(("FOOTPRINT", fp_uuid, blk))
@@ -897,7 +949,7 @@ class _PassiveAndIcPatcherMixin:
         gen_fps[fp_uuid] = list(blk)
         self.doc.footprint_uuids.add(fp_uuid)
         self.doc.footprint_pad_eids[fp_uuid] = {pnum: peid for peid, pnum, *_ in pad_meta}
-        self.doc.footprint_body_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
+        self.doc.footprint_body_bboxes[fp_uuid] = (body_x0, sy0, body_x1, sy1)
         self.doc.footprint_shape_bboxes[fp_uuid] = (-hx, -hy, hx, hy)
 
         # Build DEVICE block
@@ -952,7 +1004,7 @@ class _PassiveAndIcPatcherMixin:
         for idx_a, (akey, aval, ax, ay, vis) in enumerate(
             [
                 ("Footprint", fp_uuid, None, None, False),
-                ("Designator", designator, round(px - 35.0, 2), round(py + hy + 18.0, 2), True),
+                ("Designator", designator, round(px - 35.0, 2), round(py + sy1 + 14.0, 2), True),
                 ("Device", dev_uuid, None, None, False),
                 ("Value", value, None, None, False),
             ],

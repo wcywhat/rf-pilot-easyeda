@@ -1666,9 +1666,17 @@ class SafeEschPatcher:
                 self._format_record("CANVAS", "CANVAS", 5, {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5, "snapXSize": 5, "snapYSize": 5, "gridType": "NONE", "multiGridType": "NONE", "highlightValue": 0.5, "layerBrightness": "NORMAL"}),
             ]
             tk = 6
+            xs_fb: list[float] = []
             for idx_p, pn in enumerate(pnums, start=1):
                 cx = round((idx_p - (len(pnums) + 1) / 2.0) * 50.0, 2)
+                xs_fb.append(cx)
                 blk.append(self._format_record("PAD", f"e{idx_p}", tk, {"groupId": 0, "netName": "", "layerId": 1, "num": str(pn), "centerX": cx, "centerY": 0, "padAngle": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": 31.5, "height": 35.4, "radius": 0}, "specialPad": [], "padOffsetX": 0, "padOffsetY": 0, "relativeAngle": 0, "plated": True, "padType": "NORMAL", "topSolderExpansion": 2, "bottomSolderExpansion": 2, "topPasteExpansion": 0, "bottomPasteExpansion": 0, "connectMode": "DIVERGENCE", "spokeSpace": 8, "spokeWidth": 8, "spokeAngle": 45, "padLen": 0, "locked": False, "zIndex": tk}))
+                tk += 1
+            if xs_fb:
+                sx0_fb = round(min(xs_fb) - 15.75 - 10.0, 3)
+                sx1_fb = round(max(xs_fb) + 15.75 + 10.0, 3)
+                sy_fb = round(17.7 + 10.0, 3)
+                blk.append(self._format_record("POLY", f"e{tk}", tk, {"groupId": 0, "netName": "", "layerId": 3, "width": 6.0, "path": [sx0_fb, -sy_fb, "L", sx1_fb, -sy_fb, sx1_fb, sy_fb, sx0_fb, sy_fb, sx0_fb, -sy_fb], "locked": False, "zIndex": tk, "polyType": "NORMAL"}))
                 tk += 1
             blk.append(self._format_record("NET", '["NET",""]', tk, {"netType": None, "specialColor": None, "retLine": True, "differentialName": None, "isPositiveNet": False, "equalLengthGroupName": None}))
 
