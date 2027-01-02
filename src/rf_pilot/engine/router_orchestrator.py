@@ -6,6 +6,8 @@ Split out of `engine/layout_router.py`.
 from __future__ import annotations
 
 import html
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from shapely.ops import unary_union
 from ..eda.lceda_cli import LcedaCli
 from ..eprj3.geometry import (
     arc_to_geometry,
+    arc_to_linestring,
     build_layer_copper_geometry,
     is_ground_net_name,
     line_to_geometry,
@@ -24,6 +27,7 @@ from ..eprj3.geometry import (
     poly_stroke_to_geometry,
 )
 from ..eprj3.parser import (
+    ArcPrimitive,
     ComponentPrimitive,
     PcbDocument,
     SafeEpcb2Patcher,
@@ -46,6 +50,40 @@ from .router_astar import (
     move_component_and_clean_stale_lines,
 )
 from .router_diff_tune import PhysicsAwareAStarRouter
+
+
+def _tessellate_arcs_to_line_specs(net_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Tessellate native ARC records into contiguous chord line specs for live EasyEDA canvas & SVG preview."""
+    chords: list[dict[str, Any]] = []
+    for nr in net_results:
+        net_name = str(nr.get("net") or "")
+        for a in nr.get("arcs") or ():
+            ap = ArcPrimitive(
+                id="live_arc",
+                ticket=0,
+                net_name=net_name,
+                layer_id=int(a["layer"]),
+                start_x=float(a["start_x"]),
+                start_y=float(a["start_y"]),
+                end_x=float(a["end_x"]),
+                end_y=float(a["end_y"]),
+                angle=float(a["angle"]),
+                width=float(a["width_mil"]),
+            )
+            coords = list(arc_to_linestring(ap, segments=8).coords)
+            for (x0, y0), (x1, y1) in zip(coords, coords[1:]):
+                chords.append(
+                    {
+                        "net": net_name,
+                        "layer": int(a["layer"]),
+                        "start_x": round(float(x0), 4),
+                        "start_y": round(float(y0), 4),
+                        "end_x": round(float(x1), 4),
+                        "end_y": round(float(y1), 4),
+                        "width_mil": round(float(a["width_mil"]), 4),
+                    }
+                )
+    return chords
 
 
 def _render_layout_route_html(
@@ -97,8 +135,12 @@ def _render_layout_route_html(
     for p in doc.pads.values():
         svg_parts.append(f'<circle cx="{p.center_x:.1f}" cy="{_sy(p.center_y):.1f}" r="11" fill="#94a3b8" fill-opacity="0.7" />')
 
-    # Routed segments (Bottom L2 first, then Top L1)
-    all_segs = [s for nr in net_results for s in nr.get("segments", [])] + list(gnd_repair.get("created_lines", []))
+    # Routed segments & tessellated ARCs (Bottom L2 first, then Top L1)
+    all_segs = (
+        [s for nr in net_results for s in nr.get("segments", [])]
+        + _tessellate_arcs_to_line_specs(net_results)
+        + list(gnd_repair.get("created_lines", []))
+    )
     for layer_draw, color in ((2, "#38bdf8"), (1, "#f97316")):
         for s in all_segs:
             if int(s["layer"]) != layer_draw:
@@ -156,14 +198,14 @@ def _render_layout_route_html(
 
     rows_html = []
     for nr in net_results:
-        badge = '<span style="color:#4ade80">ROUTED</span>' if nr["routed"] else '<span style="color:#f87171">PARTIAL/FAIL</span>'
+        badge = '<span style="color:#4ade80">ROUTED</span>' if nr.get("routed") else '<span style="color:#f87171">PARTIAL/FAIL</span>'
         rows_html.append(
-            f"<tr><td>{html.escape(nr['net'])}</td><td>{badge}</td>"
-            f"<td>{'HS/RF' if nr['high_speed'] else 'PWR/SIG'}</td>"
-            f"<td>{nr['width_mil']} mil</td><td>{nr['layers_used']}</td>"
-            f"<td>{len(nr['segments'])}</td><td>{len(nr['vias'])} (+{len(nr.get('return_gnd_vias', []))} GND)</td>"
-            f"<td>{nr['gnd_coverage_pct']}%</td><td>{nr['total_length_mil']} mil</td>"
-            f"<td>{nr['elapsed_s'] * 1000:.0f} ms</td></tr>"
+            f"<tr><td>{html.escape(str(nr.get('net', '')))}</td><td>{badge}</td>"
+            f"<td>{'HS/RF' if nr.get('high_speed') else 'PWR/SIG'}</td>"
+            f"<td>{nr.get('width_mil', 0)} mil</td><td>{nr.get('layers_used', [])}</td>"
+            f"<td>{len(nr.get('segments', []))}</td><td>{len(nr.get('vias', []))} (+{len(nr.get('return_gnd_vias', []))} GND)</td>"
+            f"<td>{nr.get('gnd_coverage_pct', 0)}%</td><td>{nr.get('total_length_mil', 0)} mil</td>"
+            f"<td>{float(nr.get('elapsed_s', 0.0)) * 1000:.0f} ms</td></tr>"
         )
 
     return f"""<!DOCTYPE html>
@@ -383,6 +425,9 @@ def relocate_and_route_pcb(
     save_live_after: bool = False,
     corner_style: str = "45",
     declarative_plan: dict[str, Any] | None = None,
+    routing_strategy: str = "auto",
+    freerouting_cmd: list[str] | None = None,
+    mcad_constraints: dict[str, Any] | str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute (or dry-run preview) constraint-aware PCB layout relocation + custom 45° multi-layer A* routing.
 
@@ -447,6 +492,19 @@ def relocate_and_route_pcb(
                 locked_zone_polys = [l_union]
             elif hasattr(l_union, "geoms"):
                 locked_zone_polys = [g for g in l_union.geoms if g.geom_type == "Polygon" and not g.is_empty]
+    mcad_spec: Any = None
+    router_locked_zones: list[Polygon] = list(locked_zone_polys)
+    if mcad_constraints is not None:
+        from .mcad_keepout import build_mcad_blocked_geometry, load_mcad_constraints
+
+        mcad_spec = load_mcad_constraints(mcad_constraints)
+        for mkind in ("copper", "via"):
+            mcad_blk = build_mcad_blocked_geometry(mcad_spec, side="both", for_kind=mkind)
+            if mcad_blk is not None and not mcad_blk.is_empty:
+                if mcad_blk.geom_type == "Polygon":
+                    router_locked_zones.append(mcad_blk)
+                elif hasattr(mcad_blk, "geoms"):
+                    router_locked_zones.extend(g for g in mcad_blk.geoms if g.geom_type == "Polygon" and not g.is_empty)
     locked_zone_union = unary_union(locked_zone_polys) if locked_zone_polys else Polygon()
     roi_tuple = (
         (float(roi_bbox[0]), float(roi_bbox[1]), float(roi_bbox[2]), float(roi_bbox[3]))
@@ -549,6 +607,25 @@ def relocate_and_route_pcb(
         if not locked_zone_union.is_empty and cand_env.intersects(locked_zone_union):
             blocked_moves.append({"designator": des, "target_xy": list(target_xy), "reason": "intersects_locked_core_zone"})
             continue
+        if mcad_spec is not None:
+            from .mcad_keepout import check_candidate_placement_against_mcad
+            from .thermal_mcad import estimate_component_z_height_detail
+
+            comp_side = "bottom" if int(comp.layer_id) == 2 else "top"
+            comp_h_mm = float(estimate_component_z_height_detail(comp, doc)[0])
+            mcad_ok, mcad_reasons = check_candidate_placement_against_mcad(
+                cand_env, side=comp_side, height_mm=comp_h_mm, constraints=mcad_spec
+            )
+            if not mcad_ok:
+                blocked_moves.append(
+                    {
+                        "designator": des,
+                        "target_xy": list(target_xy),
+                        "reason": f"mcad_keepout_violation:{mcad_reasons[0]}",
+                        "mcad_reasons": mcad_reasons,
+                    }
+                )
+                continue
 
         # Check overlapping neighbor components & attempt collision-safe push for unlocked small passives
         overlap_ok = True
@@ -581,9 +658,22 @@ def relocate_and_route_pcb(
                         avoid_line=LineString([target_xy, (target_xy[0] + 1.0, target_xy[1])]),
                         avoid_buffer_mil=55.0,
                     )
-                    if push_xy is None or cand_env.intersects(_component_footprint_geom(doc, oc, at_xy=push_xy, margin_mil=6.0)):
+                    if push_xy is None:
                         overlap_ok = False
                         break
+                    push_env = _component_footprint_geom(doc, oc, at_xy=push_xy, margin_mil=6.0)
+                    if cand_env.intersects(push_env) or (not locked_zone_union.is_empty and push_env.intersects(locked_zone_union)):
+                        overlap_ok = False
+                        break
+                    if mcad_spec is not None:
+                        from .mcad_keepout import check_candidate_placement_against_mcad
+                        from .thermal_mcad import estimate_component_z_height_detail
+
+                        oc_side = "bottom" if int(oc.layer_id) == 2 else "top"
+                        oc_h_mm = float(estimate_component_z_height_detail(oc, doc)[0])
+                        if not check_candidate_placement_against_mcad(push_env, side=oc_side, height_mm=oc_h_mm, constraints=mcad_spec)[0]:
+                            overlap_ok = False
+                            break
                     planned_pushes.append((oc, push_xy))
 
         if not overlap_ok:
@@ -645,7 +735,7 @@ def relocate_and_route_pcb(
         ref_gnd_layer=detected_gnd_layer,
         min_clearance_mil=min_clearance_mil,
         roi_bbox=roi_tuple,
-        locked_zones=locked_zone_polys or None,
+        locked_zones=router_locked_zones or None,
     )
 
     committed_by_net: dict[str, dict[str, Any]] = {}
@@ -664,7 +754,113 @@ def relocate_and_route_pcb(
         committed_by_net[spec["net"]] = res
         return res
 
-    for spec in net_specs:
+    strat = str(routing_strategy or "auto").strip().lower()
+    strategy_meta: dict[str, Any] = {"requested": strat, "used": strat}
+
+    def _index_net_results(raw_nr: Any) -> dict[str, dict[str, Any]]:
+        if isinstance(raw_nr, dict):
+            return {str(k): v for k, v in raw_nr.items() if isinstance(v, dict)}
+        if isinstance(raw_nr, list):
+            return {str(item.get("net") or ""): item for item in raw_nr if isinstance(item, dict) and item.get("net")}
+        return {}
+
+    def _run_pathfinder_for_specs(specs_list: list[dict[str, Any]]) -> dict[str, Any]:
+        from .router_pathfinder import PathFinderNetSpec, route_congested_nets_pathfinder
+
+        pf_specs = [
+            PathFinderNetSpec(net=s["net"], width_mil=float(s["width_mil"]), priority=int(s["priority"]), routing_layers=tuple(router.routing_layers))
+            for s in specs_list
+        ]
+        pf_corner = "arc" if str(corner_style).strip().lower() == "arc" else "chamfer_45"
+        pf_res = route_congested_nets_pathfinder(
+            doc, patcher, pf_specs, grid_mil=float(router.grid_mil),
+            min_clearance_mil=float(min_clearance_mil), routing_layers=tuple(router.routing_layers),
+            corner_style=pf_corner, commit=True, locked_zones=router_locked_zones or None,
+        )
+        pf_committed = bool(pf_res.get("committed"))
+        nr_map = _index_net_results(pf_res.get("net_results"))
+        for s in specs_list:
+            nr = nr_map.get(s["net"]) or {}
+            net_ok = pf_committed and bool(nr.get("routed")) and bool(nr.get("clearance_ok", True))
+            committed_by_net[s["net"]] = {
+                "net": s["net"], "routed": net_ok, "high_speed": bool(s["high_speed"]),
+                "width_mil": float(s["width_mil"]), "layers_used": list(nr.get("layers_used") or []) if net_ok else [],
+                "segments": list(nr.get("segments") or []) if net_ok else [],
+                "vias": list(nr.get("vias") or []) if net_ok else [],
+                "arcs": list(nr.get("arcs") or []) if net_ok else [],
+                "return_gnd_vias": [], "gnd_coverage_pct": 100.0 if net_ok else 0.0,
+                "total_length_mil": float(nr.get("total_length_mil") or 0.0) if net_ok else 0.0,
+                "elapsed_s": float(pf_res.get("elapsed_s") or 0.0),
+                "line_ids": list(nr.get("line_ids") or []) if net_ok else [],
+                "via_ids": list(nr.get("via_ids") or []) if net_ok else [],
+                "arc_ids": list(nr.get("arc_ids") or []) if net_ok else [],
+                "already_arc_smoothed": bool(net_ok and pf_corner == "arc"),
+                "failed_pairs": [] if net_ok else list(nr.get("failed_pairs") or []),
+            }
+        return pf_res
+
+    ran_external = False
+    if strat == "freerouting" and net_specs:
+        from ..eda.specctra_bridge import route_nets_with_freerouting
+
+        fr_target_set = {s["net"] for s in net_specs}
+        fr_tmp_dir = Path(tempfile.mkdtemp(prefix="rf_pilot_freerouting_"))
+        try:
+            fr_res = route_nets_with_freerouting(
+                doc,
+                patcher,
+                work_dir=fr_tmp_dir,
+                target_nets=fr_target_set,
+                unlocked_nets=fr_target_set,
+                net_rules=net_rules,
+                default_clearance_mil=float(min_clearance_mil),
+                freerouting_cmd=freerouting_cmd,
+            )
+        finally:
+            shutil.rmtree(fr_tmp_dir, ignore_errors=True)
+        strategy_meta["freerouting"] = {k: fr_res.get(k) for k in ("ok", "available", "fallback_recommended", "reason", "imported_nets", "added_lines", "added_vias")}
+        fr_nr_map = _index_net_results(fr_res.get("net_results"))
+        fr_all_routed = bool(fr_res.get("ok")) and all(
+            bool((fr_nr_map.get(s["net"]) or {}).get("segments") or (fr_nr_map.get(s["net"]) or {}).get("vias"))
+            for s in net_specs
+        )
+        if fr_all_routed:
+            ran_external = True
+            strategy_meta["used"] = "freerouting"
+            for s in net_specs:
+                nr = fr_nr_map.get(s["net"]) or {}
+                segs = list(nr.get("segments") or [])
+                vias = list(nr.get("vias") or [])
+                committed_by_net[s["net"]] = {
+                    "net": s["net"], "routed": True, "high_speed": bool(s["high_speed"]),
+                    "width_mil": float(s["width_mil"]), "layers_used": sorted({int(x["layer"]) for x in segs}),
+                    "segments": segs, "vias": vias, "return_gnd_vias": [], "gnd_coverage_pct": 100.0,
+                    "total_length_mil": round(sum(LineString([(x["start_x"], x["start_y"]), (x["end_x"], x["end_y"])]).length for x in segs), 2),
+                    "elapsed_s": float(fr_res.get("elapsed_s") or 0.0),
+                    "line_ids": list(nr.get("line_ids") or []), "via_ids": list(nr.get("via_ids") or []), "failed_pairs": [],
+                }
+        else:
+            if fr_res.get("ok"):
+                for nr in fr_nr_map.values():
+                    for lid in nr.get("line_ids") or ():
+                        patcher.delete_line(lid)
+                        doc.lines.pop(lid, None)
+                    for vid in nr.get("via_ids") or ():
+                        patcher.delete_via(vid)
+                        doc.vias.pop(vid, None)
+            strat = "pathfinder"
+            strategy_meta["fallback_from"] = "freerouting"
+            if fr_res.get("ok"):
+                strategy_meta["fallback_reason"] = "freerouting_incomplete_routing"
+
+    if strat == "pathfinder" and net_specs and not ran_external:
+        pf_out = _run_pathfinder_for_specs(net_specs)
+        strategy_meta["used"] = "pathfinder"
+        strategy_meta["pathfinder_iterations"] = pf_out.get("iterations_run", 0)
+        strategy_meta["pathfinder_converged"] = bool(pf_out.get("converged"))
+        ran_external = True
+
+    for spec in ([] if ran_external else net_specs):
         res = _route_one(spec)
 
         # Rip-up & Reroute if blocked by previously routed session net(s)
@@ -748,6 +944,18 @@ def relocate_and_route_pcb(
                     avoid_buffer_mil=55.0,
                 )
                 if push_xy is not None:
+                    cpush_env = _component_footprint_geom(doc, pc, at_xy=push_xy, margin_mil=6.0)
+                    cpush_ok = locked_zone_union.is_empty or not cpush_env.intersects(locked_zone_union)
+                    if cpush_ok and mcad_spec is not None:
+                        from .mcad_keepout import check_candidate_placement_against_mcad
+                        from .thermal_mcad import estimate_component_z_height_detail
+
+                        pc_side = "bottom" if int(pc.layer_id) == 2 else "top"
+                        pc_h_mm = float(estimate_component_z_height_detail(pc, doc)[0])
+                        cpush_ok = check_candidate_placement_against_mcad(cpush_env, side=pc_side, height_mm=pc_h_mm, constraints=mcad_spec)[0]
+                    if not cpush_ok:
+                        push_xy = None
+                if push_xy is not None:
                     _rip_up_committed_net(doc, patcher, res)
                     cmv = move_component_and_clean_stale_lines(doc, patcher, pc.designator, push_xy[0], push_xy[1])
                     cmv["for_net"] = spec["net"]
@@ -765,6 +973,33 @@ def relocate_and_route_pcb(
                             spec_by_net[pnet] = _classify_net_routing_spec(doc, pnet, net_rules)
                             net_specs.append(spec_by_net[pnet])
                         _route_one(spec_by_net[pnet])
+
+    # Auto PathFinder negotiated-congestion fallback when greedy A* left >=1 blocked net in a multi-net batch
+    if (not ran_external) and strat == "auto" and len(net_specs) >= 2 and any(not committed_by_net[s["net"]]["routed"] for s in net_specs if s["net"] in committed_by_net):
+        prev_routed_specs = [s for s in net_specs if committed_by_net.get(s["net"], {}).get("routed")]
+        prev_failed_specs = [s for s in net_specs if not committed_by_net.get(s["net"], {}).get("routed")]
+        for s in net_specs:
+            if s["net"] in committed_by_net:
+                _rip_up_committed_net(doc, patcher, committed_by_net[s["net"]])
+        pf_auto = _run_pathfinder_for_specs(net_specs)
+        pf_routed_cnt = sum(1 for s in net_specs if committed_by_net.get(s["net"], {}).get("routed"))
+        if bool(pf_auto.get("committed")) and pf_routed_cnt >= len(prev_routed_specs):
+            strategy_meta["used"] = "auto_pathfinder_fallback"
+            strategy_meta["pathfinder_iterations"] = pf_auto.get("iterations_run", 0)
+            strategy_meta["pathfinder_converged"] = bool(pf_auto.get("converged"))
+        else:
+            for s in net_specs:
+                nr_pf = committed_by_net.get(s["net"])
+                if nr_pf:
+                    _rip_up_committed_net(doc, patcher, nr_pf)
+                    for aid in nr_pf.get("arc_ids") or ():
+                        patcher.delete_arc(aid)
+                        doc.arcs.pop(aid, None)
+            for s in prev_routed_specs + prev_failed_specs:
+                _route_one(s)
+            strategy_meta["used"] = "astar_restored_after_pathfinder_nonconverged"
+            strategy_meta["pathfinder_iterations"] = pf_auto.get("iterations_run", 0)
+            strategy_meta["pathfinder_converged"] = False
 
     # Post-route safety: prune any remaining orphaned non-GND transition vias with zero pad connectivity
     _prune_orphaned_signal_vias(
@@ -798,7 +1033,11 @@ def relocate_and_route_pcb(
     live_moves = list(live_moves_by_des.values())
     live_deleted_line_ids = list(dict.fromkeys(lid for lid in all_deleted_line_ids if lid in orig_line_ids))
     live_deleted_line_specs = [sp for sp in all_deleted_line_specs if sp.get("id") in orig_line_ids]
-    live_create_lines = [s for nr in ordered_results for s in nr["segments"]] + list(gnd_repair["created_lines"])
+    live_create_lines = (
+        [s for nr in ordered_results for s in nr["segments"]]
+        + _tessellate_arcs_to_line_specs(ordered_results)
+        + list(gnd_repair["created_lines"])
+    )
     live_create_vias = (
         [v for nr in ordered_results for v in nr["vias"]]
         + [rv for nr in ordered_results for rv in nr.get("return_gnd_vias", [])]
@@ -821,6 +1060,7 @@ def relocate_and_route_pcb(
         "ripup_reroute_count": len(ripup_events),
         "grid_mil": router.grid_mil,
         "ref_gnd_layer": router.ref_gnd_layer,
+        "routing_strategy": strategy_meta,
         "routing_time_s": total_route_s,
     }
 
@@ -875,7 +1115,11 @@ def relocate_and_route_pcb(
         from .router_arc_tune import smooth_existing_net_corners_in_doc
 
         for r in ordered_results:
-            if r.get("routed"):
+            if not r.get("routed"):
+                continue
+            if r.get("already_arc_smoothed"):
+                arc_smoothing.append({"net": r["net"], "corners_smoothed": len(r.get("arcs") or []), "source": "pathfinder_native_arc"})
+            else:
                 arc_smoothing.append({"net": r["net"], **smooth_existing_net_corners_in_doc(doc, patcher, r["net"], clearance_mil=min_clearance_mil)})
         summary["arc_corners_smoothed"] = sum(int(a.get("corners_smoothed") or 0) for a in arc_smoothing)
     out_root = Path(output_dir) if output_dir else (epcb2_path.parent.parent / "output" / "layout_route")

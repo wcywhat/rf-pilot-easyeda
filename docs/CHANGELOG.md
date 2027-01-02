@@ -1,6 +1,31 @@
 # RF-Pilot for EasyEDA — 工程演进与版本变更日志 (CHANGELOG)
 
-本文档归档 **RF-Pilot for EasyEDA** 自立项以来各阶段（Wave-0 至 Wave-4.5）的详细研发里程碑、架构重构数据、双盲对照评测、野生开源真板压测记录与独立红军对抗终审签收日志。产品概览与 30 秒离线开箱指南请返回 [README.md](../README.md)。
+本文档归档 **RF-Pilot for EasyEDA** 自立项以来各阶段（Wave-0 至 Wave-4.6）的详细研发里程碑、架构重构数据、双盲对照评测、野生开源真板压测记录与独立红军对抗终审签收日志。产品概览与 30 秒离线开箱指南请返回 [README.md](../README.md)。
+
+---
+
+## Wave-4.6 — 6 大全栈能力补齐（供应链与降本/多方案推演与 Bring-up/PathFinder 拥塞布线/3D MCAD DXF 禁区/Specctra+Freerouting 桥/SPICE 大信号瞬态仿真）
+
+> 严守 **`42/42` 规范工具 + `8/8` 精简门面零漂移**；新增 **7 个反屎山短模块（全部 `<= 750` 行）** 纳入 `test_code_health_guards.py` 永久守护；经独立 **`Gemini Neon (XHigh)`** 红军 **3 轮对抗审查**（首轮 7 P0 + 7 P1 + 6 P2 → 二轮 0 P0 + 1 P1 → 三轮 **`VERDICT: APPROVED (P0=0, P1=0)`**）；`pyflakes = 0`、`git diff --check = 0`、`cases/` 零污染。
+
+- **1. A1 供应链风险 + 多批量阶梯成本 + 阻容安规合并降本 (`supply_chain_audit.py`, 731 行)**：
+  - 接入 `audit_board(include_supply_chain=True)` 与 `audit_board_json`；输出 `5/50/500/1000` 片阶梯 BOM 成本与立创 SMT 换料费（Extended Feeder Fee）；
+  - 严格离线诚实不编造库存，支持可选 DigiKey / Mouser EOL/NRND 实时生命周期探测（零外网依赖且调试日志自动脱敏 API Key）；
+  - 阻容种类合并严格守卫：自动豁免 RF 匹配/运放反馈/精密 C0G/Type-C CC，严禁未知耐压电容降额合并（`<25V`）、严禁电阻封装缩水（`1206 -> 0402`）、严禁介质降级（`X7R -> X5R/Y5V`）、严禁 `>=1µF` 大容缩封装及跨检测器链式吞并。
+- **2. A2 三方案改版代价同步推演 + 分段上电 `BRINGUP_CHECKLIST.md` (`scenario_tradeoff.py`, 615 行; `bringup_checklist.py`, 665 行)**：
+  - `plan_board_reshape(compare_scenarios=True)` 一键并排推演「稳妥保底版 / 降本精简版 / 高可靠可调试版」的 `5/50/500` 片成本、板面积、风险分与推荐理由；
+  - `execute_board_reshape` 与 `export_manufacturing_pack(include_bringup_checklist=True)` 自动随板生成四阶段实操上电排查清单 `BRINGUP_CHECKLIST.md`（Stage 0 断电冷测防短路与隔离地保护 → Stage 1 仅焊电源级限流预估 → Stage 2 逐颗补焊 `0Ω` 电源分段电阻，自动排除 `BOOT0`/`ADDR*` 数字配置跳线 → Stage 3 功能/热/极性复查）。
+- **3. A3 纯 Python PathFinder 协商拥塞多网布线器 (`router_pathfinder.py`, 687 行)**：
+  - 接入 `relocate_and_route_pcb(routing_strategy="auto"|"astar"|"pathfinder"|"freerouting")`；实现历史拥塞罚分 + 实时共享罚分迭代协商（rip-up & reroute）、Shapely 精确间距终验、`locked_zones` 反穿墙拦截与原子未收敛回滚（`"auto"` 回退未收敛时自动恢复 A* 已布通网络，绝不清空前序成果）；
+  - 支持原生 V3 `ARC` 拐角输出，并在同步嘉立创EDA 实时画布与 HTML 预览时自动将 `ARC` 离散为 8 段连续弦线（`0.0000 mil` 端点误差，零断口）。
+- **4. A4 3D MCAD 实体禁区/限高包络引擎 + 零依赖纯 Python ASCII DXF 解析 (`mcad_keepout.py`, 700 行)**：
+  - 接入 `audit_thermal_and_mcad`、`audit_board`、`plan_board_reshape` 与 `relocate_and_route_pcb`；支持 JSON 与标准 DXF（`LWPOLYLINE` 含凸度圆弧、`POLYLINE`/`VERTEX`、`CIRCLE`、`LINE`/`ARC` 自动成环、`INSUNITS` 单位换算、畸形图元与未闭合折线容错告警）；
+  - 布局移动/推挤按每颗器件真实 Z 高度与顶/底层逐件校验 `height_limit`/`no_component`/`enclosure_wall`/`fixture_probe_keepout`，布线器自动避开 `no_copper`/`no_via`/`enclosure_wall`。
+- **5. B1 Specctra `.dsn/.ses` 双向标准桥 + 可选 Freerouting 专业布线机联动 (`specctra_bridge.py`, 694 行)**：
+  - 自动探测本机 `freerouting`（未装时零报错无缝降级回 PathFinder）；默认锁定射频/差分/电源主轨（支持 `3V3_PWR`/`+12V_PROT` 带后缀电源轨）并在目标显式解锁时自动回写 `.ses` 线段与过孔，含反斜杠/引号转义、连字符位号清洗与临时目录自动清理。
+- **6. B2 大信号 SPICE 瞬态仿真 (`startup_inrush` / `reverse_polarity` / `load_step`) + 可选 `ngspice` 桥 (`spice_transient_bridge.py`, 697 行)**：
+  - 接入 `simulate_circuit_bode(include_transient=True, transient_stimulus=...)`；优先调用本机 `ngspice`（相对路径 `cwd=td` 防空格路径报错），未装时自动使用内置非线性 MNA 后向欧拉瞬态求解器并生成 `.cir` + SVG/PNG 波形图；
+  - Mode A 精确保留 PMOS 防反接（如 `AO3401A`）栅极偏置电阻与稳压管钳位（防 BFS 劫持门极网），Mode B 兼容 `0Ω`/`0R` 跳线电阻并对纯 AC `OPAMP` 网表优雅跳过不崩溃。
 
 ---
 

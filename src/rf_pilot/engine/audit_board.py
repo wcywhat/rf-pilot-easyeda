@@ -257,11 +257,15 @@ def _summarize_pdn(doc: PcbDocument, *, compact: bool = True) -> dict[str, Any]:
     }
 
 
-def _summarize_thermal(doc: PcbDocument) -> dict[str, Any]:
-    rep = run_thermal_mcad_audit(doc)
+def _summarize_thermal(
+    doc: PcbDocument,
+    *,
+    mcad_constraints: dict[str, Any] | str | Path | None = None,
+) -> dict[str, Any]:
+    rep = run_thermal_mcad_audit(doc, mcad_constraints=mcad_constraints)
     d = rep.to_dict()
     th = d.get("thermal") or {}
-    return {
+    out: dict[str, Any] = {
         "skipped": False,
         "passed": d.get("passed", True),
         "critical_count": d.get("critical_count", 0),
@@ -277,6 +281,22 @@ def _summarize_thermal(doc: PcbDocument) -> dict[str, Any]:
         "profiles": th.get("profiles", []),
         "issues": d.get("issues", []),
     }
+    if mcad_constraints is not None:
+        from .mcad_keepout import load_mcad_constraints
+
+        mcad_issues = [iss for iss in (d.get("issues") or []) if iss.get("category") == "mcad_keepout"]
+        mc_crit = sum(1 for iss in mcad_issues if str(iss.get("severity")).upper() == "CRITICAL")
+        mc_warn = sum(1 for iss in mcad_issues if str(iss.get("severity")).upper() == "WARNING")
+        zones_eval = len(load_mcad_constraints(mcad_constraints).zones)
+        out["mcad_keepout"] = {
+            "passed": mc_crit == 0,
+            "critical_count": mc_crit,
+            "warning_count": mc_warn,
+            "zones_evaluated": zones_eval,
+            "issues": mcad_issues,
+            "summary": f"MCAD keepout audit ({zones_eval} zone(s)): {'PASS' if mc_crit == 0 else 'FAIL'} — {mc_crit} CRITICAL, {mc_warn} WARNING.",
+        }
+    return out
 
 
 def _summarize_rf(doc: PcbDocument, *, stackup_name: str | None = None) -> dict[str, Any]:
@@ -363,6 +383,8 @@ def audit_board(
     include_pdn: bool = True,
     include_thermal: bool = True,
     include_rf: bool = True,
+    include_supply_chain: bool = True,
+    mcad_constraints: dict[str, Any] | str | Path | None = None,
     compact: bool = True,
     archive_raw_draft: bool = True,
 ) -> dict[str, Any]:
@@ -393,8 +415,43 @@ def audit_board(
     stage_ms["pdn_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t0 = time.perf_counter()
-    thermal_summary = _summarize_thermal(doc) if include_thermal else {"skipped": True}
+    if include_thermal:
+        thermal_summary = _summarize_thermal(doc, mcad_constraints=mcad_constraints)
+    elif mcad_constraints is not None:
+        from .mcad_keepout import audit_mcad_keepout_constraints
+
+        mcad_k = audit_mcad_keepout_constraints(doc, mcad_constraints)
+        thermal_summary = {
+            "skipped": False,
+            "thermal_skipped": True,
+            "passed": bool(mcad_k.get("passed", True)),
+            "critical_count": int(mcad_k.get("critical_count", 0)),
+            "warning_count": int(mcad_k.get("warning_count", 0)),
+            "issues": list(mcad_k.get("issues") or []),
+            "mcad_keepout": {
+                k: mcad_k.get(k) for k in ("passed", "critical_count", "warning_count", "zones_evaluated", "issues", "summary")
+            },
+        }
+    else:
+        thermal_summary = {"skipped": True}
     stage_ms["thermal_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
+    supply_chain_summary: dict[str, Any] = {"skipped": True}
+    if include_supply_chain:
+        from .supply_chain_audit import audit_supply_chain
+
+        sc_rep = audit_supply_chain(doc, offline_only=True, allow_live=False, allow_network=False)
+        vol_data = sc_rep.get("volume_breakdown")
+        supply_chain_summary = {
+            "ok": sc_rep.get("ok", True),
+            "summary": sc_rep.get("summary"),
+            "volume_breakdown": vol_data,
+            "volume_costs": vol_data,
+            "consolidation_opportunities": (sc_rep.get("consolidation_opportunities") or [])[: (6 if compact else 25)],
+            "findings": (sc_rep.get("findings") or [])[: (10 if compact else 50)],
+        }
+    stage_ms["supply_chain_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t0 = time.perf_counter()
     rf_summary = _summarize_rf(doc, stackup_name=stackup_name) if include_rf else {"skipped": True}
@@ -452,6 +509,7 @@ def audit_board(
         "pdn": pdn_summary,
         "thermal_mcad": thermal_summary,
         "rf": rf_summary,
+        "supply_chain": supply_chain_summary,
         "raw_draft_path": None,
         "report_paths": None,
     }

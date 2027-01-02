@@ -1005,13 +1005,17 @@ def simulate_circuit_bode(
     use_spice: bool | str = "auto",
     out_dir: str | Path | None = None,
     title: str | None = None,
+    include_transient: bool = False,
+    transient_stimulus: str = "startup_inrush",
+    transient_v_nom: float = 5.0,
 ) -> dict[str, Any]:
     """Run exact AC frequency-domain Bode simulation on an EasyEDA project or explicit netlist."""
     if project_path is None and netlist is None:
         raise ValueError("Provide either `project_path` (EasyEDA project) or explicit `netlist`.")
 
     extraction_info: dict[str, Any] = {"source_mode": "explicit_netlist"}
-    if project_path is not None and netlist is None:
+    use_pcb = project_path is not None and netlist is None
+    if use_pcb:
         ext = extract_circuit_netlist_from_pcb(project_path, input_net=input_net, output_net=output_net)
         base_netlist, in_net, out_net = _normalize_netlist(ext["netlist"]), ext["input_net"], ext["output_net"]
         extraction_info = {
@@ -1149,6 +1153,23 @@ def simulate_circuit_bode(
         "spice_netlist_preview": "\n".join(cir_text.splitlines()[:24]),
         "artifacts": artifacts, "warnings": warnings,
     }
+    if include_transient:
+        from .spice_transient_bridge import run_spice_transient_simulation
+
+        tr_dir = (Path(out_dir) / "transient") if out_dir is not None else None
+        if (not use_pcb) and has_opamp:
+            result["transient_simulation"] = {"ok": False, "skipped": True, "reason": "OPAMP netlists are AC small-signal only; transient simulation supports R/L/C/D/PMOS/NMOS/V/I elements."}
+        else:
+            try:
+                result["transient_simulation"] = run_spice_transient_simulation(
+                    project_path if use_pcb else None, output_dir=tr_dir,
+                    elements=None if use_pcb else base_netlist,
+                    input_net=(input_net or "") if use_pcb else in_net,
+                    output_net=(output_net or "") if use_pcb else out_net,
+                    v_nom=float(transient_v_nom), stimulus_mode=str(transient_stimulus),  # type: ignore[arg-type]
+                )
+            except ValueError as exc:
+                result["transient_simulation"] = {"ok": False, "skipped": True, "reason": str(exc)}
     if out_dir is not None:
         json_p = Path(out_dir) / "bode_result.json"
         json_p.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")

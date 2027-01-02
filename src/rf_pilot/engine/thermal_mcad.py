@@ -1690,8 +1690,9 @@ def run_thermal_mcad_audit(
     height_zones: list[dict[str, Any]] | None = None,
     explicit_mating_envelopes: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
     forbid_board_overhang: bool = False, enclosure_outline_mil: Polygon | tuple[float, float, float, float] | None = None,
+    mcad_constraints: dict[str, Any] | str | Path | None = None,
 ) -> ThermalMcadReport:
-    """Run complete steady-state thermal + mechanical anchor + 3D Z-height + daughterboard overhang audit."""
+    """Run complete steady-state thermal + mechanical anchor + 3D Z-height + daughterboard overhang + MCAD keepout audit."""
     doc = project_or_doc if isinstance(project_or_doc, PcbDocument) else parse_epcb2(find_epcb2_files(project_or_doc)[0])
     pname = doc.source_path.parent.parent.name if doc.source_path.parent.name.lower() == "pcb" else doc.source_path.stem
     thermal_rep = audit_board_thermals(doc, ambient_temp_c=ambient_temp_c, tj_max_c=tj_max_c, tj_warn_c=tj_warn_c, rail_load_overrides_ma=rail_load_overrides_ma)
@@ -1699,7 +1700,24 @@ def run_thermal_mcad_audit(
     z_profiles, z_issues = audit_z_height_limits(doc, max_top_z_mm=max_top_z_mm, max_bottom_z_mm=max_bottom_z_mm, height_zones=height_zones)
     mating_envs = infer_mating_overhang_envelopes(doc, explicit_envelopes=explicit_mating_envelopes, forbid_board_overhang=forbid_board_overhang, enclosure_outline_mil=enclosure_outline_mil)
     mating_issues = check_mating_overhang_collisions(doc, envelopes=mating_envs, forbid_board_overhang=forbid_board_overhang, enclosure_outline_mil=enclosure_outline_mil)
-    all_issues = list(thermal_rep.issues) + z_issues + mating_issues
+    mcad_issues: list[ThermalMcadIssue] = []
+    if mcad_constraints is not None:
+        from .mcad_keepout import audit_mcad_keepout_constraints
+
+        mk_res = audit_mcad_keepout_constraints(doc, mcad_constraints, z_profiles=z_profiles)
+        for iss in mk_res.get("issues") or []:
+            if isinstance(iss, ThermalMcadIssue):
+                mcad_issues.append(iss)
+            elif isinstance(iss, dict):
+                loc = iss.get("location_mil")
+                loc_t = (float(loc[0]), float(loc[1])) if isinstance(loc, (list, tuple)) and len(loc) >= 2 else None
+                mcad_issues.append(ThermalMcadIssue(
+                    str(iss.get("code") or "MCAD_KEEPOUT"), str(iss.get("severity") or "CRITICAL"),
+                    str(iss.get("confidence") or "CONFIRMED"), str(iss.get("category") or "mcad_keepout"),
+                    str(iss.get("message") or ""), list(iss.get("designators") or []),
+                    str(iss.get("net_name") or ""), loc_t, dict(iss.get("metrics") or {}),
+                ))
+    all_issues = list(thermal_rep.issues) + z_issues + mating_issues + mcad_issues
     crit_n, warn_n = sum(1 for i in all_issues if i.severity == "CRITICAL"), sum(1 for i in all_issues if i.severity == "WARNING")
     return ThermalMcadReport(pname, thermal_rep, anchors, z_profiles, round(max((p.z_height_mm for p in z_profiles if p.side == "top"), default=0.0), 2), round(max((p.z_height_mm for p in z_profiles if p.side == "bottom"), default=0.0), 2), mating_envs, all_issues, crit_n, warn_n, (crit_n == 0 and warn_n == 0))
 

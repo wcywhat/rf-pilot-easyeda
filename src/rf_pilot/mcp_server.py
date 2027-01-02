@@ -558,9 +558,11 @@ def audit_board_json(
     include_pdn: bool = True,
     include_thermal: bool = True,
     include_rf: bool = True,
+    include_supply_chain: bool = True,
+    mcad_constraints: dict[str, Any] | str | None = None,
     compact: bool = True,
 ) -> dict[str, Any]:
-    """Run unified single-call board audit across preflight, SCH<->PCB parity, review packet, PDN, thermal/MCAD, and RF chains."""
+    """Run unified single-call board audit across preflight, SCH<->PCB parity, review packet, PDN, thermal/MCAD, supply chain, and RF chains."""
     try:
         return engine_audit_board(
             project_path,
@@ -569,6 +571,8 @@ def audit_board_json(
             include_pdn=include_pdn,
             include_thermal=include_thermal,
             include_rf=include_rf,
+            include_supply_chain=include_supply_chain,
+            mcad_constraints=mcad_constraints,
             compact=compact,
         )
     except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
@@ -849,11 +853,12 @@ def sync_bom_and_run_erc_json(
     validate_erc_drc: bool = False,
     apply_to_live_easyeda: bool = False,
     live_session_id: str | None = None,
+    include_supply_chain: bool = False,
 ) -> dict[str, Any]:
-    """3-Way Schematic + PCB + JLCPCB SMT BOM component upgrade write-back with native EasyEDA ERC + DRC dual sign-off."""
+    """3-Way Schematic + PCB + JLCPCB SMT BOM component upgrade write-back with native EasyEDA ERC + DRC dual sign-off and optional supply-chain/EOL audit."""
     from rf_pilot.engine.board_surgery import sync_bom_sch_pcb_and_verify
 
-    return sync_bom_sch_pcb_and_verify(
+    res = sync_bom_sch_pcb_and_verify(
         project_path=project_path,
         output_dir=output_dir,
         replacements=replacements,
@@ -862,6 +867,12 @@ def sync_bom_and_run_erc_json(
         apply_to_live_easyeda=apply_to_live_easyeda,
         live_session_id=live_session_id,
     )
+    if include_supply_chain and isinstance(res, dict):
+        from rf_pilot.engine.supply_chain_audit import audit_supply_chain
+
+        target_pcb = res.get("patched_epcb2") or _resolve_pcb_file_for_mcp(project_path)
+        res["supply_chain_audit"] = audit_supply_chain(parse_epcb2(target_pcb), offline_only=True)
+    return res
 
 
 def plan_board_reshape_json(
@@ -882,8 +893,10 @@ def plan_board_reshape_json(
     mcu_designator: str = "",
     run_drc: bool = True,
     force_refresh: bool = False,
+    compare_scenarios: bool = False,
+    mcad_constraints: dict[str, Any] | str | None = None,
 ) -> dict[str, Any]:
-    """Read-only whole-board audit and tiered HITL reshape proposal generator (`P0_CRITICAL`, `P1_RECOMMENDED`, `P2_OPTIMIZE`, `MANUAL_REVIEW`)."""
+    """Read-only whole-board audit and tiered HITL reshape proposal generator (`P0_CRITICAL`, `P1_RECOMMENDED`, `P2_OPTIMIZE`, `MANUAL_REVIEW`, plus optional 3-scenario tradeoff comparison and MCAD keepouts)."""
     from rf_pilot.engine.reshape_planner import plan_board_reshape
 
     target_ds = (
@@ -915,6 +928,8 @@ def plan_board_reshape_json(
             mcu_designator=mcu_designator,
             run_drc=run_drc,
             force_refresh=force_refresh,
+            compare_scenarios=compare_scenarios,
+            mcad_constraints=mcad_constraints,
         )
     except (FileNotFoundError, ValueError) as exc:
         return {"error": str(exc)}
@@ -1055,8 +1070,11 @@ def relocate_and_route_pcb_json(
     save_live_after: bool = False,
     corner_style: str = "45",
     declarative_plan: dict[str, Any] | None = None,
+    routing_strategy: str = "auto",
+    freerouting_cmd: list[str] | None = None,
+    mcad_constraints: dict[str, Any] | str | None = None,
 ) -> dict[str, Any]:
-    """Relocate/rotate PCB components with collision & neighbor-push guards, then re-route affected nets using our custom physics-aware 45° multi-layer A* Steiner router (NOT EasyEDA's built-in Beta autorouter). `corner_style="arc"` emits native tangent ARC corners; `declarative_plan` runs the physics-gated declarative local sketch lane (pad refs like "U1.3", atomic rollback on any conflict)."""
+    """Relocate/rotate PCB components with collision, MCAD keepout & neighbor-push guards, then re-route affected nets using 45°/ARC A*, PathFinder negotiated congestion (`routing_strategy='pathfinder'`), or optional Specctra/Freerouting bridge (`routing_strategy='freerouting'`)."""
     try:
         rl_arg: tuple[int, ...] | str = (
             routing_layers
@@ -1086,6 +1104,9 @@ def relocate_and_route_pcb_json(
             save_live_after=save_live_after,
             corner_style=corner_style,
             declarative_plan=declarative_plan,
+            routing_strategy=routing_strategy,
+            freerouting_cmd=freerouting_cmd,
+            mcad_constraints=mcad_constraints,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -1265,8 +1286,9 @@ def export_manufacturing_pack_json(
     run_lceda_export: bool = True,
     include_3d_step: bool = False,
     run_cam_audit: bool = True,
+    include_bringup_checklist: bool = True,
 ) -> dict[str, Any]:
-    """DRC-gated one-click JLCPCB manufacturing pack exporter (+ pure-Python Gerber/Excellon post-drill copper, mask-vs-silk and flipped bottom-assembly CAM audit)."""
+    """DRC-gated one-click JLCPCB manufacturing pack exporter (+ pure-Python Gerber/Excellon CAM audit & staged `BRINGUP_CHECKLIST.md`)."""
     try:
         return engine_export_manufacturing_pack(
             project_path=project_path,
@@ -1275,6 +1297,7 @@ def export_manufacturing_pack_json(
             run_lceda_export=run_lceda_export,
             include_3d_step=include_3d_step,
             run_cam_audit=run_cam_audit,
+            include_bringup_checklist=include_bringup_checklist,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -1477,9 +1500,10 @@ def audit_thermal_and_mcad_json(
     height_zones: list[dict[str, Any]] | None = None,
     explicit_mating_envelopes: list[dict[str, Any]] | None = None,
     forbid_board_overhang: bool = False,
+    mcad_constraints: dict[str, Any] | str | None = None,
     output_dir: str = "",
 ) -> dict[str, Any]:
-    """Run steady-state IC junction temperature (T_J) thermal physics, mechanical anchor lock, 3D Z-height, and plug-in overhang collision audit."""
+    """Run steady-state IC junction temperature (T_J) thermal physics, mechanical anchor lock, 3D Z-height, plug-in overhang, and JSON/DXF MCAD enclosure/fixture keepout audit."""
     try:
         epcb2_path = _resolve_pcb_file_for_mcp(project_path)
         doc = parse_epcb2(epcb2_path)
@@ -1496,6 +1520,7 @@ def audit_thermal_and_mcad_json(
             height_zones=height_zones,
             explicit_mating_envelopes=explicit_mating_envelopes,
             forbid_board_overhang=forbid_board_overhang,
+            mcad_constraints=mcad_constraints,
         )
         data: dict[str, Any] = {"ok": True, "source_epcb2": str(epcb2_path), **rep.to_dict()}
         artifacts: dict[str, str] = {}
@@ -1668,8 +1693,11 @@ def simulate_circuit_bode_json(
     use_spice: str = "auto",
     output_dir: str = "",
     title: str = "",
+    include_transient: bool = False,
+    transient_stimulus: str = "startup_inrush",
+    transient_v_nom: float = 5.0,
 ) -> dict[str, Any]:
-    """Run pure-Python MNA/ABCD filter & op-amp Bode magnitude/phase simulation (Before vs After) with optional ngspice/LTspice .cir bridge (#41)."""
+    """Run pure-Python MNA/ABCD filter & op-amp Bode magnitude/phase simulation (Before vs After) plus optional large-signal SPICE transient (`startup_inrush` / `reverse_polarity` / `load_step`) via ngspice or builtin transient solver (#41)."""
     try:
         res = engine_simulate_circuit_bode(
             project_path=(project_path or None),
@@ -1688,6 +1716,9 @@ def simulate_circuit_bode_json(
             use_spice=use_spice,
             out_dir=(output_dir or None),
             title=(title or None),
+            include_transient=include_transient,
+            transient_stimulus=transient_stimulus,
+            transient_v_nom=transient_v_nom,
         )
         return enrich_tool_response_with_recovery("simulate_circuit_bode", res)
     except (FileNotFoundError, ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:

@@ -842,6 +842,8 @@ def plan_board_reshape(
     run_drc: bool = True,
     force_refresh: bool = False,
     pin_rewire_ops: list[dict[str, Any]] | None = None,
+    compare_scenarios: bool = False,
+    mcad_constraints: dict[str, Any] | str | Path | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only whole-board audit + tiered reshape proposal generator."""
     t_total0 = time.perf_counter()
@@ -1202,6 +1204,19 @@ def plan_board_reshape(
         logging.getLogger(__name__).warning("LCSC pricing enrichment skipped: %s", exc)
         pricing_md = ""
 
+    scenario_md = ""
+    if compare_scenarios:
+        from .scenario_tradeoff import compare_reshape_scenarios, format_scenario_tradeoff_markdown
+
+        tradeoff = compare_reshape_scenarios(doc, plan_dict)
+        plan_dict["scenario_tradeoff"] = tradeoff
+        scenario_md = format_scenario_tradeoff_markdown(tradeoff)
+
+    if mcad_constraints is not None:
+        from .mcad_keepout import audit_mcad_keepout_constraints
+
+        plan_dict["mcad_keepout_audit"] = audit_mcad_keepout_constraints(doc, mcad_constraints)
+
     if output_dir is not None:
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -1211,6 +1226,8 @@ def plan_board_reshape(
         md_body = _render_plan_markdown(plan)
         if pricing_md:
             md_body = md_body.rstrip() + "\n\n" + pricing_md.strip() + "\n"
+        if scenario_md:
+            md_body = md_body.rstrip() + "\n\n" + scenario_md.strip() + "\n"
         plan_md_path.write_text(md_body, encoding="utf-8", newline="\n")
         plan_dict["plan_json_path"] = str(plan_json_path)
         plan_dict["plan_markdown_path"] = str(plan_md_path)

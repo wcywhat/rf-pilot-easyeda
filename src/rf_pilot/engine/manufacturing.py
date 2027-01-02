@@ -1085,6 +1085,7 @@ def export_manufacturing_pack(
     run_lceda_export: bool = True,
     include_3d_step: bool = False,
     run_cam_audit: bool = True,
+    include_bringup_checklist: bool = True,
 ) -> dict[str, Any]:
     """Run Pre-Fab Safety Gate and export a complete JLCPCB manufacturing pack.
 
@@ -1092,6 +1093,7 @@ def export_manufacturing_pack(
     would otherwise yield Gerbers WITHOUT its ground planes. The source project is never modified.
     When `run_cam_audit=True`, the exported Gerber/Excellon pack (or an `.epcb2` CAM projection when no Gerber
     was produced) is audited for post-drill copper necks, mask-vs-silk collisions and a flipped bottom view.
+    When `include_bringup_checklist=True`, emits `BRINGUP_CHECKLIST.md` alongside the pack.
     """
     resolved = _resolve_project_paths(project_path)
     live = resolved
@@ -1116,6 +1118,13 @@ def export_manufacturing_pack(
         from .cam_gerber_audit import attach_cam_audit_to_pack_result
 
         attach_cam_audit_to_pack_result(res, project_path, Path(output_dir))
+    if include_bringup_checklist and isinstance(res, dict) and res.get("ok"):
+        from rf_pilot.report.bringup_checklist import generate_bringup_checklist
+
+        bu_out = Path(output_dir) / "BRINGUP_CHECKLIST.md"
+        bu = generate_bringup_checklist(parse_epcb2(resolved.pcb_file), output_path=bu_out)
+        res["bringup_checklist_path"] = bu.get("output_path")
+        res.setdefault("artifacts", {})["bringup_checklist_md"] = bu.get("output_path")
     return res
 
 

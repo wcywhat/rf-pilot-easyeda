@@ -1546,6 +1546,15 @@ def execute_board_reshape(
                 f"- **同步状态**: `FAILED` ｜ **错误原因**: `{firmware_sync.get('error')}`\n"
             )
     eco_path.write_text(eco_md, encoding="utf-8", newline="\n")
+    bringup_path: Path | None = None
+    if mutation_guard["passed"]:
+        from rf_pilot.report.bringup_checklist import generate_bringup_checklist
+
+        bu_res = generate_bringup_checklist(
+            after_doc, output_path=out_root / "BRINGUP_CHECKLIST.md", plan_dict=plan, preflight_report=after_rep
+        )
+        if bu_res.get("output_path"):
+            bringup_path = Path(str(bu_res["output_path"]))
 
     result: dict[str, Any] = {
         "status": "EXECUTED" if mutation_guard["passed"] else "ROLLED_BACK_BLAST_RADIUS",
@@ -1565,6 +1574,7 @@ def execute_board_reshape(
         "bom_jlcpcb_smt": bom_info,
         "board_pins_h_path": str(fw_path),
         "eco_markdown_path": str(eco_path),
+        "bringup_checklist_path": str(bringup_path) if bringup_path is not None else None,
         "report_html": str(report_html),
         "before_findings_count": len(before_rep.findings),
         "after_findings_count": len(after_rep.findings),

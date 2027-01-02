@@ -90,6 +90,18 @@ _V45_SHORT_MODULES = (
 )
 
 
+# v4.6: every new capability track lives in its own short module (<= 750 lines)
+_V46_SHORT_MODULES = (
+    "engine/supply_chain_audit.py",
+    "engine/scenario_tradeoff.py",
+    "report/bringup_checklist.py",
+    "engine/router_pathfinder.py",
+    "engine/mcad_keepout.py",
+    "eda/specctra_bridge.py",
+    "engine/spice_transient_bridge.py",
+)
+
+
 def _is_silent_body(body: list[ast.stmt]) -> bool:
     if len(body) != 1:
         return False
@@ -142,6 +154,12 @@ def test_anti_bloat_line_count_ceilings() -> None:
         assert p.is_file(), f"Missing v4.5 module: {rel}"
         n_lines = len(p.read_text(encoding="utf-8").splitlines())
         assert n_lines <= 900, f"v4.5 short module {rel} bloated to {n_lines} lines (limit <= 900)"
+
+    for rel in _V46_SHORT_MODULES:
+        p = SRC_ROOT / rel
+        assert p.is_file(), f"Missing v4.6 module: {rel}"
+        n_lines = len(p.read_text(encoding="utf-8").splitlines())
+        assert n_lines <= 750, f"v4.6 short module {rel} bloated to {n_lines} lines (limit <= 750)"
 
     for rel in _REFACTORED_FACADES:
         p = SRC_ROOT / rel
