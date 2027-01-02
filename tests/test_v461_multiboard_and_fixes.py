@@ -195,9 +195,14 @@ def test_multiboard_epru_isolation_and_auto_reports(tmp_path: Path) -> None:
     assert res["skipped_empty_board_count"] == 1
     assert Path(res["report_paths"]["md_path"]).name == "audit_2.4G_multi.md"
     assert Path(res["report_paths"]["html_path"]).is_file()
+    master_md = Path(res["report_paths"]["md_path"]).read_text(encoding="utf-8")
+    assert "RF-Pilot 多板硬件审板总览报告" in master_md
+    assert "各子板审板矩阵与报告链接" in master_md
     for b in res["boards"]:
-        assert Path(b["report_paths"]["md_path"]).is_file()
+        b_md = Path(b["report_paths"]["md_path"])
+        assert b_md.is_file()
         assert Path(b["report_paths"]["html_path"]).is_file()
+        assert "RF-Pilot 硬件工程审板报告" in b_md.read_text(encoding="utf-8")
 
 
 def test_rf_chain_stops_at_anonymous_vcc_with_shdn_and_classifies_generic_opamp(tmp_path: Path) -> None:

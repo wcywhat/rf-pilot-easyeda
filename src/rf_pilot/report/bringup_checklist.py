@@ -27,7 +27,7 @@ from rf_pilot.engine.power_isolation_audit import (
     find_isolation_boundaries,
     parse_capacitor_voltage_v,
 )
-from rf_pilot.engine.rf_chain import _extract_device_name, _is_rf_connector, _is_rf_transceiver
+from rf_pilot.engine.rf_chain import _extract_device_name, _is_rf_connector, _is_rf_transceiver, classify_coax_connector_domains
 from rf_pilot.engine.rlc_audit import format_capacitance, is_component_dnp, parse_capacitance_farad, parse_resistance_ohm
 from rf_pilot.eprj3.geometry import is_ground_net_name
 from rf_pilot.eprj3.parser import MIL_TO_MM, ComponentPrimitive, PadPrimitive, PcbDocument
@@ -474,6 +474,7 @@ def _build_stage_3(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     functional, hotspots, polarity_parts = [], [], []
     pwr_sw = {sw["cid"]: sw for sw in classify_power_switch_thermal_devices(doc, comp_pins, roles, comp_pads=comp_pads)}
+    coax_domains = classify_coax_connector_domains(doc)
 
     for cid, comp in sorted(doc.components.items(), key=lambda kv: _natural_key(kv[1].designator or kv[0])):
         if is_component_dnp(comp):
@@ -494,7 +495,15 @@ def _build_stage_3(
             )
             functional.append({"designator": des, "domain": dom, "device_name": dev, "x_mm": x_mm, "y_mm": y_mm, "check_hint": hint})
         elif role == "connector" and _is_rf_connector(comp, dev):
-            functional.append({"designator": des, "domain": "射频 SMA/天线端口", "device_name": dev, "x_mm": x_mm, "y_mm": y_mm, "check_hint": "断电确认中心针与外屏蔽壳无短路，上电后 VNA/频谱仪复测 S11"})
+            cinfo = coax_domains.get(cid) or {}
+            functional.append({
+                "designator": des,
+                "domain": str(cinfo.get("bringup_domain") or "射频 SMA/天线端口"),
+                "device_name": dev,
+                "x_mm": x_mm,
+                "y_mm": y_mm,
+                "check_hint": str(cinfo.get("bringup_hint") or "断电确认中心针与外屏蔽壳无短路，上电后 VNA/频谱仪复测 S11"),
+            })
         elif role == "crystal":
             functional.append({"designator": des, "domain": "时钟/晶振", "device_name": dev, "x_mm": x_mm, "y_mm": y_mm, "check_hint": "用 10× 高阻探头在输出侧确认起振频率与幅值正常"})
 

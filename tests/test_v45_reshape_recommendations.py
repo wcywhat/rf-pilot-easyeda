@@ -363,7 +363,7 @@ def test_audit_board_archives_raw_track1_draft_and_exports_three_column_formal_r
     md_txt = Path(res["report_paths"]["md_path"]).read_text(encoding="utf-8")
     html_txt = Path(res["report_paths"]["html_path"]).read_text(encoding="utf-8")
     for token in (
-        "栏一：必改硬伤（P0 Confirmed Hard Defects",
+        "栏一：必改硬伤（P0 实锤阻断缺陷",
         "栏二：物理特征核对（请工程师确认是否刻意设计",
         "栏三：工艺与防呆优化建议（P2",
         "贴合板卡画像的主动改版建议",

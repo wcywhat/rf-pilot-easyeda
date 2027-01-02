@@ -43,18 +43,18 @@ def test_export_audit_reports_stem_normalization_and_content(tmp_path: Path) -> 
 
         md_txt = md_p.read_text(encoding="utf-8")
         html_txt = html_p.read_text(encoding="utf-8")
-        assert "## 1. Physical Vitals" in md_txt
-        assert "## 2. Schematic <-> PCB Parity" in md_txt
-        assert "## 3. Raw Anomaly Radar" in md_txt
-        assert "## 5. PDN Impedance" in md_txt
-        assert "## 6. Thermal & 3D MCAD Summary" in md_txt
-        assert "## 7. RF Chain & Trace Audit Summary" in md_txt
+        assert "## 1. 物理体检与工程画像" in md_txt
+        assert "## 2. 原理图与 PCB 一致性核对" in md_txt
+        assert "## 3. 原始异常雷达" in md_txt
+        assert "## 5. PDN 电源完整性阻抗与反谐振汇总" in md_txt
+        assert "## 6. 热分析与 3D 结构 (MCAD) 汇总" in md_txt
+        assert "## 7. 射频链路与走线审查汇总" in md_txt
 
         assert "#020617" in html_txt
         assert "badge" in html_txt
-        assert "Physical Vitals" in html_txt
-        assert "PDN Impedance" in html_txt
-        assert "Thermal &amp; 3D MCAD" in html_txt
+        assert "物理体检与工程画像" in html_txt
+        assert "PDN 电源完整性" in html_txt
+        assert "热分析与 3D 结构 (MCAD)" in html_txt
 
 
 def test_audit_board_supports_eprj3_epcb2_epro2_and_is_fast() -> None:

@@ -964,3 +964,110 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
             for cid in sorted(transceiver_ids)
         ],
     }
+
+
+_COAX_IN_PIN_NAMES = frozenset({
+    "IN", "IN+", "+IN", "IN1+", "+IN1", "IN2+", "+IN2", "IN-", "-IN", "IN1-", "-IN1", "IN2-", "-IN2",
+    "INP", "INN", "AIN", "AIN1", "AIN2", "VIN", "NONINV", "INV", "SIG_IN", "RFIN", "IFIN", "IF_IN",
+    "TUNE", "VTUNE", "VCTRL", "VCONT",
+})
+_COAX_OUT_PIN_NAMES = frozenset({
+    "OUT", "OUT1", "OUT2", "VOUT", "VOUT1", "VOUT2", "AOUT", "AOUT1", "AOUT2", "SIG_OUT", "RFOUT", "IFOUT", "IF_OUT",
+})
+
+
+def classify_coax_connector_domains(doc: PcbDocument) -> dict[str, dict[str, Any]]:
+    """Classify each coaxial/SMA connector by its actual connected signal domain (RF vs low-freq analog vs DC control)."""
+    rf_info = discover_rf_chains(doc)
+    comp_pins, net_to_comps = _build_comp_net_maps(doc)
+    dev_names = {cid: _extract_device_name(c) for cid, c in doc.components.items()}
+    conn_ids = {c["comp_id"] for c in rf_info.get("detected_connectors") or ()}
+    out: dict[str, dict[str, Any]] = {}
+
+    def _infer_direction(anchor_cid: str) -> str:
+        sig_nets = sorted({n for n in comp_pins.get(anchor_cid, {}).values() if n and not _is_ground_or_power(n)})
+        # Shortest-hop BFS through 2-pin passives to nearest multi-pin IC pin(s) (physical pin role beats upstream net names like LAB5OUT!)
+        q: deque[tuple[str, int]] = deque((n, 0) for n in sig_nets)
+        seen: set[str] = set()
+        best_depth: int | None = None
+        pin_votes: set[str] = set()
+        while q:
+            net, d = q.popleft()
+            if net in seen or d > 4 or (best_depth is not None and d > best_depth):
+                continue
+            seen.add(net)
+            for oc in sorted(net_to_comps.get(net, ())):
+                if oc == anchor_cid or oc in conn_ids or oc not in doc.components:
+                    continue
+                pmap = comp_pins.get(oc, {})
+                if _is_two_pin_passive(doc.components[oc], dev_names[oc], pmap):
+                    for nxt in sorted({x for x in pmap.values() if x and x != net and not _is_ground_or_power(x)}):
+                        if nxt not in seen:
+                            q.append((nxt, d + 1))
+                elif len(pmap) >= 4:
+                    pmeta = doc.component_pin_meta.get(oc, {})
+                    matched_here = False
+                    for pnum, pnet in pmap.items():
+                        if pnet != net:
+                            continue
+                        pn = str((pmeta.get(pnum) or {}).get("name") or "").strip().upper().rstrip("#*~/")
+                        if pn in _COAX_IN_PIN_NAMES:
+                            pin_votes.add("in")
+                            matched_here = True
+                        elif pn in _COAX_OUT_PIN_NAMES:
+                            pin_votes.add("out")
+                            matched_here = True
+                    if matched_here and best_depth is None:
+                        best_depth = d
+        if len(pin_votes) == 1:
+            return next(iter(pin_votes))
+        # Fallback to explicit net-name hints only when symbol pin metadata is unavailable or ambiguous
+        votes: set[str] = set()
+        for n in sig_nets:
+            nu = n.upper()
+            if any(k in nu for k in ("OUT", "TX")):
+                votes.add("out")
+            elif any(k in nu for k in ("IN", "RX", "TUNE", "CTRL")):
+                votes.add("in")
+        return next(iter(votes)) if len(votes) == 1 else "io"
+
+    for ch in rf_info.get("chains") or ():
+        anchor = ch.get("anchor_component") or {}
+        cid = str(anchor.get("comp_id") or "")
+        if not cid:
+            continue
+        cat = str(ch.get("chain_category") or "rf_high_freq")
+        summary = str(ch.get("summary") or "")
+        is_dc_ctrl = cat == "low_freq_analog" and "直流调谐/控制端口" in summary
+        is_if_bb = cat == "low_freq_analog" and "低频中频/基带输出端口" in summary
+        direction = _infer_direction(cid)
+
+        if is_dc_ctrl:
+            port_kind = "dc_control"
+            silk_label = "VTUNE" if "TUNE" in summary.upper() else "DC CTRL"
+            b_domain = "直流调谐/控制同轴端口"
+            b_hint = "断电确认中心针与外屏蔽壳无短路；此为直流调谐/控制口（非 50Ω 射频载波），上电用可调直流源/DAC 施加控制电压并核对调谐响应，勿接射频 VNA 测 S11"
+        elif cat == "low_freq_analog":
+            port_kind = "low_freq_analog"
+            if is_if_bb:
+                silk_label = "IF OUT" if direction == "out" else ("IF IN" if direction == "in" else "IF BB")
+            else:
+                silk_label = "SIG IN" if direction == "in" else ("SIG OUT" if direction == "out" else "SIG I/O")
+            dir_cn = "（输入）" if direction == "in" else ("（输出）" if direction == "out" else "")
+            b_domain = f"低频模拟/基带同轴端口{dir_cn}"
+            b_hint = "断电确认中心针与外屏蔽壳无短路；此为低频模拟/基带口（非 50Ω 射频载波），上电用函数信号发生器（高阻小信号）+ 示波器（1 MΩ 高阻输入 / FRA 波特图）核对通带增益、截止频率与直流偏置，勿接 50Ω 射频 VNA 测 S11"
+        else:
+            port_kind = "rf_high_freq"
+            silk_label = None
+            b_domain = "射频 SMA/天线端口"
+            b_hint = "断电确认中心针与外屏蔽壳无短路，上电后 VNA/频谱仪复测 S11"
+
+        out[cid] = {
+            "port_kind": port_kind,
+            "direction": direction,
+            "is_if_baseband": is_if_bb,
+            "silk_label": silk_label,
+            "bringup_domain": b_domain,
+            "bringup_hint": b_hint,
+        }
+    return out

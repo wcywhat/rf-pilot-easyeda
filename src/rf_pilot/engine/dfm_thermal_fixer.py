@@ -729,7 +729,10 @@ def _derive_interface_silk_label(doc: PcbDocument, comp: ComponentPrimitive) -> 
     non_gnd_u = [n.upper() for n in non_gnd]
 
     from .power_isolation_audit import is_diode_not_rf_sma
+    from .rf_chain import classify_coax_connector_domains
     if (not is_diode_not_rf_sma(comp, pad_count=len(comp_pads), pin_nets=doc.component_pin_nets.get(comp.id))) and (des_u.startswith(("ANT", "SMA")) or any(k in name_u for k in _RF_CONN_KEYWORDS) or any(re.search(r"(?:^|_)(?:RF|ANT|LORA|WIFI|BLE|LO|IF)(?:$|_|\d)", nu) for nu in non_gnd_u)):
+        if (coax_lbl := (classify_coax_connector_domains(doc).get(comp.id) or {}).get("silk_label")):
+            return str(coax_lbl)
         if any(re.search(r"(?:^|_)LO(?:$|_|\d)", nu) for nu in non_gnd_u):
             return "LO 50R"
         if any(re.search(r"(?:^|_)IF(?:$|_|\d)", nu) for nu in non_gnd_u):
@@ -778,7 +781,7 @@ def _derive_interface_silk_label(doc: PcbDocument, comp: ComponentPrimitive) -> 
 
 def _derive_interface_pin_labels(doc: PcbDocument, comp: ComponentPrimitive) -> list[tuple[str, PadPrimitive | None]]:
     lbl = _derive_interface_silk_label(doc, comp)
-    if lbl in ("ANT", "RF 50R", "RF OUT", "RF IN", "LO 50R", "IF 50R"):
+    if lbl in ("ANT", "RF 50R", "RF OUT", "RF IN", "LO 50R", "IF 50R", "SIG IN", "SIG OUT", "SIG I/O", "IF IN", "IF OUT", "IF BB", "VTUNE", "DC CTRL"):
         return [(lbl, None)]
     comp_pads = [p for p in doc.pads.values() if pad_belongs_to_comp_id(p.id, comp.id) and p.net_name and p.net_name.strip()]
     if len(comp_pads) == 2:

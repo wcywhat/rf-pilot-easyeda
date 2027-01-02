@@ -1110,7 +1110,8 @@ def check_dfm_hand_solder_and_testability(doc: PcbDocument) -> list[AnalogDfmFin
             )
 
     # --- Rule 6.3: INTERFACE_POLARITY_SILKSCREEN_MISSING ---
-    silk_labels = _collect_silkscreen_labels(doc)
+    from .rf_chain import classify_coax_connector_domains
+    coax_domains, silk_labels = classify_coax_connector_domains(doc), _collect_silkscreen_labels(doc)
     xs = [x for ln in doc.board_outline for x in (ln.start_x, ln.end_x)] or [c.x for c in doc.components.values()]
     ys = [y for ln in doc.board_outline for y in (ln.start_y, ln.end_y)] or [c.y for c in doc.components.values()]
     bbounds = (min(xs), min(ys), max(xs), max(ys)) if xs else None
@@ -1125,7 +1126,8 @@ def check_dfm_hand_solder_and_testability(doc: PcbDocument) -> list[AnalogDfmFin
             continue
         des, u_des, iface_kind = comp.designator or cid, (comp.designator or cid).upper(), ""
         if _is_rf_connector(comp, dev_name) or "BNC" in ctext:
-            iface_kind = "rf"
+            ck = (coax_domains.get(cid) or {}).get("port_kind")
+            iface_kind = "analog_coax" if ck == "low_freq_analog" else ("dc_coax" if ck == "dc_control" else "rf")
         elif any(k in ctext for k in _SELF_KEYED_CONN_KW):
             continue
         else:
@@ -1144,15 +1146,15 @@ def check_dfm_hand_solder_and_testability(doc: PcbDocument) -> list[AnalogDfmFin
             continue
 
         anchors = [(comp.x, comp.y)] + [(p.center_x, p.center_y) for p in comp_pads_map.get(cid, [])]
-        expected_kw = _POWER_SILK_KW if iface_kind == "power" else (_RF_SILK_KW if iface_kind == "rf" else _HEADER_SILK_KW + tuple(n.upper() for n in nets if not n.startswith("$") and len(n) >= 2))
+        expected_kw = _POWER_SILK_KW if iface_kind == "power" else (_RF_SILK_KW if iface_kind in ("rf", "analog_coax", "dc_coax") else _HEADER_SILK_KW + tuple(n.upper() for n in nets if not n.startswith("$") and len(n) >= 2))
         if any(any(math.hypot(sx - ax, sy - ay) <= radius_mil for ax, ay in anchors) and any(kw in stxt for kw in expected_kw) for _, sx, sy, stxt in silk_labels):
             continue
 
-        if iface_kind in ("power", "rf"):
+        if iface_kind in ("power", "rf", "analog_coax", "dc_coax"):
             if emitted_pwr_rf < 10:
                 emitted_pwr_rf += 1
-                kind_cn = "电源接口" if iface_kind == "power" else "射频同轴接口"
-                hint = "正负极性/电压（如 +5V / GND / + / -）" if iface_kind == "power" else "端口功能（如 RF_IN / RF_OUT / LO / ANT）"
+                kind_cn = {"power": "电源接口", "rf": "射频同轴接口", "analog_coax": "低频模拟同轴接口", "dc_coax": "直流调谐/控制同轴接口"}[iface_kind]
+                hint = {"power": "正负极性/电压（如 +5V / GND / + / -）", "rf": "端口功能（如 RF_IN / RF_OUT / LO / ANT）", "analog_coax": "端口功能（如 SIG_IN / SIG_OUT / IF_OUT）", "dc_coax": "端口功能（如 VTUNE / VCTRL）"}[iface_kind]
                 findings.append(
                     AnalogDfmFinding(
                         code="INTERFACE_POLARITY_SILKSCREEN_MISSING", severity="WARNING", confidence="CONFIRMED", category="dfm_manufacturability",

@@ -470,3 +470,102 @@ def test_bringup_checklist_vbat_5v_no_jumpers_and_dict_preflight(tmp_path: Path)
     assert any("TEST_SHORT" in b for b in chk["stages"]["stage_1_power_stage"]["pre_power_blockers"])
     assert "未检测到贴装 0Ω" in chk["stages"]["stage_2_zero_ohm_bringup"]["note"]
 
+
+def test_coax_sma_domain_classification_low_freq_vs_rf_vs_dc_tune(tmp_path: Path) -> None:
+    """Verify SMA connectors on op-amp baseband vs RF MMIC vs VCO TUNE get accurate bring-up hints & silkscreen."""
+    from rf_pilot.engine.analog_dfm_audit import check_dfm_hand_solder_and_testability
+    from rf_pilot.engine.dfm_thermal_fixer import apply_interface_polarity_silkscreen
+    from rf_pilot.engine.rf_chain import classify_coax_connector_domains
+    from rf_pilot.eprj3.parser import SafeEpcb2Patcher
+
+    pcb_path = tmp_path / "mixed_coax.epcb2"
+    lines: list[str] = [
+        _rec("DOCHEAD", "DOCHEAD", 1, {"docType": "FOOTPRINT", "client": "t", "uuid": "fp_sma", "updateTime": 1, "version": "1", "editVersion": "2.3.0", "user": {}}),
+        _rec("META", "META", 1, {"title": "SMA-KWE", "tags": ["RF"]}),
+        _rec("PAD", "s1", 2, {"num": "1", "centerX": -40, "centerY": -40, "layerId": 1, "defaultPad": {"padType": "RECT", "width": 30, "height": 30}}),
+        _rec("PAD", "s2", 3, {"num": "2", "centerX": 40, "centerY": -40, "layerId": 1, "defaultPad": {"padType": "RECT", "width": 30, "height": 30}}),
+        _rec("PAD", "s5", 4, {"num": "5", "centerX": 0, "centerY": 0, "layerId": 1, "defaultPad": {"padType": "RECT", "width": 25, "height": 40}}),
+        _rec("DOCHEAD", "DOCHEAD", 1, {"docType": "FOOTPRINT", "client": "t", "uuid": "fp_2p", "updateTime": 1, "version": "1", "editVersion": "2.3.0", "user": {}}),
+        _rec("META", "META", 1, {"title": "0603", "tags": ["0603"]}),
+        _rec("PAD", "p1", 2, {"num": "1", "centerX": -25, "centerY": 0, "layerId": 1, "defaultPad": {"padType": "RECT", "width": 25, "height": 25}}),
+        _rec("PAD", "p2", 3, {"num": "2", "centerX": 25, "centerY": 0, "layerId": 1, "defaultPad": {"padType": "RECT", "width": 25, "height": 25}}),
+        _rec("DOCHEAD", "DOCHEAD", 1, {"docType": "FOOTPRINT", "client": "t", "uuid": "fp_ic4", "updateTime": 1, "version": "1", "editVersion": "2.3.0", "user": {}}),
+        _rec("META", "META", 1, {"title": "SOIC-4", "tags": ["IC"]}),
+        *[_rec("PAD", f"i{k}", 1 + k, {"num": str(k), "centerX": -40 if k <= 2 else 40, "centerY": 20 if k in (1, 3) else -20, "layerId": 1, "defaultPad": {"padType": "RECT", "width": 20, "height": 15}}) for k in range(1, 5)],
+        _rec("DOCHEAD", "DOCHEAD", 1, {"docType": "PCB", "client": "t", "uuid": "pcb_mixed_coax", "updateTime": 1, "version": "1", "editVersion": "2.3.0", "user": {}}),
+        _rec("META", "META", 1, {"title": "mixed_coax"}),
+        _rec("LAYER", '["LAYER",1]', 1, {"layerId": 1, "layerType": "TOP", "layerName": "Top", "use": True}),
+        _rec("LAYER", '["LAYER",3]', 2, {"layerId": 3, "layerType": "TOP_SILK", "layerName": "TopSilk", "use": True}),
+        _rec("LAYER", '["LAYER",11]', 3, {"layerId": 11, "layerType": "OUTLINE", "layerName": "Outline", "use": True}),
+        _rec("POLY", "bo", 4, {"layerId": 11, "polyType": "BOARD_OUTLINE", "width": 6.0, "path": _rect_poly(0, 0, 2400, 1200)}),
+    ]
+    tk = 10
+
+    def add(cid: str, des: str, fp: str, x: float, y: float, attrs: dict[str, Any], pnets: list[tuple[str, str, str]]) -> None:
+        nonlocal tk
+        tk += 1
+        lines.append(_rec("COMPONENT", cid, tk, {"layerId": 1, "x": x, "y": y, "angle": 0.0, "attrs": {"Designator": des, "Footprint": fp, **attrs}}))
+        for pnum, pid, net in pnets:
+            tk += 1
+            lines.append(_rec("PAD_NET", f'["PAD_NET","{cid}","{pnum}","{pid}"]', tk, {"padNet": net}))
+
+    # 1. Low-frequency op-amp input/output SMAs (J_IN -> C1(1uF) -> U_OP.IN+, U_OP.OUT -> R1(20k) -> J_OUT)
+    add("c_jin", "J1", "fp_sma", 150, 900, {"DeviceName": "SMA-KWE", "FootprintName": "SMA-KWE"}, [("1", "s1", "GND"), ("2", "s2", "GND"), ("5", "s5", "$1N1")])
+    add("c_c1", "C1", "fp_2p", 300, 900, {"Value": "1uF", "Supplier Footprint": "0603"}, [("1", "p1", "$1N1"), ("2", "p2", "$1N2")])
+    add("c_uop", "U1", "fp_ic4", 500, 900, {"DeviceName": "TL972IDR", "Value": "TL972IDR", "DeviceTags": ["运算放大器"]}, [("1", "i1", "$1N3"), ("2", "i2", "GND"), ("3", "i3", "$1N2"), ("4", "i4", "5V")])
+    add("c_r1", "R1", "fp_2p", 700, 900, {"Value": "20kΩ", "Supplier Footprint": "0603"}, [("1", "p1", "$1N3"), ("2", "p2", "$1N4")])
+    add("c_jout", "J2", "fp_sma", 900, 900, {"DeviceName": "SMA-KWE", "FootprintName": "SMA-KWE"}, [("1", "s1", "GND"), ("2", "s2", "GND"), ("5", "s5", "$1N4")])
+
+    # 2. True 2.4 GHz RF SMA (J3 -> C2(10pF) -> U2 ERA-3SM+)
+    add("c_jrf", "J3", "fp_sma", 150, 300, {"DeviceName": "SMA-KWE", "FootprintName": "SMA-KWE"}, [("1", "s1", "GND"), ("2", "s2", "GND"), ("5", "s5", "$1N10")])
+    add("c_c2", "C2", "fp_2p", 350, 300, {"Value": "10pF", "Supplier Footprint": "0402"}, [("1", "p1", "$1N10"), ("2", "p2", "$1N11")])
+    add("c_urf", "U2", "fp_ic4", 550, 300, {"DeviceName": "ERA-3SM+", "Value": "ERA-3SM+"}, [("1", "i1", "$1N11"), ("2", "i2", "GND"), ("3", "i3", "$1N12"), ("4", "i4", "GND")])
+
+    # 3. VCO DC Tuning SMA (J4 -> U3 MAX2750 TUNE pin)
+    add("c_jtune", "J4", "fp_sma", 1500, 300, {"DeviceName": "SMA-KWE", "FootprintName": "SMA-KWE"}, [("1", "s1", "GND"), ("2", "s2", "GND"), ("5", "s5", "$1N20")])
+    add("c_uvco", "U3", "fp_ic4", 1800, 300, {"DeviceName": "MAX2750EUA", "Value": "MAX2750EUA"}, [("1", "i1", "5V"), ("2", "i2", "$1N20"), ("3", "i3", "GND"), ("4", "i4", "$1N21")])
+
+    pcb_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    doc = parse_epcb2(pcb_path)
+    doc.component_pin_meta["c_uop"] = {
+        "1": {"name": "OUT1", "net": "$1N3"},
+        "2": {"name": "VCC-", "net": "GND"},
+        "3": {"name": "IN1+", "net": "$1N2"},
+        "4": {"name": "VCC+", "net": "5V"},
+    }
+    doc.component_pin_meta["c_uvco"] = {
+        "1": {"name": "VCC", "net": "5V"},
+        "2": {"name": "TUNE", "net": "$1N20"},
+        "3": {"name": "GND", "net": "GND"},
+        "4": {"name": "OUT", "net": "$1N21"},
+    }
+
+    domains = classify_coax_connector_domains(doc)
+    assert domains["c_jin"]["port_kind"] == "low_freq_analog" and domains["c_jin"]["direction"] == "in"
+    assert domains["c_jout"]["port_kind"] == "low_freq_analog" and domains["c_jout"]["direction"] == "out"
+    assert domains["c_jrf"]["port_kind"] == "rf_high_freq"
+    assert domains["c_jtune"]["port_kind"] == "dc_control"
+
+    # Bring-up checklist differentiates low-freq (no VNA S11!) vs true RF (keeps VNA S11!) vs DC tune
+    chk = generate_bringup_checklist(doc)
+    fc_by_des = {fc["designator"]: fc for fc in chk["stages"]["stage_3_functional_thermal_polarity"]["functional_checkpoints"]}
+    assert "低频模拟" in fc_by_des["J1"]["domain"] and "信号发生器" in fc_by_des["J1"]["check_hint"] and "上电后 VNA" not in fc_by_des["J1"]["check_hint"]
+    assert "低频模拟" in fc_by_des["J2"]["domain"] and "示波器" in fc_by_des["J2"]["check_hint"] and "上电后 VNA" not in fc_by_des["J2"]["check_hint"]
+    assert "射频 SMA" in fc_by_des["J3"]["domain"] and "VNA" in fc_by_des["J3"]["check_hint"]
+    assert "直流调谐" in fc_by_des["J4"]["domain"] and "直流源" in fc_by_des["J4"]["check_hint"]
+
+    # Silkscreen fixer prints SIG IN / SIG OUT / VTUNE instead of RF 50R on non-RF SMAs, while keeping RF 50R on J3
+    silk = apply_interface_polarity_silkscreen(doc, SafeEpcb2Patcher(doc), dry_run=True)
+    lbl_by_des = {it["designator"]: it["text"] for it in silk["labels"]}
+    assert lbl_by_des["J1"] == "SIG IN"
+    assert lbl_by_des["J2"] == "SIG OUT"
+    assert lbl_by_des["J3"] == "RF 50R"
+    assert lbl_by_des["J4"] == "VTUNE"
+
+    # DFM audit also distinguishes analog_coax / dc_coax vs true RF coax
+    dfm_silk = {f.designators[0]: f for f in check_dfm_hand_solder_and_testability(doc) if f.code == "INTERFACE_POLARITY_SILKSCREEN_MISSING"}
+    assert "低频模拟同轴接口" in dfm_silk["J1"].message and "低频模拟同轴接口" in dfm_silk["J2"].message
+    assert "射频同轴接口" in dfm_silk["J3"].message
+    assert "直流调谐/控制同轴接口" in dfm_silk["J4"].message
+
+

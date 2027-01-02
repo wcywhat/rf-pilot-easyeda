@@ -1,9 +1,8 @@
-"""Formal Markdown (.md) and Dark-Theme HTML (.html) Board Audit Report Exporter.
+"""Formal Chinese Markdown (.md) and Dark-Theme HTML (.html) Board Audit Report Exporter.
 
 Writes synchronized engineering audit reports organized into the v4.5 Three-Column
-Engineering Verdict Structure (P0 Confirmed Hard Defects / Physical Feature Intent Check /
-P2 Craft & Proactive Board-Profile Recommendations) for both full `audit_board` payloads
-and standalone `preflight` payloads, reusing dark-mode visual conventions.
+Engineering Verdict Structure (栏一：必改硬伤 / 栏二：物理特征核对 / 栏三：工艺与防呆优化建议)
+for both full `audit_board` payloads and standalone `preflight` payloads.
 """
 
 from __future__ import annotations
@@ -94,11 +93,134 @@ def _as_dict(val: Any) -> dict[str, Any]:
     return dict(val) if isinstance(val, dict) else {}
 
 
+_VERDICT_ZH: dict[str, str] = {
+    "ACTION_REQUIRED": "禁止投板（需整改）",
+    "WARNING": "存在告警",
+    "PASS": "通过",
+    "FAIL": "不通过",
+    "EXEMPT": "豁免",
+    "CRITICAL": "严重",
+    "INFO": "提示",
+    "UNKNOWN": "未知",
+}
+
+_SEVERITY_ZH: dict[str, str] = {
+    "CRITICAL": "严重",
+    "WARNING": "告警",
+    "INFO": "提示",
+    "P0": "P0",
+    "P1": "P1",
+    "P2": "P2",
+    "PASS": "通过",
+    "FAIL": "不通过",
+    "EXEMPT": "豁免",
+}
+
+_CONFIDENCE_ZH: dict[str, str] = {
+    "CONFIRMED": "已确认",
+    "NEEDS_MANUAL_CHECK": "待人工核对",
+    "ESTIMATED": "估算",
+    "HEURISTIC": "启发式",
+}
+
+_PARITY_STATUS_ZH: dict[str, str] = {
+    "matched": "一致 (matched)",
+    "pass": "一致 (PASS)",
+    "mismatch": "不一致 (mismatch)",
+    "no_schematic": "未检测到原理图（仅审 PCB）",
+    "skipped_no_schematic": "已跳过（无原理图）",
+    "unknown": "未知",
+}
+
+_DOMAIN_ZH: dict[str, str] = {
+    "rf": "射频 (RF)",
+    "analog_if": "模拟 / 中频",
+    "power": "电源",
+    "mcu_digital": "MCU / 数字",
+    "high_speed": "高速数字",
+    "mixed": "混合信号",
+    "digital": "数字电路",
+}
+
+_SPEED_PROFILE_ZH: dict[str, str] = {
+    "analog_or_low_speed": "模拟 / 低速信号",
+    "mixed_signal": "混合信号",
+    "high_speed_digital": "高速数字",
+    "rf_microwave": "射频 / 微波",
+}
+
+_CHAIN_CAT_ZH: dict[str, str] = {
+    "rf_high_freq": "高频射频链路",
+    "low_freq_analog": "低频模拟 / 中频链路",
+    "digital_or_other": "数字 / 其他链路",
+}
+
+_RF_STATUS_ZH: dict[str, str] = {
+    "ok": "正常",
+    "non_rf_board": "非射频板（无显式射频链路）",
+    "no_rf_chains": "未发现高频射频链路",
+}
+
+
+def _zh_verdict(val: Any) -> str:
+    s = str(val or "UNKNOWN").strip()
+    return _VERDICT_ZH.get(s.upper(), s)
+
+
+def _zh_sev(val: Any) -> str:
+    s = str(val or "INFO").strip()
+    return _SEVERITY_ZH.get(s.upper(), _zh_verdict(s))
+
+
+def _zh_conf(val: Any) -> str:
+    s = str(val or "CONFIRMED").strip()
+    return _CONFIDENCE_ZH.get(s.upper(), s)
+
+
+def _zh_parity_status(val: Any) -> str:
+    s = str(val or "unknown").strip()
+    return _PARITY_STATUS_ZH.get(s.lower(), s)
+
+
+def _zh_bool(val: Any) -> str:
+    return "是" if bool(val) else "否"
+
+
+def _zh_radar_target(target: str) -> str:
+    t = str(target or "-")
+    for en, zh in (
+        (" connector(s)", " 个接口"),
+        (" pad(s)", " 个焊盘"),
+        (" track(s)", " 条走线"),
+        (" text(s)", " 处丝印文本"),
+    ):
+        t = t.replace(en, zh)
+    return t
+
+
+def _zh_radar_detail(detail: str) -> str:
+    d = str(detail or "")
+    repl = (
+        ("Connector(s) missing port silkscreen labels.", "板边接口缺少端口丝印标识。"),
+        ("unattached pad(s) without parent component.", "个未归属器件的孤立焊盘。"),
+        ("copper track(s)/arc(s) missing net assignment.", "条未分配网络的孤立铜线/圆弧。"),
+        ("silkscreen text(s) outside board outline.", "处超出板框的丝印文本。"),
+        ("Decoupling cap is ", "退耦电容距 "),
+        (" mm from ", " mm，目标引脚 "),
+        ("Cluster of ", "电容簇（共 "),
+        (" caps (", " 颗，容值 "),
+        (") >10 mm from header(s) ", "）距入口排针超过 10 mm："),
+    )
+    for en, zh in repl:
+        d = d.replace(en, zh)
+    return d
+
+
 def _fmt_num(val: Any, suffix: str = "", default: str = "-") -> str:
     if val is None or val == "":
         return default
     if isinstance(val, bool):
-        return "YES" if val else "NO"
+        return "是" if val else "否"
     if isinstance(val, float):
         return f"{val:.2f}{suffix}".rstrip()
     return f"{val}{suffix}"
@@ -313,55 +435,81 @@ def _vitals_rows(sec: dict[str, Any]) -> list[tuple[str, str]]:
     v = sec["vitals"]
     prof = sec["profile"]
     rows: list[tuple[str, str]] = []
-    mapping = (
-        ("Board Dimensions (mm)", "board_size_mm"),
-        ("Copper Layers", "copper_layer_count"),
-        ("Stackup Preset (Source)", "stackup_label"),
-        ("Components (Active / DNP)", "component_summary"),
-        ("Embedded Symbol Pins", "has_embedded_symbol_pins"),
-        ("Nets Checked / Total", "nets_summary"),
-        ("Lines / Arcs / Vias / Pads / Pours", "primitives_summary"),
-        ("LCSC BOM Part Coverage", "lcsc_coverage"),
-    )
-    for label, key in mapping:
-        if key in v and v[key] not in (None, ""):
-            rows.append((label, _fmt_num(v[key])))
+    if v.get("board_size_mm") not in (None, ""):
+        sz = str(v["board_size_mm"])
+        rows.append(("板卡尺寸 (mm)", "未知（无板框）" if sz == "Unknown" else sz))
+    if v.get("copper_layer_count") not in (None, ""):
+        rows.append(("铜层数", f"{v['copper_layer_count']} 层"))
+    if v.get("stackup_label") not in (None, ""):
+        rows.append(("叠层预设（来源）", str(v["stackup_label"])))
+    if "active_components" in v and "total_components" in v:
+        rows.append((
+            "器件数量（贴装 / DNP）",
+            f"{v.get('active_components', 0)} 贴装 / {v.get('dnp_components', 0)} DNP（共 {v.get('total_components', 0)} 颗）",
+        ))
+    elif v.get("component_summary") not in (None, ""):
+        rows.append(("器件数量（贴装 / DNP）", str(v["component_summary"])))
+    if "has_embedded_symbol_pins" in v:
+        rows.append(("内嵌符号引脚元数据", _zh_bool(v["has_embedded_symbol_pins"])))
+    if "total_nets_checked" in v:
+        rows.append(("已检电气网络数", f"{v['total_nets_checked']} 个"))
+    elif v.get("nets_summary") not in (None, ""):
+        rows.append(("已检电气网络数", str(v["nets_summary"]).replace(" checked", " 个")))
+    if v.get("primitives_summary") not in (None, ""):
+        ps = str(v["primitives_summary"])
+        for en, zh in (
+            (" lines", " 导线"),
+            (" arcs", " 圆弧"),
+            (" vias", " 过孔"),
+            (" pads", " 焊盘"),
+            (" pours", " 铺铜"),
+        ):
+            ps = ps.replace(en, zh)
+        rows.append(("PCB 图元统计", ps))
+    if v.get("lcsc_coverage") not in (None, ""):
+        rows.append(("立创 BOM 料号覆盖率", str(v["lcsc_coverage"])))
     if not rows:
-        rows.append(("Total Nets Checked", _fmt_num(v.get("total_nets_checked", 0))))
-        rows.append(("Embedded Symbol Pins", _fmt_num(v.get("has_embedded_symbol_pins", False))))
+        rows.append(("已检电气网络数", f"{v.get('total_nets_checked', 0)} 个"))
+        rows.append(("内嵌符号引脚元数据", _zh_bool(v.get("has_embedded_symbol_pins", False))))
     if prof:
         if prof.get("detected_domains"):
-            rows.append(("Board Engineering Profile", ", ".join(str(x) for x in prof["detected_domains"])))
+            doms = [_DOMAIN_ZH.get(str(x), str(x)) for x in prof["detected_domains"]]
+            rows.append(("板卡工程画像", "、".join(doms)))
         if prof.get("board_speed_profile"):
-            rows.append(("Board Speed Profile", str(prof["board_speed_profile"])))
+            sp = str(prof["board_speed_profile"])
+            rows.append(("板卡速率画像", _SPEED_PROFILE_ZH.get(sp, sp)))
         if prof.get("primary_power_rails"):
             rails_disp = [str(x) for x in prof["primary_power_rails"] if not str(x).startswith("$")][:8]
             if rails_disp:
-                rows.append(("Primary Power Rails", ", ".join(rails_disp)))
+                rows.append(("主电源轨", "、".join(rails_disp)))
         if prof.get("mcu_or_soc_devices"):
-            rows.append(("Primary MCU / SoC", ", ".join(str(x) for x in prof["mcu_or_soc_devices"][:6])))
+            rows.append(("主控 MCU / SoC", "、".join(str(x) for x in prof["mcu_or_soc_devices"][:6])))
     return rows
 
 
 def _parity_rows(parity: dict[str, Any]) -> list[tuple[str, str]]:
     if not parity:
-        return [("Status", "Not evaluated in standalone preflight mode")]
+        return [("核对状态", "独立预检模式未执行原理图一致性核对")]
+    raw_status = str(parity.get("status") or ("PASS" if parity.get("passed", True) else "MISMATCH"))
     rows = [
-        ("Parity Status", str(parity.get("status") or ("PASS" if parity.get("passed", True) else "FAIL"))),
-        ("Source Engine", str(parity.get("source") or "sch_pcb_parity")),
-        ("Checked Components", _fmt_num(parity.get("checked_component_count", parity.get("matched_count", 0)))),
-        ("Checked Pins", _fmt_num(parity.get("checked_pin_count", 0))),
-        ("Named / Anonymous Nets", f"{parity.get('named_net_count', 0)} / {parity.get('anonymous_net_count', 0)}"),
-        ("Mismatches", _fmt_num(parity.get("mismatch_count", len(_as_list(parity.get("mismatches")))))),
+        ("核对状态", _zh_parity_status(raw_status)),
+        ("核对引擎", str(parity.get("source") or "sch_pcb_parity")),
+        ("已核对器件数", _fmt_num(parity.get("checked_component_count", parity.get("matched_count", 0)))),
+        ("已核对引脚数", _fmt_num(parity.get("checked_pin_count", 0))),
+        ("命名网络 / 匿名网络", f"{parity.get('named_net_count', 0)} / {parity.get('anonymous_net_count', 0)}"),
+        ("不一致项数", _fmt_num(parity.get("mismatch_count", len(_as_list(parity.get("mismatches")))))),
     ]
     if parity.get("schematic_source"):
-        rows.append(("Schematic Source", str(parity["schematic_source"])))
+        rows.append(("原理图来源", str(parity["schematic_source"])))
     if parity.get("sch_only"):
-        rows.append(("Schematic-Only Components", ", ".join(_as_list(parity.get("sch_only"))[:12])))
+        rows.append(("仅原理图存在器件", "、".join(_as_list(parity.get("sch_only"))[:12])))
     if parity.get("pcb_only"):
-        rows.append(("PCB-Only Components", ", ".join(_as_list(parity.get("pcb_only"))[:12])))
+        rows.append(("仅 PCB 存在器件", "、".join(_as_list(parity.get("pcb_only"))[:12])))
     if parity.get("note"):
-        rows.append(("Notes", str(parity["note"])))
+        note = str(parity["note"])
+        if note.startswith("No schematic"):
+            note = "未检测到配套原理图文件（.esch2 / .epru / .epro2 SCH_PAGE）。"
+        rows.append(("备注", note))
     return rows
 
 
@@ -403,16 +551,16 @@ def _render_verdict_table_md(rows: list[dict[str, Any]], empty_msg: str) -> list
     if not rows:
         return [f"_{empty_msg}_"]
     out = [
-        "| # | Severity | Code | Designators | Net | Tool Evidence & Detail | Suggested Action |",
+        "| 序号 | 严重等级 | 规则码 | 涉及位号 | 涉及网络 | 证据与详细说明 | 建议操作 |",
         "|---|---|---|---|---|---|---|",
     ]
     for idx, r in enumerate(rows, start=1):
         detail = _md_esc(r["message"])
         if r["evidence"]:
-            detail = f"{detail} (`{_md_esc(r['evidence'])}`)"
+            detail = f"{detail}（`{_md_esc(r['evidence'])}`）"
         fix_txt = f"`{r['fix_hint']}`" if r["fix_hint"] else "-"
         out.append(
-            f"| #{idx} | {r['severity']} ({r['confidence']}) | `{r['code']}` | "
+            f"| #{idx} | {_zh_sev(r['severity'])}（{_zh_conf(r['confidence'])}） | `{r['code']}` | "
             f"{_md_esc(r['designators'])} | `{_md_esc(r['net'])}` | {detail} | {fix_txt} |"
         )
     return out
@@ -427,56 +575,57 @@ def _render_markdown(sec: dict[str, Any], generated_utc: str) -> str:
         tc["col3_proactive"],
     )
     lines: list[str] = [
-        f"# RF-Pilot Hardware Engineering Audit Report — {sec['project_name']}",
+        f"# RF-Pilot 硬件工程审板报告 — {sec['project_name']}",
         "",
-        f"- **Generated (UTC)**: `{generated_utc}`",
-        f"- **Project Path**: `{sec['project_path']}`",
-        f"- **Overall Verdict**: **{sec['verdict']}** (`bringup_ready={sec['bringup_ready']}`)",
-        f"- **Three-Column Summary**: `栏一 必改硬伤(P0)={len(col1)}`, `栏二 物理特征核对={len(col2)}`, `栏三 工艺防呆优化={len(col3_opt)}` + `主动改版建议={len(col3_pro)}`",
-        f"- **Findings Summary**: `{sec['total_findings']}` total (`CRITICAL={sec['critical_count']}`, `CONFIRMED_CRITICAL={sec['confirmed_critical_count']}`, `WARNING={sec['warning_count']}`, `INFO={sec['info_count']}`, `NEEDS_MANUAL_CHECK={sec['needs_manual_check_count']}`)",
+        f"- **生成时间 (UTC)**：`{generated_utc}`",
+        f"- **工程路径**：`{sec['project_path']}`",
+        f"- **综合结论**：**{_zh_verdict(sec['verdict'])}**（具备投板/上电条件：`{_zh_bool(sec['bringup_ready'])}`）",
+        f"- **三栏审板汇总**：`栏一 必改硬伤(P0)={len(col1)}`、`栏二 物理特征核对={len(col2)}`、`栏三 工艺防呆优化={len(col3_opt)}` + `主动改版建议={len(col3_pro)}`",
+        f"- **问题总计**：共 `{sec['total_findings']}` 项（严重 `{sec['critical_count']}` / 已实锤严重 `{sec['confirmed_critical_count']}` / 告警 `{sec['warning_count']}` / 提示 `{sec['info_count']}` / 待人工核对 `{sec['needs_manual_check_count']}`）",
     ]
     if sec["raw_draft_path"]:
-        lines.append(f"- **Track-1 Raw Draft Archive**: `{sec['raw_draft_path']}`")
+        lines.append(f"- **Track-1 原始数据归档**：`{sec['raw_draft_path']}`")
     if sec["elapsed_ms"] is not None:
-        lines.append(f"- **Audit Runtime**: `{sec['elapsed_ms']} ms`")
+        lines.append(f"- **审板耗时**：`{sec['elapsed_ms']} ms`")
 
-    lines.extend(["", "## 1. Physical Vitals & Engineering Profile", "", "| Metric | Value |", "|---|---|"])
+    lines.extend(["", "## 1. 物理体检与工程画像", "", "| 指标 | 数值 |", "|---|---|"])
     for k, v in _vitals_rows(sec):
         lines.append(f"| {k} | {v} |")
 
-    lines.extend(["", "## 2. Schematic <-> PCB Parity", "", "| Check | Result |", "|---|---|"])
+    lines.extend(["", "## 2. 原理图与 PCB 一致性核对", "", "| 核对项 | 结果 |", "|---|---|"])
     for k, v in _parity_rows(sec["parity"]):
         lines.append(f"| {k} | {v} |")
 
     radar_items = _collect_radar_items(sec)
-    lines.extend(["", f"## 3. Raw Anomaly Radar ({len(radar_items)} signals)", ""])
+    lines.extend(["", f"## 3. 原始异常雷达（共 {len(radar_items)} 条信号）", ""])
     if radar_items:
-        lines.extend(["| Severity | Source | Code | Target | Signal |", "|---|---|---|---|---|"])
+        lines.extend(["| 等级 | 来源 | 信号码 | 目标对象 | 异常说明 |", "|---|---|---|---|---|"])
         for it in radar_items[:25]:
             lines.append(
-                f"| {it.get('severity', 'INFO')} | {it.get('source', '-')} | `{it.get('code', '-')}` | {it.get('target', '-')} | {_md_esc(str(it.get('detail', '')))} |"
+                f"| {_zh_sev(it.get('severity', 'INFO'))} | {it.get('source', '-')} | `{it.get('code', '-')}` | "
+                f"{_md_esc(_zh_radar_target(str(it.get('target', '-'))))} | {_md_esc(_zh_radar_detail(str(it.get('detail', ''))))} |"
             )
     else:
-        lines.append("_No raw structural or placement anomalies flagged._")
+        lines.append("_未检测到结构性或布局原始异常信号。_")
 
     lines.extend([
         "",
-        f"## 4. 三栏正式审板结论 — Three-Column Engineering Verdict ({sec['total_findings']} findings)",
+        f"## 4. 三栏正式审板结论（共 {sec['total_findings']} 项）",
         "",
-        f"### 栏一：必改硬伤（P0 Confirmed Hard Defects — {len(col1)} items）",
+        f"### 栏一：必改硬伤（P0 实锤阻断缺陷 — {len(col1)} 项）",
         "",
         *_render_verdict_table_md(col1, "未检出确定性 P0 必改硬伤。"),
         "",
-        f"### 栏二：物理特征核对（请工程师确认是否刻意设计 — {len(col2)} items）",
+        f"### 栏二：物理特征核对（请工程师确认是否刻意设计 — {len(col2)} 项）",
         "",
         *_render_verdict_table_md(col2, "无需人工意图核对的边界物理特征项。"),
         "",
-        f"### 栏三：工艺与防呆优化建议（P2 — {len(col3_opt)} items）+ 贴合板卡画像的主动改版建议（{len(col3_pro)} items）",
+        f"### 栏三：工艺与防呆优化建议（P2 — {len(col3_opt)} 项）+ 贴合板卡画像的主动改版建议（{len(col3_pro)} 项）",
         "",
         *_render_verdict_table_md(col3_opt, "工艺与防呆规则项均已达标。"),
     ])
     if col3_pro:
-        lines.extend(["", "#### 贴合板卡画像的主动改版建议 (`board_engineering_profile` / `plan_board_reshape`)", "", "| Priority | Category | Recommendation | Details | Suggested Op |", "|---|---|---|---|---|"])
+        lines.extend(["", "#### 贴合板卡画像的主动改版建议（`board_engineering_profile` / `plan_board_reshape`）", "", "| 优先级 | 类别 | 优化建议 | 详细说明 | 对应工具操作 |", "|---|---|---|---|---|"])
         for rec in col3_pro:
             lines.append(
                 f"| {rec.get('priority', 'P2')} | {_md_esc(str(rec.get('category', '-')))} | "
@@ -484,57 +633,72 @@ def _render_markdown(sec: dict[str, Any], generated_utc: str) -> str:
             )
 
     pdn = sec["pdn"]
-    lines.extend(["", "## 5. PDN Impedance & Anti-Resonance Summary", ""])
+    lines.extend(["", "## 5. PDN 电源完整性阻抗与反谐振汇总", ""])
     if pdn and not pdn.get("skipped"):
         rails = _as_list(pdn.get("rail_list"))
-        lines.append(f"- **Rails Analyzed**: `{pdn.get('rails_analyzed', len(rails))}` | **Passed**: `{pdn.get('passed', True)}` | **DC-Bias Derating**: `{pdn.get('apply_dc_bias_derating', True)}`")
+        lines.append(
+            f"- **已分析电源轨数**：`{pdn.get('rails_analyzed', len(rails))}` ｜ "
+            f"**总体通过**：`{_zh_bool(pdn.get('passed', True))}` ｜ "
+            f"**计入直流偏压降额**：`{_zh_bool(pdn.get('apply_dc_bias_derating', True))}`"
+        )
         if rails:
-            lines.extend(["", "| Rail | Vdd (V) | Z_target | Max |Z| | Max Freq (MHz) | Peaks | Status |", "|---|---|---|---|---|---|---|"])
+            lines.extend(["", "| 电源轨 | 标称电压 (V) | 目标阻抗 Z_target | 带内最大阻抗 | 峰值频率 (MHz) | 反谐振峰 | 状态 |", "|---|---|---|---|---|---|---|"])
             for r in rails:
                 pks = _as_list(r.get("anti_resonance_peaks"))
-                pk_str = "; ".join(f"{p.get('f_peak_mhz', 0):.3g}MHz ({p.get('z_peak_ohm', 0):.3g}Ω)" for p in pks[:3]) or "None"
-                st = "EXEMPT" if r.get("pdn_digital_cap_exempt") else ("PASS" if r.get("meets_target", True) else "FAIL")
+                pk_str = "；".join(f"{p.get('f_peak_mhz', 0):.3g}MHz ({p.get('z_peak_ohm', 0):.3g}Ω)" for p in pks[:3]) or "无"
+                st = "豁免" if r.get("pdn_digital_cap_exempt") else ("通过" if r.get("meets_target", True) else "不达标")
                 lines.append(f"| `{r.get('power_net', '-')}` | {r.get('vdd_v', '-')} | {r.get('z_target_ohm', '-')}Ω | {r.get('max_z_in_band_ohm', '-')}Ω | {r.get('max_z_freq_mhz', '-')} | {pk_str} | {st} |")
         for pf_item in _as_list(pdn.get("findings"))[:10]:
-            lines.append(f"- **[{pf_item.get('severity', 'INFO')}]** `{pf_item.get('code', '')}` (`{pf_item.get('net_name', '')}`): {pf_item.get('message', '')}")
+            lines.append(f"- **[{_zh_sev(pf_item.get('severity', 'INFO'))}]** `{pf_item.get('code', '')}`（`{pf_item.get('net_name', '')}`）：{pf_item.get('message', '')}")
     else:
-        lines.append("_PDN impedance analysis skipped or not provided._")
+        lines.append("_已跳过或未启用 PDN 电源阻抗分析。_")
 
     thm = sec["thermal"]
-    lines.extend(["", "## 6. Thermal & 3D MCAD Summary", ""])
+    lines.extend(["", "## 6. 热分析与 3D 结构 (MCAD) 汇总", ""])
     if thm and not thm.get("skipped"):
         lines.append(
-            f"- **Peak T_J**: `{thm.get('peak_tj_c', '-')} °C` (`{thm.get('peak_designator', '-') or 'N/A'}`) | **Total P_diss**: `{thm.get('total_power_diss_w', 0)} W` | **Locked Anchors**: `{thm.get('anchor_count', 0)}` | **Max Z (Top/Bot)**: `{thm.get('max_top_z_actual_mm', 0)} / {thm.get('max_bottom_z_actual_mm', 0)} mm`"
+            f"- **最高结温 T_J**：`{thm.get('peak_tj_c', '-')} °C`（`{thm.get('peak_designator', '-') or '无'}`） ｜ "
+            f"**总功耗 P_diss**：`{thm.get('total_power_diss_w', 0)} W` ｜ "
+            f"**结构锚点数**：`{thm.get('anchor_count', 0)}` ｜ "
+            f"**器件最大限高（顶层/底层）**：`{thm.get('max_top_z_actual_mm', 0)} / {thm.get('max_bottom_z_actual_mm', 0)} mm`"
         )
         t_profs = _as_list(thm.get("profiles"))
         if t_profs:
-            lines.extend(["", "| Ref | Part | Topology | Vin -> Vout | P_diss (W) | Theta_JA,eff | T_J (°C) |", "|---|---|---|---|---|---|---|"])
+            lines.extend(["", "| 位号 | 型号 | 拓扑类型 | 输入 → 输出 | 功耗 P_diss (W) | 等效热阻 Theta_JA | 结温 T_J (°C) |", "|---|---|---|---|---|---|---|"])
             for tp in t_profs[:15]:
                 lines.append(f"| `{tp.get('designator', '-')}` | {tp.get('part_name', '-')} | {tp.get('regulator_kind', '-')} | {tp.get('vin_v', '-')}V -> {tp.get('vout_v', '-')}V | {tp.get('p_diss_w', '-')} | {tp.get('theta_ja_eff_c_per_w', '-')} | {tp.get('tj_c', '-')} |")
         for iss in _as_list(thm.get("issues"))[:10]:
-            lines.append(f"- **[{iss.get('severity', 'INFO')}]** `{iss.get('code', '')}`: {iss.get('message', '')}")
+            lines.append(f"- **[{_zh_sev(iss.get('severity', 'INFO'))}]** `{iss.get('code', '')}`：{iss.get('message', '')}")
     else:
-        lines.append("_Thermal & 3D MCAD audit skipped or not provided._")
+        lines.append("_已跳过或未启用热分析与 3D 结构审查。_")
 
     rf = sec["rf"]
-    lines.extend(["", "## 7. RF Chain & Trace Audit Summary", ""])
+    lines.extend(["", "## 7. 射频链路与走线审查汇总", ""])
     if rf and not rf.get("skipped"):
-        lines.append(f"- **RF Board Detected**: `{rf.get('is_rf_board', False)}` | **RF Chains**: `{rf.get('rf_chain_count', 0)}` | **Status**: `{rf.get('status', 'ok')}`")
+        rf_st = str(rf.get("status", "ok"))
+        lines.append(
+            f"- **识别为射频板**：`{_zh_bool(rf.get('is_rf_board', False))}` ｜ "
+            f"**高频射频链路数**：`{rf.get('rf_chain_count', 0)}` ｜ "
+            f"**状态**：`{_RF_STATUS_ZH.get(rf_st, rf_st)}`"
+        )
         for ch in _as_list(rf.get("chains"))[:8]:
-            lines.append(f"- Chain `{ch.get('chain_id', '-')}` ({ch.get('chain_category', '-')}, hops={ch.get('hop_count', 0)}): nets={', '.join(str(n.get('net_name') if isinstance(n, dict) else n) for n in _as_list(ch.get('nets')))}")
+            cat = str(ch.get("chain_category", "-"))
+            nets_txt = "、".join(str(n.get("net_name") if isinstance(n, dict) else n) for n in _as_list(ch.get("nets")))
+            lines.append(f"- 链路 `{ch.get('chain_id', '-')}`（{_CHAIN_CAT_ZH.get(cat, cat)}，跳数={ch.get('hop_count', 0)}）：网络 = {nets_txt}")
     else:
-        lines.append("_RF chain audit skipped or not provided._")
+        lines.append("_已跳过或未启用射频链路审查。_")
 
     lines.append("")
     return "\n".join(lines)
 
 
-def _sev_badge_html(sev: str) -> str:
+def _sev_badge_html(sev: str, *, is_verdict: bool = False) -> str:
     s = str(sev or "INFO").upper()
     cls = "badge-crit" if s in ("CRITICAL", "FAIL", "ACTION_REQUIRED", "P0") else (
         "badge-warn" if s in ("WARNING", "P1") else ("badge-pass" if s in ("PASS", "EXEMPT") else "badge-info")
     )
-    return f'<span class="badge {cls}">{html.escape(s)}</span>'
+    lbl = _zh_verdict(s) if is_verdict else _zh_sev(s)
+    return f'<span class="badge {cls}">{html.escape(lbl)}</span>'
 
 
 def _render_verdict_rows_html(rows: list[dict[str, Any]], empty_msg: str) -> str:
@@ -543,11 +707,11 @@ def _render_verdict_rows_html(rows: list[dict[str, Any]], empty_msg: str) -> str
         return f'<tr><td colspan="7" class="muted">{e(empty_msg)}</td></tr>'
     out: list[str] = []
     for idx, r in enumerate(rows, start=1):
-        ev = f"<div class='ev-note'>Evidence: <code>{e(r['evidence'])}</code></div>" if r["evidence"] else ""
+        ev = f"<div class='ev-note'>数值证据：<code>{e(r['evidence'])}</code></div>" if r["evidence"] else ""
         fix = f"<code>{e(r['fix_hint'])}</code>" if r["fix_hint"] else '<span class="muted">-</span>'
         out.append(
             f"<tr><td><strong>#{idx}</strong></td>"
-            f"<td>{_sev_badge_html(r['severity'])}<div class='ev-note'>{e(r['confidence'])}</div></td>"
+            f"<td>{_sev_badge_html(r['severity'])}<div class='ev-note'>{e(_zh_conf(r['confidence']))}</div></td>"
             f"<td><code>{e(r['code'])}</code></td>"
             f"<td>{e(r['designators'])}</td>"
             f"<td><code>{e(r['net'])}</code></td>"
@@ -571,9 +735,12 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
 
     radar_items = _collect_radar_items(sec)
     radar_rows = "\n".join(
-        f"<tr><td>{_sev_badge_html(str(it.get('severity', 'INFO')))}</td><td>{e(str(it.get('source', '-')))}</td><td><code>{e(str(it.get('code', '-')))}</code></td><td>{e(str(it.get('target', '-')))}</td><td>{e(str(it.get('detail', '')))}</td></tr>"
+        f"<tr><td>{_sev_badge_html(str(it.get('severity', 'INFO')))}</td><td>{e(str(it.get('source', '-')))}</td>"
+        f"<td><code>{e(str(it.get('code', '-')))}</code></td>"
+        f"<td>{e(_zh_radar_target(str(it.get('target', '-'))))}</td>"
+        f"<td>{e(_zh_radar_detail(str(it.get('detail', ''))))}</td></tr>"
         for it in radar_items[:30]
-    ) or '<tr><td colspan="5" class="muted">No raw structural or placement anomalies flagged.</td></tr>'
+    ) or '<tr><td colspan="5" class="muted">未检测到结构性或布局原始异常信号。</td></tr>'
 
     col1_rows = _render_verdict_rows_html(col1, "未检出确定性 P0 必改硬伤。")
     col2_rows = _render_verdict_rows_html(col2, "无需人工意图核对的边界物理特征项。")
@@ -591,10 +758,10 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
     if pdn and not pdn.get("skipped") and _as_list(pdn.get("rail_list")):
         pdn_row_list: list[str] = []
         for r in _as_list(pdn.get("rail_list")):
-            pks_str = "; ".join(
+            pks_str = "；".join(
                 f"{p.get('f_peak_mhz', 0):.3g}MHz ({p.get('z_peak_ohm', 0):.3g}Ω)"
                 for p in _as_list(r.get("anti_resonance_peaks"))[:3]
-            ) or "None"
+            ) or "无"
             st_lbl = "EXEMPT" if r.get("pdn_digital_cap_exempt") else ("PASS" if r.get("meets_target", True) else "FAIL")
             pdn_row_list.append(
                 "<tr>"
@@ -607,44 +774,49 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
                 "</tr>"
             )
         pdn_rows = "\n".join(pdn_row_list)
-        pdn_block = f"<table><thead><tr><th>Rail</th><th>Vdd</th><th>Z_target</th><th>Max |Z| (f)</th><th>Anti-Resonance Peaks</th><th>Status</th></tr></thead><tbody>{pdn_rows}</tbody></table>"
+        pdn_block = f"<table><thead><tr><th>电源轨</th><th>标称电压</th><th>目标阻抗 Z_target</th><th>带内最大阻抗 (频率)</th><th>反谐振峰</th><th>状态</th></tr></thead><tbody>{pdn_rows}</tbody></table>"
     else:
-        pdn_block = '<p class="muted">PDN impedance analysis skipped or no power rails analyzed.</p>'
+        pdn_block = '<p class="muted">已跳过 PDN 电源阻抗分析，或未检出可分析电源轨。</p>'
 
     thm = sec["thermal"]
     if thm and not thm.get("skipped"):
         t_rows = "\n".join(
             f"<tr><td><code>{e(str(tp.get('designator', '-')))}</code></td><td>{e(str(tp.get('part_name', '-')))}</td><td>{e(str(tp.get('regulator_kind', '-')).upper())}</td><td>{e(str(tp.get('vin_v', '-')))}V &rarr; {e(str(tp.get('vout_v', '-')))}V</td><td>{e(str(tp.get('p_diss_w', '-')))} W</td><td>{e(str(tp.get('theta_ja_eff_c_per_w', '-')))} &deg;C/W</td><td><strong>{e(str(tp.get('tj_c', '-')))} &deg;C</strong></td></tr>"
             for tp in _as_list(thm.get("profiles"))[:15]
-        ) or '<tr><td colspan="7" class="muted">No power-dissipating regulators evaluated.</td></tr>'
+        ) or '<tr><td colspan="7" class="muted">未检出需评估功耗的稳压/功率器件。</td></tr>'
         thm_block = (
-            f"<div class='meta'>Peak T_J: <code>{e(str(thm.get('peak_tj_c', '-')))} °C</code> ({e(str(thm.get('peak_designator', '-') or 'N/A'))}) | "
-            f"Total P_diss: <code>{e(str(thm.get('total_power_diss_w', 0)))} W</code> | Anchors: <code>{e(str(thm.get('anchor_count', 0)))}</code> | "
-            f"Max Z (Top/Bot): <code>{e(str(thm.get('max_top_z_actual_mm', 0)))} / {e(str(thm.get('max_bottom_z_actual_mm', 0)))} mm</code></div>"
-            f"<table><thead><tr><th>Ref</th><th>Part</th><th>Topology</th><th>Vin &rarr; Vout</th><th>P_diss</th><th>Theta_JA,eff</th><th>T_J</th></tr></thead><tbody>{t_rows}</tbody></table>"
+            f"<div class='meta'>最高结温 T_J：<code>{e(str(thm.get('peak_tj_c', '-')))} °C</code>（{e(str(thm.get('peak_designator', '-') or '无'))}） ｜ "
+            f"总功耗 P_diss：<code>{e(str(thm.get('total_power_diss_w', 0)))} W</code> ｜ 结构锚点数：<code>{e(str(thm.get('anchor_count', 0)))}</code> ｜ "
+            f"最大器件限高（顶/底）：<code>{e(str(thm.get('max_top_z_actual_mm', 0)))} / {e(str(thm.get('max_bottom_z_actual_mm', 0)))} mm</code></div>"
+            f"<table><thead><tr><th>位号</th><th>型号</th><th>拓扑</th><th>输入 &rarr; 输出</th><th>功耗</th><th>等效热阻 Theta_JA</th><th>结温 T_J</th></tr></thead><tbody>{t_rows}</tbody></table>"
         )
     else:
-        thm_block = '<p class="muted">Thermal &amp; 3D MCAD audit skipped or not provided.</p>'
+        thm_block = '<p class="muted">已跳过或未启用热分析与 3D 结构 (MCAD) 审查。</p>'
 
     rf = sec["rf"]
     if rf and not rf.get("skipped"):
         rf_items = "".join(
-            f"<li><code>{e(str(ch.get('chain_id', '-')))}</code> ({e(str(ch.get('chain_category', '-')))}): {e(', '.join(str(n.get('net_name') if isinstance(n, dict) else n) for n in _as_list(ch.get('nets'))))}</li>"
+            f"<li><code>{e(str(ch.get('chain_id', '-')))}</code>（{e(_CHAIN_CAT_ZH.get(str(ch.get('chain_category', '-')), str(ch.get('chain_category', '-'))))}）：{e('、'.join(str(n.get('net_name') if isinstance(n, dict) else n) for n in _as_list(ch.get('nets'))))}</li>"
             for ch in _as_list(rf.get("chains"))[:8]
-        ) or "<li class='muted'>Non-RF board or no explicit RF signal chains discovered (non-blocking).</li>"
-        rf_block = f"<div class='meta'>RF Board: <code>{rf.get('is_rf_board', False)}</code> | Chains: <code>{rf.get('rf_chain_count', 0)}</code> | Status: <code>{e(str(rf.get('status', 'ok')))}</code></div><ul>{rf_items}</ul>"
+        ) or "<li class='muted'>非射频板或未发现显式射频信号链路（非阻断项）。</li>"
+        rf_st = str(rf.get("status", "ok"))
+        rf_block = (
+            f"<div class='meta'>识别为射频板：<code>{_zh_bool(rf.get('is_rf_board', False))}</code> ｜ "
+            f"高频射频链路数：<code>{rf.get('rf_chain_count', 0)}</code> ｜ "
+            f"状态：<code>{e(_RF_STATUS_ZH.get(rf_st, rf_st))}</code></div><ul>{rf_items}</ul>"
+        )
     else:
-        rf_block = '<p class="muted">RF chain audit skipped or not provided.</p>'
+        rf_block = '<p class="muted">已跳过或未启用射频链路审查。</p>'
 
-    elapsed_txt = f" | Runtime: <code>{sec['elapsed_ms']} ms</code>" if sec["elapsed_ms"] is not None else ""
-    draft_txt = f" | Raw Draft: <code>{e(sec['raw_draft_path'])}</code>" if sec["raw_draft_path"] else ""
+    elapsed_txt = f" ｜ 审板耗时：<code>{sec['elapsed_ms']} ms</code>" if sec["elapsed_ms"] is not None else ""
+    draft_txt = f" ｜ 原始草稿归档：<code>{e(sec['raw_draft_path'])}</code>" if sec["raw_draft_path"] else ""
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"/>
-<title>RF-Pilot Audit Report - {e(sec['project_name'])}</title>
+<title>RF-Pilot 硬件审板报告 — {e(sec['project_name'])}</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif; background: #020617; color: #e2e8f0; margin: 0; padding: 24px; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: #020617; color: #e2e8f0; margin: 0; padding: 24px; }}
   .container {{ max-width: 1240px; margin: 0 auto; }}
   h1 {{ margin: 0 0 6px 0; font-size: 23px; color: #38bdf8; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
   h2 {{ margin: 0 0 10px 0; font-size: 15px; color: #f8fafc; }}
@@ -676,37 +848,37 @@ def _render_html(sec: dict[str, Any], generated_utc: str) -> str:
 </head>
 <body>
 <div class="container">
-  <h1>RF-Pilot Engineering Audit Report — {e(sec['project_name'])} {_sev_badge_html(sec['verdict'])}</h1>
-  <div class="meta">Source: <code>{e(sec['project_path'])}</code> | Generated (UTC): <code>{e(generated_utc)}</code> | Bring-Up Ready: <code>{sec['bringup_ready']}</code>{elapsed_txt}{draft_txt}</div>
+  <h1>RF-Pilot 硬件工程审板报告 — {e(sec['project_name'])} {_sev_badge_html(sec['verdict'], is_verdict=True)}</h1>
+  <div class="meta">工程来源：<code>{e(sec['project_path'])}</code> ｜ 生成时间 (UTC)：<code>{e(generated_utc)}</code> ｜ 具备上电/投板条件：<code>{_zh_bool(sec['bringup_ready'])}</code>{elapsed_txt}{draft_txt}</div>
   <div class="kpis">
     <div class="kpi"><div class="kpi-lbl">栏一：必改硬伤 (P0)</div><div class="kpi-val {'val-bad' if col1 else 'val-ok'}">{len(col1)}</div></div>
     <div class="kpi"><div class="kpi-lbl">栏二：物理特征核对</div><div class="kpi-val {'val-warn' if col2 else 'val-ok'}">{len(col2)}</div></div>
     <div class="kpi"><div class="kpi-lbl">栏三：P2 工艺防呆</div><div class="kpi-val {'val-warn' if col3_opt else 'val-ok'}">{len(col3_opt)}</div></div>
     <div class="kpi"><div class="kpi-lbl">主动板卡画像建议</div><div class="kpi-val">{len(col3_pro)}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Total Findings</div><div class="kpi-val">{sec['total_findings']}</div></div>
+    <div class="kpi"><div class="kpi-lbl">问题总计</div><div class="kpi-val">{sec['total_findings']}</div></div>
   </div>
   <div class="grid2">
-    <div class="card"><h2>1. Physical Vitals &amp; Engineering Profile</h2><table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>{vitals_html}</tbody></table></div>
-    <div class="card"><h2>2. Schematic &harr; PCB Parity</h2><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody>{parity_html}</tbody></table></div>
+    <div class="card"><h2>1. 物理体检与工程画像</h2><table><thead><tr><th>指标</th><th>数值</th></tr></thead><tbody>{vitals_html}</tbody></table></div>
+    <div class="card"><h2>2. 原理图与 PCB 一致性核对</h2><table><thead><tr><th>核对项</th><th>结果</th></tr></thead><tbody>{parity_html}</tbody></table></div>
   </div>
-  <div class="card"><h2>3. Raw Anomaly Radar ({len(radar_items)} signals)</h2><table><thead><tr><th>Severity</th><th>Source</th><th>Code</th><th>Target</th><th>Signal</th></tr></thead><tbody>{radar_rows}</tbody></table></div>
+  <div class="card"><h2>3. 原始异常雷达（共 {len(radar_items)} 条信号）</h2><table><thead><tr><th>等级</th><th>来源</th><th>信号码</th><th>目标对象</th><th>异常说明</th></tr></thead><tbody>{radar_rows}</tbody></table></div>
   <div class="card col-hard">
-    <h2>4A. 栏一：必改硬伤（P0 Confirmed Hard Defects — {len(col1)}）</h2>
-    <table><thead><tr><th>#</th><th>Severity</th><th>Code</th><th>Designators</th><th>Net</th><th>Evidence &amp; Detail</th><th>Suggested Action</th></tr></thead><tbody>{col1_rows}</tbody></table>
+    <h2>4A. 栏一：必改硬伤（P0 实锤阻断缺陷 — {len(col1)} 项）</h2>
+    <table><thead><tr><th>序号</th><th>严重等级</th><th>规则码</th><th>涉及位号</th><th>涉及网络</th><th>证据与详细说明</th><th>建议操作</th></tr></thead><tbody>{col1_rows}</tbody></table>
   </div>
   <div class="card col-intent">
-    <h2>4B. 栏二：物理特征核对（请工程师确认是否刻意设计 — {len(col2)}）</h2>
-    <table><thead><tr><th>#</th><th>Severity</th><th>Code</th><th>Designators</th><th>Net</th><th>Evidence &amp; Detail</th><th>Suggested Action</th></tr></thead><tbody>{col2_rows}</tbody></table>
+    <h2>4B. 栏二：物理特征核对（请工程师确认是否刻意设计 — {len(col2)} 项）</h2>
+    <table><thead><tr><th>序号</th><th>严重等级</th><th>规则码</th><th>涉及位号</th><th>涉及网络</th><th>证据与详细说明</th><th>建议操作</th></tr></thead><tbody>{col2_rows}</tbody></table>
   </div>
   <div class="card col-opt">
-    <h2>4C. 栏三：工艺与防呆优化建议（P2 — {len(col3_opt)}）+ 贴合板卡画像的主动改版建议（{len(col3_pro)}）</h2>
-    <table><thead><tr><th>#</th><th>Severity</th><th>Code</th><th>Designators</th><th>Net</th><th>Evidence &amp; Detail</th><th>Suggested Action</th></tr></thead><tbody>{col3_rows}</tbody></table>
-    <h3>贴合板卡画像的主动改版建议 (board_engineering_profile / plan_board_reshape)</h3>
-    <table><thead><tr><th>Priority</th><th>Category</th><th>Recommendation</th><th>Details</th><th>Suggested Op</th></tr></thead><tbody>{proactive_rows}</tbody></table>
+    <h2>4C. 栏三：工艺与防呆优化建议（P2 — {len(col3_opt)} 项）+ 贴合板卡画像的主动改版建议（{len(col3_pro)} 项）</h2>
+    <table><thead><tr><th>序号</th><th>严重等级</th><th>规则码</th><th>涉及位号</th><th>涉及网络</th><th>证据与详细说明</th><th>建议操作</th></tr></thead><tbody>{col3_rows}</tbody></table>
+    <h3>贴合板卡画像的主动改版建议（board_engineering_profile / plan_board_reshape）</h3>
+    <table><thead><tr><th>优先级</th><th>类别</th><th>优化建议</th><th>详细说明</th><th>对应工具操作</th></tr></thead><tbody>{proactive_rows}</tbody></table>
   </div>
-  <div class="card"><h2>5. PDN Impedance &amp; Anti-Resonance Summary</h2>{pdn_block}</div>
-  <div class="card"><h2>6. Thermal &amp; 3D MCAD Summary</h2>{thm_block}</div>
-  <div class="card"><h2>7. RF Chain &amp; Trace Audit Summary</h2>{rf_block}</div>
+  <div class="card"><h2>5. PDN 电源完整性阻抗与反谐振汇总</h2>{pdn_block}</div>
+  <div class="card"><h2>6. 热分析与 3D 结构 (MCAD) 汇总</h2>{thm_block}</div>
+  <div class="card"><h2>7. 射频链路与走线审查汇总</h2>{rf_block}</div>
 </div>
 </body>
 </html>
