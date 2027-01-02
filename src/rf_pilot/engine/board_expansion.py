@@ -186,7 +186,7 @@ def expand_board_outline_for_fit(
                 patcher._pending_lines.append(patcher._format_record(rtype_o, rid_o, patcher._alloc_ticket(), None))
                 doc.compacted_records.pop((rtype_o, rid_o), None)
 
-    # Expand canonical pours (covering >= 35% of old board area or any GND pour touching old edges)
+    # Expand canonical pours ONLY on single-net non-isolated layers (never blow up zoned/isolated pours!)
     new_bpoly = build_board_outline_polygon(doc)
     pours_expanded: list[str] = []
     if new_bpoly is not None and not new_bpoly.is_empty:
@@ -196,8 +196,22 @@ def expand_board_outline_for_fit(
             inset_poly = new_bpoly
         ring = [(round(float(x), 4), round(float(y), 4)) for x, y in inset_poly.exterior.coords]
         from ..eprj3.geometry import parse_complex_polygon
+        from .pour_cleanup import is_layer_eligible_for_full_board_pour
+        from .power_isolation_audit import find_isolation_boundaries
+
+        old_inset = safe_inset_board_polygon(bpoly, pour_inset)
+        if old_inset is None or old_inset.is_empty:
+            old_inset = bpoly
+        iso_info = find_isolation_boundaries(doc)
+        layer_ok_cache: dict[int, bool] = {}
 
         for pr in list(doc.pours.values()):
+            lid = int(pr.layer_id)
+            if lid not in layer_ok_cache:
+                ok_full, _ = is_layer_eligible_for_full_board_pour(doc, lid, inset_board=old_inset, iso_info=iso_info)
+                layer_ok_cache[lid] = ok_full
+            if not layer_ok_cache[lid]:
+                continue
             pg = parse_complex_polygon(pr.path)
             if pg is None or pg.is_empty or pg.area >= 0.35 * old_area:
                 patcher.reshape_pour(pr, ring, outline_inset_mil=pour_inset)

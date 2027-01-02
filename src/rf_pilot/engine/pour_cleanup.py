@@ -20,6 +20,75 @@ from ..eprj3.parser import PcbDocument, PourPrimitive, SafeEpcb2Patcher, pad_bel
 from .outline_geom import build_board_outline_polygon, safe_inset_board_polygon
 
 
+def is_layer_eligible_for_full_board_pour(
+    doc: PcbDocument,
+    layer_id: int,
+    *,
+    inset_board: Any,
+    iso_info: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Return `(eligible, reason)` indicating whether `layer_id` is a single-net full-board pour layer.
+
+    Intentionally zoned power layers (e.g. multi-net BUS+/SW/PGND/GND partitions, split power/ground
+    planes, disjoint local copper patches) and galvanically isolated boards MUST NOT be flagged by
+    `POUR_COVERAGE_ANOMALY` or auto-expanded to full-board contours by `self_heal`.
+    """
+    from .power_isolation_audit import find_isolation_boundaries
+
+    if inset_board is None or inset_board.is_empty or float(inset_board.area) <= 0.0:
+        return False, "missing_board_outline"
+
+    layer_pours: list[tuple[PourPrimitive, Any]] = []
+    for pr in doc.pours.values():
+        if int(pr.layer_id) != int(layer_id):
+            continue
+        pg = parse_complex_polygon(pr.path)
+        if pg is not None and not pg.is_valid:
+            pg = pg.buffer(0)
+        if pg is not None and not pg.is_empty and float(pg.area) > 0.0:
+            layer_pours.append((pr, pg))
+
+    if not layer_pours:
+        return False, "no_pours_on_layer"
+
+    # 1. Galvanic isolation guard: never demand or synthesize a full-board pour across an isolation barrier.
+    iso = iso_info if iso_info is not None else find_isolation_boundaries(doc)
+    if iso.get("boundaries"):
+        return False, "galvanic_isolation_boundary"
+
+    all_board_gnd_pour_nets = {
+        (pr.net_name or "").strip().upper()
+        for pr in doc.pours.values()
+        if (pr.net_name or "").strip() and is_ground_net_name(pr.net_name)
+    }
+    if iso.get("isolator_cids") and len(all_board_gnd_pour_nets) >= 2:
+        return False, "isolated_multi_ground_domains"
+
+    # 2. Multi-net zoned layer guard (e.g. BUS+/SW/PGND/GND or split 3V3/5V or AGND/DGND on same layer).
+    layer_nets = {(pr.net_name or "").strip().upper() for pr, _ in layer_pours if (pr.net_name or "").strip()}
+    if len(layer_nets) >= 2:
+        return False, f"multi_net_zoned_layer({len(layer_nets)}_nets)"
+
+    # 3. Split-ground board guard: if this layer pours one of multiple ground domains (e.g. PGND on top half,
+    #    GND on bottom half), do not treat it as an incomplete full-board pour.
+    sole_net = next(iter(layer_nets), "")
+    if sole_net and is_ground_net_name(sole_net) and len(all_board_gnd_pour_nets) >= 2:
+        return False, "split_ground_domain_board"
+
+    # 4. Disjoint local copper patch guard: require a single dominant pour (>= 35% of board) rather than
+    #    several separate local islands whose areas only sum over 35%.
+    max_single_area = max(float(pg.area) for _, pg in layer_pours)
+    if max_single_area / max(float(inset_board.area), 1.0) < 0.35:
+        return False, "local_zoned_patches"
+
+    if len(layer_pours) >= 2:
+        merged = unary_union([pg.buffer(10.0) for _, pg in layer_pours])
+        if hasattr(merged, "geoms") and len(list(merged.geoms)) >= 2:
+            return False, "disjoint_zoned_pours"
+
+    return True, "single_net_full_board_candidate"
+
+
 def _tombstone_pour_and_poured(doc: PcbDocument, patcher: SafeEpcb2Patcher, pour_id: str) -> int:
     """Tombstone a redundant POUR record and all POURED caches referencing it."""
     patcher._pending_lines.append(patcher._format_record("POUR", pour_id, patcher._alloc_ticket(), None))
@@ -119,9 +188,22 @@ def deduplicate_and_clip_pours(
                 and not kg.is_empty
                 and float(kg.difference(bpoly.buffer(1.0)).area) > 10.0
             )
-            if clip_ring is not None and (is_oversized or group_had_dedup):
-                # If oversized, reshape to board inset; if group had dedup and keeper is full-board, reshape to full inset
-                patcher.reshape_pour(keeper, clip_ring, outline_inset_mil=outline_inset_mil)
+            if clip_ring is not None and inset_poly is not None and (is_oversized or group_had_dedup):
+                # Preserve local/zoned pour footprints by intersecting with board inset rather than expanding to full board.
+                target_ring = clip_ring
+                if kg is not None and not kg.is_empty:
+                    clipped_geom = kg.intersection(inset_poly)
+                    if not clipped_geom.is_empty:
+                        if hasattr(clipped_geom, "geoms"):
+                            polys = [g for g in clipped_geom.geoms if getattr(g, "geom_type", "") == "Polygon" and not g.is_empty]
+                            clipped_poly = max(polys, key=lambda g: g.area) if polys else None
+                        elif getattr(clipped_geom, "geom_type", "") == "Polygon":
+                            clipped_poly = clipped_geom
+                        else:
+                            clipped_poly = None
+                        if clipped_poly is not None and float(clipped_poly.area) < 0.85 * float(inset_poly.area):
+                            target_ring = [(round(float(x), 4), round(float(y), 4)) for x, y in clipped_poly.exterior.coords]
+                patcher.reshape_pour(keeper, target_ring, outline_inset_mil=outline_inset_mil)
                 clipped_pour_ids.append(keeper.id)
 
     # Also sweep any orphan POURED records whose POUR no longer exists

@@ -1251,6 +1251,8 @@ def verify_and_self_heal_pcb(
                 )
         if "POUR_COVERAGE_ANOMALY" in fixable_codes:
             from .outline_geom import safe_inset_board_polygon
+            from .pour_cleanup import is_layer_eligible_for_full_board_pour
+            from .power_isolation_audit import find_isolation_boundaries
 
             bpoly = _board_bounds_polygon(doc)
             if bpoly is not None and not bpoly.is_empty:
@@ -1259,8 +1261,18 @@ def verify_and_self_heal_pcb(
                     inset_poly = bpoly
                 full_ring = [(round(float(x), 4), round(float(y), 4)) for x, y in inset_poly.exterior.coords]
                 bad_layers = {int((f.get("metrics") or {}).get("layer_id", 0)) for f in pf_findings if f.get("code") == "POUR_COVERAGE_ANOMALY"}
+                iso_info = find_isolation_boundaries(doc)
+                safe_bad_layers: set[int] = set()
+                for blid in sorted(bad_layers):
+                    eligible, skip_reason = is_layer_eligible_for_full_board_pour(
+                        doc, blid, inset_board=inset_poly, iso_info=iso_info
+                    )
+                    if eligible:
+                        safe_bad_layers.add(blid)
+                    else:
+                        _record_warn(f"skipped full-board pour expansion on L{blid}: {skip_reason}")
                 for pr in list(doc.pours.values()):
-                    if pr.layer_id in bad_layers:
+                    if pr.layer_id in safe_bad_layers:
                         try:
                             heal_patcher.reshape_pour(pr, full_ring, outline_inset_mil=18.0)
                             repairs.append(f"expanded L{pr.layer_id} pour {pr.name or pr.id} to full board minus PROHIBIT")

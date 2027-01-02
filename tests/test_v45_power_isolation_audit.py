@@ -657,3 +657,190 @@ def test_p0_3_sch_multi_label_guards_power_gnd_short_and_pcb_split_open(tmp_path
     assert res_open["status"] == "mismatch"
     assert res_open["mismatch_count"] >= 1
     assert any(f["code"] == RULE_SCH_PCB_NETLIST_MISMATCH and f["severity"] == "CRITICAL" for f in res_open["findings"])
+
+
+# ---------------------------------------------------------------------------
+# Deliverable 6: Zoned / Multi-Net & Isolated Power Board Pour Safety Guards
+# ---------------------------------------------------------------------------
+
+def _write_outlined_pcb(tmp_path: Path, name: str, records: list[str], *, w: float = 2000.0, h: float = 1600.0) -> Path:
+    base = [
+        '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"u_pour_guard","client":"t"}|',
+        _rec("LAYER", '["LAYER",1]', 1, {"layerId": 1, "layerType": "TOP", "layerName": "Top", "use": True}),
+        _rec("LAYER", '["LAYER",2]', 2, {"layerId": 2, "layerType": "BOTTOM", "layerName": "Bottom", "use": True}),
+        _rec("LAYER", '["LAYER",15]', 3, {"layerId": 15, "layerType": "SIGNAL", "layerName": "Inner1", "use": True}),
+        _rec("LAYER", '["LAYER",16]', 4, {"layerId": 16, "layerType": "SIGNAL", "layerName": "Inner2", "use": True}),
+        _rec("LAYER", '["LAYER",11]', 5, {"layerId": 11, "layerType": "OUTLINE", "layerName": "BoardOutline", "use": True}),
+        _rec("POLY", "ol_main", 6, {"layerId": 11, "width": 10, "polyType": "BOARD_OUTLINE", "path": ["R", 0, h, w, h, 0, 0]}),
+    ]
+    p = tmp_path / name
+    p.write_text("\n".join(base + records) + "\n", encoding="utf-8")
+    return p
+
+
+def _pour_rec(pid: str, ticket: int, net: str, lid: int, x0: float, y0: float, x1: float, y1: float) -> str:
+    ring = [x0, y0, "L", x1, y0, x1, y1, x0, y1, x0, y0]
+    return _rec("POUR", pid, ticket, {"netName": net, "layerId": lid, "name": pid, "order": 0, "path": [ring]})
+
+
+def test_pour_coverage_anomaly_skips_multi_net_zoned_and_isolated_power_boards(tmp_path: Path) -> None:
+    """Multi-net power layers, galvanically isolated boards, split-ground boards, and disjoint local patches
+    must NOT trigger false-positive POUR_COVERAGE_ANOMALY; truncated single-net non-isolated pours still MUST."""
+    from rf_pilot.engine.pour_cleanup import is_layer_eligible_for_full_board_pour
+    from rf_pilot.engine.preflight import _check_silkscreen_and_pour_layout
+    from rf_pilot.engine.outline_geom import build_board_outline_polygon
+
+    # 1. Multi-net zoned power layer (BUS1+/SW1/PGND/GND summing > 40% of L1, no isolators) -> NO anomaly
+    p_multi = _write_outlined_pcb(tmp_path, "multi_net_power.epcb2", [
+        _pour_rec("p_bus1", 10, "BUS1+", 1, 50, 1100, 600, 1550),
+        _pour_rec("p_sw1", 11, "SW1", 1, 700, 1100, 1250, 1550),
+        _pour_rec("p_pgnd", 12, "PGND", 1, 50, 600, 1250, 1000),
+        _pour_rec("p_gnd", 13, "GND", 1, 50, 50, 1250, 400),
+    ])
+    doc_multi = parse_epcb2(p_multi)
+    codes_multi = {f.code for f in _check_silkscreen_and_pour_layout(doc_multi)}
+    assert "POUR_COVERAGE_ANOMALY" not in codes_multi
+    bpoly = build_board_outline_polygon(doc_multi)
+    ok_m, reason_m = is_layer_eligible_for_full_board_pour(doc_multi, 1, inset_board=bpoly.buffer(-22.0))
+    assert ok_m is False and "multi_net_zoned_layer" in reason_m
+
+    # 2. Galvanically isolated board (UCC21520 bridging GND & PGND) with ONLY PGND poured on top 55% of L1 -> NO anomaly
+    p_iso = _write_outlined_pcb(tmp_path, "isolated_single_net_l1.epcb2", [
+        _rec("COMPONENT", "u1", 10, {"layerId": 1, "x": 1000, "y": 700, "angle": 0, "attrs": {"Designator": "U1", "DeviceName": "UCC21520DWR"}}),
+        _rec("PAD", "u1e1", 11, {"netName": "GND", "layerId": 1, "num": "4", "centerX": 950, "centerY": 650, "hole": {"holeType": "ROUND", "width": 0, "height": 0}, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+        _rec("PAD", "u1e2", 12, {"netName": "PGND", "layerId": 1, "num": "9", "centerX": 1050, "centerY": 750, "hole": {"holeType": "ROUND", "width": 0, "height": 0}, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+        _pour_rec("p_pgnd_top", 13, "PGND", 1, 30, 720, 1970, 1570),
+    ])
+    doc_iso = parse_epcb2(p_iso)
+    codes_iso = {f.code for f in _check_silkscreen_and_pour_layout(doc_iso)}
+    assert "POUR_COVERAGE_ANOMALY" not in codes_iso
+    ok_i, reason_i = is_layer_eligible_for_full_board_pour(doc_iso, 1, inset_board=bpoly.buffer(-22.0))
+    assert ok_i is False and reason_i == "galvanic_isolation_boundary"
+
+    # 3. Disjoint local patches on same net (3 separate PGND patches x 15% = 45% total) -> NO anomaly
+    p_patch = _write_outlined_pcb(tmp_path, "disjoint_patches.epcb2", [
+        _pour_rec("p1", 10, "PGND", 1, 50, 50, 550, 950),
+        _pour_rec("p2", 11, "PGND", 1, 750, 50, 1250, 950),
+        _pour_rec("p3", 12, "PGND", 1, 1450, 50, 1950, 950),
+    ])
+    doc_patch = parse_epcb2(p_patch)
+    assert "POUR_COVERAGE_ANOMALY" not in {f.code for f in _check_silkscreen_and_pour_layout(doc_patch)}
+
+    # 4. Split-ground board without isolator (AGND on L1 left half, DGND on L2 right half) -> NO anomaly
+    p_split = _write_outlined_pcb(tmp_path, "split_agnd_dgnd.epcb2", [
+        _pour_rec("p_agnd", 10, "AGND", 1, 30, 30, 980, 1570),
+        _pour_rec("p_dgnd", 11, "DGND", 2, 1020, 30, 1970, 1570),
+    ])
+    doc_split = parse_epcb2(p_split)
+    assert "POUR_COVERAGE_ANOMALY" not in {f.code for f in _check_silkscreen_and_pour_layout(doc_split)}
+
+    # 5. Control: normal single-net truncated GND pour (55% of non-isolated board) -> MUST still trigger!
+    p_trunc = _write_outlined_pcb(tmp_path, "truncated_gnd.epcb2", [
+        _pour_rec("p_gnd_trunc", 10, "GND", 1, 30, 30, 1970, 880),
+    ])
+    doc_trunc = parse_epcb2(p_trunc)
+    assert "POUR_COVERAGE_ANOMALY" in {f.code for f in _check_silkscreen_and_pour_layout(doc_trunc)}
+
+
+def test_deduplicate_and_expand_preserve_zoned_and_isolated_pours(tmp_path: Path) -> None:
+    """`deduplicate_and_clip_pours` must trim only overhang on local zoned pours (never expand to full board),
+    and `expand_board_outline_for_fit` must NOT expand pours on isolated/multi-net layers."""
+    from rf_pilot.engine.board_expansion import expand_board_outline_for_fit
+    from rf_pilot.engine.pour_cleanup import deduplicate_and_clip_pours
+    from rf_pilot.eprj3.geometry import parse_complex_polygon
+    from rf_pilot.eprj3.parser import SafeEpcb2Patcher
+
+    # 1. Local BUS1+ pour overhanging board top edge by 50 mil (only ~12% of board) -> clipped to <= 15% of board, NOT 100%!
+    p_clip = _write_outlined_pcb(tmp_path, "clip_local_pour.epcb2", [
+        _pour_rec("p_bus1_over", 10, "BUS1+", 1, 100, 1200, 900, 1650),
+    ])
+    doc_clip = parse_epcb2(p_clip)
+    patcher_clip = SafeEpcb2Patcher(doc_clip)
+    res_clip = deduplicate_and_clip_pours(doc_clip, patcher_clip, outline_inset_mil=18.0)
+    assert "p_bus1_over" in res_clip["clipped_pour_ids"]
+    out_clip = parse_epcb2(patcher_clip.write_to_project(tmp_path / "clip_out"))
+    pg_after = parse_complex_polygon(out_clip.pours["p_bus1_over"].path)
+    assert pg_after is not None
+    # Original width=800, clipped height=1582-1200=382 -> ~305k mil^2 (~9.5% of 3.2M mil^2 board), NEVER full board!
+    assert pg_after.area < 400000.0
+    assert pg_after.bounds[3] <= 1585.0
+
+    # 2. Isolated board with L16 split (PGND 55% + GND 30% + 150 mil moat): board outline expansion must NOT touch L16 pours!
+    p_exp = _write_outlined_pcb(tmp_path, "isolated_expand.epcb2", [
+        _rec("COMPONENT", "u1", 10, {"layerId": 1, "x": 1000, "y": 650, "angle": 0, "attrs": {"Designator": "U1", "DeviceName": "UCC21520DWR"}}),
+        _rec("PAD", "u1e1", 11, {"netName": "GND", "layerId": 1, "num": "4", "centerX": 950, "centerY": 600, "hole": {"holeType": "ROUND", "width": 0, "height": 0}, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+        _rec("PAD", "u1e2", 12, {"netName": "PGND", "layerId": 1, "num": "9", "centerX": 1050, "centerY": 700, "hole": {"holeType": "ROUND", "width": 0, "height": 0}, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+        _pour_rec("p_gnd_lo", 13, "GND", 16, 30, 30, 1970, 550),
+        _pour_rec("p_pgnd_hi", 14, "PGND", 16, 30, 750, 1970, 1570),
+    ])
+    doc_exp = parse_epcb2(p_exp)
+    patcher_exp = SafeEpcb2Patcher(doc_exp)
+    exp_res = expand_board_outline_for_fit(doc_exp, patcher_exp, required_margin_mil=200.0)
+    assert exp_res["expanded"] is True
+    assert exp_res["pours_expanded"] == []
+
+
+def test_self_heal_pour_guard_blocks_isolated_zoned_and_heals_truncated_gnd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defense-in-depth: `verify_and_self_heal_pcb(auto_heal_pour=True)` must refuse to expand pours on
+    isolated/multi-net layers even if a synthetic POUR_COVERAGE_ANOMALY is injected, while still repairing
+    a legitimate single-net truncated GND pour on a non-isolated board."""
+    import rf_pilot.engine.self_heal as sh_mod
+    from rf_pilot.engine.preflight import PreflightFinding, PreflightReport
+    from rf_pilot.eprj3.geometry import parse_complex_polygon
+
+    # 1. Isolated + multi-net zoned board with synthetic injected POUR_COVERAGE_ANOMALY -> pours stay untouched!
+    iso_dir = tmp_path / "iso_heal_proj"
+    iso_dir.mkdir()
+    p_iso = _write_outlined_pcb(iso_dir, "PCB1.epcb2", [
+        _rec("COMPONENT", "u1", 10, {"layerId": 1, "x": 1000, "y": 700, "angle": 0, "attrs": {"Designator": "U1", "DeviceName": "UCC21520DWR"}}),
+        _rec("PAD", "u1e1", 11, {"netName": "GND", "layerId": 1, "num": "4", "centerX": 950, "centerY": 650, "hole": {"holeType": "ROUND", "width": 0, "height": 0}, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+        _rec("PAD", "u1e2", 12, {"netName": "PGND", "layerId": 1, "num": "9", "centerX": 1050, "centerY": 750, "hole": {"holeType": "ROUND", "width": 0, "height": 0}, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+        _pour_rec("p_bus1", 13, "BUS1+", 1, 50, 1100, 600, 1550),
+        _pour_rec("p_pgnd", 14, "PGND", 1, 50, 750, 1250, 1050),
+        _pour_rec("p_gnd", 15, "GND", 1, 50, 50, 1250, 550),
+    ])
+    before_areas = {
+        pid: parse_complex_polygon(pr.path).area for pid, pr in parse_epcb2(p_iso).pours.items()
+    }
+
+    real_run_pf = sh_mod.run_preflight_audit
+
+    def _inject_pour_anom(d: Any) -> PreflightReport:
+        rep = real_run_pf(d)
+        rep.findings.append(
+            PreflightFinding(
+                code="POUR_COVERAGE_ANOMALY",
+                severity="WARNING",
+                confidence="CONFIRMED",
+                category="layout_silkscreen",
+                message="synthetic injected pour anomaly",
+                metrics={"layer_id": 1},
+            )
+        )
+        return rep
+
+    monkeypatch.setattr(sh_mod, "run_preflight_audit", _inject_pour_anom)
+    res_iso = sh_mod.verify_and_self_heal_pcb(
+        iso_dir, validate_erc_drc=False, max_rounds=2, auto_heal_pour=True, auto_heal_silkscreen=False, auto_heal_edge_vias=False
+    )
+    assert any("skipped full-board pour expansion on L1" in w for w in res_iso.get("audit_warnings", []))
+    after_areas = {
+        pid: parse_complex_polygon(pr.path).area for pid, pr in parse_epcb2(p_iso).pours.items()
+    }
+    assert after_areas == pytest.approx(before_areas, rel=1e-4)
+
+    # 2. Normal non-isolated single-net truncated GND board -> self-heal STILL expands L1 GND pour cleanly!
+    monkeypatch.setattr(sh_mod, "run_preflight_audit", real_run_pf)
+    ok_dir = tmp_path / "trunc_heal_proj"
+    ok_dir.mkdir()
+    p_trunc = _write_outlined_pcb(ok_dir, "PCB1.epcb2", [
+        _pour_rec("p_gnd_trunc", 10, "GND", 1, 30, 30, 1970, 880),
+    ])
+    before_trunc_area = parse_complex_polygon(parse_epcb2(p_trunc).pours["p_gnd_trunc"].path).area
+    sh_mod.verify_and_self_heal_pcb(
+        ok_dir, validate_erc_drc=False, max_rounds=2, auto_heal_pour=True, auto_heal_silkscreen=False, auto_heal_edge_vias=False
+    )
+    after_trunc_area = parse_complex_polygon(parse_epcb2(p_trunc).pours["p_gnd_trunc"].path).area
+    assert after_trunc_area > before_trunc_area * 1.5

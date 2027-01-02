@@ -1580,14 +1580,23 @@ def _check_silkscreen_and_pour_layout(
     if board_poly is not None and not board_poly.is_empty and board_poly.area > 200000.0 and doc.pours:
         inset_board = board_poly.buffer(-22.0)
         if not inset_board.is_empty and inset_board.area > 100000.0:
+            from .pour_cleanup import is_layer_eligible_for_full_board_pour
+            from .power_isolation_audit import find_isolation_boundaries
+
+            iso_info = find_isolation_boundaries(doc)
             pours_by_layer: dict[int, list[Any]] = {}
             for pr in doc.pours.values():
-                if pr.layer_id in (1, 2, 15, 17):
+                if pr.layer_id in (1, 2, 15, 16, 17):
                     pg = parse_complex_polygon(pr.path)
                     if pg is not None and not pg.is_empty:
                         pours_by_layer.setdefault(pr.layer_id, []).append(pg)
 
             for lid, pgeoms in sorted(pours_by_layer.items()):
+                eligible, _skip_reason = is_layer_eligible_for_full_board_pour(
+                    doc, lid, inset_board=inset_board, iso_info=iso_info
+                )
+                if not eligible:
+                    continue
                 declared_u = unary_union(pgeoms)
                 if declared_u.area / max(inset_board.area, 1.0) < 0.35:
                     continue
