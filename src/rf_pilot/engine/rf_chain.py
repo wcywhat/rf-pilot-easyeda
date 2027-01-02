@@ -73,6 +73,9 @@ RF_TRANSCEIVER_KEYWORDS = (
     "NEO-M",
     "ERA-",
     "MAX275",
+    "MAX268",
+    "ADL55",
+    "AD835",
     "ADE-",
     "ADF4",
     "HMC",
@@ -112,6 +115,14 @@ LOW_FREQ_ANALOG_KEYWORDS = (
     "BUF6",
     "ADS11",
     "INA2",
+    "HGV60",
+    "TLV90",
+    "TLV23",
+    "MCP60",
+    "SGM8",
+    "GS85",
+    "STM32",
+    "GD32",
     "CH340",
     "AMS1117",
 )
@@ -454,6 +465,9 @@ _DC_BIAS_PIN_NAMES = frozenset(
         "VCC",
         "VCC1",
         "VCC2",
+        "VCC+",
+        "V+",
+        "VPOS",
         "VDD",
         "VDD1",
         "VDD2",
@@ -471,6 +485,17 @@ _DC_BIAS_PIN_NAMES = frozenset(
         "5V",
         "3V3",
         "3.3V",
+        "SHDN",
+        "EN",
+        "ENABLE",
+        "CE",
+        "CS",
+        "RST",
+        "NRST",
+        "BYP",
+        "TUNE",
+        "VTUNE",
+        "VCTRL",
     }
 )
 
@@ -547,8 +572,9 @@ def is_bias_feed_passive_branch(
         for pnum in matched_pins:
             info = pmeta.get(pnum, {})
             pname = str(info.get("name") or "").strip().upper()
+            pname_norm = pname.rstrip("#*~/").strip()
             ptype = str(info.get("type") or "").strip().upper()
-            if ptype == "POWER" or pname in _DC_BIAS_PIN_NAMES:
+            if ptype == "POWER" or pname in _DC_BIAS_PIN_NAMES or pname_norm in _DC_BIAS_PIN_NAMES:
                 continue
             all_power_bias = False
             break
@@ -648,7 +674,7 @@ def is_bias_feed_passive_branch(
 def _build_comp_net_maps(doc: PcbDocument) -> tuple[dict[str, dict[str, str]], dict[str, set[str]]]:
     """Return (comp_id -> {pin: net}, net -> set(comp_id))."""
     comp_pins: dict[str, dict[str, str]] = {
-        cid: dict(pmap) for cid, pmap in doc.component_pin_nets.items()
+        cid: dict(pmap) for cid, pmap in doc.component_pin_nets.items() if cid in doc.components
     }
     # Fallback for synthetic .epcb2 files that only have top-level PAD records near COMPONENTs
     if not comp_pins and doc.components and doc.pads:
@@ -689,6 +715,47 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
     transceiver_ids = {
         cid for cid, c in doc.components.items() if _is_rf_transceiver(c, dev_names[cid])
     }
+
+    _PURE_PWR_PIN_NAMES = frozenset({
+        "VCC", "VCC1", "VCC2", "VCC+", "V+", "VPOS", "VDD", "VDD1", "VDD2",
+        "AVCC", "AVDD", "DVDD", "VDDA", "PVDD", "VBAT", "VBUS", "VIN",
+    })
+
+    def _is_power_net_by_pins(net_name: str) -> bool:
+        if _is_power_net(net_name):
+            return True
+        nu = (net_name or "").strip().upper()
+        if not nu:
+            return False
+        has_pwr_pin = False
+        for oc in net_to_comps.get(net_name, ()):
+            if oc in connector_id_set or oc not in doc.components:
+                continue
+            pmeta = doc.component_pin_meta.get(oc, {})
+            for pnum, pnet in comp_pins.get(oc, {}).items():
+                if (pnet or "").strip().upper() != nu:
+                    continue
+                info = pmeta.get(pnum, {})
+                pn = str(info.get("name") or "").strip().upper().rstrip("#*~/")
+                pt = str(info.get("type") or "").strip().upper()
+                if pt == "POWER" or pn in _PURE_PWR_PIN_NAMES:
+                    has_pwr_pin = True
+                elif pn and any(k in pn for k in ("RFIN", "RFOUT", "RF_IN", "RF_OUT", "ANT", "LO")):
+                    return False
+        return has_pwr_pin
+
+    def _has_opamp_pin_signature(ic_cid: str) -> bool:
+        pnames = {
+            str(info.get("name") or "").strip().upper()
+            for info in doc.component_pin_meta.get(ic_cid, {}).values()
+            if info.get("name")
+        }
+        if not pnames:
+            return False
+        has_inp = any(p in {"+IN", "IN+", "IN1+", "+IN1", "INP", "NONINV"} for p in pnames)
+        has_inm = any(p in {"-IN", "IN-", "IN1-", "-IN1", "INN", "INV"} for p in pnames)
+        has_out = any(p in {"OUT", "VOUT", "OUT1", "VOUT1"} for p in pnames)
+        return has_inp and has_inm and has_out
 
     chains: list[RfChain] = []
     visited_global_nets: set[str] = set()
@@ -760,7 +827,7 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
                                 roles=roles,
                                 seen_rf_nets=seen_nets,
                             )
-                            if is_bias:
+                            if is_bias or _is_power_net_by_pins(other_sig[0]):
                                 bias_feed_comps[cid] = _make_comp_info(cid, "bias_feed_passive")
                                 continue
                         series_comps[cid] = _make_comp_info(cid, "series_passive")
@@ -794,26 +861,47 @@ def discover_rf_chains(doc: PcbDocument, max_hops: int = 6) -> dict[str, Any]:
         ep_names = [ep.device_name for ep in endpoint_comps.values()] or ["(unknown IC)"]
         ep_upper = " ".join(ep_names).upper()
         has_rf_ep = any(kw in ep_upper for kw in RF_TRANSCEIVER_KEYWORDS)
-        has_lf_ep = any(kw in ep_upper for kw in LOW_FREQ_ANALOG_KEYWORDS)
+        has_lf_ep = any(kw in ep_upper for kw in LOW_FREQ_ANALOG_KEYWORDS) or any(
+            _has_opamp_pin_signature(ep_cid) for ep_cid in endpoint_comps
+        )
 
         # Check schematic SYMBOL pin names on endpoint ICs: e.g. MAX2750 pin #2 'TUNE' connected to SMA is a DC tuning voltage input, NOT a 50Ω RF carrier port!
         dc_tune_pin_only = False
+        if_baseband_only = False
         chain_net_set = set(chain_nets_order)
         ep_pin_names: list[str] = []
         for ep_cid in endpoint_comps:
             pmeta = doc.component_pin_meta.get(ep_cid, {})
             for pinfo in pmeta.values():
                 if pinfo.get("net") in chain_net_set and pinfo.get("name"):
-                    ep_pin_names.append(str(pinfo["name"]).strip().upper())
+                    ep_pin_names.append(str(pinfo["name"]).strip().upper().rstrip("#*~/"))
         if ep_pin_names and all(
             pn in {"TUNE", "VTUNE", "VCTRL", "VCONT", "BYP", "SHDN", "EN", "CE", "LE", "CLK", "DATA", "SCLK", "SDATA", "MUXOUT", "LD", "VREF"}
             for pn in ep_pin_names
         ):
             dc_tune_pin_only = True
+        elif ep_pin_names and all(pn in {"IFOUT", "IF_OUT", "IF", "BB", "BASEBAND"} for pn in ep_pin_names):
+            from .rlc_audit import parse_capacitance_farad, parse_inductance_henry
+
+            has_lf_if_c = any(
+                (parse_capacitance_farad(doc.components[sc_id]) or 0.0) >= 47e-9
+                for sc_id in series_comps
+                if sc_id in doc.components
+            )
+            has_lf_if_l = any(
+                (parse_inductance_henry(doc.components[bc_id]) or 0.0) >= 200e-9
+                for bc_id in bias_feed_comps
+                if bc_id in doc.components
+            )
+            if has_lf_if_c or has_lf_if_l:
+                if_baseband_only = True
 
         if dc_tune_pin_only:
             category = "low_freq_analog"
             cat_tag = f"[直流调谐/控制端口 ({','.join(ep_pin_names)})：非 50Ω 射频载波链路] "
+        elif if_baseband_only:
+            category = "low_freq_analog"
+            cat_tag = f"[低频中频/基带输出端口 ({','.join(ep_pin_names)})：非 GHz 射频载波链路] "
         elif (has_lf_ep and not has_rf_ep) or len(series_comps) >= 6:
             category = "low_freq_analog"
             cat_tag = "[低频模拟/混合链路：无需强套 GHz 50Ω 规则] "

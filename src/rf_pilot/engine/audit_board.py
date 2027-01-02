@@ -16,11 +16,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from rf_pilot.eprj3.parser import MIL_TO_MM, PcbDocument, find_epcb2_files, parse_epcb2
+from rf_pilot.eprj3.parser import MIL_TO_MM, PcbDocument, ProjectBoardInfo, find_epcb2_files, list_boards_in_project, parse_epcb2
 from rf_pilot.eprj3.sch_parser import find_esch2_files, parse_esch2
 from rf_pilot.physics.stackups import resolve_stackup_with_source
 from .analyzer import analyze_rf_pcb
 from .audit_report_export import _normalize_report_stem, export_audit_reports
+from .multiboard_report import export_multiboard_summary_reports
 from .pdn_impedance import analyze_pdn_impedance
 from .preflight import run_preflight_audit
 from .reshape_recommendations import build_proactive_audit_recommendations
@@ -375,9 +376,14 @@ def _archive_raw_track1_draft(
         return ""
 
 
-def audit_board(
+def _audit_single_board(
     project_path: str | Path,
+    pcb_path: Path,
+    sch_root: Path,
     *,
+    board_uuid: str | None = None,
+    board_name: str | None = None,
+    board_info: ProjectBoardInfo | None = None,
     report_output_path: str | Path | None = None,
     stackup_name: str | None = None,
     include_pdn: bool = True,
@@ -388,17 +394,22 @@ def audit_board(
     compact: bool = True,
     archive_raw_draft: bool = True,
 ) -> dict[str, Any]:
-    """Run unified single-call board audit and optionally export `.md` + `.html` reports."""
+    """Run unified single-board audit on one isolated `PcbDocument` and optionally export `.md` + `.html`."""
     t_total0 = time.perf_counter()
     stage_ms: dict[str, float] = {}
 
     t0 = time.perf_counter()
-    pcb_path, sch_root = _resolve_project_targets(project_path)
-    doc = parse_epcb2(pcb_path)
+    doc = parse_epcb2(
+        pcb_path,
+        board_uuid=board_info.pcb_uuid if board_info is not None else board_uuid,
+        board_name=None if board_info is not None else board_name,
+    )
     stage_ms["parse_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t0 = time.perf_counter()
     pf_dict = run_preflight_audit(doc).to_dict()
+    if board_info is not None:
+        pf_dict["project_name"] = board_info.display_name
     stage_ms["preflight_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t0 = time.perf_counter()
@@ -458,6 +469,8 @@ def audit_board(
     stage_ms["rf_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     vitals = _compute_physical_vitals(doc, pf_dict, stackup_name=stackup_name)
+    if board_info is not None:
+        vitals["project_name"] = board_info.display_name
     if isinstance(review_packet.get("board_physical_vitals"), dict):
         vitals["board_physical_vitals"] = review_packet["board_physical_vitals"]
     if pdn_summary.get("board_speed_profile"):
@@ -480,6 +493,12 @@ def audit_board(
         "project_name": vitals["project_name"],
         "project_path": str(project_path),
         "source_epcb2": str(pcb_path),
+        "board_uuid": doc.board_uuid or (board_info.board_uuid if board_info else ""),
+        "pcb_uuid": doc.doc_uuid or (board_info.pcb_uuid if board_info else ""),
+        "board_display_name": board_info.display_name if board_info else (doc.pcb_title or vitals["project_name"]),
+        "board_slug": board_info.safe_slug if board_info else "",
+        "line_count": len(doc.lines),
+        "via_count": len(doc.vias),
         "elapsed_ms": elapsed_ms,
         "stage_timing_ms": stage_ms,
         "summary": {
@@ -524,3 +543,112 @@ def audit_board(
             report_paths["raw_draft_path"] = str(payload["raw_draft_path"])
         payload["report_paths"] = report_paths
     return payload
+
+
+def audit_board(
+    project_path: str | Path,
+    *,
+    report_output_path: str | Path | None = None,
+    stackup_name: str | None = None,
+    include_pdn: bool = True,
+    include_thermal: bool = True,
+    include_rf: bool = True,
+    include_supply_chain: bool = True,
+    mcad_constraints: dict[str, Any] | str | Path | None = None,
+    compact: bool = True,
+    archive_raw_draft: bool = True,
+    board_uuid: str | None = None,
+    board_name: str | None = None,
+    audit_all_boards: bool = True,
+) -> dict[str, Any]:
+    """Run unified single-call board audit and optionally export `.md` + `.html` reports.
+
+    Automatically detects multi-board `.epro2`/`.epru` archives containing >= 2 non-empty `PCB`
+    documents: unless `board_uuid`/`board_name` is specified (or `audit_all_boards=False`),
+    audits every non-empty board in isolation and exports per-board reports plus a master index.
+    """
+    pcb_path, sch_root = _resolve_project_targets(project_path)
+    if board_uuid is None and board_name is None and audit_all_boards:
+        all_boards = list_boards_in_project(pcb_path)
+        non_empty = [b for b in all_boards if not b.is_empty]
+        if len(non_empty) >= 2:
+            t_multi0 = time.perf_counter()
+            skipped = [b.to_dict() for b in all_boards if b.is_empty]
+            stem = _normalize_report_stem(report_output_path) if report_output_path else None
+            board_results: list[dict[str, Any]] = []
+            for b in non_empty:
+                sub_rep = (stem.parent / b.safe_slug / f"audit_{b.safe_slug}") if stem is not None else None
+                res_b = _audit_single_board(
+                    project_path,
+                    pcb_path,
+                    sch_root,
+                    board_info=b,
+                    report_output_path=sub_rep,
+                    stackup_name=stackup_name,
+                    include_pdn=include_pdn,
+                    include_thermal=include_thermal,
+                    include_rf=include_rf,
+                    include_supply_chain=include_supply_chain,
+                    mcad_constraints=mcad_constraints,
+                    compact=compact,
+                    archive_raw_draft=archive_raw_draft,
+                )
+                board_results.append(res_b)
+
+            total_ms = round((time.perf_counter() - t_multi0) * 1000.0, 2)
+            crit_tot = sum(int((r.get("summary") or {}).get("critical_count", 0)) for r in board_results)
+            conf_tot = sum(int((r.get("summary") or {}).get("confirmed_critical_count", 0)) for r in board_results)
+            warn_tot = sum(int((r.get("summary") or {}).get("warning_count", 0)) for r in board_results)
+            info_tot = sum(int((r.get("summary") or {}).get("info_count", 0)) for r in board_results)
+            find_tot = sum(int((r.get("summary") or {}).get("total_findings", 0)) for r in board_results)
+            verdict_all = "ACTION_REQUIRED" if (conf_tot > 0 or crit_tot > 0 or any((r.get("summary") or {}).get("verdict") == "ACTION_REQUIRED" for r in board_results)) else (
+                "WARNING" if (warn_tot > 0 or any((r.get("summary") or {}).get("verdict") == "WARNING" for r in board_results)) else "PASS"
+            )
+            multi_payload: dict[str, Any] = {
+                "ok": True,
+                "multi_board": True,
+                "project_name": Path(project_path).stem if Path(project_path).is_file() else Path(project_path).name,
+                "project_path": str(project_path),
+                "source_epcb2": str(pcb_path),
+                "board_count": len(board_results),
+                "skipped_empty_board_count": len(skipped),
+                "elapsed_ms": total_ms,
+                "per_board_elapsed_ms": {
+                    str(r.get("board_display_name") or r.get("project_name")): r.get("elapsed_ms")
+                    for r in board_results
+                },
+                "summary": {
+                    "verdict": verdict_all,
+                    "bringup_ready": all(bool((r.get("summary") or {}).get("bringup_ready", False)) for r in board_results),
+                    "critical_count": crit_tot,
+                    "confirmed_critical_count": conf_tot,
+                    "warning_count": warn_tot,
+                    "info_count": info_tot,
+                    "total_findings": find_tot,
+                    "boards_audited": len(board_results),
+                    "boards_skipped_empty": len(skipped),
+                },
+                "boards": board_results,
+                "skipped_boards": skipped,
+                "report_paths": None,
+            }
+            if report_output_path:
+                multi_payload["report_paths"] = export_multiboard_summary_reports(multi_payload, report_output_path)
+            return multi_payload
+
+    return _audit_single_board(
+        project_path,
+        pcb_path,
+        sch_root,
+        board_uuid=board_uuid,
+        board_name=board_name,
+        report_output_path=report_output_path,
+        stackup_name=stackup_name,
+        include_pdn=include_pdn,
+        include_thermal=include_thermal,
+        include_rf=include_rf,
+        include_supply_chain=include_supply_chain,
+        mcad_constraints=mcad_constraints,
+        compact=compact,
+        archive_raw_draft=archive_raw_draft,
+    )

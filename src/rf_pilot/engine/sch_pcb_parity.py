@@ -106,14 +106,18 @@ def _has_real_sch_components(sch_docs: list[SchematicDocument]) -> bool:
     )
 
 
-def _load_multi_esch_from_zip(zip_path: Path) -> list[SchematicDocument]:
+def _load_multi_esch_from_zip(
+    zip_path: Path,
+    *,
+    allowed_page_uuids: set[str] | None = None,
+) -> list[SchematicDocument]:
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = zf.namelist()
         if any(n.lower().endswith(".epru") for n in names):
-            return [parse_esch2(zip_path)]
+            return [parse_esch2(zip_path, allowed_page_uuids=allowed_page_uuids)]
         esch_names = sorted(n for n in names if n.lower().endswith(".esch2"))
         if len(esch_names) <= 1:
-            return [parse_esch2(zip_path)] if esch_names else []
+            return [parse_esch2(zip_path, allowed_page_uuids=allowed_page_uuids)] if esch_names else []
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             zf.extractall(td_p)
@@ -137,8 +141,13 @@ def resolve_parity_sch_docs(
         if sch_path is None:
             suf = src_p.suffix.lower()
             if suf in (".epru", ".epro2") and src_p.is_file():
+                allowed_pages = set(pcb_doc.paired_sch_page_uuids) if pcb_doc.paired_sch_page_uuids else None
                 try:
-                    return pcb_doc, (_load_multi_esch_from_zip(src_p) if suf == ".epro2" else [parse_esch2(src_p)]), proj_name
+                    return pcb_doc, (
+                        _load_multi_esch_from_zip(src_p, allowed_page_uuids=allowed_pages)
+                        if suf == ".epro2"
+                        else [parse_esch2(src_p, allowed_page_uuids=allowed_pages)]
+                    ), proj_name
                 except (OSError, ValueError, zipfile.BadZipFile):
                     return pcb_doc, [], proj_name
             if not proj_root.is_dir():

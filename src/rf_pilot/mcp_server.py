@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 import subprocess
 import time
+import traceback
 import zipfile
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -123,9 +125,20 @@ def _code_git_commit() -> str:
 def _mcp_json_with_trace(tool_name: str, args: dict[str, Any], fn) -> str:
     """Execute an MCP tool function and automatically append an authentic JSONL trace record for Agent Host verification."""
     t0 = time.perf_counter()
-    res_obj = fn()
-    if isinstance(res_obj, dict):
-        res_obj = enrich_tool_response_with_recovery(tool_name, res_obj)
+    try:
+        res_obj = fn()
+        if isinstance(res_obj, dict):
+            res_obj = enrich_tool_response_with_recovery(tool_name, res_obj)
+    except Exception as exc:
+        logging.getLogger(__name__).exception("MCP tool '%s' failed: %s", tool_name, exc)
+        tb_lines = traceback.format_exc().strip().splitlines()
+        res_obj = {
+            "ok": False,
+            "tool": tool_name,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "traceback_tail": tb_lines[-8:],
+        }
     elapsed = round(time.perf_counter() - t0, 3)
     try:
         repo_root = Path(__file__).resolve().parents[2]

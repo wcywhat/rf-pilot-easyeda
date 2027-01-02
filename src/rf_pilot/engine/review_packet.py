@@ -483,7 +483,7 @@ def _build_loops_and_spatial(
     loops: list[dict[str, Any]] = []
     rail_caps_idx: dict[str, list[dict[str, Any]]] = {}
     for rail in sorted(cand_rails, key=_nat_key):
-        cids_on = sorted(net_to_comps.get(rail, ()), key=lambda c: _nat_key(doc.components[c].designator or c))
+        cids_on = sorted((c for c in net_to_comps.get(rail, ()) if c in doc.components), key=lambda c: _nat_key(doc.components[c].designator or c))
         drivers: list[dict[str, Any]] = []
         drv_cids: set[str] = set()
         via_iso = False

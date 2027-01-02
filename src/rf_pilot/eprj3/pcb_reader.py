@@ -209,6 +209,16 @@ class FillPrimitive:
 
 
 @dataclass
+class TeardropPrimitive:
+    id: str
+    ticket: int
+    layer_id: int
+    net_name: str
+    path: list[Any]
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ComponentPrimitive:
     id: str
     ticket: int
@@ -246,6 +256,7 @@ class PcbDocument:
     pours: dict[str, PourPrimitive] = field(default_factory=dict)
     poured: dict[str, PouredPrimitive] = field(default_factory=dict)
     fills: dict[str, FillPrimitive] = field(default_factory=dict)
+    teardrops: dict[str, TeardropPrimitive] = field(default_factory=dict)
     regions: dict[str, RegionPrimitive] = field(default_factory=dict)
     net_types: dict[str, str] = field(default_factory=dict)
     components: dict[str, ComponentPrimitive] = field(default_factory=dict)
@@ -260,6 +271,11 @@ class PcbDocument:
     footprint_uuids: set[str] = field(default_factory=set)
     device_uuids: set[str] = field(default_factory=set)
     footprint_pad_eids: dict[str, dict[str, str]] = field(default_factory=dict)
+    board_uuid: str = ""
+    board_title: str = ""
+    pcb_title: str = ""
+    paired_sch_page_uuids: list[str] = field(default_factory=list)
+    available_boards: list[dict[str, Any]] = field(default_factory=list)
 
     def net_lines(self, net_name: str, layer_id: int | None = None) -> list[LinePrimitive]:
         return [
@@ -459,11 +475,35 @@ _USEFUL_DEVICE_ATTR_KEYS = (
 )
 
 
-def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
-    """Parse an EasyEDA V3 .epcb2 / .epru / .epro2 file (plus companion .elib2/.esch2 files) into PcbDocument."""
+def parse_epcb2(
+    epcb2_path: str | Path,
+    *,
+    board_uuid: str | None = None,
+    board_name: str | None = None,
+) -> PcbDocument:
+    """Parse an EasyEDA V3 .epcb2 / .epru / .epro2 file (plus companion .elib2/.esch2 files) into PcbDocument.
+
+    For multi-board `.epro2`/`.epru` archives containing multiple `PCB` blocks, isolates a single
+    target board (`board_uuid`/`board_name`, or the primary populated board by default) instead of
+    merging unrelated boards into one `PcbDocument`.
+    """
+    from .multiboard import inspect_project_boards, select_target_board
+
     path = Path(epcb2_path)
     raw_lines = _read_pcb_source_lines(path)
     companion_lines = _discover_companion_lines(path)
+    detected_boards = inspect_project_boards(raw_lines)
+    target_board = (
+        select_target_board(detected_boards, board_uuid=board_uuid, board_name=board_name)
+        if (len(detected_boards) > 1 or board_uuid or board_name)
+        else (detected_boards[0] if detected_boards else None)
+    )
+    target_pcb_uuid = target_board.pcb_uuid if (target_board is not None and (len(detected_boards) > 1 or board_uuid or board_name)) else ""
+    allowed_sch_page_uuids: set[str] | None = (
+        set(target_board.sch_page_uuids)
+        if (target_board is not None and len(detected_boards) > 1 and target_board.sch_page_uuids)
+        else None
+    )
 
     footprint_pad_records: dict[str, dict[str, RawRecord]] = {}
     footprint_slot_records: dict[str, dict[str, RawRecord]] = {}
@@ -585,6 +625,8 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             return
 
         if doc_type in ("SCH_PAGE", "SCHEMATIC") and rec_type == "ATTR":
+            if allowed_sch_page_uuids is not None and doc_uuid not in allowed_sch_page_uuids:
+                return
             ticket = int(outer.get("ticket", 0))
             rec_id = str(outer.get("id", ""))
             akey = (doc_uuid, rec_id)
@@ -647,10 +689,11 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 elif current_doc_type == "DEVICE" and current_doc_uuid:
                     device_uuids_seen.add(current_doc_uuid)
                 if current_doc_type == "PCB":
-                    in_pcb = True
-                    pcb_block_start_line = idx
-                    pcb_uuid = current_doc_uuid
-                    pcb_client = current_client
+                    if not target_pcb_uuid or current_doc_uuid == target_pcb_uuid:
+                        in_pcb = True
+                        pcb_block_start_line = idx
+                        pcb_uuid = current_doc_uuid
+                        pcb_client = current_client
             continue
 
         if not in_pcb:
@@ -696,6 +739,11 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
         pcb_block_start_line=pcb_block_start_line,
         footprint_uuids=footprint_uuids_seen,
         device_uuids=device_uuids_seen,
+        board_uuid=target_board.board_uuid if target_board else "",
+        board_title=target_board.board_title if target_board else "",
+        pcb_title=target_board.pcb_title if target_board else "",
+        paired_sch_page_uuids=list(target_board.sch_page_uuids) if target_board else [],
+        available_boards=[b.to_dict() for b in detected_boards] if len(detected_boards) > 1 else [],
     )
 
     pad_nets_by_triple: dict[tuple[str, str, str], str] = {}  # (comp_id, pad_num, pad_eid) -> net_name
@@ -889,6 +937,17 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
             )
             doc.fills[fl.id] = fl
 
+        elif t == "TEARDROP":
+            td = TeardropPrimitive(
+                id=rec.rec_id,
+                ticket=rec.ticket,
+                layer_id=int(d.get("layerId", 1)),
+                net_name=str(d.get("netName") or d.get("net") or ""),
+                path=list(d.get("path") or []),
+                raw=d,
+            )
+            doc.teardrops[td.id] = td
+
         elif t == "NET":
             ntype = d.get("netType")
             if ntype and rec.rec_id:
@@ -966,6 +1025,12 @@ def parse_epcb2(epcb2_path: str | Path) -> PcbDocument:
                 raw=d,
             )
             doc.components[cp.id] = cp
+
+    # Drop orphan PAD_NET records belonging to deleted components not present in live COMPONENTs
+    if doc.component_pin_nets:
+        doc.component_pin_nets = {
+            cid: pmap for cid, pmap in doc.component_pin_nets.items() if cid in doc.components
+        }
 
     # Group compacted SCH_PAGE component attributes by Unique ID and Designator
     sch_parent_groups: dict[tuple[str, str], dict[str, Any]] = {}

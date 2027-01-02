@@ -39,6 +39,7 @@ from rf_pilot.eprj3.geometry import (
     build_layer_copper_geometry,
     fill_to_geometry,
     is_ground_net_name,
+    parse_complex_polygon,
     poly_stroke_to_geometry,
 )
 from rf_pilot.eprj3.parser import MIL_TO_MM, PadPrimitive, PcbDocument, pad_belongs_to_comp_id
@@ -300,6 +301,15 @@ def _check_copper_connectivity(
         pgeom = poly_stroke_to_geometry(list(rec.data.get("path") or []), width_mil=float(rec.data.get("width", 6.0) or 6.0))
         if pgeom is not None and not pgeom.is_empty:
             polys_by_unet.setdefault(pnet.upper(), []).append((pgeom, plid))
+
+    for td in doc.teardrops.values():
+        if not td.net_name or td.layer_id not in copper_layers or not td.path:
+            continue
+        td_geom = parse_complex_polygon(td.path)
+        if td_geom is None or td_geom.is_empty:
+            td_geom = poly_stroke_to_geometry(td.path, width_mil=4.0)
+        if td_geom is not None and not td_geom.is_empty:
+            polys_by_unet.setdefault(td.net_name.upper(), []).append((td_geom, td.layer_id))
 
     nets_checked = 0
     for unet, net_pads in sorted(pads_by_net.items()):
@@ -1957,7 +1967,13 @@ def run_preflight_audit(
             diff_findings = _check_differential_pairs(doc)
             layout_findings = _check_silkscreen_and_pour_layout(doc, out_of_outline_cids=out_cids)
             overlap_findings = _check_component_body_overlap(doc)
-            raw_analog_dfm = run_analog_rf_dfm_audit(doc) + run_cad_dfm_and_analog_interface_audit(doc)
+            from .circuit_topology_rules import run_circuit_topology_rules
+
+            raw_analog_dfm = (
+                run_analog_rf_dfm_audit(doc)
+                + run_cad_dfm_and_analog_interface_audit(doc)
+                + run_circuit_topology_rules(doc)
+            )
             raw_pitfalls = audit_board_pitfalls(
                 doc,
                 project_path=proj_dir_hint,
@@ -2031,7 +2047,13 @@ def run_preflight_audit(
         raw_sch_sem = audit_schematic_semantics(doc, sch_docs=shared_sch_docs).issues
         raw_parity_findings, parity_summary = check_sch_pcb_parity_for_preflight(doc, sch_docs=shared_sch_docs)
         raw_thm, base_thermal_rep = check_thermal_mcad_for_preflight_with_report(doc)
-        raw_analog_dfm = run_analog_rf_dfm_audit(doc) + run_cad_dfm_and_analog_interface_audit(doc)
+        from .circuit_topology_rules import run_circuit_topology_rules
+
+        raw_analog_dfm = (
+            run_analog_rf_dfm_audit(doc)
+            + run_cad_dfm_and_analog_interface_audit(doc)
+            + run_circuit_topology_rules(doc)
+        )
         raw_pitfalls = audit_board_pitfalls(
             doc,
             project_path=proj_dir_hint,

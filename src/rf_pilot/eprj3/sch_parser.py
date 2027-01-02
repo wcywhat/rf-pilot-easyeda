@@ -492,7 +492,7 @@ def _is_net_flag_component(
     return False
 
 
-def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
+def parse_esch2(esch2_path: str | Path, *, allowed_page_uuids: set[str] | None = None) -> SchematicDocument:
     """Parse an EasyEDA V3 .esch2, .epru (embedded SCH_PAGE), .epro2, or .eprj3 directory."""
     in_path = Path(esch2_path)
     path = find_esch2_files(in_path)[0] if in_path.is_dir() else in_path
@@ -541,7 +541,7 @@ def parse_esch2(esch2_path: str | Path) -> SchematicDocument:
                     elif (not scan_sch) and cur_type == "FOOTPRINT" and cur_uuid and cur_uuid not in companion_footprint_blocks:
                         cur_fp_uuid = cur_uuid
                         cur_fp_lines = [raw_line]
-                    if scan_sch and cur_type in ("SCH_PAGE", "SCHEMATIC"):
+                    if scan_sch and cur_type in ("SCH_PAGE", "SCHEMATIC") and (allowed_page_uuids is None or cur_uuid in allowed_page_uuids):
                         in_sch = True
                         sch_start = idx
                         sch_records = {}

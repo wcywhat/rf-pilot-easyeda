@@ -720,8 +720,8 @@ def export_audit_reports(
     """Export both `<stem>.md` and dark-theme `<stem>.html` audit reports and return their paths."""
     stem = _normalize_report_stem(report_output_path)
     stem.parent.mkdir(parents=True, exist_ok=True)
-    md_path = stem.with_suffix(".md")
-    html_path = stem.with_suffix(".html")
+    md_path = Path(f"{stem}.md")
+    html_path = Path(f"{stem}.html")
 
     sec = _extract_normalized_sections(audit_payload)
     generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

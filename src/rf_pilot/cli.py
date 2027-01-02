@@ -112,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_ab.add_argument("project", help="Path to .eprj3 / .epcb2 / .epru / .epro2 file or directory")
     p_ab.add_argument("--report-output-path", default=None, help="Optional path/stem to export <stem>.md and <stem>.html")
+    p_ab.add_argument("--board", default=None, help="Optional specific board name/slug/UUID inside a multi-board .epro2/.epru archive")
     p_ab.add_argument("--stackup", default=None, help="Optional stackup preset override")
     p_ab.add_argument("--no-pdn", action="store_true", help="Skip PDN impedance analysis")
     p_ab.add_argument("--no-thermal", action="store_true", help="Skip steady-state thermal & 3D MCAD audit")
@@ -786,12 +787,36 @@ def main(argv: list[str] | None = None) -> int:
                 include_thermal=not args.no_thermal,
                 include_rf=not args.no_rf,
                 compact=True,
+                board_name=args.board,
             )
         except (FileNotFoundError, ValueError, OSError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
             return 2
         if args.as_json:
             print(json.dumps(res_ab, indent=2, ensure_ascii=False))
+        elif res_ab.get("multi_board"):
+            sm = res_ab.get("summary") or {}
+            print(f"=== RF-Pilot Multi-Board Audit: {res_ab.get('project_name')} ({res_ab.get('board_count')} boards) ===")
+            print(
+                f"Overall Verdict: {sm.get('verdict')} | Total Critical: {sm.get('critical_count')} | "
+                f"Warning: {sm.get('warning_count')} | Info: {sm.get('info_count')} | "
+                f"Total Elapsed: {res_ab.get('elapsed_ms')} ms"
+            )
+            for b in res_ab.get("boards") or []:
+                bsm = b.get("summary") or {}
+                brp = b.get("report_paths") or {}
+                print(
+                    f"  - {b.get('board_display_name'):<16} | {bsm.get('verdict'):<15} | "
+                    f"CRIT={bsm.get('critical_count'):<2} WARN={bsm.get('warning_count'):<2} INFO={bsm.get('info_count'):<2} | "
+                    f"parity={bsm.get('sch_pcb_parity_status'):<8} | {b.get('elapsed_ms')} ms | "
+                    f"html={brp.get('html_path') or '-'}"
+                )
+            for sb in res_ab.get("skipped_boards") or []:
+                print(f"  - [SKIPPED EMPTY] {sb.get('display_name') or sb.get('pcb_title')}")
+            rp = res_ab.get("report_paths")
+            if isinstance(rp, dict):
+                print(f"Summary Markdown: {rp.get('md_path')}")
+                print(f"Summary HTML    : {rp.get('html_path')}")
         else:
             sm = res_ab.get("summary") or {}
             print(f"=== RF-Pilot Board Audit: {res_ab.get('project_name')} ===")

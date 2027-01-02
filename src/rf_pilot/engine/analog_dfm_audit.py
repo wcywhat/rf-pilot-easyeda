@@ -270,7 +270,7 @@ def _infer_mmic_bias_drop(doc: PcbDocument, r_cid: str, r_ohm: float, n1: str, n
         return None
     for mmic_side, sup_side in ((n1, n2), (n2, n1)):
         if _infer_signed_dc_rail_voltage(sup_side)[0] is None and not any(
-            sc != r_cid and not is_component_dnp(doc.components[sc]) and (roles.get(sc) in ("ldo", "dcdc") or (roles.get(sc) == "connector" and not _is_rf_connector(doc.components[sc], _extract_device_name(doc.components[sc]))) or (roles.get(sc) == "capacitor" and (parse_capacitance_farad(doc.components[sc]) or 0.0) >= 1e-9 and any(is_ground_net_name(pn) for pn in comp_pins.get(sc, {}).values())))
+            sc != r_cid and (scomp := doc.components.get(sc)) is not None and not is_component_dnp(scomp) and (roles.get(sc) in ("ldo", "dcdc") or (roles.get(sc) == "connector" and not _is_rf_connector(scomp, _extract_device_name(scomp))) or (roles.get(sc) == "capacitor" and (parse_capacitance_farad(scomp) or 0.0) >= 1e-9 and any(is_ground_net_name(pn) for pn in comp_pins.get(sc, {}).values())))
             for sc in net_to_comps.get(sup_side, set())
         ):
             continue
@@ -278,9 +278,9 @@ def _infer_mmic_bias_drop(doc: PcbDocument, r_cid: str, r_ohm: float, n1: str, n
         while q:
             cur, depth = q.popleft()
             for oc in sorted(net_to_comps.get(cur, set())):
-                if oc == r_cid or is_component_dnp(doc.components[oc]):
+                if oc == r_cid or (ocomp := doc.components.get(oc)) is None or is_component_dnp(ocomp):
                     continue
-                if (spec := _match_rf_stage_spec(doc.components[oc])) and (i_ma := spec.get("i_bias_ma")):
+                if (spec := _match_rf_stage_spec(ocomp)) and (i_ma := spec.get("i_bias_ma")):
                     pnames = [str(doc.component_pin_meta.get(oc, {}).get(pn, {}).get("name") or "").upper() for pn, pnet in comp_pins.get(oc, {}).items() if pnet == cur]
                     if pnames and all("IN" in p and not any(k in p for k in ("OUT", "DC", "VCC", "VDD", "BIAS")) for p in pnames):
                         continue

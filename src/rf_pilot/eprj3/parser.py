@@ -9,6 +9,7 @@ formerly housed directly in `eprj3/parser.py`:
 
 from __future__ import annotations
 
+from .multiboard import ProjectBoardInfo, inspect_project_boards, list_boards_in_project, select_target_board
 from .pcb_patcher import (
     SafeEpcb2Patcher,
     patch_schematic_v3_lines,
@@ -28,6 +29,7 @@ from .pcb_reader import (
     PourPrimitive,
     RawRecord,
     RegionPrimitive,
+    TeardropPrimitive,
     ViaPrimitive,
     _USEFUL_DEVICE_ATTR_KEYS,
     _discover_companion_lines,
@@ -54,9 +56,11 @@ __all__ = [
     "PcbDocument",
     "PourPrimitive",
     "PouredPrimitive",
+    "ProjectBoardInfo",
     "RawRecord",
     "RegionPrimitive",
     "SafeEpcb2Patcher",
+    "TeardropPrimitive",
     "ViaPrimitive",
     "_USEFUL_DEVICE_ATTR_KEYS",
     "_discover_companion_lines",
@@ -65,8 +69,11 @@ __all__ = [
     "_read_pcb_source_lines",
     "_transform_v3_path",
     "find_epcb2_files",
+    "inspect_project_boards",
+    "list_boards_in_project",
     "pad_belongs_to_comp_id",
     "parse_epcb2",
     "parse_epcb2_line",
     "patch_schematic_v3_lines",
+    "select_target_board",
 ]

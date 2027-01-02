@@ -47,13 +47,15 @@ _OPAMP_SPEC_DB: tuple[tuple[str, float, float], ...] = (
     ("LM321", 1.0e6, 100.0), ("LM358", 1.0e6, 100.0), ("LM324", 1.2e6, 100.0), ("LM2904", 1.0e6, 100.0),
     ("NE5532", 10.0e6, 100.0), ("TL072", 3.0e6, 106.0), ("TL082", 3.0e6, 106.0),
     ("OPA2376", 5.5e6, 120.0), ("OPA376", 5.5e6, 120.0), ("OPA2134", 8.0e6, 120.0),
-    ("TLV9062", 10.0e6, 110.0), ("TLV9002", 1.0e6, 100.0), ("MCP6002", 1.0e6, 112.0), ("MCP6022", 10.0e6, 110.0),
+    ("TLV9061", 10.0e6, 110.0), ("TLV9062", 10.0e6, 110.0), ("TLV9002", 1.0e6, 100.0),
+    ("HGV6001", 1.0e6, 100.0), ("MCP6001", 1.0e6, 112.0), ("MCP6002", 1.0e6, 112.0), ("MCP6022", 10.0e6, 110.0),
     ("AD8065", 145.0e6, 103.0), ("AD8605", 10.0e6, 110.0), ("OPA", 10.0e6, 110.0),
 )
 _OPAMP_KEYWORDS = (
-    "TL972", "TL971", "TL974", "LM321", "LM358", "LM324", "LM2904", "NE5532",
-    "TL072", "TL082", "OPA", "TLV9", "TLV2", "MCP60", "AD80", "AD86", "OPAMP", "运算放大器",
+    "TL972", "TL971", "TL974", "LM321", "LM358", "LM324", "LM2904", "NE5532", "HGV60",
+    "TL072", "TL082", "OPA", "TLV9", "TLV2", "MCP60", "AD80", "AD86", "SGM8", "GS85", "OPAMP", "运算放大器",
 )
+_NON_OPAMP_EXCL = ("LM317", "AMS1117", "MP158", "TPS54", "TPS6", "SY80", "ME621", "XC620", "STM32", "ESP32", "CH340", "MAX275", "MAX268", "ADL55")
 
 
 # ---------------------------------------------------------------------------
@@ -139,10 +141,11 @@ def _extract_opamp_units(doc: PcbDocument, cid: str, comp_pins: dict[str, dict[s
     comp = doc.components[cid]
     des, dev = comp.designator or cid, _extract_device_name(comp)
     blob = f"{dev} {comp.attrs.get('LCSC Part Name', '')} {' '.join(str(t) for t in (comp.attrs.get('DeviceTags') or []))}".upper()
-    if not any(k in blob for k in _OPAMP_KEYWORDS):
-        return []
-    gbw_hz, a0_db = _lookup_opamp_specs(blob)
     pmap, pmeta = comp_pins.get(cid, {}), doc.component_pin_meta.get(cid, {})
+    if any(k in blob for k in _NON_OPAMP_EXCL) or len(pmap) > 16:
+        return []
+    is_known = any(k in blob for k in _OPAMP_KEYWORDS)
+    gbw_hz, a0_db = _lookup_opamp_specs(blob)
     channels: dict[str, dict[str, str]] = defaultdict(dict)
 
     for pnum in sorted(set(pmap.keys()) | set(pmeta.keys())):
@@ -151,8 +154,8 @@ def _extract_opamp_units(doc: PcbDocument, cid: str, comp_pins: dict[str, dict[s
         if not net or not pname:
             continue
         for kind, pat in (
-            ("n_pos", r"(?:\+?IN([1-4A-D])?\+|IN\+([1-4A-D])?|IN([1-4A-D])P|NONINV([1-4A-D])?)"),
-            ("n_neg", r"(?:-?IN([1-4A-D])?-|IN-([1-4A-D])?|IN([1-4A-D])N|INV([1-4A-D])?)"),
+            ("n_pos", r"(?:\+IN([1-4A-D])?|IN([1-4A-D])?\+|IN\+([1-4A-D])?|IN([1-4A-D])P|NONINV([1-4A-D])?)"),
+            ("n_neg", r"(?:-IN([1-4A-D])?|IN([1-4A-D])?-|IN-([1-4A-D])?|IN([1-4A-D])N|INV([1-4A-D])?)"),
             ("n_out", r"(?:V?OUT([1-4A-D])?|VO([1-4A-D])?)"),
         ):
             m = re.fullmatch(pat, pname)
@@ -170,7 +173,7 @@ def _extract_opamp_units(doc: PcbDocument, cid: str, comp_pins: dict[str, dict[s
         for ch, pins in sorted(channels.items())
         if all(k in pins for k in ("n_pos", "n_neg", "n_out"))
     ]
-    if not units:
+    if not units and is_known:
         if "LM321" in blob and all(pmap.get(p) for p in ("1", "3", "4")):
             units.append({"type": "OPAMP", "ref": des, "source_designator": des, "part": dev, "n_pos": pmap["1"], "n_neg": pmap["3"], "n_out": pmap["4"], "gbw_hz": gbw_hz, "a0_db": a0_db})
         elif len(pmap) == 8 and any(k in blob for k in ("LM358", "TL972", "NE5532", "TL072", "OPA2", "TLV9062", "MCP6002")):
@@ -214,12 +217,15 @@ def _graph_reach(
 
 
 def extract_circuit_netlist_from_pcb(
-    project_path: str | Path, *, input_net: str | None = None, output_net: str | None = None,
+    project_path: str | Path | PcbDocument, *, input_net: str | None = None, output_net: str | None = None,
 ) -> dict[str, Any]:
     """Extract a simulatable passive/active AC small-signal netlist directly from an EasyEDA PCB project."""
-    p = Path(project_path).resolve()
-    pcb_file = p if (p.is_file() and p.suffix.lower() in (".epcb2", ".epru", ".epro2")) else find_epcb2_files(p.parent if p.is_file() else p)[0]
-    doc = parse_epcb2(pcb_file)
+    if isinstance(project_path, PcbDocument):
+        doc, pcb_file = project_path, project_path.source_path
+    else:
+        p = Path(project_path).resolve()
+        pcb_file = p if (p.is_file() and p.suffix.lower() in (".epcb2", ".epru", ".epro2")) else find_epcb2_files(p.parent if p.is_file() else p)[0]
+        doc = parse_epcb2(pcb_file)
     comp_pins, net_to_comps = _build_comp_net_maps(doc)
     roles = {cid: classify_component_role(doc, cid, comp_pins) for cid in doc.components}
 
